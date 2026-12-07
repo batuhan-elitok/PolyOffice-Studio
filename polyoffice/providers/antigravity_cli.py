@@ -1,10 +1,13 @@
-"""Google Antigravity CLI (`agy`) adapter — Gemini 4 Neon, Carbon, Hydrogen & partner Claude models.
+"""Google Antigravity CLI (`agy`) adapter — live models, live quota, and NDJSON streaming.
 
-Uses the documented official Antigravity CLI headless mode (`agy -p --output-format stream-json`)
-with prompt piped over stdin inside Windows Job Object (`ProcessTreeGuard`).
-Never accesses undocumented internal daemons or extracts session tokens.
+Supports Gemini 4 Neon / Carbon / Hydrogen, Orchestrator models, and partner
+Claude 5.5 Opus / Sonnet models exposed by the user's official local `agy.exe`.
+Uses documented official `agy models`, `agy usage`, and `agy --print --output-format stream-json`
+inside Windows Job Object (`ProcessTreeGuard`).
 """
 import json
+import os
+import subprocess
 import tempfile
 
 from ..budget_guard import AccountProfile, ProviderKind
@@ -32,21 +35,31 @@ from .process_guard import (
     sanitized_cli_env,
 )
 
-# Official Antigravity CLI model catalog (Gemini 4 family + partner models)
+# Exact fallback catalog matching `agy.exe models` v1.5.x slugs
 ANTIGRAVITY_CLI_MODELS = (
-    ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh · Antigravity)", ("xhigh", "high", "medium", "low"), 1_048_576, True),
-    ("gemini-4-neon-high", "Gemini 4 Neon (High · Antigravity)", ("high", "xhigh", "medium", "low"), 1_048_576, True),
-    ("gemini-4-neon-medium", "Gemini 4 Neon (Medium · Antigravity)", ("medium", "high", "low", "xhigh"), 1_048_576, True),
-    ("gemini-4-neon-low", "Gemini 4 Neon (Low · Antigravity)", ("low", "medium", "high", "xhigh"), 1_048_576, True),
-    ("gemini-4-carbon-high", "Gemini 4 Carbon (High · Uzun Planlama)", ("high", "medium", "low"), 1_048_576, True),
-    ("gemini-4-hydrogen", "Gemini 4 Hydrogen (Hızlı Kodlama)", ("default", "low", "medium"), 1_048_576, False),
-    ("gemini-3.8-flash", "Gemini 3.8 Flash (Ultra Hızlı)", ("default",), 1_048_576, False),
-    ("claude-opus-5.5", "Claude Opus 5.5 (Antigravity Partner)", ("default", "high"), 200_000, True),
-    ("claude-sonnet-5.5", "Claude Sonnet 5.5 (Antigravity Partner)", ("default", "high"), 200_000, True),
+    ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)", ("xhigh", "high", "medium", "low"), 1_048_576, True),
+    ("gemini-4-neon-high", "Gemini 4 Neon (High)", ("high", "xhigh", "medium", "low"), 1_048_576, True),
+    ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)", ("medium", "high", "low", "xhigh"), 1_048_576, True),
+    ("gemini-4-neon-low", "Gemini 4 Neon (Low)", ("low", "medium", "high", "xhigh"), 1_048_576, True),
+    ("gemini-4-carbon-high", "Gemini 4 Carbon (High)", ("high", "medium", "low"), 1_048_576, True),
+    ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)", ("medium", "high", "low"), 1_048_576, True),
+    ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)", ("high", "xhigh", "medium", "low"), 1_048_576, True),
+    ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)", ("medium", "high", "low"), 1_048_576, False),
+    ("claude-opus-5-5-high", "Claude Opus 5.5 (High)", ("high", "medium", "low"), 200_000, True),
+    ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)", ("medium", "high", "low"), 200_000, True),
+    ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)", ("high", "medium", "low"), 200_000, True),
+    ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)", ("medium", "high", "low"), 200_000, True),
     ("default", "Antigravity CLI Varsayılan", ("default",), None, True),
 )
 
 _TIER_SUFFIXES = ("-low", "-medium", "-high", "-xhigh")
+_TIERED_BASES = (
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+)
 
 
 def resolve_agy_model_flag(model: str, effort: str) -> str | None:
@@ -54,16 +67,85 @@ def resolve_agy_model_flag(model: str, effort: str) -> str | None:
     if not model or model == "default":
         return None
     low = model.strip()
-    # If user picked base name like 'gemini-4-neon' with explicit effort, attach suffix
-    if low in ("gemini-4-neon", "gemini-4-carbon") and effort in ("low", "medium", "high", "xhigh"):
+    if low in _TIERED_BASES and effort in ("low", "medium", "high", "xhigh"):
+        if low.startswith(("claude-", "gemini-4-carbon")) and effort == "xhigh":
+            effort = "high"
         return f"{low}-{effort}"
-    # If model already has a tier suffix (e.g. gemini-4-neon-medium) and user explicitly chose another tier
     for suf in _TIER_SUFFIXES:
         if low.endswith(suf) and effort in ("low", "medium", "high", "xhigh"):
             base = low[: -len(suf)]
-            if base in ("gemini-4-neon", "gemini-4-carbon"):
+            if base in _TIERED_BASES:
+                if base.startswith(("claude-", "gemini-4-carbon")) and effort == "xhigh":
+                    effort = "high"
                 return f"{base}-{effort}"
     return low
+
+
+def parse_agy_models_output(text: str) -> list[ModelSpec]:
+    """Parse tab-separated `<slug>\\t<display_name>` lines from `agy models`."""
+    specs: list[ModelSpec] = []
+    seen = set()
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line or "\t" not in line:
+            continue
+        slug, display = line.split("\t", 1)
+        slug = slug.strip()
+        display = display.strip()
+        if not slug or slug in seen or " " in slug:
+            continue
+        seen.add(slug)
+        is_claude = slug.startswith("claude-")
+        efforts = ("high", "medium", "low") if (is_claude or "carbon" in slug) else ("xhigh", "high", "medium", "low") if "neon" in slug or "hydrogen" in slug else ("default",)
+        specs.append(
+            ModelSpec(
+                id=slug,
+                provider=ProviderKind.ANTIGRAVITY_CLI,
+                display_name=display or slug,
+                efforts=efforts,
+                supports_streaming=True,
+                supports_thinking=True,
+                supports_tools=False,
+                context_window=200_000 if is_claude else 1_048_576,
+                source="agy_live_models",
+            )
+        )
+    return specs
+
+
+def parse_agy_usage_output(text: str) -> list[dict]:
+    """Parse tab-separated quota rows from `agy usage`."""
+    rows = []
+    for raw_line in (text or "").splitlines():
+        parts = [p.strip() for p in raw_line.split("\t")]
+        if len(parts) >= 3 and parts[2].endswith("%"):
+            rows.append(
+                {
+                    "bucket": parts[0],
+                    "window": parts[1],
+                    "remaining": parts[2],
+                    "reset_at": parts[3] if len(parts) > 3 else "",
+                }
+            )
+    return rows
+
+
+def _run_agy_subcommand(cmd_prefix: list[str], subcmd: str, *, timeout: float = 12.0) -> tuple[int, str]:
+    kwargs = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "timeout": timeout,
+        "check": False,
+        "env": sanitized_cli_env(strip_api_keys=True),
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run([*cmd_prefix, subcmd], **kwargs)
+        return proc.returncode, (proc.stdout or b"").decode("utf-8", "replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return -1, ""
 
 
 def _classify_agy_stderr(text: str) -> str:
@@ -78,12 +160,13 @@ def _classify_agy_stderr(text: str) -> str:
 
 
 class AntigravityCliAdapter:
-    """Official Google Antigravity CLI (`agy`) adapter supporting Gemini 4 Neon and partner models."""
+    """Official Google Antigravity CLI (`agy`) adapter supporting Gemini 4 Neon and Claude 5.5."""
 
     kind = ProviderKind.ANTIGRAVITY_CLI
 
-    def __init__(self, *, runner=run_streaming_cli):
+    def __init__(self, *, runner=run_streaming_cli, subcmd_runner=_run_agy_subcommand):
         self._runner = runner
+        self._subcmd_runner = subcmd_runner
 
     def _command(self, profile: AccountProfile) -> list[str]:
         cmd = resolve_cli_command(self.kind, profile.cli_path)
@@ -103,17 +186,44 @@ class AntigravityCliAdapter:
                 f"Antigravity CLI (agy) kurulu değil. Kurulum: {INSTALL_HINTS[self.kind]}",
             )
         ver = probe_cli_version(cmd)
+        rc_m, out_m = self._subcmd_runner(cmd, "models")
+        live_models = parse_agy_models_output(out_m) if rc_m == 0 else []
+        rc_u, out_u = self._subcmd_runner(cmd, "usage")
+        usage_rows = parse_agy_usage_output(out_u) if rc_u == 0 else []
+        quota_summary = " · ".join(f"{r['bucket']} ({r['window']}): {r['remaining']}" for r in usage_rows[:2])
+        if live_models:
+            detail = f"Antigravity CLI {ver} hazır · {len(live_models)} canlı model"
+            if quota_summary:
+                detail += f" · {quota_summary}"
+            return HealthStatus(
+                True,
+                self.kind,
+                detail,
+                version=ver,
+                authenticated=True,
+                binary_path=cmd[-1],
+                models_count=len(live_models),
+                diagnostics={"usage": usage_rows},
+            )
         return HealthStatus(
-            True,
+            bool(ver),
             self.kind,
-            f"Antigravity CLI hazır ({ver or 'kurulu'}) · Gemini 4 Neon / Carbon / Hydrogen & partner modeller.",
+            f"Antigravity CLI ({ver or 'kurulu'}) bulundu; oturum için terminalde `agy` ile giriş yapın.",
             version=ver,
-            authenticated=None,
+            authenticated=False if rc_m != 0 else None,
             binary_path=cmd[-1],
             models_count=len(ANTIGRAVITY_CLI_MODELS),
+            diagnostics={"usage": usage_rows},
         )
 
     def list_models(self, profile: AccountProfile, secret: str | None = None) -> list[ModelSpec]:
+        cmd = resolve_cli_command(self.kind, profile.cli_path)
+        if cmd:
+            rc, out = self._subcmd_runner(cmd, "models")
+            if rc == 0:
+                live = parse_agy_models_output(out)
+                if live:
+                    return live
         models = [
             ModelSpec(
                 id=mid,
@@ -124,7 +234,7 @@ class AntigravityCliAdapter:
                 supports_thinking=thinking,
                 supports_tools=False,
                 context_window=ctx,
-                source="antigravity_cli_catalog",
+                source="antigravity_cli_fallback",
             )
             for mid, title, efforts, ctx, thinking in ANTIGRAVITY_CLI_MODELS
         ]
@@ -144,10 +254,16 @@ class AntigravityCliAdapter:
         return models
 
     def build_argv(self, cmd_prefix: list[str], request: TurnRequest) -> list[str]:
-        argv = [*cmd_prefix, "-p", "", "--output-format", "stream-json"]
+        argv = [*cmd_prefix, "--print", "--output-format", "stream-json", "--disable-slash-commands"]
+        if not request.allow_native_tools:
+            argv += ["--mode", "plan"]
         model_flag = resolve_agy_model_flag(request.model, request.effort)
         if model_flag:
             argv += ["--model", model_flag]
+        if request.effort in ("low", "medium", "high", "xhigh", "max"):
+            argv += ["--effort", request.effort]
+        if request.session_id:
+            argv += ["--resume", request.session_id]
         return argv
 
     def run_turn(

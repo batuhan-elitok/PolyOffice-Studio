@@ -63,7 +63,7 @@ from polyoffice.providers import (
     TurnResult,
     detect_local_providers,
 )
-from polyoffice.providers.antigravity_cli import resolve_agy_model_flag
+from polyoffice.providers.antigravity_cli import parse_agy_models_output, parse_agy_usage_output, resolve_agy_model_flag
 from polyoffice.providers.process_guard import run_streaming_cli
 from polyoffice.vault_v2 import ProviderVault
 from polyoffice.workspace import Workspace
@@ -342,10 +342,14 @@ class Phase1ProcessAndCliAdapterTests(unittest.TestCase):
                 on_line(ln + b"\n")
             return 0, "", True
 
-        adapter = AntigravityCliAdapter(runner=fake_runner)
+        adapter = AntigravityCliAdapter(runner=fake_runner, subcmd_runner=lambda *a, **kw: (1, ""))
         prof = AccountProfile("ag1", "Antigravity", ProviderKind.ANTIGRAVITY_CLI, BillingMode.SUBSCRIPTION_CLI, cli_path=sys.executable)
         models = adapter.list_models(prof)
         self.assertTrue(any(m.id == "gemini-4-neon-xhigh" for m in models))
+        live_parsed = parse_agy_models_output("gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\nclaude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n")
+        self.assertEqual([m.id for m in live_parsed], ["gemini-4-neon-xhigh", "claude-sonnet-5-5-high"])
+        usage_parsed = parse_agy_usage_output("Gemini Models\tFive Hour Limit Remaining\t65%\t2026-12-07T16:40:38Z\n")
+        self.assertEqual(usage_parsed[0]["remaining"], "65%")
         events: list[TurnEvent] = []
         res = adapter.run_turn(prof, TurnRequest("ag1", "gemini-4-neon", "xhigh", "sys", "gorev"), on_event=events.append)
         self.assertEqual(res.text, "Neon ajan hazır!")

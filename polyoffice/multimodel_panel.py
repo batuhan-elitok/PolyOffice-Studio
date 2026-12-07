@@ -1387,8 +1387,13 @@ class MultiModelPanel:
                     lines = [
                         f"Durum: {'OK' if health.ok else 'HATA'} — {health.detail}",
                         f"Sürüm: {health.version or '—'} | Yol: {health.binary_path or '—'}",
-                        f"Modeller ({len(models)}):",
                     ]
+                    usage_rows = (health.diagnostics or {}).get("usage") or []
+                    if usage_rows:
+                        lines.append("Canlı Kota Durumu:")
+                        for ur in usage_rows:
+                            lines.append(f"  • {ur['bucket']} · {ur['window']}: {ur['remaining']} kalan (reset: {ur['reset_at'] or '—'})")
+                    lines.append(f"Modeller ({len(models)}):")
                     lines.extend(f"  - {m.id} ({', '.join(m.efforts)})" for m in models[:40])
                     self.app.set_text(self.provider_log, "\n".join(lines))
                     self.status_pill.set_status("OK" if health.ok else "HATA", "ok" if health.ok else "err")

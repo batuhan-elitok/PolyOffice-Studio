@@ -212,8 +212,9 @@ _DEFAULT_MODELS_BY_KIND: dict[ProviderKind, tuple[tuple[str, str, str], ...]] = 
         ("gemini-4-neon-high", "high", "Gemini 4 Neon (High)"),
         ("gemini-4-neon-medium", "medium", "Gemini 4 Neon (Medium)"),
         ("gemini-4-carbon-high", "high", "Gemini 4 Carbon (High)"),
-        ("gemini-4-hydrogen", "default", "Gemini 4 Hydrogen"),
-        ("claude-sonnet-5.5", "high", "Claude Sonnet 5.5 (Antigravity)"),
+        ("gemini-4-hydrogen-high", "high", "Gemini 4 Hydrogen (High)"),
+        ("claude-opus-5-5-high", "high", "Claude Opus 5.5 (High)"),
+        ("claude-sonnet-5-5-high", "high", "Claude Sonnet 5.5 (High)"),
     ),
     ProviderKind.CODEX_CLI: (
         ("gpt-5.4", "high", "GPT-5.4 (Codex CLI)"),
