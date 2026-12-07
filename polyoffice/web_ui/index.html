@@ -168,8 +168,8 @@
                       <span class="ctrl-lbl">QA Revizyon</span>
                       <select id="revSelect" class="select-dark select-mini">
                         <option value="0">0</option>
-                        <option value="1">1</option>
-                        <option value="2" selected>2</option>
+                        <option value="1" selected>1</option>
+                        <option value="2">2</option>
                         <option value="3">3</option>
                         <option value="4">4</option>
                         <option value="5">5</option>
@@ -217,6 +217,40 @@
                 </div>
               </div>
             </div>
+
+            <!-- CHATBOT-STYLE DIRECT ANSWER CARD ON HOME SCREEN -->
+            <section id="homeAnswerSection" class="home-answer-section hidden">
+              <div class="home-answer-card">
+                <div class="home-answer-head">
+                  <div class="home-answer-title-wrap">
+                    <span class="home-answer-dot" id="homeAnswerDot"></span>
+                    <span class="home-answer-label">Nihai Yanıt</span>
+                    <span id="homeAnswerStatePill" class="pill pill-muted">—</span>
+                    <span id="homeAnswerMeta" class="muted-sm"></span>
+                  </div>
+                  <div class="home-answer-actions">
+                    <select id="homeJobSelect" class="select-compact" aria-label="Son Görevler" title="Önceki görev yanıtlarına geç"></select>
+                    <button type="button" id="btnHomeCopyAnswer" class="btn btn-sm btn-ghost">Kopyala</button>
+                    <button type="button" id="btnHomeStopJob" class="btn btn-sm btn-danger hidden">■ Durdur</button>
+                    <button type="button" id="btnHomeOpenLive" class="btn btn-sm btn-secondary">Canlı Akış →</button>
+                  </div>
+                </div>
+
+                <div id="homeQuestionBubble" class="home-question-bubble"></div>
+
+                <details id="homeStepsDrawer" class="home-steps-drawer">
+                  <summary class="home-steps-summary">
+                    <span class="home-steps-caret" aria-hidden="true">▸</span>
+                    <span id="homeStepsSummaryText">Ekip çalışma aşamaları ve düşünme süreci</span>
+                  </summary>
+                  <div id="homeStepsList" class="home-steps-list"></div>
+                </details>
+
+                <div id="homeAnswerBody" class="home-answer-body output-block-body"></div>
+
+                <div id="homeAnswerFiles" class="home-answer-files hidden"></div>
+              </div>
+            </section>
 
             <!-- TEAM & MODEL ARCHITECTURE BLUEPRINT -->
             <div class="section-block">
@@ -356,7 +390,8 @@
                 <div class="diff-head">
                   <span id="diffFilePath" class="mono diff-path">Bir aday dosya seçin</span>
                   <div class="seg-toggle seg-sm" id="diffViewToggle">
-                    <button type="button" class="seg-btn active" data-dview="diff">Unified Diff</button>
+                    <button type="button" class="seg-btn active" data-dview="preview">Önizleme</button>
+                    <button type="button" class="seg-btn" data-dview="diff">Unified Diff</button>
                     <button type="button" class="seg-btn" data-dview="raw">Tam İçerik</button>
                   </div>
                 </div>
@@ -576,6 +611,9 @@
       <div id="modalFooter" class="modal-footer"></div>
     </div>
   </div>
+
+  <!-- NATIVE STUDIO CONTEXT MENU (Replaces Edge browser right-click menu) -->
+  <div id="studioContextMenu" class="studio-ctx-menu hidden" role="menu" aria-label="PolyOffice Bağlam Menüsü"></div>
 
   <script src="/assets/app.js"></script>
 </body>

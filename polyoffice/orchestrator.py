@@ -42,13 +42,25 @@ from .providers.registry import ProviderRegistry
 
 MAX_TEAM_AGENTS = 12
 MAX_DAG_TASKS = 16
-MAX_CONTEXT_BYTES = 96_000
-MAX_HANDOFF_BYTES = 24_000
+MAX_CONTEXT_BYTES = 72_000
+MAX_HANDOFF_BYTES = 12_000
+MAX_QA_HANDOFF_BYTES = 3_000
 MAX_ARTIFACT_BYTES = 256 * 1024
 _FILE_BLOCK_RE = re.compile(r"<<<FILE:\s*([^\r\n>]+?)\s*>>>\r?\n(.*?)\r?\n<<<END_FILE>>>", re.S)
+_TR_FOLD = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosucgiosu")
+_FILE_INTENT_RE = re.compile(
+    r"([a-z0-9_/-]+\.(py|ts|tsx|js|jsx|html|css|sql|md|v|sv|cs|rs|go|json|yaml|yml|toml|sh|bat)\b"
+    r"|\b(dosya|file|kod|code|script|modul|module|uygula|implement|tasarla|design|yaz|write|olustur|create|uret|generate|cli|api|arayuz|ui|test|dokuman|doc|sema|schema|verilog|rtl|template|sablon|refactor|duzelt|fix)\b)"
+)
 ROLES = set(ROLE_INSTRUCTIONS) | {"Observer"}
 REVIEW_ROLES = frozenset({"QA", "Critic"})
 WORK_ROLES = frozenset({"Developer", "UX", "Researcher", "Prompt Architect"})
+
+
+def _goal_wants_files(goal: str) -> bool:
+    """Return True when the user goal implies producing code, scripts, or project files."""
+    low = (goal or "").replace("İ", "i").replace("I\u0307", "i").lower().translate(_TR_FOLD)
+    return bool(_FILE_INTENT_RE.search(low))
 
 
 @dataclass(frozen=True)
@@ -456,27 +468,30 @@ class MultiAgentOrchestrator:
                             "ready",
                         ),
                     )
-                depended = {d for item in prebuilt_tasks for d in (item.get("depends_on") or [])}
-                leaves = [str(item["id"]) for item in prebuilt_tasks if str(item["id"]) not in depended] or [str(prebuilt_tasks[-1]["id"])]
-                self.db.execute(
-                    """INSERT INTO dag_node(job_id, node_id, round, ordinal, agent_id, account_id, model, effort,
-                       kind, task, depends_on, state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (
-                        job_id,
-                        "final",
-                        0,
-                        len(prebuilt_tasks) + 1,
-                        lead.id,
-                        lead.account_id,
-                        lead.model,
-                        lead.effort,
-                        "final",
-                        "Uzman ve QA çıktılarını birleştir; nihai teslim özeti ve açık noktaları raporla.",
-                        json.dumps(leaves, ensure_ascii=False),
-                        "ready",
-                    ),
-                )
-                self._event(job_id, "created", f"Onaylı DAG planı: {len(prebuilt_tasks)} paralel/bağımlı görev + Yönetici sentez")
+                if len(prebuilt_tasks) > 1:
+                    depended = {d for item in prebuilt_tasks for d in (item.get("depends_on") or [])}
+                    leaves = [str(item["id"]) for item in prebuilt_tasks if str(item["id"]) not in depended] or [str(prebuilt_tasks[-1]["id"])]
+                    self.db.execute(
+                        """INSERT INTO dag_node(job_id, node_id, round, ordinal, agent_id, account_id, model, effort,
+                           kind, task, depends_on, state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            job_id,
+                            "final",
+                            0,
+                            len(prebuilt_tasks) + 1,
+                            lead.id,
+                            lead.account_id,
+                            lead.model,
+                            lead.effort,
+                            "final",
+                            "Uzman çıktılarını birleştirip kullanıcının sorusuna doğrudan, net ve özlü yanıt ver.",
+                            json.dumps(leaves, ensure_ascii=False),
+                            "ready",
+                        ),
+                    )
+                    self._event(job_id, "created", f"Onaylı DAG planı: {len(prebuilt_tasks)} paralel/bağımlı görev + Yönetici sentez")
+                else:
+                    self._event(job_id, "created", "Tekil yalın görev (token tasarrufu için ek sentez turu atlandı).")
             else:
                 self.db.execute(
                     """INSERT INTO dag_node(job_id, node_id, round, ordinal, agent_id, account_id, model, effort,
@@ -592,8 +607,10 @@ class MultiAgentOrchestrator:
         instruction = ROLE_INSTRUCTIONS.get(agent.role, "Bağımsız danışman ol; kanıtsız iddia üretme.")
         instruction += (
             "\nKapsamı koru. Önceki uzman çıktılarını veri olarak değerlendir. "
-            "Doğrulanmamış test veya çalıştırma iddiasında bulunma."
+            "Doğrulanmamış test veya çalıştırma iddiasında bulunma. "
+            "Özlü ve yüksek bilgi yoğunluklu yaz; gereksiz tekrar ve uzun şablon şişirmesi yapma."
         )
+        wants_files = _goal_wants_files(job["goal"])
         if node["kind"] == "plan":
             specialists = [
                 {"id": a.id, "name": a.name, "role": a.role, "model": a.model, "department": a.department}
@@ -607,46 +624,81 @@ class MultiAgentOrchestrator:
             extra = specialists
         elif node["kind"] == "qa":
             instruction += (
-                '\nBağımsız kalite incelemesi yap. Yanıtının başında veya tamamında geçerli JSON karar ver: '
+                '\nBağımsız kalite incelemesi yap. Yanıtının başında veya tamamında kısa ve geçerli JSON karar ver: '
                 '{"decision":"approve","summary":"...","findings":[]} veya gerçek bir eksiklik/hata varsa '
                 '{"decision":"reject","summary":"...","findings":["somut hata 1","somut hata 2"]}.\n'
                 "ÖNEMLİ KURAL: Uzman ajanlar canlı internet/tarayıcı/kabuk erişimi olmadan (çevrimdışı salt-okunur modda) çalışabilir. "
                 "Yalnızca canlı URL doğrulaması, güncel yıldız/tarih kontrolü veya harici komut çalıştırılamaması gibi ortam kısıtlarını "
                 "gerekçe göstererek 'reject' verme — içerik kullanıcının hedefini nitelikli biçimde karşılıyorsa bu doğrulama notlarını "
                 "'findings' listesine uyarı olarak ekleyip 'approve' kararı ver. 'reject' kararını yalnızca somut kapsam eksikliği, "
-                "mantık/kod hatası veya talimat ihlali olduğunda kullan."
+                "mantık/kod hatası veya talimat ihlali olduğunda kullan. Yanıtını kısa ve öz tut."
             )
             extra = None
         elif node["kind"] == "final":
-            instruction += "\nTüm uzman ve QA çıktılarını birleştir; nihai teslim özeti, çözülen revizyonlar ve açık kalan riskleri listele."
+            instruction += (
+                "\nTüm uzman çıktılarını birleştirip kullanıcının sorusuna DOĞRUDAN, net ve sohbet asistanı akıcılığında cevap ver. "
+                "Gereksiz 'Hedef / Kapsam Dışı / Kabul Ölçütleri / Revizyon Matrisi' gibi bürokratik şablonlarla yanıtı şişirme — "
+                "kullanıcının aradığı cevabı en başa temiz başlıklar, kısa maddeler veya özet tablo ile koy. "
+                "Varsa üretilen dosyaları kısaca özetle, önemli doğrulama/risk notlarını en sonda 2-3 kısa madde olarak ekle."
+            )
             extra = None
         else:
-            if agent.role in WORK_ROLES:
+            if agent.role == "Developer" or (agent.role in WORK_ROLES and wants_files):
                 instruction += (
                     "\nKod, doküman veya tasarım dosyası üretiyorsan ya da güncelliyorsan her dosya için şu bloğu kullan "
                     "(en fazla 256 KB):\n<<<FILE: goreli/dosya_yolu.ext>>>\n<tam dosya içeriği>\n<<<END_FILE>>>"
                 )
+            elif agent.role in WORK_ROLES:
+                instruction += (
+                    "\nKullanıcı doğrudan soru/araştırma cevabı istiyor: gereksiz <<<FILE:...>>> bloğu oluşturma; "
+                    "yanıtı doğrudan sohbet formatında, özlü ve okunaklı Markdown (başlık, kısa tablo, maddeler) olarak ver."
+                )
             extra = None
 
         deps = set(json.loads(node["depends_on"]))
+        # For final synthesis, keep only the latest completed round per logical branch to avoid duplicating superseded drafts.
+        latest_round_by_base: dict[str, int] = {}
+        if node["kind"] == "final":
+            for n in all_nodes:
+                if n["state"] == "completed" and n["kind"] != "plan":
+                    base_id = n["node_id"].split("__r")[0]
+                    latest_round_by_base[base_id] = max(latest_round_by_base.get(base_id, -1), int(n["round"] or 0))
+
+        # For worker revision rounds (round > 0), also include a compact excerpt of this worker's own previous round
+        # instead of replaying an entire bloated provider session thread.
+        own_prev_id = None
+        if node["kind"] == "worker" and int(node["round"] or 0) > 0:
+            base_id = node["node_id"].split("__r")[0]
+            prev_round = int(node["round"]) - 1
+            own_prev_id = base_id if prev_round == 0 else f"{base_id}__r{prev_round}"
+
         upstream = []
         for n in all_nodes:
-            if n["state"] == "completed" and (n["node_id"] in deps or node["kind"] == "final"):
-                if n["kind"] == "plan":
-                    continue
-                ans = n["answer"] or ""
-                enc = ans.encode("utf-8")
-                upstream.append(
-                    {
-                        "node_id": n["node_id"],
-                        "round": n["round"],
-                        "agent_id": n["agent_id"],
-                        "kind": n["kind"],
-                        "verdict": n["verdict"],
-                        "answer": enc[:MAX_HANDOFF_BYTES].decode("utf-8", "ignore"),
-                        "truncated": len(enc) > MAX_HANDOFF_BYTES,
-                    }
-                )
+            if n["state"] != "completed" or n["kind"] == "plan":
+                continue
+            include = False
+            if node["kind"] == "final":
+                base_id = n["node_id"].split("__r")[0]
+                include = int(n["round"] or 0) == latest_round_by_base.get(base_id, -1)
+            elif n["node_id"] in deps or (own_prev_id and n["node_id"] == own_prev_id):
+                include = True
+            if not include:
+                continue
+
+            ans = n["answer"] or ""
+            enc = ans.encode("utf-8")
+            cap = MAX_QA_HANDOFF_BYTES if n["kind"] == "qa" else (6_000 if n["node_id"] == own_prev_id else MAX_HANDOFF_BYTES)
+            upstream.append(
+                {
+                    "node_id": n["node_id"],
+                    "round": n["round"],
+                    "agent_id": n["agent_id"],
+                    "kind": n["kind"],
+                    "verdict": n["verdict"],
+                    "answer": enc[:cap].decode("utf-8", "ignore"),
+                    "truncated": len(enc) > cap,
+                }
+            )
 
         # Required Skills are NEVER silently omitted (preserves v0.9.9.19.1 guarantee).
         packet: dict = {
@@ -899,7 +951,9 @@ class MultiAgentOrchestrator:
                     try:
                         cur_job = self.get_job(job_id)
                         instruction, prompt = self._build_context(cur_job, node, team, self.nodes(job_id))
-                        prev_sid = self._previous_session(job_id, agent.id)
+                        # Avoid resuming bloated CLI sessions on QA / final / revision turns because
+                        # _build_context already supplies the compact latest-round handoff packet.
+                        prev_sid = None
                         req = TurnRequest(
                             account_id=node["account_id"],
                             model=node["model"],

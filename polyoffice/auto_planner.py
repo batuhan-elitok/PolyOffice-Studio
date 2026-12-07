@@ -340,6 +340,23 @@ def assess_task_complexity(goal: str, reference: str = "", *, override: str = "a
             "reason": "Kısa sohbet/hızlı soru algılandı; tek hafif uzman ve düşük düşünme eforu (low) seçildi.",
         }
 
+    # Pure Q&A / research / recommendation questions without build/code/file deliverables
+    build_intent = bool(
+        re.search(
+            r"([a-z0-9_/-]+\.(py|ts|tsx|js|jsx|html|css|sql|md|v|sv|cs|rs|go|json)\b|\b(kod|code|python|script|modul|uygula|implement|tasarla|gelistir|olustur|uret|cli|api|arayuz|ui|test|verilog|rtl|fpga|asic|veritabani|sqlite|refactor|duzelt|fix|mimari|guvenlik|audit|denet)\b)",
+            low,
+        )
+    )
+    if not build_intent and ref_bytes == 0 and n_words <= 28:
+        return {
+            "level": "simple",
+            "score": 26,
+            "target_effort": "medium" if n_words >= 10 else "low",
+            "label": "Hafif · Sor/Araştır",
+            "reason": "Doğrudan araştırma/öneri sorusu algılandı; token tasarrufu için yalın ekip ve dengeli-hafif efor seçildi.",
+            "is_qa_research": True,
+        }
+
     score = 35
     if n_words <= 10 and ref_bytes == 0:
         score -= 12
@@ -720,6 +737,8 @@ def plan_deterministic(
     # 2) Specialists with cross-model diversity, difficulty scaling & skill matching
     if complexity["level"] == "trivial":
         needed_roles = ["Prompt Architect"]
+    elif complexity.get("is_qa_research"):
+        needed_roles = ["Researcher"] if max_revisions == 0 else ["Researcher", "QA"]
     else:
         needed_roles = _roles_for_goal(goal)
     members: list[DraftMember] = []
@@ -867,8 +886,9 @@ def plan_with_manager_ai(
         "Kurallar:\n"
         "- YALNIZCA geçerli tek bir JSON nesnesi döndür.\n"
         "- GÖREV ZORLUĞUNA GÖRE MODEL & DÜŞÜNME EFORU KALİBRASYONU YAP:\n"
-        "  * Basit/sohbet/küçük görevlerde: tek/az uzman, hızlı-ekonomik modeller (low/medium) kullan; gereksiz xhigh veya QA/Critic ekleme.\n"
-        "  * Orta görevlerde: dengeli (medium/high) modeller + farklı aileden QA kullan.\n"
+        "  * Basit/sohbet/küçük görevlerde: tek uzman, hızlı-ekonomik model (low) kullan; QA/Critic ekleme.\n"
+        "  * Saf soru/araştırma/öneri istemlerinde (kod veya dosya üretimi istenmiyorsa): TOKEN TASARRUFU için 1-2 uzmanla (ör. 1 Araştırmacı + isteğe bağlı hafif QA) ve low/medium eforla yetin; gereksiz 3-4 ağır uzman veya xhigh yığma.\n"
+        "  * Orta geliştirme görevlerinde: dengeli (medium/high) modeller + farklı aileden QA kullan.\n"
         "  * Zor/mimari/güvenlik/donanım görevlerinde: amiral gemisi (high/xhigh) modeller + paralel uzmanlar + farklı ailelerden Critic ve QA kullan.\n"
         "- Farklı sağlayıcı ailelerini akıllıca dağıt (ör. Geliştirici ve QA mümkünse farklı model ailelerinden olsun).\n"
         "- Bağımsız alt görevlerde depends_on boş bırak ki paralel yürüsünler; QA/Critic mutlaka inceleyeceği görevlere depends_on ile bağlı olsun.\n"

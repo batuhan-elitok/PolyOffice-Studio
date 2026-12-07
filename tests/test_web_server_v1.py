@@ -339,6 +339,70 @@ class PolyOfficeStudioServerTests(unittest.TestCase):
             self.assertNotIn("claude", m.model.lower())
             self.assertNotIn("xhigh", m.model.lower())
 
+    def test_token_efficiency_qa_research_and_latest_round_final_handoff(self):
+        from polyoffice.auto_planner import assess_task_complexity, plan_deterministic
+        from polyoffice.budget_guard import AccountProfile, BillingMode, ProviderKind
+        from polyoffice.orchestrator import AgentBinding, _goal_wants_files
+
+        # 1. Pure research / Q&A prompt does NOT ask for <<<FILE:...>>> and scales to lean team
+        q = "Bana temel olarak unity üzerinden oyun yaparken ai larda kullanabileceğim skill setlerini bul."
+        self.assertFalse(_goal_wants_files(q))
+        self.assertTrue(_goal_wants_files("Python ile todo.py CLI modülü tasarla ve uygula"))
+        comp = assess_task_complexity(q)
+        self.assertEqual(comp["level"], "simple")
+        self.assertTrue(comp.get("is_qa_research"))
+
+        mock_acc = AccountProfile("mock-local", "Mock", ProviderKind.MOCK, BillingMode.MOCK)
+        d_zero = self.server.backend.office_actor.call(
+            lambda o: plan_deterministic(o, "SUBÜ ASIC", q, accounts=[mock_acc], max_revisions=0)
+        )
+        self.assertEqual([m.role for m in d_zero.members], ["Researcher"])
+        d_one = self.server.backend.office_actor.call(
+            lambda o: plan_deterministic(o, "SUBÜ ASIC", q, accounts=[mock_acc], max_revisions=1)
+        )
+        self.assertEqual([m.role for m in d_one.members], ["Researcher", "QA"])
+
+        # 2. Single-task prebuilt job skips redundant Manager final synthesis node
+        orch = self.server.backend.orchestrator
+        team = [
+            AgentBinding("mgr", "Yönetici", "Manager", "Yönetim", "mock-local", "mock-manager", "medium"),
+            AgentBinding("res", "Araştırmacı", "Researcher", "Araştırma", "mock-local", "mock-coder", "low"),
+        ]
+        jid_single = orch.create_job(
+            "SUBÜ ASIC",
+            q,
+            team,
+            max_revisions=0,
+            prebuilt_tasks=[{"id": "t1", "agent": "res", "task": q, "depends_on": []}],
+        )
+        self.assertEqual([n["node_id"] for n in orch.nodes(jid_single)], ["t1"])
+
+        # 3. Final synthesis node ONLY includes latest completed round per branch (no duplicate Round-0 bloat)
+        jid_multi = orch.create_job(
+            "SUBÜ ASIC",
+            "Çok turlu görev",
+            team,
+            max_revisions=1,
+            prebuilt_tasks=[
+                {"id": "t1", "agent": "res", "task": "Adım 1", "depends_on": []},
+                {"id": "t2", "agent": "res", "task": "Adım 2", "depends_on": ["t1"]},
+            ],
+        )
+        with orch.tx():
+            orch.db.execute("UPDATE dag_node SET state='completed', answer='OLD_ROUND_0_MARKER' WHERE job_id=? AND node_id='t1'", (jid_multi,))
+            orch.db.execute(
+                """INSERT INTO dag_node(job_id, node_id, round, ordinal, agent_id, account_id, model, effort,
+                   kind, task, depends_on, state, answer) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (jid_multi, "t1__r1", 1, 5, "res", "mock-local", "mock-coder", "low", "worker", "Rev1", '["t1"]', "completed", "FRESH_ROUND_1_MARKER"),
+            )
+            orch.db.execute("UPDATE dag_node SET state='completed', answer='STEP2_DONE' WHERE job_id=? AND node_id='t2'", (jid_multi,))
+        job_row = orch.get_job(jid_multi)
+        all_nodes = orch.nodes(jid_multi)
+        final_node = next(n for n in all_nodes if n["node_id"] == "final")
+        _, prompt_json = orch._build_context(job_row, final_node, team, all_nodes)
+        self.assertIn("FRESH_ROUND_1_MARKER", prompt_json)
+        self.assertNotIn("OLD_ROUND_0_MARKER", prompt_json)
+
 
 if __name__ == "__main__":
     unittest.main()

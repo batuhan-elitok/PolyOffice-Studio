@@ -5,7 +5,7 @@
   const state = {
     view: 'planner',
     filesMode: 'workspace',
-    diffView: 'diff',
+    diffView: 'preview',
     execMode: 'review', // 'review' | 'auto'
     skillFilter: 'all',
     bootstrap: null,
@@ -14,8 +14,9 @@
     jobs: [],
     currentJobId: null,
     currentJob: null,
-    selectedNodeTab: '__all__',
+    selectedNodeTab: '__final__',
     liveStreamByNode: {}, // { jobId: { nodeId: text } }
+    homeStepsUserToggledJobId: null,
     files: [],
     openFile: null, // { path, content, sha256, dirty }
     artJobId: null,
@@ -439,6 +440,7 @@
       if (state.currentJobId === d.job_id && d.job) {
         state.currentJob = d.job;
         renderLiveJob();
+        renderHomeAnswer();
       }
       updateRunningBadge(d.job_id, d.job?.is_active);
     });
@@ -449,6 +451,7 @@
       if (state.currentJobId === d.job_id && d.job) {
         state.currentJob = d.job;
         renderLiveJob();
+        renderHomeAnswer();
       }
       await loadJobs(state.currentJobId || d.job_id);
       const tone = d.state === 'completed' ? 'ok' : d.state === 'quota_paused' ? 'warn' : 'err';
@@ -503,11 +506,13 @@
   }
 
   function scheduleLiveOutputRender() {
-    if (state.rafPending || state.view !== 'live') return;
+    if (state.rafPending) return;
+    if (state.view !== 'live' && state.view !== 'planner') return;
     state.rafPending = true;
     requestAnimationFrame(() => {
       state.rafPending = false;
-      renderTheaterOutput();
+      if (state.view === 'live') renderTheaterOutput();
+      if (state.view === 'planner') renderHomeAnswerBodyOnly();
     });
   }
 
@@ -1143,13 +1148,217 @@
       });
       state.currentJobId = res.job_id;
       state.currentJob = res.job;
-      state.selectedNodeTab = '__all__';
+      state.selectedNodeTab = '__final__';
+      state.homeStepsUserToggledJobId = null;
       state.liveStreamByNode[res.job_id] = {};
-      setView('live');
+      renderHomeAnswer();
       renderLiveJob();
-      toast(`Paralel DAG görevi başlatıldı (${res.job_id.slice(0, 8)}).`, 'ok');
+      if (state.view === 'planner' && $('homeAnswerSection')) {
+        $('homeAnswerSection').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+      toast(`Ekip göreve başladı (${res.job_id.slice(0, 8)}) — yanıt doğrudan aşağıda akacak.`, 'ok');
     } catch (err) {
       toast(err.message, 'err', 6000);
+    }
+  }
+
+  // =========================================================================
+  // HOME SCREEN CHATBOT-STYLE DIRECT ANSWER + COLLAPSIBLE TEAM STEPS
+  // =========================================================================
+  function tokenBreakdownForJob(j) {
+    let inp = 0;
+    let out = 0;
+    let cached = 0;
+    let total = 0;
+    for (const n of j?.nodes || []) {
+      const u = n.usage || {};
+      inp += Number(u.input_tokens || 0);
+      out += Number(u.output_tokens || 0);
+      cached += Number(u.cached_tokens || 0);
+      total += Number(u.total_tokens || 0);
+    }
+    const tot = total || Number(j?.total_tokens || 0);
+    const shortK = (v) => (v >= 1000 ? `${(v / 1000).toFixed(1)}K` : String(v));
+    const parts = [];
+    if (inp) parts.push(`Giriş ${shortK(inp)}`);
+    if (out) parts.push(`Çıkış ${shortK(out)}`);
+    if (cached) parts.push(`Önbellek ${shortK(cached)}`);
+    return {
+      total: tot,
+      label: tot ? `${fmtNum(tot)} tok${parts.length ? ` (${parts.join(' · ')})` : ''}` : '0 tok',
+    };
+  }
+
+  function extractPrimaryAnswer(j) {
+    if (!j) return { text: '', source: '', isPlaceholder: true };
+    const nodes = j.nodes || [];
+    const liveMap = state.liveStreamByNode[j.id] || {};
+
+    // 1. Final Manager synthesis node
+    const finalNode = nodes.find((n) => n.kind === 'final');
+    if (finalNode) {
+      const fText = finalNode.answer || liveMap[finalNode.node_id] || '';
+      if (fText.trim()) {
+        return { text: fText, source: `${finalNode.agent_name} · ${finalNode.model}`, isPlaceholder: false };
+      }
+    }
+
+    // 2. Single-agent / direct worker job without separate final node
+    const nonQa = nodes.filter((n) => n.kind !== 'qa' && n.kind !== 'plan' && n.kind !== 'final');
+    if (nonQa.length === 1) {
+      const only = nonQa[0];
+      const oText = only.answer || liveMap[only.node_id] || '';
+      if (oText.trim()) {
+        return { text: oText, source: `${only.agent_name} · ${only.model}`, isPlaceholder: false };
+      }
+    }
+
+    // 3. Fallback: latest completed round's specialist answers (e.g. needs_review or streaming before final)
+    const maxRound = Math.max(0, ...nonQa.map((n) => Number(n.round || 0)));
+    const latestWorkers = nonQa.filter((n) => Number(n.round || 0) === maxRound);
+    const finished = latestWorkers.filter((n) => (n.answer || liveMap[n.node_id] || '').trim());
+    if (finished.length) {
+      const combined = finished
+        .map((n) => (finished.length > 1 ? `## ${n.agent_name} (${n.model})\n\n${n.answer || liveMap[n.node_id]}` : n.answer || liveMap[n.node_id]))
+        .join('\n\n---\n\n');
+      return {
+        text: combined,
+        source: finished.map((n) => n.agent_name).join(' + '),
+        isPlaceholder: false,
+      };
+    }
+
+    if (j.is_active) {
+      const activeNodes = nodes.filter((n) => n.state === 'running');
+      const who = activeNodes.map((n) => `${n.agent_name} (${n.model})`).join(', ');
+      return {
+        text: who
+          ? `Ekip yanıtı hazırlıyor… Şu an çalışan: **${who}**. Aşağıdaki düşünme aşamalarından canlı ilerlemeyi izleyebilirsin.`
+          : 'Ekip görev düğümlerini başlatıyor…',
+        source: '',
+        isPlaceholder: true,
+      };
+    }
+    return {
+      text: j.detail || 'Bu görev için henüz metin yanıtı oluşmadı.',
+      source: '',
+      isPlaceholder: true,
+    };
+  }
+
+  function renderHomeAnswerBodyOnly() {
+    const j = state.currentJob;
+    const bodyEl = $('homeAnswerBody');
+    if (!j || !bodyEl) return;
+    const primary = extractPrimaryAnswer(j);
+    const reviewNote =
+      j.state === 'needs_review' && !(j.nodes || []).some((n) => n.kind === 'final' && n.state === 'completed')
+        ? `<div class="output-note-banner" style="margin-bottom:12px;"><strong>İnceleme Gerekli:</strong> QA revizyon sınırı dolduğu için Yönetici sentezi beklemede; uzmanların en güncel yanıtı aşağıda doğrudan gösteriliyor.</div>`
+        : '';
+    bodyEl.innerHTML = reviewNote + formatRichText(primary.text);
+  }
+
+  function renderHomeAnswer() {
+    const sec = $('homeAnswerSection');
+    if (!sec) return;
+    const j = state.currentJob;
+    if (!j) {
+      sec.classList.add('hidden');
+      return;
+    }
+    sec.classList.remove('hidden');
+
+    // Sync job selector on Home card
+    const hSel = $('homeJobSelect');
+    if (hSel) {
+      hSel.innerHTML = (state.jobs || [])
+        .slice(0, 15)
+        .map(
+          (item) =>
+            `<option value="${esc(item.id)}" ${item.id === j.id ? 'selected' : ''}>${esc(item.id.slice(0, 6))} · ${esc(stateLabel(item.state))} · ${esc(item.goal.slice(0, 32))}</option>`
+        )
+        .join('');
+    }
+
+    const nodes = j.nodes || [];
+    const doneNodes = nodes.filter((n) => n.state === 'completed').length;
+    const tokInfo = tokenBreakdownForJob(j);
+
+    const dot = $('homeAnswerDot');
+    dot.className = `home-answer-dot ${j.is_active ? 'running' : j.state === 'completed' ? '' : j.state === 'needs_review' || j.state === 'quota_paused' ? 'warn' : 'err'}`;
+    $('homeAnswerStatePill').className = `pill ${statePillClass(j.state)}`;
+    $('homeAnswerStatePill').textContent = stateLabel(j.state);
+    $('homeAnswerMeta').textContent = `${doneNodes}/${nodes.length} adım · ${tokInfo.label}`;
+    $('btnHomeStopJob').classList.toggle('hidden', !j.is_active);
+
+    $('homeQuestionBubble').innerHTML = `<strong>Soru:</strong> ${esc(j.goal)}`;
+
+    // Collapsible team steps & thinking trace (auto-open while running, auto-collapsed when done)
+    const drawer = $('homeStepsDrawer');
+    if (drawer && state.homeStepsUserToggledJobId !== j.id) {
+      drawer.open = Boolean(j.is_active);
+    }
+    const roundLabel = j.round > 0 ? ` · ${j.round} revizyon` : '';
+    $('homeStepsSummaryText').textContent = j.is_active
+      ? `Ekip çalışıyor (${doneNodes}/${nodes.length} adım tamamlandı${roundLabel}) — Düşünme & aşamaları izle`
+      : `Ekip çalışma aşamaları ve düşünme süreci (${doneNodes}/${nodes.length} adım${roundLabel} · ${fmtNum(tokInfo.total)} tok)`;
+
+    const liveMap = state.liveStreamByNode[j.id] || {};
+    $('homeStepsList').innerHTML = nodes
+      .map((n) => {
+        const tok = n.usage?.total_tokens ? `${fmtNum(n.usage.total_tokens)} tok` : '';
+        const qa = n.verdict ? `<span class="pill ${n.verdict === 'approve' ? 'pill-emerald' : 'pill-red'}">${esc(n.verdict.toUpperCase())}</span>` : '';
+        const text = n.answer || liveMap[n.node_id] || (n.state === 'running' ? 'Yanıt üretiliyor…' : 'Henüz çıktı yok.');
+        const thinkHtml = n.thinking
+          ? `<details class="thinking-details" style="margin:0 0 8px;"><summary>Düşünce Süreci (Thinking)</summary><pre>${esc(n.thinking)}</pre></details>`
+          : '';
+        return `
+          <details class="home-step-item">
+            <summary>
+              <span>
+                <span class="dag-task-id">${esc(n.node_id)}</span>
+                <strong style="margin-left:6px;color:var(--text-primary);">${esc(n.agent_name)}</strong>
+                <span class="mono muted-sm" style="margin-left:6px;">${esc(n.model)}</span>
+                ${tok ? `<span class="muted-sm" style="margin-left:6px;">· ${esc(tok)}</span>` : ''}
+              </span>
+              <span style="display:inline-flex;align-items:center;gap:6px;">
+                ${qa}
+                <span class="pill ${statePillClass(n.state)}">${esc(stateLabel(n.state))}</span>
+              </span>
+            </summary>
+            <div class="home-step-body">${thinkHtml}${formatRichText(text)}</div>
+          </details>
+        `;
+      })
+      .join('');
+
+    renderHomeAnswerBodyOnly();
+
+    // Artifacts chips strip
+    const arts = j.artifacts || [];
+    const filesBar = $('homeAnswerFiles');
+    if (arts.length) {
+      filesBar.classList.remove('hidden');
+      filesBar.innerHTML =
+        `<span class="muted-sm" style="font-weight:600;">Üretilen Dosyalar:</span>` +
+        arts
+          .map(
+            (a) =>
+              `<button type="button" class="home-file-chip" data-art-open="${esc(a.path)}" title="Önizleme veya Diff ile incele">📄 ${esc(a.path)} <span class="muted-sm">(${(a.bytes / 1024).toFixed(1)} KB)</span></button>`
+          )
+          .join('');
+      filesBar.querySelectorAll('.home-file-chip').forEach((btn) => {
+        btn.onclick = () => {
+          state.artJobId = j.id;
+          state.artSelectedPath = btn.dataset.artOpen;
+          setDiffView('preview');
+          setFilesMode('artifacts');
+          setView('files');
+        };
+      });
+    } else {
+      filesBar.classList.add('hidden');
+      filesBar.innerHTML = '';
     }
   }
 
@@ -1190,6 +1399,7 @@
       state.currentJobId = null;
       state.currentJob = null;
       renderLiveJob();
+      renderHomeAnswer();
       return;
     }
 
@@ -1207,8 +1417,9 @@
     const detail = await api(`/api/jobs/${encodeURIComponent(chosen)}`);
     state.currentJob = detail;
     updateRunningBadge(detail.id, Boolean(detail.is_active));
+    const hasFinalDone = (detail.nodes || []).some((n) => n.kind === 'final' && (n.state === 'completed' || n.answer));
     if (chosen !== prevJobId || (state.selectedNodeTab === '__latest__' && !(detail.round > 0))) {
-      state.selectedNodeTab = (detail.round || 0) > 0 ? '__latest__' : '__all__';
+      state.selectedNodeTab = hasFinalDone ? '__final__' : (detail.round || 0) > 0 ? '__latest__' : '__all__';
     }
     if (detail.stream_buffer?.length) {
       const byNode = (state.liveStreamByNode[chosen] ||= {});
@@ -1221,6 +1432,7 @@
       }
     }
     renderLiveJob();
+    renderHomeAnswer();
     renderExplorerArtifacts();
   }
 
@@ -1249,7 +1461,9 @@
     $('lkState').textContent = stateLabel(j.state);
     $('lkRound').textContent = `${j.round} / ${j.max_revisions}`;
     $('lkNodes').textContent = `${doneNodes} / ${(j.nodes || []).length}`;
-    $('lkTokens').textContent = fmtNum(j.total_tokens);
+    const tokBreak = tokenBreakdownForJob(j);
+    $('lkTokens').textContent = fmtNum(tokBreak.total);
+    $('lkTokens').title = tokBreak.label;
     $('lkArtifacts').textContent = String((j.artifacts || []).length);
 
     $('btnLiveStop').classList.toggle('hidden', !j.is_active);
@@ -1286,9 +1500,13 @@
       };
     });
 
-    // Theater tabs
+    // Theater tabs (Nihai Yanıt always first when available!)
     const maxRound = Math.max(0, ...(j.nodes || []).map((n) => Number(n.round || 0)));
+    const hasFinal = (j.nodes || []).some((n) => n.kind === 'final' && (n.state === 'completed' || n.answer));
     const tabs = [];
+    if (hasFinal) {
+      tabs.push({ id: '__final__', label: '✦ Nihai Yanıt' });
+    }
     if (maxRound > 0) {
       tabs.push({ id: '__latest__', label: `Son Tur (Tur ${maxRound})` });
     }
@@ -1296,7 +1514,7 @@
     tabs.push(...(j.nodes || []).map((n) => ({ id: n.node_id, label: `${n.node_id} · ${n.agent_name}` })));
     tabs.push({ id: '__events__', label: `Olay Günlüğü (${(j.events || []).length})` });
     if (!tabs.some((t) => t.id === state.selectedNodeTab)) {
-      state.selectedNodeTab = maxRound > 0 ? '__latest__' : '__all__';
+      state.selectedNodeTab = hasFinal ? '__final__' : maxRound > 0 ? '__latest__' : '__all__';
     }
     $('theaterTabs').innerHTML = tabs
       .map((t) => `<button class="tab-chip ${state.selectedNodeTab === t.id ? 'active' : ''}" data-tab="${esc(t.id)}">${esc(t.label)}</button>`)
@@ -1465,9 +1683,22 @@
   }
 
   function formatRichText(text) {
-    // Safe formatting with fenced code blocks + structured Markdown
-    const parts = String(text || '').split(/(```[\s\S]*?```)/g);
-    return parts
+    // Safe formatting: fold <<<FILE:...>>> blocks cleanly + fenced code blocks + structured Markdown
+    const fileBlocks = [];
+    const withFoldedFiles = String(text || '').replace(
+      /<<<FILE:\s*([^\r\n>]+?)\s*>>>\r?\n([\s\S]*?)\r?\n<<<END_FILE>>>/g,
+      (_, fpath, fcontent) => {
+        const idx = fileBlocks.length;
+        const kb = (new Blob([fcontent]).size / 1024).toFixed(1);
+        fileBlocks.push(
+          `<details class="md-file-card"><summary>📄 ${esc(fpath.trim())} (${kb} KB — içeriği göster)</summary><pre><code>${esc(fcontent)}</code></pre></details>`
+        );
+        return `\n\n\u0000FILEBLOCK_${idx}\u0000\n\n`;
+      }
+    );
+
+    const parts = withFoldedFiles.split(/(```[\s\S]*?```)/g);
+    const rendered = parts
       .map((part) => {
         if (part.startsWith('```') && part.endsWith('```')) {
           const inner = part.slice(3, -3).replace(/^[a-zA-Z0-9_+-]*\r?\n/, '');
@@ -1476,6 +1707,11 @@
         return renderMarkdownSegment(part);
       })
       .join('');
+
+    return rendered.replace(/<p class="md-p">\u0000FILEBLOCK_(\d+)\u0000<\/p>|\u0000FILEBLOCK_(\d+)\u0000/g, (_, a, b) => {
+      const idx = Number(a ?? b);
+      return fileBlocks[idx] || '';
+    });
   }
 
   async function copyPlainText(text, btnEl) {
@@ -1531,7 +1767,10 @@
     const allNodes = j.nodes || [];
     const maxRound = Math.max(0, ...allNodes.map((n) => Number(n.round || 0)));
     let nodes = allNodes;
-    if (state.selectedNodeTab === '__latest__') {
+    if (state.selectedNodeTab === '__final__') {
+      const finalDone = allNodes.filter((n) => n.kind === 'final');
+      nodes = finalDone.length ? finalDone : allNodes;
+    } else if (state.selectedNodeTab === '__latest__') {
       const finalDone = allNodes.filter((n) => n.kind === 'final' && (n.state === 'completed' || n.answer));
       const latestRoundNodes = allNodes.filter((n) => n.kind !== 'final' && Number(n.round || 0) === maxRound);
       nodes = [...finalDone, ...latestRoundNodes];
@@ -1792,7 +2031,7 @@
         (a) => `
         <div class="art-item ${a.path === state.artSelectedPath ? 'active' : ''}" data-ap="${esc(a.path)}">
           <div class="art-item-top">
-            <span class="mono" style="font-weight:600;font-size:12px;">${esc(a.path)}</span>
+            <span class="mono art-item-path" title="${esc(a.path)}">${esc(a.path)}</span>
             <span class="pill ${a.published ? 'pill-emerald' : 'pill-amber'}">${a.published ? 'Uygulandı' : 'Aday'}</span>
           </div>
           <div class="muted-sm">${esc(a.agent_name)} · ${(a.bytes / 1024).toFixed(1)} KB</div>
@@ -1823,10 +2062,31 @@
     }
   }
 
+  function setDiffView(mode) {
+    state.diffView = mode;
+    document.querySelectorAll('#diffViewToggle .seg-btn').forEach((x) => x.classList.toggle('active', x.dataset.dview === mode));
+    renderDiffContent();
+  }
+
   function renderDiffContent() {
     const d = state.artDiffData;
     if (!d) return;
     const viewer = $('diffViewer');
+    if (state.diffView === 'preview') {
+      const isDoc = /\.(md|markdown|txt)$/i.test(d.path || '');
+      if (isDoc) {
+        viewer.classList.remove('mono');
+        viewer.innerHTML = `<div class="diff-preview-body">${formatRichText(d.content || '')}</div>`;
+        return;
+      }
+      viewer.classList.add('mono');
+      viewer.innerHTML = (d.content || '')
+        .split('\n')
+        .map((ln, idx) => `<div class="diff-line diff-ctx"><span class="muted-sm" style="display:inline-block;width:36px;">${idx + 1}</span>${esc(ln)}</div>`)
+        .join('');
+      return;
+    }
+    viewer.classList.add('mono');
     if (state.diffView === 'raw') {
       viewer.innerHTML = (d.content || '')
         .split('\n')
@@ -2996,15 +3256,48 @@
       }
     };
     window.addEventListener('keydown', (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && state.view === 'files' && state.filesMode === 'workspace') {
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      if (mod && key === 's' && state.view === 'files' && state.filesMode === 'workspace') {
         e.preventDefault();
         saveWorkspaceFile();
       }
+      // Block browser-only Print / View Source dialogs inside desktop app shell
+      if (mod && (key === 'p' || key === 'u')) {
+        e.preventDefault();
+      }
       if (e.key === 'Escape') {
+        closeContextMenu();
         closeDrawer();
         closeModal();
       }
     });
+
+    // Home Direct Answer card actions
+    if ($('homeJobSelect')) {
+      $('homeJobSelect').onchange = () => loadJobs($('homeJobSelect').value);
+    }
+    if ($('homeStepsDrawer')) {
+      $('homeStepsDrawer').addEventListener('toggle', () => {
+        if (state.currentJobId) state.homeStepsUserToggledJobId = state.currentJobId;
+      });
+    }
+    if ($('btnHomeCopyAnswer')) {
+      $('btnHomeCopyAnswer').onclick = () => {
+        const primary = extractPrimaryAnswer(state.currentJob);
+        copyPlainText(primary.text, $('btnHomeCopyAnswer'));
+      };
+    }
+    if ($('btnHomeStopJob')) {
+      $('btnHomeStopJob').onclick = async () => {
+        if (!state.currentJobId) return;
+        await api(`/api/jobs/${encodeURIComponent(state.currentJobId)}/stop`, { method: 'POST', body: {} });
+        toast('Görev durdurma sinyali gönderildi.', 'warn');
+      };
+    }
+    if ($('btnHomeOpenLive')) {
+      $('btnHomeOpenLive').onclick = () => setView('live');
+    }
 
     // Skills view
     $('btnLoadSamples').onclick = loadSampleSkills;
@@ -3083,6 +3376,147 @@
     $('btnCloseModal').onclick = closeModal;
     $('modalCard').onclick = (e) => e.stopPropagation();
     $('modalBackdrop').onmousedown = (e) => { if (e.target === $('modalBackdrop')) closeModal(); };
+
+    setupContextMenu();
+  }
+
+  // =========================================================================
+  // NATIVE STUDIO RIGHT-CLICK CONTEXT MENU (Replaces Edge browser menu)
+  // =========================================================================
+  function closeContextMenu() {
+    const menu = $('studioContextMenu');
+    if (menu) menu.classList.add('hidden');
+  }
+
+  function setupContextMenu() {
+    const menu = $('studioContextMenu');
+    if (!menu) return;
+
+    const closeAll = () => closeContextMenu();
+    document.addEventListener('click', closeAll);
+    window.addEventListener('blur', closeAll);
+    window.addEventListener('resize', closeAll);
+    document.addEventListener('scroll', closeAll, true);
+
+    document.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      const target = e.target;
+      const isEditable = Boolean(target && (target.tagName === 'TEXTAREA' || (target.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit'].includes(target.type))));
+      const linkEl = target?.closest ? target.closest('a[href]') : null;
+      const answerEl = target?.closest ? target.closest('#homeAnswerSection, .output-block') : null;
+
+      let selectedText = '';
+      if (isEditable) {
+        const start = target.selectionStart ?? 0;
+        const end = target.selectionEnd ?? 0;
+        selectedText = (target.value || '').slice(start, end);
+      } else {
+        selectedText = String(window.getSelection?.() || '').trim();
+      }
+
+      const items = [];
+      const addItem = (label, kbd, action, disabled = false) => items.push({ type: 'item', label, kbd, action, disabled });
+      const addSep = () => {
+        if (items.length && items[items.length - 1].type !== 'sep') items.push({ type: 'sep' });
+      };
+
+      if (isEditable) {
+        addItem('Kes', 'Ctrl+X', async () => {
+          if (!selectedText) return;
+          await copyPlainText(selectedText);
+          const s = target.selectionStart ?? 0;
+          const en = target.selectionEnd ?? 0;
+          target.value = target.value.slice(0, s) + target.value.slice(en);
+          target.selectionStart = target.selectionEnd = s;
+          target.dispatchEvent(new Event('input', { bubbles: true }));
+        }, !selectedText);
+        addItem('Kopyala', 'Ctrl+C', () => copyPlainText(selectedText), !selectedText);
+        addItem('Yapıştır', 'Ctrl+V', async () => {
+          try {
+            const clip = await navigator.clipboard.readText();
+            const s = target.selectionStart ?? target.value.length;
+            const en = target.selectionEnd ?? target.value.length;
+            target.value = target.value.slice(0, s) + clip + target.value.slice(en);
+            target.selectionStart = target.selectionEnd = s + clip.length;
+            target.dispatchEvent(new Event('input', { bubbles: true }));
+            target.focus();
+          } catch {
+            toast('Yapıştırmak için Ctrl+V kullanın.', 'info', 2200);
+          }
+        });
+        addItem('Tümünü Seç', 'Ctrl+A', () => { target.focus(); target.select(); });
+      } else {
+        if (selectedText) {
+          addItem('Seçimi Kopyala', 'Ctrl+C', () => copyPlainText(selectedText));
+          addItem('Danışman’a Sor', '', () => {
+            $('observerPane').classList.remove('hidden');
+            $('btnToggleObserver').classList.add('active');
+            $('observerInput').value = `Şu bölümü kısaca açıkla veya değerlendir:\n\n${selectedText.slice(0, 1500)}`;
+            $('observerInput').focus();
+          });
+          addItem('Görev Hedefine Aktar', '', () => {
+            setView('planner');
+            $('goalInput').value = selectedText.slice(0, 2000);
+            $('goalInput').focus();
+          });
+          addSep();
+        }
+        if (linkEl) {
+          const href = linkEl.getAttribute('href') || '';
+          if (/^https?:\/\//i.test(href)) {
+            addItem('Bağlantıyı Tarayıcıda Aç', '', () => window.open(href, '_blank', 'noopener,noreferrer'));
+            addItem('Bağlantı Adresini Kopyala', '', () => copyPlainText(href));
+            addSep();
+          }
+        }
+        if (answerEl) {
+          const copyBtn = answerEl.querySelector('.copy-out-btn');
+          addItem('Tüm Yanıtı Kopyala', '', () => {
+            if (copyBtn) copyBtn.click();
+            else copyPlainText(extractPrimaryAnswer(state.currentJob).text);
+          });
+          addSep();
+        }
+      }
+
+      addSep();
+      addItem('Yeni Görev Yaz', '', () => {
+        setView('planner');
+        $('goalInput').focus();
+      });
+      addItem('Model & Efor Kuralları', '', openPolicyDrawer);
+      addItem('Canlı Akışa Git', '', () => setView('live'));
+
+      // Remove trailing separator if any
+      while (items.length && items[items.length - 1].type === 'sep') items.pop();
+
+      menu.innerHTML = items
+        .map((it, idx) =>
+          it.type === 'sep'
+            ? '<div class="ctx-sep"></div>'
+            : `<button type="button" class="ctx-item" data-ctx-idx="${idx}" ${it.disabled ? 'disabled' : ''}>
+                 <span class="ctx-item-label">${esc(it.label)}</span>
+                 ${it.kbd ? `<span class="ctx-kbd">${esc(it.kbd)}</span>` : ''}
+               </button>`
+        )
+        .join('');
+
+      menu.querySelectorAll('.ctx-item').forEach((btn) => {
+        btn.onclick = (ev) => {
+          ev.stopPropagation();
+          const item = items[Number(btn.dataset.ctxIdx)];
+          closeContextMenu();
+          if (item && !item.disabled && item.action) item.action();
+        };
+      });
+
+      menu.classList.remove('hidden');
+      const rect = menu.getBoundingClientRect();
+      const x = Math.min(e.clientX, window.innerWidth - rect.width - 10);
+      const y = Math.min(e.clientY, window.innerHeight - rect.height - 10);
+      menu.style.left = `${Math.max(8, x)}px`;
+      menu.style.top = `${Math.max(8, y)}px`;
+    });
   }
 
   async function init() {
