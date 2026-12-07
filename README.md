@@ -1,4 +1,27 @@
-# PolyOffice v0.9.9.19.2
+# PolyOffice v1.0.0-dev.1 — Çoklu Model (Gemini · Claude · GPT · Ollama) AI Ofis
+
+Öncelik **abonelik / resmî yerel CLI** (`codex`, `gemini`, `claude`) + yerel **Ollama**, ikinci öncelik **bütçe korumalı resmî API Key** (Gemini API, Anthropic API, OpenAI API) olacak şekilde birleşik çok-sağlayıcılı paralel DAG mimarisi eklendi.
+
+## Yeni Yetenekler (Faz 0 · Faz 1 · Faz 2)
+
+- **Çoklu Sağlayıcı Kasası (`polyoffice/vault_v2.py`)**: Windows DPAPI şifreli `providers.dpapi` kasası (eski `accounts.dpapi` ile çakışmaz). API anahtarları hiçbir zaman SQLite, log veya UI özetine yazılmaz.
+- **Bütçe ve Kota Koruyucu (`polyoffice/budget_guard.py`)**: Görev/günlük çağrı ve USD tavanları, açık kullanıcı onayı (`ExecutionConsent`), ücretsiz/abonelik/yerel hesaptan ücretli API'ye otomatik geçiş yasağı ve hesap bazlı kota bekleme izolasyonu.
+- **Ortak Sağlayıcı Adaptörleri (`polyoffice/providers/`)**:
+  - **1. Öncelik (Abonelik / Yerel):** `CodexCliAdapter` (JSONL streaming), `GeminiCliAdapter` (`stream-json`), `ClaudeCliAdapter` (yerel resmî `claude` CLI `stream-json`), `OllamaLocalAdapter` (127.0.0.1 NDJSON). Tüm CLI alt süreçleri Windows **Job Object** (`ProcessTreeGuard`) ile korunur; durdurma/zaman aşımında yetim süreç kalmaz.
+  - **2. Öncelik (API Key + Bütçe):** `GeminiApiAdapter` (AI Studio Free/Paid SSE), `AnthropicApiAdapter` (Messages SSE), `OpenAiApiAdapter` (Responses SSE) ve çevrimdışı testler için `MockProviderAdapter`.
+- **Karma Modelli Paralel DAG Orkestratörü (`polyoffice/orchestrator.py`)**: Aynı görevde her çalışan farklı sağlayıcı/hesap/model kullanabilir; bağımsız adımlar paralel yürür, bir hesabın kotası dolsa diğer sağlayıcılar devam eder; QA reddi durumunda sınırlı otomatik geliştirici revizyon döngüsü (`max_revisions` + tekrar durdurma) çalışır.
+- **Çoklu AI Ofis Arayüzü (`polyoffice/multimodel_panel.py`)**: Sol menüdeki **◈ Çoklu AI Ofis** sekmesinden yerel CLI/Ollama tarama, hesap ekleme, çalışan başına sağlayıcı/model atama ve canlı akan (streaming) paralel DAG takibi yapılabilir.
+
+## Hızlı Başlangıç
+
+- Masaüstünü açmak için `BASLAT.bat` çalıştırın → sol menüden **◈ Çoklu AI Ofis** → **Sağlayıcılar & Hesaplar** → **Yerel CLI & Ollama Tara** → **Bulunanları Ekle**.
+- Gemini CLI kurulumu (opsiyonel): `npm install -g @google/gemini-cli` ardından `gemini` ile Google girişi.
+- Claude Code CLI kurulumu (opsiyonel): `npm install -g @anthropic-ai/claude-code` ardından `claude login`.
+- Testler: `python -B -m unittest discover -s tests -p "test_*.py"`
+
+---
+
+# PolyOffice v0.9.9.19.2 (Tarihsel Taban)
 
 GPT doğrudan katalog ve Codex bağlantı tanısı ayrı; gerçek model gönderimi kapalı. [Rapor](docs/V0.9.9.19.2.md) · [Windows Codex kabulü](docs/CODEX_CONNECTION_ACCEPTANCE.md).
 

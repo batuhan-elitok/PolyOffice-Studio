@@ -19,6 +19,7 @@ from .provider_panel import ProviderPanel
 from .mission_panel import MissionPanel
 from .skill_panel import SkillPanel
 from .live_panel import LivePanel
+from .multimodel_panel import MultiModelPanel
 from .live_runtime import LiveBlocked
 from .ui_refresh import revision
 from .live_bridge import profiles as live_profiles, team_ids, view_jobs, agent_states, usage_rows
@@ -76,8 +77,8 @@ class Desktop:
         self.right=tk.Frame(self.body,bg=SIDE,width=310);self.right.grid(row=0,column=3,sticky='nsew',padx=(1,0));self.right.pack_propagate(False)
         self.make_nav();self.make_explorer()
         self.tabs=TabHost(self.center,palette={'bg':BG,'strip':TOP,'hover':INPUT,'line':LINE,'fg':FG,'muted':MUTED,'accent':ACCENT},family=FONT,scale=self.scale,on_close=lambda key:self.action(lambda:self.close_tab(key)),on_overflow=self.open_tabs_menu);self.tabs.pack(fill='both',expand=True);self.tabs.bind('<<NotebookTabChanged>>',self.tab_changed);self.tabs.enable_traversal()
-        self.pages={};self.make_chat();self.make_office();self.make_tasks();self.make_skills();self.make_resources();self.make_history();self.make_settings();self.mission_panel=MissionPanel(self,self.tab('Misyonlar','missions'));self.provider_panel=ProviderPanel(self,self.tab('Modeller','providers'),enabled=enable_accounts and os.name=='nt');self.live_panel=LivePanel(self,self.tab('Canlı ofis','live'),enable_accounts and os.name=='nt');self.make_observer(self.right)
-        for name in ('tasks','skills','benchmarks','resources','history','settings','providers','missions','live'):self.tabs.hide(self.pages[name])
+        self.pages={};self.make_chat();self.make_office();self.make_tasks();self.make_skills();self.make_resources();self.make_history();self.make_settings();self.mission_panel=MissionPanel(self,self.tab('Misyonlar','missions'));self.provider_panel=ProviderPanel(self,self.tab('Modeller','providers'),enabled=enable_accounts and os.name=='nt');self.live_panel=LivePanel(self,self.tab('Canlı ofis','live'),enable_accounts and os.name=='nt');self.multimodel_panel=MultiModelPanel(self,self.tab('Çoklu AI Ofis','multimodel'),enabled=enable_accounts and os.name=='nt');self.make_observer(self.right)
+        for name in ('tasks','skills','benchmarks','resources','history','settings','providers','missions','live','multimodel'):self.tabs.hide(self.pages[name])
         self.root.protocol('WM_DELETE_WINDOW',self.request_close)
         self.root.bind('<Control-s>',lambda e:self.action(self.save_current));self.root.bind('<Control-w>',lambda e:self.action(self.close_current_tab));self.root.bind('<Control-n>',lambda e:self.action(self.new_file));self.root.bind('<F11>',lambda e:self.toggle_maximize());self.root.bind('<Escape>',lambda e:self.cancel_agent_drag());self.root.bind('<Control-Tab>',lambda e:self.tabs.cycle(1));self.root.bind('<Control-Shift-Tab>',lambda e:self.tabs.cycle(-1))
         self.root.bind('<Configure>',self.responsive,add='+');self.root.bind('<Map>',self.restore_from_minimize,add='+')
@@ -229,7 +230,7 @@ class Desktop:
         tk.Frame(p,bg=LINE,height=1).pack(fill='x',padx=12)
         self.label(p,'ÇALIŞMA ALANI',SIDE,MUTED,9,True).pack(fill='x',padx=12,pady=(15,6))
         self.nav_buttons={}
-        for key,name in [('chat','▤  Proje sohbeti'),('office','◇  Ofis'),('live','◈  Canlı ofis'),('tasks','☷  Görevler'),('missions','◎  Misyonlar'),('skills','▱  Skill merkezi'),('benchmarks','◉  Benchmark'),('resources','▥  Kaynaklar'),('providers','◈  Modeller'),('history','≡  Geçmiş'),('settings','⚙  Ayarlar')]:
+        for key,name in [('chat','▤  Proje sohbeti'),('office','◇  Ofis'),('multimodel','◈  Çoklu AI Ofis'),('live','◈  Canlı ofis'),('tasks','☷  Görevler'),('missions','◎  Misyonlar'),('skills','▱  Skill merkezi'),('benchmarks','◉  Benchmark'),('resources','▥  Kaynaklar'),('providers','◈  Modeller'),('history','≡  Geçmiş'),('settings','⚙  Ayarlar')]:
             b=self.flat(p,name,lambda k=key:self.open_page(k));b.pack(fill='x',padx=5,pady=1);self.nav_buttons[key]=b
         self.label(p,f'v{__version__}  /  LOCAL',SIDE,MUTED,9).pack(side='bottom',fill='x',padx=12,pady=12)
     def make_explorer(self):
@@ -961,6 +962,7 @@ class Desktop:
         self.skill_panel.refresh()
         self.mission_panel.refresh(p)
         self.live_panel.refresh(p,render_jobs=False)
+        self.multimodel_panel.refresh(p)
         self.refresh_visible_panels(raise_on_error=True)
         if self.observer_live.get():self.load_observer()
         self.refresh_status()
@@ -998,8 +1000,8 @@ class Desktop:
         remaining=self.office.quota();live_busy=self.live_panel.thread and self.live_panel.thread.is_alive();self.status.set(('CANLI CLI · İŞLENİYOR  |  ' if live_busy else 'CANLI CLI · ONAYLI GÖREV  |  ' if self.live_active() else 'DEMO · GPT KAPALI  |  ')+('Canlı kota: hesap ekranını kontrol et' if self.live_active() else 'DURAKLATILDI' if self.office.stopped() else f'Kota testi: {remaining} sn' if remaining else 'Kuyruk hazır'))
     def request_close(self):
         try:
-            if self.live_panel.thread and self.live_panel.thread.is_alive():
-                self.live_panel.stop.set();messagebox.showinfo('Canlı ofis','Mevcut tur tamamlanınca duracak. Sonra pencereyi kapat.',parent=self.root);return
+            if (self.live_panel.thread and self.live_panel.thread.is_alive()) or (self.multimodel_panel.thread and self.multimodel_panel.thread.is_alive()):
+                self.live_panel.stop.set();self.multimodel_panel.cancel_event.set();messagebox.showinfo('Canlı ofis','Mevcut tur durduruluyor. Tamamlanınca pencereyi kapat.',parent=self.root);return
             if self.close_editors():self.close()
         except (OSError,ValueError) as exc:messagebox.showwarning('PolyOffice',str(exc),parent=self.root)
     def close(self):
@@ -1009,7 +1011,7 @@ class Desktop:
         if self.current_menu:self.current_menu.close()
         if self.after:self.root.after_cancel(self.after)
         if self._taskbar_after:self.root.after_cancel(self._taskbar_after)
-        self.skill_panel.close();self.provider_panel.close();self.live_panel.close();self.office.close();self.root.destroy()
+        self.skill_panel.close();self.provider_panel.close();self.live_panel.close();self.multimodel_panel.close();self.office.close();self.root.destroy()
 
 
 def main():

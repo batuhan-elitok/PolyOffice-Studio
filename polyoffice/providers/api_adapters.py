@@ -1,0 +1,611 @@
+"""Official REST/SSE API Key adapters for Gemini, Anthropic Claude, and OpenAI GPT.
+
+Priority-2 routes behind official subscription CLIs and local Ollama. Uses only
+the Python standard library (TLS verified, no redirects, no ambient proxies,
+bounded stream reads, live SSE deltas, and strict BudgetGuard / DLP enforcement).
+"""
+import http.client
+import json
+import re
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import ProxyHandler, Request, build_opener
+from uuid import uuid4
+
+from ..budget_guard import AccountProfile, ProviderKind
+from ..oauth import NoRedirect
+from .base import (
+    EventCallback,
+    HealthStatus,
+    ModelSpec,
+    ProviderAuthError,
+    ProviderBlockedError,
+    ProviderCancelledError,
+    ProviderNetworkError,
+    ProviderQuotaError,
+    ProviderUncertainError,
+    TurnEvent,
+    TurnRequest,
+    TurnResult,
+    check_output_safety,
+    normalize_usage,
+    safe_emit,
+    validate_turn_request,
+)
+
+MAX_API_CATALOG_BYTES = 4 * 1024 * 1024
+MAX_SSE_LINE_BYTES = 1_000_000
+MAX_SSE_EVENTS = 100_000
+
+
+def _opener():
+    return build_opener(ProxyHandler({}), NoRedirect())
+
+
+def _http_json(url: str, headers: dict[str, str], *, timeout: int = 15, opener=None) -> dict:
+    req = Request(url, headers={"Accept": "application/json", **headers}, method="GET")
+    try:
+        with (opener or _opener()).open(req, timeout=timeout) as resp:
+            raw = resp.read(MAX_API_CATALOG_BYTES + 1)
+            if len(raw) > MAX_API_CATALOG_BYTES:
+                raise ProviderUncertainError("Katalog yanıtı çok büyük.", reason="catalog_too_large")
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ProviderUncertainError("Katalog biçimi geçersiz.", reason="catalog_invalid")
+            return data
+    except HTTPError as exc:
+        code = exc.code
+        exc.close()
+        if code in (401, 403):
+            raise ProviderAuthError(f"API kimlik doğrulaması reddedildi (HTTP {code}).", reason=f"http_{code}") from None
+        if code == 429:
+            raise ProviderQuotaError("API hız/kota sınırı aşıldı (HTTP 429).", reason="http_429", retryable=True) from None
+        raise ProviderNetworkError(f"API isteği başarısız (HTTP {code}).", reason=f"http_{code}") from None
+    except (URLError, OSError, TimeoutError, http.client.HTTPException, ValueError, UnicodeError):
+        raise ProviderNetworkError("API uç noktasına ulaşılamadı.", reason="network_unavailable") from None
+
+
+def _iter_sse(stream, *, deadline: float, cancel_event=None):
+    data_lines: list[bytes] = []
+    event_name = ""
+    count = 0
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProviderCancelledError("API akışı kullanıcı tarafından durduruldu.", reason="user_cancelled")
+        if time.monotonic() > deadline:
+            raise ProviderUncertainError("API akış zaman aşımı.", reason="stream_timeout")
+        count += 1
+        if count > MAX_SSE_EVENTS:
+            raise ProviderUncertainError("API akış olay sınırı aşıldı.", reason="stream_event_limit")
+        raw = stream.readline(MAX_SSE_LINE_BYTES + 1)
+        if not raw:
+            break
+        if len(raw) > MAX_SSE_LINE_BYTES:
+            raise ProviderUncertainError("SSE satırı çok büyük.", reason="sse_line_limit")
+        line = raw.rstrip(b"\r\n")
+        if not line:
+            if data_lines:
+                payload_bytes = b"\n".join(data_lines)
+                if payload_bytes.strip() == b"[DONE]":
+                    data_lines = []
+                    event_name = ""
+                    continue
+                try:
+                    parsed = json.loads(payload_bytes.decode("utf-8"))
+                except (ValueError, UnicodeError):
+                    raise ProviderUncertainError("Geçersiz SSE JSON verisi.", reason="sse_invalid_json") from None
+                if isinstance(parsed, dict):
+                    yield event_name, parsed
+                data_lines = []
+                event_name = ""
+        elif line.startswith(b"event:"):
+            event_name = line[6:].strip().decode("utf-8", "replace")
+        elif line.startswith(b"data:"):
+            data_lines.append(line[5:].lstrip(b" "))
+
+
+def _estimate_usd(family: str, model: str, usage: dict) -> float | None:
+    """Conservative local cost estimate only; never treated as authoritative billing."""
+    inp = usage.get("input_tokens")
+    out = usage.get("output_tokens")
+    if type(inp) is not int or type(out) is not int:
+        return None
+    low = model.lower()
+    if family == "google":
+        rate_in, rate_out = (1.25, 10.0) if "pro" in low else (0.15, 0.60)
+    elif family == "anthropic":
+        if "opus" in low:
+            rate_in, rate_out = (15.0, 75.0)
+        elif "haiku" in low:
+            rate_in, rate_out = (0.80, 4.0)
+        else:
+            rate_in, rate_out = (3.0, 15.0)
+    else:
+        if "mini" in low or "nano" in low:
+            rate_in, rate_out = (0.40, 1.60)
+        else:
+            rate_in, rate_out = (2.50, 10.0)
+    return round((inp * rate_in + out * rate_out) / 1_000_000.0, 6)
+
+
+class GeminiApiAdapter:
+    """Official Google Gemini API adapter (AI Studio Free Tier & Paid Tier)."""
+
+    kind = ProviderKind.GEMINI_API
+    base_url = "https://generativelanguage.googleapis.com/v1beta"
+
+    def __init__(self, *, opener=None):
+        self._opener = opener
+
+    def _require_secret(self, secret: str | None) -> str:
+        if not secret:
+            raise ProviderAuthError("Gemini API anahtarı kayıtlı değil.", reason="api_key_missing")
+        return secret
+
+    def health_check(self, profile: AccountProfile, secret: str | None = None) -> HealthStatus:
+        try:
+            models = self.list_models(profile, secret)
+            return HealthStatus(
+                True,
+                self.kind,
+                f"Gemini API hazır ({profile.billing_mode.value}) · {len(models)} model",
+                authenticated=True,
+                models_count=len(models),
+            )
+        except Exception as exc:
+            return HealthStatus(False, self.kind, str(exc), authenticated=False)
+
+    def list_models(self, profile: AccountProfile, secret: str | None = None) -> list[ModelSpec]:
+        key = self._require_secret(secret)
+        data = _http_json(f"{self.base_url}/models?pageSize=100", {"x-goog-api-key": key}, opener=self._opener)
+        models = []
+        for item in data.get("models") or []:
+            if not isinstance(item, dict):
+                continue
+            methods = item.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            raw_name = str(item.get("name", ""))
+            mid = raw_name.split("/", 1)[1] if raw_name.startswith("models/") else raw_name
+            if not mid:
+                continue
+            thinking = "2.5" in mid or "3" in mid or "thinking" in mid
+            models.append(
+                ModelSpec(
+                    id=mid,
+                    provider=self.kind,
+                    display_name=str(item.get("displayName") or mid),
+                    efforts=("default", "low", "medium", "high") if thinking else ("default",),
+                    supports_streaming=True,
+                    supports_thinking=thinking,
+                    supports_tools=True,
+                    context_window=item.get("inputTokenLimit") if isinstance(item.get("inputTokenLimit"), int) else None,
+                    source="gemini_api",
+                )
+            )
+        models.sort(key=lambda m: m.id)
+        return models
+
+    def run_turn(
+        self,
+        profile: AccountProfile,
+        request: TurnRequest,
+        *,
+        secret: str | None = None,
+        on_event: EventCallback | None = None,
+        cancel_event=None,
+    ) -> TurnResult:
+        validate_turn_request(request)
+        key = self._require_secret(secret)
+        model = request.model if request.model != "default" else (profile.default_model or "gemini-2.5-flash")
+        url = f"{self.base_url}/models/{quote(model, safe='')}:streamGenerateContent?alt=sse"
+        body: dict = {
+            "contents": [{"role": "user", "parts": [{"text": request.prompt}]}],
+            "generationConfig": {"maxOutputTokens": request.max_output_tokens},
+        }
+        if request.instruction.strip():
+            body["systemInstruction"] = {"parts": [{"text": request.instruction}]}
+        if request.effort in ("low", "medium", "high"):
+            budgets = {"low": 1024, "medium": 4096, "high": 12288}
+            body["generationConfig"]["thinkingConfig"] = {"thinkingBudget": budgets[request.effort]}
+
+        req = Request(
+            url,
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "text/event-stream", "x-goog-api-key": key},
+            method="POST",
+        )
+        deadline = time.monotonic() + request.timeout_seconds
+        parts: list[str] = []
+        thinking_parts: list[str] = []
+        usage: dict = {}
+        finish_reason = "completed"
+        try:
+            with (self._opener or _opener()).open(req, timeout=request.timeout_seconds) as stream:
+                for _, payload in _iter_sse(stream, deadline=deadline, cancel_event=cancel_event):
+                    for cand in payload.get("candidates") or []:
+                        if not isinstance(cand, dict):
+                            continue
+                        content = cand.get("content") if isinstance(cand.get("content"), dict) else {}
+                        for p in content.get("parts") or []:
+                            if not isinstance(p, dict) or not isinstance(p.get("text"), str):
+                                continue
+                            if p.get("thought") is True:
+                                thinking_parts.append(p["text"])
+                                safe_emit(on_event, TurnEvent("thinking_delta", text=p["text"]))
+                            else:
+                                parts.append(p["text"])
+                                safe_emit(on_event, TurnEvent("text_delta", text=p["text"]))
+                        if cand.get("finishReason"):
+                            finish_reason = str(cand["finishReason"]).lower()
+                    u = payload.get("usageMetadata")
+                    if isinstance(u, dict):
+                        usage = normalize_usage(
+                            {
+                                "input_tokens": u.get("promptTokenCount"),
+                                "output_tokens": u.get("candidatesTokenCount"),
+                                "cached_tokens": u.get("cachedContentTokenCount"),
+                                "reasoning_tokens": u.get("thoughtsTokenCount"),
+                                "total_tokens": u.get("totalTokenCount"),
+                            }
+                        )
+        except HTTPError as exc:
+            code = exc.code
+            exc.close()
+            if code in (401, 403):
+                raise ProviderAuthError(f"Gemini API yetki hatası (HTTP {code}).", reason=f"http_{code}") from None
+            if code == 429:
+                raise ProviderQuotaError("Gemini API kota/hız sınırı aşıldı.", reason="http_429", retryable=True) from None
+            raise ProviderUncertainError(f"Gemini API HTTP {code} hatası.", reason=f"http_{code}") from None
+        except (URLError, OSError, TimeoutError, http.client.HTTPException):
+            raise ProviderNetworkError("Gemini API bağlantısı kesildi.", reason="network_error") from None
+
+        final_text = check_output_safety("".join(parts))
+        sid = request.session_id or ("gemini-" + str(uuid4()))
+        if usage:
+            safe_emit(on_event, TurnEvent("usage", usage=usage))
+        safe_emit(on_event, TurnEvent("completed", text=final_text, session_id=sid, usage=usage, model=model))
+        est = 0.0 if not profile.is_paid_api else _estimate_usd("google", model, usage)
+        return TurnResult(
+            text=final_text,
+            usage=usage,
+            session_id=sid,
+            model=model,
+            provider_kind=self.kind,
+            thinking="".join(thinking_parts),
+            stop_reason=finish_reason,
+            estimated_usd=est,
+            diagnostics={"engine": "gemini_api"},
+        )
+
+
+class AnthropicApiAdapter:
+    """Official Anthropic Messages API adapter (API Key only; never consumer OAuth)."""
+
+    kind = ProviderKind.ANTHROPIC_API
+    base_url = "https://api.anthropic.com/v1"
+    api_version = "2023-06-01"
+
+    def __init__(self, *, opener=None):
+        self._opener = opener
+
+    def _require_secret(self, secret: str | None) -> str:
+        if not secret:
+            raise ProviderAuthError("Anthropic API anahtarı kayıtlı değil.", reason="api_key_missing")
+        return secret
+
+    def health_check(self, profile: AccountProfile, secret: str | None = None) -> HealthStatus:
+        try:
+            models = self.list_models(profile, secret)
+            return HealthStatus(
+                True,
+                self.kind,
+                f"Anthropic Claude API hazır · {len(models)} model",
+                authenticated=True,
+                models_count=len(models),
+            )
+        except Exception as exc:
+            return HealthStatus(False, self.kind, str(exc), authenticated=False)
+
+    def list_models(self, profile: AccountProfile, secret: str | None = None) -> list[ModelSpec]:
+        key = self._require_secret(secret)
+        data = _http_json(
+            f"{self.base_url}/models?limit=100",
+            {"x-api-key": key, "anthropic-version": self.api_version},
+            opener=self._opener,
+        )
+        models = []
+        for item in data.get("data") or []:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                continue
+            mid = item["id"]
+            models.append(
+                ModelSpec(
+                    id=mid,
+                    provider=self.kind,
+                    display_name=str(item.get("display_name") or mid),
+                    efforts=("default", "low", "medium", "high"),
+                    supports_streaming=True,
+                    supports_thinking=True,
+                    supports_tools=True,
+                    context_window=200_000,
+                    source="anthropic_api",
+                )
+            )
+        models.sort(key=lambda m: m.id)
+        return models
+
+    def run_turn(
+        self,
+        profile: AccountProfile,
+        request: TurnRequest,
+        *,
+        secret: str | None = None,
+        on_event: EventCallback | None = None,
+        cancel_event=None,
+    ) -> TurnResult:
+        validate_turn_request(request)
+        key = self._require_secret(secret)
+        model = request.model if request.model != "default" else (profile.default_model or "claude-sonnet-4-6")
+        body: dict = {
+            "model": model,
+            "max_tokens": request.max_output_tokens,
+            "stream": True,
+            "messages": [{"role": "user", "content": request.prompt}],
+        }
+        if request.instruction.strip():
+            body["system"] = request.instruction
+        if request.effort in ("low", "medium", "high"):
+            budgets = {"low": 1024, "medium": 4096, "high": 10240}
+            tb = min(budgets[request.effort], max(1024, request.max_output_tokens - 256))
+            if request.max_output_tokens > tb:
+                body["thinking"] = {"type": "enabled", "budget_tokens": tb}
+
+        req = Request(
+            f"{self.base_url}/messages",
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+                "x-api-key": key,
+                "anthropic-version": self.api_version,
+            },
+            method="POST",
+        )
+        deadline = time.monotonic() + request.timeout_seconds
+        parts: list[str] = []
+        thinking_parts: list[str] = []
+        raw_usage: dict = {}
+        msg_id = request.session_id or ("claude-" + str(uuid4()))
+        actual_model = model
+        stop_reason = "completed"
+        stopped = False
+        try:
+            with (self._opener or _opener()).open(req, timeout=request.timeout_seconds) as stream:
+                for _, ev in _iter_sse(stream, deadline=deadline, cancel_event=cancel_event):
+                    etype = ev.get("type")
+                    if etype == "message_start":
+                        m = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+                        if isinstance(m.get("id"), str) and m["id"]:
+                            msg_id = m["id"]
+                        if isinstance(m.get("model"), str) and m["model"]:
+                            actual_model = m["model"]
+                        u = m.get("usage") if isinstance(m.get("usage"), dict) else {}
+                        raw_usage.update(
+                            {
+                                "input_tokens": u.get("input_tokens"),
+                                "cached_tokens": u.get("cache_read_input_tokens"),
+                            }
+                        )
+                    elif etype == "content_block_delta":
+                        delta = ev.get("delta") if isinstance(ev.get("delta"), dict) else {}
+                        if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
+                            parts.append(delta["text"])
+                            safe_emit(on_event, TurnEvent("text_delta", text=delta["text"]))
+                        elif delta.get("type") == "thinking_delta" and isinstance(delta.get("thinking"), str):
+                            thinking_parts.append(delta["thinking"])
+                            safe_emit(on_event, TurnEvent("thinking_delta", text=delta["thinking"]))
+                    elif etype == "message_delta":
+                        delta = ev.get("delta") if isinstance(ev.get("delta"), dict) else {}
+                        if delta.get("stop_reason"):
+                            stop_reason = str(delta["stop_reason"])
+                        u = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
+                        if u.get("output_tokens") is not None:
+                            raw_usage["output_tokens"] = u["output_tokens"]
+                    elif etype == "message_stop":
+                        stopped = True
+                    elif etype == "error":
+                        err = ev.get("error") if isinstance(ev.get("error"), dict) else {}
+                        if err.get("type") in ("rate_limit_error", "overloaded_error"):
+                            raise ProviderQuotaError("Claude API hız/kota sınırı aşıldı.", reason="claude_rate_limit", retryable=True)
+                        raise ProviderUncertainError("Claude API akış hatası.", reason=str(err.get("type", "stream_error")))
+        except HTTPError as exc:
+            code = exc.code
+            exc.close()
+            if code in (401, 403):
+                raise ProviderAuthError(f"Claude API yetki hatası (HTTP {code}).", reason=f"http_{code}") from None
+            if code in (429, 529):
+                raise ProviderQuotaError("Claude API kota/yoğunluk sınırı.", reason=f"http_{code}", retryable=True) from None
+            raise ProviderUncertainError(f"Claude API HTTP {code} hatası.", reason=f"http_{code}") from None
+        except (URLError, OSError, TimeoutError, http.client.HTTPException):
+            raise ProviderNetworkError("Claude API bağlantısı kesildi.", reason="network_error") from None
+
+        if not stopped:
+            raise ProviderUncertainError("Claude akışı message_stop olmadan kesildi.", reason="missing_message_stop")
+        final_text = check_output_safety("".join(parts))
+        usage = normalize_usage(raw_usage)
+        if usage:
+            safe_emit(on_event, TurnEvent("usage", usage=usage))
+        safe_emit(on_event, TurnEvent("completed", text=final_text, session_id=msg_id, usage=usage, model=actual_model))
+        return TurnResult(
+            text=final_text,
+            usage=usage,
+            session_id=msg_id,
+            model=actual_model,
+            provider_kind=self.kind,
+            thinking="".join(thinking_parts),
+            stop_reason=stop_reason,
+            estimated_usd=_estimate_usd("anthropic", actual_model, usage),
+            diagnostics={"engine": "anthropic_api"},
+        )
+
+
+class OpenAiApiAdapter:
+    """Official OpenAI Responses API adapter (API Key route with BudgetGuard)."""
+
+    kind = ProviderKind.OPENAI_API
+    base_url = "https://api.openai.com/v1"
+
+    def __init__(self, *, opener=None):
+        self._opener = opener
+
+    def _require_secret(self, secret: str | None) -> str:
+        if not secret:
+            raise ProviderAuthError("OpenAI API anahtarı kayıtlı değil.", reason="api_key_missing")
+        return secret
+
+    def health_check(self, profile: AccountProfile, secret: str | None = None) -> HealthStatus:
+        try:
+            models = self.list_models(profile, secret)
+            return HealthStatus(
+                True,
+                self.kind,
+                f"OpenAI API hazır · {len(models)} model",
+                authenticated=True,
+                models_count=len(models),
+            )
+        except Exception as exc:
+            return HealthStatus(False, self.kind, str(exc), authenticated=False)
+
+    def list_models(self, profile: AccountProfile, secret: str | None = None) -> list[ModelSpec]:
+        key = self._require_secret(secret)
+        data = _http_json(f"{self.base_url}/models", {"Authorization": "Bearer " + key}, opener=self._opener)
+        models = []
+        for item in data.get("data") or []:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                continue
+            mid = item["id"]
+            if not re.match(r"^(gpt-|o1|o3|o4|codex)", mid):
+                continue
+            reasoning = mid.startswith(("o1", "o3", "o4", "gpt-5")) or "codex" in mid
+            models.append(
+                ModelSpec(
+                    id=mid,
+                    provider=self.kind,
+                    display_name=mid,
+                    efforts=("default", "low", "medium", "high") if reasoning else ("default",),
+                    supports_streaming=True,
+                    supports_thinking=reasoning,
+                    supports_tools=True,
+                    source="openai_api",
+                )
+            )
+        models.sort(key=lambda m: m.id)
+        return models
+
+    def run_turn(
+        self,
+        profile: AccountProfile,
+        request: TurnRequest,
+        *,
+        secret: str | None = None,
+        on_event: EventCallback | None = None,
+        cancel_event=None,
+    ) -> TurnResult:
+        validate_turn_request(request)
+        key = self._require_secret(secret)
+        model = request.model if request.model != "default" else (profile.default_model or "gpt-5.4")
+        body: dict = {
+            "model": model,
+            "store": False,
+            "stream": True,
+            "max_output_tokens": request.max_output_tokens,
+            "input": [{"role": "user", "content": request.prompt}],
+        }
+        if request.instruction.strip():
+            body["instructions"] = request.instruction
+        if request.effort != "default":
+            body["reasoning"] = {"effort": request.effort}
+
+        req = Request(
+            f"{self.base_url}/responses",
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+                "Authorization": "Bearer " + key,
+            },
+            method="POST",
+        )
+        deadline = time.monotonic() + request.timeout_seconds
+        parts: list[str] = []
+        thinking_parts: list[str] = []
+        usage: dict = {}
+        response_id = request.session_id or ""
+        actual_model = model
+        completed = False
+        try:
+            with (self._opener or _opener()).open(req, timeout=request.timeout_seconds) as stream:
+                for _, ev in _iter_sse(stream, deadline=deadline, cancel_event=cancel_event):
+                    etype = ev.get("type")
+                    resp = ev.get("response") if isinstance(ev.get("response"), dict) else {}
+                    if isinstance(resp.get("id"), str) and resp["id"]:
+                        response_id = resp["id"]
+                    if etype == "response.output_text.delta" and isinstance(ev.get("delta"), str):
+                        parts.append(ev["delta"])
+                        safe_emit(on_event, TurnEvent("text_delta", text=ev["delta"]))
+                    elif etype == "response.reasoning_summary_text.delta" and isinstance(ev.get("delta"), str):
+                        thinking_parts.append(ev["delta"])
+                        safe_emit(on_event, TurnEvent("thinking_delta", text=ev["delta"]))
+                    elif etype == "response.completed":
+                        completed = resp.get("status") == "completed"
+                        if isinstance(resp.get("model"), str) and resp["model"]:
+                            actual_model = resp["model"]
+                        u = resp.get("usage") if isinstance(resp.get("usage"), dict) else {}
+                        inp_det = u.get("input_tokens_details") if isinstance(u.get("input_tokens_details"), dict) else {}
+                        out_det = u.get("output_tokens_details") if isinstance(u.get("output_tokens_details"), dict) else {}
+                        usage = normalize_usage(
+                            {
+                                "input_tokens": u.get("input_tokens"),
+                                "output_tokens": u.get("output_tokens"),
+                                "cached_tokens": inp_det.get("cached_tokens"),
+                                "reasoning_tokens": out_det.get("reasoning_tokens"),
+                                "total_tokens": u.get("total_tokens"),
+                            }
+                        )
+                    elif etype in ("response.failed", "response.incomplete", "error"):
+                        err = resp.get("error") or ev.get("error") or {}
+                        code = err.get("code") if isinstance(err, dict) else ""
+                        if code in ("rate_limit_exceeded", "insufficient_quota"):
+                            raise ProviderQuotaError("OpenAI API kota/hız sınırı aşıldı.", reason=code, retryable=True)
+                        raise ProviderUncertainError("OpenAI API yanıtı tamamlanmadı.", reason=str(code or etype))
+        except HTTPError as exc:
+            code = exc.code
+            exc.close()
+            if code in (401, 403):
+                raise ProviderAuthError(f"OpenAI API yetki hatası (HTTP {code}).", reason=f"http_{code}") from None
+            if code == 429:
+                raise ProviderQuotaError("OpenAI API hız/kota sınırı (HTTP 429).", reason="http_429", retryable=True) from None
+            raise ProviderUncertainError(f"OpenAI API HTTP {code} hatası.", reason=f"http_{code}") from None
+        except (URLError, OSError, TimeoutError, http.client.HTTPException):
+            raise ProviderNetworkError("OpenAI API bağlantısı kesildi.", reason="network_error") from None
+
+        if not completed:
+            raise ProviderUncertainError("OpenAI response.completed alınmadı.", reason="missing_completed")
+        final_text = check_output_safety("".join(parts))
+        sid = response_id or ("openai-" + str(uuid4()))
+        if usage:
+            safe_emit(on_event, TurnEvent("usage", usage=usage))
+        safe_emit(on_event, TurnEvent("completed", text=final_text, session_id=sid, usage=usage, model=actual_model))
+        return TurnResult(
+            text=final_text,
+            usage=usage,
+            session_id=sid,
+            model=actual_model,
+            provider_kind=self.kind,
+            thinking="".join(thinking_parts),
+            stop_reason="completed",
+            estimated_usd=_estimate_usd("openai", actual_model, usage),
+            diagnostics={"engine": "openai_api"},
+        )

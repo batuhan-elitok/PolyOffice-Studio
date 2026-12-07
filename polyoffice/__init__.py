@@ -1,2 +1,2 @@
-"""PolyOffice local prototypes and desktop preview."""
-__version__ = '0.9.9.19.2'
+"""PolyOffice v1.0 multi-provider AI office."""
+__version__ = '1.0.0-dev.1'

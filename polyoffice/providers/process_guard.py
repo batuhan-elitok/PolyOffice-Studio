@@ -1,0 +1,466 @@
+"""Windows Job Object process-tree guard and safe CLI discovery/execution.
+
+Ensures child CLI processes (codex, gemini, claude) never survive cancellation,
+timeout, or parent crash, and resolves CLI binaries safely without shell
+interpolation of prompts.
+"""
+import ctypes
+from ctypes import wintypes
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import threading
+import time
+
+from ..budget_guard import ProviderKind
+from ..cli_runtime import windows_native as codex_windows_native
+from .base import ProviderCancelledError, ProviderUncertainError
+
+MAX_STDERR_CAPTURE = 65536
+MAX_STDOUT_BYTES = 8 * 1024 * 1024
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+JOB_OBJECT_EXTENDED_LIMIT_CLASS = 9
+
+
+if os.name == "nt":
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+
+class ProcessTreeGuard:
+    """Binds a child process to a Windows Job Object (or POSIX process group)."""
+
+    def __init__(self):
+        self._job_handle = None
+        if os.name == "nt":
+            try:
+                k32 = ctypes.windll.kernel32
+                k32.CreateJobObjectW.restype = wintypes.HANDLE
+                k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+                k32.SetInformationJobObject.restype = wintypes.BOOL
+                k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+                handle = k32.CreateJobObjectW(None, None)
+                if handle:
+                    info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+                    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                    ok = k32.SetInformationJobObject(
+                        handle,
+                        JOB_OBJECT_EXTENDED_LIMIT_CLASS,
+                        ctypes.byref(info),
+                        ctypes.sizeof(info),
+                    )
+                    if ok:
+                        self._job_handle = handle
+                    else:
+                        k32.CloseHandle(handle)
+            except (AttributeError, OSError):
+                self._job_handle = None
+
+    @property
+    def active_job_object(self) -> bool:
+        return self._job_handle is not None
+
+    def assign(self, proc: subprocess.Popen) -> bool:
+        if os.name != "nt" or not self._job_handle:
+            return False
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.AssignProcessToJobObject.restype = wintypes.BOOL
+            k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            return bool(k32.AssignProcessToJobObject(self._job_handle, wintypes.HANDLE(int(proc._handle))))
+        except (AttributeError, OSError, ValueError):
+            return False
+
+    def terminate(self, proc: subprocess.Popen | None = None) -> None:
+        if os.name == "nt" and self._job_handle:
+            try:
+                k32 = ctypes.windll.kernel32
+                k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+                k32.TerminateJobObject(self._job_handle, 1)
+            except (AttributeError, OSError):
+                pass
+        if proc is not None and proc.poll() is None:
+            try:
+                if os.name != "nt":
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+    def close(self) -> None:
+        if os.name == "nt" and self._job_handle:
+            try:
+                ctypes.windll.kernel32.CloseHandle(self._job_handle)
+            except (AttributeError, OSError):
+                pass
+            self._job_handle = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+
+def _npm_roots(hint_path: str | None = None) -> list[Path]:
+    roots: list[Path] = []
+    if hint_path:
+        roots.append(Path(hint_path).parent)
+    if os.environ.get("APPDATA"):
+        roots.append(Path(os.environ["APPDATA"]) / "npm")
+    if os.environ.get("NPM_CONFIG_PREFIX"):
+        roots.append(Path(os.environ["NPM_CONFIG_PREFIX"]))
+    seen = set()
+    unique = []
+    for r in roots:
+        key = str(r).casefold()
+        if key not in seen:
+            seen.add(key)
+            unique.append(r)
+    return unique
+
+
+def _resolve_node_entrypoint(package_rel: tuple[str, ...], hint_path: str | None = None) -> list[str] | None:
+    node = shutil.which("node.exe" if os.name == "nt" else "node")
+    if not node:
+        return None
+    for root in _npm_roots(hint_path):
+        candidate = root.joinpath("node_modules", *package_rel)
+        if candidate.is_file():
+            return [str(Path(node).resolve()), str(candidate.resolve())]
+    return None
+
+
+def _resolve_cmd_shim(shim_path: Path) -> list[str] | None:
+    """Safely inspect an npm .cmd shim to launch node.exe directly without cmd.exe."""
+    try:
+        text = shim_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    match = re.search(r'"%dp0%\\([^"]+\.m?js)"', text, re.I)
+    if match:
+        target = (shim_path.parent / match.group(1)).resolve()
+        node = shutil.which("node.exe" if os.name == "nt" else "node")
+        if node and target.is_file():
+            return [str(Path(node).resolve()), str(target)]
+    return None
+
+
+def resolve_cli_command(kind: ProviderKind, override_path: str = "") -> list[str] | None:
+    """Return an argv prefix (no shell=True) for the requested official CLI."""
+    if override_path:
+        p = Path(override_path).expanduser()
+        if p.is_file():
+            suffix = p.suffix.lower()
+            if os.name == "nt" and suffix == ".cmd":
+                resolved = _resolve_cmd_shim(p)
+                if resolved:
+                    return resolved
+                cmd_exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "cmd.exe"
+                return [str(cmd_exe), "/d", "/c", str(p.resolve())]
+            if suffix in (".js", ".mjs", ".cjs"):
+                node = shutil.which("node.exe" if os.name == "nt" else "node")
+                if node:
+                    return [str(Path(node).resolve()), str(p.resolve())]
+            return [str(p.resolve())]
+        return None
+
+    if kind is ProviderKind.CODEX_CLI:
+        direct = shutil.which("codex.exe" if os.name == "nt" else "codex")
+        if direct and (os.name != "nt" or Path(direct).suffix.lower() == ".exe"):
+            return [str(Path(direct).resolve())]
+        if os.name == "nt":
+            shim = shutil.which("codex.cmd") or shutil.which("codex.ps1")
+            import platform
+            arch = os.environ.get("PROCESSOR_ARCHITEW6432") or os.environ.get("PROCESSOR_ARCHITECTURE") or platform.machine()
+            found = codex_windows_native(_npm_roots(shim), arch)
+            if found:
+                return [found]
+        return None
+
+    if kind is ProviderKind.GEMINI_CLI:
+        direct = shutil.which("gemini.exe" if os.name == "nt" else "gemini")
+        if direct and (os.name != "nt" or Path(direct).suffix.lower() == ".exe"):
+            return [str(Path(direct).resolve())]
+        if os.name == "nt":
+            shim = shutil.which("gemini.cmd") or shutil.which("gemini.ps1")
+            if shim and shim.lower().endswith(".cmd"):
+                resolved = _resolve_cmd_shim(Path(shim))
+                if resolved:
+                    return resolved
+            for rel in (
+                ("@google", "gemini-cli", "dist", "index.js"),
+                ("@google", "gemini-cli", "bundle", "gemini.js"),
+            ):
+                resolved = _resolve_node_entrypoint(rel, shim)
+                if resolved:
+                    return resolved
+            if shim and shim.lower().endswith(".cmd"):
+                cmd_exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "cmd.exe"
+                return [str(cmd_exe), "/d", "/c", str(Path(shim).resolve())]
+        return None
+
+    if kind is ProviderKind.CLAUDE_CLI:
+        direct = shutil.which("claude.exe" if os.name == "nt" else "claude")
+        if direct and (os.name != "nt" or Path(direct).suffix.lower() == ".exe"):
+            return [str(Path(direct).resolve())]
+        if os.name == "nt":
+            for candidate in (
+                Path.home() / ".local" / "bin" / "claude.exe",
+                Path.home() / ".claude" / "local" / "claude.exe",
+            ):
+                if candidate.is_file():
+                    return [str(candidate.resolve())]
+            shim = shutil.which("claude.cmd") or shutil.which("claude.ps1")
+            if shim and shim.lower().endswith(".cmd"):
+                resolved = _resolve_cmd_shim(Path(shim))
+                if resolved:
+                    return resolved
+            for rel in (
+                ("@anthropic-ai", "claude-code", "cli.js"),
+                ("@anthropic-ai", "claude-code", "dist", "cli.js"),
+            ):
+                resolved = _resolve_node_entrypoint(rel, shim)
+                if resolved:
+                    return resolved
+            if shim and shim.lower().endswith(".cmd"):
+                cmd_exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "cmd.exe"
+                return [str(cmd_exe), "/d", "/c", str(Path(shim).resolve())]
+        return None
+
+    return None
+
+
+def probe_cli_version(cmd_prefix: list[str], *, timeout: float = 8.0) -> str:
+    try:
+        kwargs = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "timeout": timeout,
+            "check": False,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run([*cmd_prefix, "--version"], **kwargs)
+        text = (proc.stdout or proc.stderr or b"").decode("utf-8", "replace").strip()
+        first = text.splitlines()[0] if text else ""
+        return first[:120]
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def probe_ollama_loopback(port: int = 11434, timeout: float = 0.25) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def detect_local_providers() -> dict[ProviderKind, dict]:
+    """Read-only discovery of installed official CLIs and local Ollama service."""
+    found: dict[ProviderKind, dict] = {}
+    for kind in (ProviderKind.CODEX_CLI, ProviderKind.GEMINI_CLI, ProviderKind.CLAUDE_CLI):
+        cmd = resolve_cli_command(kind)
+        if cmd:
+            ver = probe_cli_version(cmd)
+            found[kind] = {
+                "installed": True,
+                "command": cmd,
+                "display_path": cmd[-1],
+                "version": ver,
+            }
+        else:
+            found[kind] = {
+                "installed": False,
+                "command": None,
+                "display_path": "",
+                "version": "",
+            }
+    ollama_up = probe_ollama_loopback(11434)
+    found[ProviderKind.OLLAMA_LOCAL] = {
+        "installed": ollama_up or bool(shutil.which("ollama.exe" if os.name == "nt" else "ollama")),
+        "running": ollama_up,
+        "display_path": "http://127.0.0.1:11434",
+        "version": "loopback-ready" if ollama_up else "",
+    }
+    return found
+
+
+def sanitized_cli_env(extra: dict[str, str] | None = None, *, strip_api_keys: bool = True) -> dict[str, str]:
+    """Build child environment keeping OS & CLI auth locations while blocking accidental paid API keys."""
+    env = dict(os.environ)
+    if strip_api_keys:
+        for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "CLAUDE_API_KEY"):
+            env.pop(key, None)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def run_streaming_cli(
+    argv: list[str],
+    stdin_text: str,
+    *,
+    cwd: str,
+    env: dict[str, str],
+    timeout: int = 180,
+    cancel_event=None,
+    on_line=None,
+) -> tuple[int, str, bool]:
+    """Run a CLI subprocess inside ProcessTreeGuard, streaming stdout line-by-line."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise ProviderCancelledError("İşlem başlatılmadan iptal edildi.", reason="cancelled_before_start")
+
+    kwargs: dict = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "cwd": cwd,
+        "env": env,
+        "bufsize": 0,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else:
+        kwargs["start_new_session"] = True
+
+    timed_out = False
+    cancelled = False
+    stderr_chunks: list[bytes] = []
+    stderr_bytes = 0
+
+    with ProcessTreeGuard() as guard:
+        try:
+            proc = subprocess.Popen(argv, **kwargs)
+        except OSError as exc:
+            raise ProviderUncertainError(
+                f"CLI süreci başlatılamadı ({type(exc).__name__}).",
+                reason="cli_spawn_failed",
+            ) from None
+
+        guard.assign(proc)
+        done_event = threading.Event()
+
+        def write_stdin():
+            try:
+                if proc.stdin:
+                    proc.stdin.write(stdin_text.encode("utf-8"))
+                    proc.stdin.flush()
+            except OSError:
+                pass
+            finally:
+                try:
+                    if proc.stdin:
+                        proc.stdin.close()
+                except OSError:
+                    pass
+
+        def read_stderr():
+            nonlocal stderr_bytes
+            try:
+                while proc.stderr:
+                    chunk = proc.stderr.read(4096)
+                    if not chunk:
+                        break
+                    if stderr_bytes < MAX_STDERR_CAPTURE:
+                        take = chunk[: MAX_STDERR_CAPTURE - stderr_bytes]
+                        stderr_chunks.append(take)
+                        stderr_bytes += len(take)
+            except OSError:
+                pass
+
+        def watchdog():
+            nonlocal timed_out, cancelled
+            deadline = time.monotonic() + timeout
+            while not done_event.wait(0.05):
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    guard.terminate(proc)
+                    return
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    guard.terminate(proc)
+                    return
+
+        t_in = threading.Thread(target=write_stdin, daemon=True)
+        t_err = threading.Thread(target=read_stderr, daemon=True)
+        t_watch = threading.Thread(target=watchdog, daemon=True)
+        t_in.start()
+        t_err.start()
+        t_watch.start()
+
+        total_stdout = 0
+        try:
+            assert proc.stdout is not None
+            while True:
+                raw_line = proc.stdout.readline(256 * 1024)
+                if not raw_line:
+                    break
+                total_stdout += len(raw_line)
+                if total_stdout > MAX_STDOUT_BYTES:
+                    guard.terminate(proc)
+                    raise ProviderUncertainError("CLI çıktı sınırı aşıldı.", reason="cli_output_limit")
+                if on_line is not None:
+                    on_line(raw_line)
+            returncode = proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            guard.terminate(proc)
+            returncode = -1
+        finally:
+            done_event.set()
+            t_watch.join(timeout=1.0)
+            t_in.join(timeout=1.0)
+            t_err.join(timeout=1.0)
+            for stream in (proc.stdout, proc.stderr):
+                try:
+                    if stream:
+                        stream.close()
+                except OSError:
+                    pass
+
+    stderr_text = b"".join(stderr_chunks).decode("utf-8", "replace")
+    if cancelled:
+        raise ProviderCancelledError("CLI turu kullanıcı tarafından durduruldu.", reason="user_cancelled")
+    if timed_out:
+        raise ProviderUncertainError("CLI turu zaman aşımına uğradı; otomatik tekrar yok.", reason="cli_timeout")
+    return returncode, stderr_text, guard.active_job_object
