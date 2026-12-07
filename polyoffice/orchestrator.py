@@ -43,7 +43,7 @@ from .providers.registry import ProviderRegistry
 MAX_TEAM_AGENTS = 12
 MAX_DAG_TASKS = 16
 MAX_CONTEXT_BYTES = 96_000
-MAX_HANDOFF_BYTES = 6_000
+MAX_HANDOFF_BYTES = 24_000
 MAX_ARTIFACT_BYTES = 256 * 1024
 _FILE_BLOCK_RE = re.compile(r"<<<FILE:\s*([^\r\n>]+?)\s*>>>\r?\n(.*?)\r?\n<<<END_FILE>>>", re.S)
 ROLES = set(ROLE_INSTRUCTIONS) | {"Observer"}
@@ -616,10 +616,10 @@ class MultiAgentOrchestrator:
             instruction += "\nTüm uzman ve QA çıktılarını birleştir; nihai teslim özeti, çözülen revizyonlar ve açık kalan riskleri listele."
             extra = None
         else:
-            if agent.role == "Developer":
+            if agent.role in WORK_ROLES:
                 instruction += (
-                    "\nDosya üretiyorsan veya güncelliyorsan her dosya için şu bloğu kullan "
-                    "(en fazla 256 KB):\n<<<FILE: goreli/dosya_yolu.py>>>\n<tam dosya içeriği>\n<<<END_FILE>>>"
+                    "\nKod, doküman veya tasarım dosyası üretiyorsan ya da güncelliyorsan her dosya için şu bloğu kullan "
+                    "(en fazla 256 KB):\n<<<FILE: goreli/dosya_yolu.ext>>>\n<tam dosya içeriği>\n<<<END_FILE>>>"
                 )
             extra = None
 

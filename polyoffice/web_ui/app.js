@@ -26,7 +26,10 @@
     observerStreamingId: null,
     observerStreamingText: '',
     analytics: null,
+    activePlanId: null,
     pendingAutoLaunchPlanId: null,
+    userToggledExplorer: false,
+    userToggledObserver: false,
     sse: null,
     rafPending: false,
   };
@@ -50,6 +53,14 @@
     if (!ts) return '—';
     const d = new Date(ts * 1000);
     return d.toLocaleString('tr-TR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+  }
+
+  function inferModelFamily(modelId, fallbackFamily) {
+    const m = String(modelId || '').toLowerCase();
+    if (m.startsWith('claude') || m.includes('sonnet') || m.includes('opus') || m.includes('haiku')) return 'anthropic';
+    if (m.startsWith('gpt-') || m.startsWith('o1') || m.startsWith('o3') || m.startsWith('o4') || m.includes('codex')) return 'openai';
+    if (m.startsWith('gemini')) return 'gemini';
+    return fallbackFamily || 'mock';
   }
 
   function famClass(family) {
@@ -232,20 +243,32 @@
     const prevMgr = $('managerSelect').value;
     const prevObs = $('observerModelSelect').value;
 
-    const optsHtml = pool
-      .map((c) => {
-        const val = `${c.account_id}::${c.model}::${c.effort}`;
-        const paid = c.is_paid_api ? ' [Ücretli API]' : '';
-        return `<option value="${esc(val)}">${esc(c.account_label)} · ${esc(c.model)} (${esc(c.effort)})${paid}</option>`;
-      })
-      .join('');
+    const liveItems = pool.filter((c) => c.kind !== 'mock');
+    const mockItems = pool.filter((c) => c.kind === 'mock');
+    const renderOpt = (c) => {
+      const val = `${c.account_id}::${c.model}::${c.effort}`;
+      const paid = c.is_paid_api ? ' [Ücretli API]' : '';
+      return `<option value="${esc(val)}">${esc(c.account_label)} · ${esc(c.model)} (${esc(c.effort)})${paid}</option>`;
+    };
 
-    $('managerSelect').innerHTML = optsHtml || '<option value="mock-local::mock-manager::medium">Mock · mock-manager</option>';
+    const buildGrouped = () => {
+      if (!liveItems.length) {
+        return mockItems.map(renderOpt).join('') || '<option value="mock-local::mock-manager::medium">Mock · mock-manager</option>';
+      }
+      let html = `<optgroup label="Canlı Sağlayıcı Modelleri">${liveItems.map(renderOpt).join('')}</optgroup>`;
+      if (mockItems.length) {
+        html += `<optgroup label="Çevrimdışı Simülasyon (Mock)">${mockItems.map(renderOpt).join('')}</optgroup>`;
+      }
+      return html;
+    };
+
+    const optsHtml = buildGrouped();
+    $('managerSelect').innerHTML = optsHtml;
     if (prevMgr && [...$('managerSelect').options].some((o) => o.value === prevMgr)) {
       $('managerSelect').value = prevMgr;
     }
 
-    $('observerModelSelect').innerHTML = optsHtml || '<option value="mock-local::mock-coder::medium">Mock · mock-coder</option>';
+    $('observerModelSelect').innerHTML = optsHtml;
     if (prevObs && [...$('observerModelSelect').options].some((o) => o.value === prevObs)) {
       $('observerModelSelect').value = prevObs;
     }
@@ -260,14 +283,25 @@
     const activeJobs = state.bootstrap?.active_jobs || [];
     const realAccs = accounts.filter((a) => a.kind !== 'mock');
 
-    // Find live agy usage rows
+    // Collect concise live quota summary from Antigravity AND Codex
+    const parts = [];
     const agy = accounts.find((a) => a.kind === 'antigravity_cli' && a.health?.usage?.length);
     if (agy) {
       const rows = agy.health.usage;
       const g5 = rows.find((r) => r.bucket.toLowerCase().includes('gemini') && r.window.toLowerCase().includes('five')) || rows[0];
-      const c5 = rows.find((r) => r.bucket.toLowerCase().includes('claude') && r.window.toLowerCase().includes('five'));
-      const summary = c5 ? `Gemini ${g5.remaining} · Claude ${c5.remaining}` : `${g5.bucket}: ${g5.remaining}`;
-      $('quotaMiniText').textContent = summary;
+      if (g5) parts.push(`Gemini ${g5.remaining}`);
+    }
+    const cdx = accounts.find((a) => a.kind === 'codex_cli' && a.health?.usage?.length);
+    if (cdx) {
+      const c5 = cdx.health.usage.find((r) => r.window.toLowerCase().includes('five')) || cdx.health.usage[0];
+      if (c5) parts.push(`Codex ${c5.remaining}`);
+    }
+    if (!cdx && agy) {
+      const cl5 = agy.health.usage.find((r) => r.bucket.toLowerCase().includes('claude') && r.window.toLowerCase().includes('five'));
+      if (cl5) parts.push(`Claude ${cl5.remaining}`);
+    }
+    if (parts.length) {
+      $('quotaMiniText').textContent = parts.join(' · ');
       $('quotaMiniBtn').classList.remove('hidden');
     } else {
       $('quotaMiniBtn').classList.add('hidden');
@@ -335,6 +369,7 @@
 
     es.addEventListener('plan_done', async (e) => {
       const d = JSON.parse(e.data);
+      state.activePlanId = null;
       $('aiPlanningBanner').classList.add('hidden');
       $('btnPlanAI').disabled = false;
       state.draft = d.draft;
@@ -349,6 +384,7 @@
 
     es.addEventListener('plan_error', (e) => {
       const d = JSON.parse(e.data);
+      state.activePlanId = null;
       $('aiPlanningBanner').classList.add('hidden');
       $('btnPlanAI').disabled = false;
       state.pendingAutoLaunchPlanId = null;
@@ -516,6 +552,7 @@
           confirmed: true,
         },
       });
+      state.activePlanId = res.plan_id;
       if (state.execMode === 'auto') {
         state.pendingAutoLaunchPlanId = res.plan_id;
       }
@@ -560,7 +597,7 @@
 
     const renderAgentCard = (m, isManager) => {
       const acc = accountById(m.account_id);
-      const family = acc?.family || 'mock';
+      const family = inferModelFamily(m.model, acc?.family || 'mock');
       const roleTitle = state.bootstrap?.role_titles?.[m.role] || m.role;
       const skillsHtml = (m.skills || []).length
         ? m.skills.map((s) => `<span class="skill-tag">${esc(s)}</span>`).join('')
@@ -877,6 +914,24 @@
     }
   }
 
+  function getDownstreamTaskIds(tasks, rootId) {
+    // Any task that transitively depends on rootId cannot become a prerequisite of rootId (would form a cycle).
+    const downstream = new Set();
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const t of tasks) {
+        if (downstream.has(t.id) || t.id === rootId) continue;
+        const deps = t.depends_on || [];
+        if (deps.includes(rootId) || deps.some((dep) => downstream.has(dep))) {
+          downstream.add(t.id);
+          changed = true;
+        }
+      }
+    }
+    return downstream;
+  }
+
   function openEditTaskDrawer(taskId) {
     const d = state.draft;
     if (!d) return;
@@ -887,15 +942,17 @@
       .map((m) => `<option value="${esc(m.temp_id)}" ${m.temp_id === task.member_id ? 'selected' : ''}>${esc(m.name)} (${esc(m.role)} · ${esc(m.model)})</option>`)
       .join('');
     const otherTasks = d.tasks.filter((t) => t.id !== task.id);
+    const blockedCycles = getDownstreamTaskIds(d.tasks, task.id);
     const depChecks = otherTasks.length
       ? otherTasks
-          .map(
-            (ot) => `
-            <label class="skill-check-item">
-              <input type="checkbox" class="ed-dep-cb" value="${esc(ot.id)}" ${(task.depends_on || []).includes(ot.id) ? 'checked' : ''} />
-              <span class="mono">${esc(ot.id)}</span> · ${esc(ot.agent_name)}
-            </label>`
-          )
+          .map((ot) => {
+            const wouldCycle = blockedCycles.has(ot.id);
+            return `
+            <label class="skill-check-item" style="${wouldCycle ? 'opacity:0.45;cursor:not-allowed;' : ''}" title="${wouldCycle ? 'Bu görev zaten mevcut göreve bağlı; seçilirse döngü (cycle) oluşur.' : ''}">
+              <input type="checkbox" class="ed-dep-cb" value="${esc(ot.id)}" ${(task.depends_on || []).includes(ot.id) ? 'checked' : ''} ${wouldCycle ? 'disabled' : ''} />
+              <span class="mono">${esc(ot.id)}</span> · ${esc(ot.agent_name)} ${wouldCycle ? '<span class="muted-sm">(döngü)</span>' : ''}
+            </label>`;
+          })
           .join('')
       : '<span class="muted-sm">Bağımlı olunabilecek başka görev yok (PARALEL çalışır).</span>';
 
@@ -1712,7 +1769,7 @@
               <div class="quota-card-top">
                 <div>
                   <div style="font-weight:700;font-size:13px;">${esc(r.bucket)}</div>
-                  <div class="muted-sm">${esc(r.window)}</div>
+                  <div class="muted-sm">${esc(r.window)} · ${esc(r.account)}</div>
                 </div>
                 <span class="quota-pct">${esc(r.remaining)}</span>
               </div>
@@ -1898,12 +1955,13 @@
             <input id="naConc" type="number" min="1" max="8" class="input-dark" value="2" />
           </div>
           <div class="form-field">
-            <label>Günlük Çağrı / USD Tavanı</label>
-            <div style="display:flex;gap:6px;">
-              <input id="naCalls" type="number" min="1" class="input-dark" value="200" style="width:50%;" />
-              <input id="naUsd" type="number" step="0.5" min="0" class="input-dark" value="0" style="width:50%;" />
-            </div>
+            <label>Günlük Çağrı Tavanı (adet)</label>
+            <input id="naCalls" type="number" min="1" class="input-dark" value="200" placeholder="200 çağrı" />
           </div>
+        </div>
+        <div class="form-field">
+          <label>Günlük USD Bütçe Tavanı ($) — Abonelik CLI için 0 bırak</label>
+          <input id="naUsd" type="number" step="0.5" min="0" class="input-dark" value="0" placeholder="0.00 USD" />
         </div>
       `,
       `<button class="btn btn-ghost" id="_naCancel">Vazgeç</button>
@@ -2130,13 +2188,31 @@
 
     // Toggle sidebars
     $('btnToggleExplorer').onclick = () => {
+      state.userToggledExplorer = true;
       const hidden = $('explorerPane').classList.toggle('hidden');
       $('btnToggleExplorer').classList.toggle('active', !hidden);
     };
     $('btnToggleObserver').onclick = () => {
+      state.userToggledObserver = true;
       const hidden = $('observerPane').classList.toggle('hidden');
       $('btnToggleObserver').classList.toggle('active', !hidden);
     };
+
+    const applyResponsiveSidebars = () => {
+      const w = window.innerWidth;
+      if (!state.userToggledObserver) {
+        const hideObs = w < 1140;
+        $('observerPane').classList.toggle('hidden', hideObs);
+        $('btnToggleObserver').classList.toggle('active', !hideObs);
+      }
+      if (!state.userToggledExplorer) {
+        const hideExp = w < 900;
+        $('explorerPane').classList.toggle('hidden', hideExp);
+        $('btnToggleExplorer').classList.toggle('active', !hideExp);
+      }
+    };
+    window.addEventListener('resize', applyResponsiveSidebars);
+    applyResponsiveSidebars();
 
     // Project picker & new project
     $('projectSelect').onchange = async () => {
@@ -2186,6 +2262,15 @@
     });
     $('btnPlanLocal').onclick = runLocalPlan;
     $('btnPlanAI').onclick = runAIPlan;
+    $('btnCancelAIPlan').onclick = async () => {
+      if (!state.activePlanId) return;
+      try {
+        await api(`/api/plan/${encodeURIComponent(state.activePlanId)}/cancel`, { method: 'POST', body: {} });
+        toast('Yönetici AI planlama iptal ediliyor…', 'warn');
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    };
     $('btnStartPlan').onclick = startPlan;
     $('btnAddMember').onclick = addDraftMember;
     $('btnAddTask').onclick = addDraftTask;
@@ -2255,6 +2340,17 @@
       $('editorDirtyDot').classList.remove('hidden');
       $('btnSaveFile').disabled = false;
       updateLineNumbers();
+    });
+    $('codeEditor').addEventListener('keydown', (e) => {
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        const ta = $('codeEditor');
+        const start = ta.selectionStart;
+        const end = ta.selectionEnd;
+        ta.value = ta.value.slice(0, start) + '    ' + ta.value.slice(end);
+        ta.selectionStart = ta.selectionEnd = start + 4;
+        ta.dispatchEvent(new Event('input'));
+      }
     });
     $('codeEditor').addEventListener('scroll', () => {
       $('lineNumbers').scrollTop = $('codeEditor').scrollTop;

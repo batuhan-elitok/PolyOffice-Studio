@@ -136,9 +136,13 @@ _ROLE_BONUSES: dict[str, tuple[tuple[str, int, str], ...]] = {
     "Manager": (
         ("gemini-4-neon-xhigh", 98, "xhigh"),
         ("gemini-4-neon-high", 96, "high"),
+        ("gpt-6.2-sol", 96, "high"),
+        ("gpt-6.2-astra", 95, "high"),
         ("gemini-4-carbon", 95, "high"),
         ("claude-opus", 95, "high"),
         ("opus", 94, "high"),
+        ("gpt-6.1-terra", 93, "high"),
+        ("gpt-6-sol", 93, "high"),
         ("gpt-5.4", 93, "high"),
         ("claude-sonnet", 90, "high"),
         ("sonnet", 89, "high"),
@@ -148,63 +152,96 @@ _ROLE_BONUSES: dict[str, tuple[tuple[str, int, str], ...]] = {
     ),
     "Prompt Architect": (
         ("gemini-4-carbon", 95, "high"),
+        ("gpt-6.2-astra", 95, "high"),
         ("gemini-4-neon-high", 94, "high"),
         ("claude-opus", 93, "high"),
+        ("gpt-6.2-sol", 93, "high"),
         ("claude-sonnet", 90, "medium"),
+        ("gpt-6.1-sol", 90, "medium"),
         ("gpt-5.4", 90, "medium"),
         ("gemini-2.5-pro", 88, "medium"),
     ),
     "Developer": (
         ("gemini-4-neon-high", 97, "high"),
+        ("gpt-6.2-sol", 97, "high"),
         ("gemini-4-neon-xhigh", 96, "xhigh"),
-        ("gpt-5.3-codex", 96, "high"),
-        ("gpt-5.4", 95, "high"),
+        ("gpt-6.2-astra", 96, "high"),
+        ("gpt-6.1-terra", 95, "high"),
+        ("gpt-6-sol", 95, "high"),
+        ("gpt-5.3-codex", 95, "high"),
+        ("gpt-5.4", 94, "high"),
         ("claude-sonnet", 94, "high"),
         ("sonnet", 93, "high"),
         ("claude-opus", 92, "high"),
-        ("gpt-5.2-codex", 90, "high"),
+        ("gpt-6.1-sol", 91, "high"),
+        ("gpt-6-astra", 90, "high"),
+        ("gpt-6-luna", 88, "medium"),
+        ("gpt-5.6-luna", 86, "medium"),
+        ("gpt-5.2-codex", 88, "high"),
         ("gemini-4-hydrogen", 87, "medium"),
         ("gemini-2.5-pro", 86, "medium"),
         ("coder", 82, "default"),
     ),
     "Researcher": (
         ("gemini-4-neon-medium", 96, "medium"),
+        ("gemini-4-carbon", 96, "high"),
         ("gemini-4-neon-high", 95, "high"),
-        ("gemini-4-carbon", 95, "high"),
+        ("gpt-6.2-astra", 94, "high"),
         ("gemini-2.5-pro", 94, "high"),
+        ("gpt-6.1-terra", 91, "medium"),
         ("gemini-3.8-flash", 89, "default"),
         ("gemini-2.5-flash", 86, "medium"),
-        ("claude-sonnet", 85, "medium"),
+        ("claude-sonnet", 86, "medium"),
         ("gpt-5.4", 84, "medium"),
     ),
     "QA": (
+        ("gpt-6.2-sol", 96, "high"),
         ("claude-sonnet", 95, "high"),
+        ("gpt-6.2-astra", 95, "high"),
         ("sonnet", 94, "high"),
         ("gemini-4-neon-high", 94, "high"),
+        ("gpt-6.1-terra", 93, "high"),
+        ("gpt-6-sol", 93, "high"),
         ("gpt-5.4", 93, "high"),
+        ("claude-opus", 92, "high"),
         ("gemini-2.5-pro", 90, "high"),
-        ("claude-opus", 91, "high"),
         ("gpt-5.3-codex", 90, "high"),
         ("gemini-4-hydrogen", 85, "medium"),
     ),
     "Critic": (
         ("claude-opus", 97, "high"),
         ("opus", 96, "high"),
+        ("gpt-6.2-astra", 96, "high"),
         ("gemini-4-neon-xhigh", 96, "xhigh"),
         ("gemini-4-carbon", 95, "high"),
+        ("gpt-6.2-sol", 95, "high"),
         ("gpt-5.4", 93, "high"),
         ("claude-sonnet", 92, "high"),
         ("gemini-2.5-pro", 90, "high"),
     ),
     "UX": (
-        ("claude-sonnet", 94, "medium"),
-        ("sonnet", 93, "medium"),
+        ("claude-sonnet", 95, "medium"),
+        ("sonnet", 94, "medium"),
         ("gemini-4-neon-medium", 93, "medium"),
+        ("gpt-6.2-astra", 92, "medium"),
+        ("gpt-6-luna", 90, "medium"),
         ("gemini-4-hydrogen", 89, "medium"),
         ("gpt-5.4", 88, "medium"),
         ("gemini-2.5-pro", 86, "medium"),
     ),
 }
+
+
+def infer_model_family(model_id: str, kind: ProviderKind) -> str:
+    """Resolve true model family (e.g. Claude 5.5 via Antigravity CLI -> 'anthropic')."""
+    low = (model_id or "").strip().lower()
+    if low.startswith("claude") or "sonnet" in low or "opus" in low or "haiku" in low:
+        return "anthropic"
+    if low.startswith(("gpt-", "o1", "o3", "o4", "codex")):
+        return "openai"
+    if low.startswith("gemini"):
+        return "gemini"
+    return provider_family(kind)
 
 _DEFAULT_MODELS_BY_KIND: dict[ProviderKind, tuple[tuple[str, str, str], ...]] = {
     ProviderKind.ANTIGRAVITY_CLI: (
@@ -217,9 +254,10 @@ _DEFAULT_MODELS_BY_KIND: dict[ProviderKind, tuple[tuple[str, str, str], ...]] = 
         ("claude-sonnet-5-5-high", "high", "Claude Sonnet 5.5 (High)"),
     ),
     ProviderKind.CODEX_CLI: (
+        ("gpt-6.2-sol", "high", "GPT-6.2 Sol (Codex CLI)"),
+        ("gpt-6.2-astra", "high", "GPT-6.2 Astra (Codex CLI)"),
+        ("gpt-6.1-terra", "high", "GPT-6.1 Terra (Codex CLI)"),
         ("gpt-5.4", "high", "GPT-5.4 (Codex CLI)"),
-        ("gpt-5.3-codex", "high", "GPT-5.3 Codex (Codex CLI)"),
-        ("gpt-5.1-codex-mini", "medium", "GPT-5.1 Codex Mini"),
     ),
     ProviderKind.GEMINI_CLI: (
         ("gemini-4-neon-high", "high", "Gemini 4 Neon (Gemini CLI)"),
@@ -259,19 +297,23 @@ def collect_model_pool(
     *,
     model_cache: dict[str, list] | None = None,
     allow_paid_api: bool = False,
+    include_mock: bool = False,
 ) -> list[ModelCandidate]:
     """Gather all eligible (account, model, effort) candidates respecting billing policy."""
     cache = model_cache or {}
     eligible_accounts = [
         a for a in accounts if a.enabled and (not a.is_paid_api or allow_paid_api)
     ]
-    # Prefer real accounts whenever at least one real account is enabled
+    # Prefer real accounts for automatic planning; optionally append Mock at the end for UI / Observer selection.
     real_accounts = [a for a in eligible_accounts if a.kind is not ProviderKind.MOCK]
-    chosen_accounts = real_accounts if real_accounts else eligible_accounts
+    mock_accounts = [a for a in eligible_accounts if a.kind is ProviderKind.MOCK]
+    if real_accounts:
+        chosen_accounts = [*real_accounts, *mock_accounts] if include_mock else real_accounts
+    else:
+        chosen_accounts = eligible_accounts
 
     pool: list[ModelCandidate] = []
     for acc in chosen_accounts:
-        fam = provider_family(acc.kind)
         cached = cache.get(acc.id)
         if cached:
             for spec in cached:
@@ -281,7 +323,7 @@ def collect_model_pool(
                         account_id=acc.id,
                         account_label=acc.label,
                         kind=acc.kind,
-                        family=fam,
+                        family=infer_model_family(spec.id, acc.kind),
                         billing_mode=acc.billing_mode,
                         model=spec.id,
                         effort=eff,
@@ -298,7 +340,7 @@ def collect_model_pool(
                         account_id=acc.id,
                         account_label=acc.label,
                         kind=acc.kind,
-                        family=fam,
+                        family=infer_model_family(mid, acc.kind),
                         billing_mode=acc.billing_mode,
                         model=mid,
                         effort=eff,
@@ -384,6 +426,15 @@ def _roles_for_goal(goal: str) -> list[str]:
     specialists = [r for r in planned if r != "Manager"]
     if not specialists:
         specialists = ["Developer", "QA"]
+    # Ensure every plan has at least one producer role (Developer/Researcher/UX/Prompt Architect) before review!
+    if all(r in REVIEW_ROLES for r in specialists):
+        low = goal.lower().replace("i\u0307", "i").translate(str.maketrans("çğıöşü", "cgiosu"))
+        producer = (
+            "Developer"
+            if re.search(r"api|sema|schema|kod|python|script|backend|frontend|sql|cli|uygulama", low)
+            else "Researcher"
+        )
+        specialists.insert(0, producer)
     if "QA" not in specialists:
         specialists.append("QA")
     return specialists
@@ -464,6 +515,7 @@ def plan_deterministic(
     needed_roles = _roles_for_goal(goal)
     members: list[DraftMember] = []
     dev_families: set[str] = set()
+    review_families: set[str] = set()
     used_families: set[str] = set()
     used_emp_ids: set[str] = set()
 
@@ -480,15 +532,17 @@ def plan_deterministic(
             why = "Kilitli çalışan profili korundu."
             skill_names = [s["name"] for s in office.assigned(reused["id"]) if s["name"] in skills_by_name][:MAX_AGENT_SKILLS]
         else:
-            avoid = dev_families if role in REVIEW_ROLES else used_families
+            avoid = (dev_families | review_families) if role in REVIEW_ROLES else used_families
             cand, why = best_candidate_for_role(pool, role, avoid_families=avoid)
             acc = acc_map[cand.account_id]
             chosen_model, chosen_effort = cand.model, cand.effort
             skill_names = [n for n in suggested_skill_names(role, goal) if n in skills_by_name][:MAX_AGENT_SKILLS]
 
-        fam = provider_family(acc.kind)
+        fam = infer_model_family(chosen_model, acc.kind)
         used_families.add(fam)
-        if role not in REVIEW_ROLES:
+        if role in REVIEW_ROLES:
+            review_families.add(fam)
+        else:
             dev_families.add(fam)
 
         members.append(
@@ -531,7 +585,7 @@ def plan_deterministic(
             deps = list(work_task_ids) if work_task_ids else list(prompt_arch_ids)
             tasks.append(DraftTask(tid, m.temp_id, m.name, m.role, _default_task_for_role(m.role, goal), deps))
 
-    families_used = sorted({provider_family(acc_map[m.account_id].kind) for m in [manager, *members]})
+    families_used = sorted({infer_model_family(m.model, acc_map[m.account_id].kind) for m in [manager, *members]})
     rationale = (
         f"Görev analiziyle {len(members)} uzman + 1 Yönetici seçildi "
         f"(sağlayıcı aileleri: {', '.join(families_used)}). Bağımsız uzmanlar paralel, QA/Eleştirmen bağımlı çalışacak."

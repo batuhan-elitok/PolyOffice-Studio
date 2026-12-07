@@ -42,6 +42,11 @@ class PolyOfficeStudioServerTests(unittest.TestCase):
             self._req("/api/bootstrap", headers={"Origin": "https://evil.example"})
         self.assertEqual(ctx.exception.code, 401)
 
+        # Non-loopback Host header (DNS rebinding) must be blocked even with valid token
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._req("/api/bootstrap", headers={"Host": "evil.attacker.com:1234"})
+        self.assertEqual(ctx.exception.code, 403)
+
         # Authenticated index sets HttpOnly SameSite=Strict session cookie and security headers
         resp = urllib.request.urlopen(f"{self.base}/?token={self.token}", timeout=5)
         self.assertEqual(resp.status, 200)
@@ -192,6 +197,58 @@ class PolyOfficeStudioServerTests(unittest.TestCase):
         an = json.loads(self._req("/api/analytics?project=SUB%C3%9C%20ASIC").read())
         self.assertGreaterEqual(an["kpi"]["total_jobs"], 1)
         self.assertGreaterEqual(an["kpi"]["completed_jobs"], 1)
+
+        # Plan cancel endpoint works cleanly even for unknown/finished plan IDs
+        cn = json.loads(self._req("/api/plan/plan-nonexistent/cancel", method="POST", body={}).read())
+        self.assertFalse(cn["cancelled"])
+
+    def test_cross_family_routing_codex_quota_and_mock_pool_availability(self):
+        from polyoffice.auto_planner import infer_model_family, plan_deterministic
+        from polyoffice.budget_guard import AccountProfile, BillingMode, ProviderKind
+        from polyoffice.providers.antigravity_cli import parse_agy_models_output
+        from polyoffice.providers.codex_cli import _format_codex_limits_as_usage
+
+        # 1. Antigravity Claude models infer 'anthropic' family (not 'gemini')
+        self.assertEqual(infer_model_family("claude-opus-5-5-high", ProviderKind.ANTIGRAVITY_CLI), "anthropic")
+        self.assertEqual(infer_model_family("gemini-4-neon-high", ProviderKind.ANTIGRAVITY_CLI), "gemini")
+        self.assertEqual(infer_model_family("gpt-6.2-sol", ProviderKind.CODEX_CLI), "openai")
+
+        # 2. Tier-suffixed agy models put their own tier first (never silently upgrade -high to xhigh)
+        specs = parse_agy_models_output("gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-low\tGemini 4 Neon (Low)\n")
+        self.assertEqual(specs[0].efforts[0], "high")
+        self.assertEqual(specs[1].efforts[0], "low")
+
+        # 3. Codex CLI limits convert to standard Studio usage bars
+        rows = _format_codex_limits_as_usage(
+            {"primary": {"usedPercent": 15, "windowDurationMins": 300, "resetsAt": 1796685639}}
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["remaining"], "85%")
+        self.assertEqual(rows[0]["bucket"], "Codex (GPT)")
+
+        # 4. Architecture/security review goal ALWAYS includes a producer role before Critic/QA
+        agy_acc = AccountProfile("ag1", "Antigravity", ProviderKind.ANTIGRAVITY_CLI, BillingMode.SUBSCRIPTION_CLI)
+        cdx_acc = AccountProfile("cx1", "Codex CLI", ProviderKind.CODEX_CLI, BillingMode.SUBSCRIPTION_CLI)
+        draft = self.server.backend.office_actor.call(
+            lambda o: plan_deterministic(
+                o,
+                "SUBÜ ASIC",
+                "REST API mimarisi ve güvenlik tehdit modeli dokümanı hazırla ve Eleştirmen ile açıkları tara",
+                accounts=[agy_acc, cdx_acc],
+            )
+        )
+        roles = [m.role for m in draft.members]
+        self.assertIn("Developer", roles)
+        self.assertIn("Critic", roles)
+        self.assertIn("QA", roles)
+        # Uses all 3 model families (gemini, anthropic, openai) across the mixed team
+        self.assertIn("openai", draft.rationale)
+
+        # 5. Even when real accounts exist, Studio model_pool still appends Mock for Observer testing
+        self.server.backend.vault.add_account("Antigravity Test", ProviderKind.ANTIGRAVITY_CLI, default_model="gemini-4-neon-high")
+        boot = json.loads(self._req("/api/bootstrap").read())
+        self.assertTrue(any(m["kind"] == "mock" for m in boot["model_pool"]))
+        self.assertTrue(any(m["kind"] == "antigravity_cli" for m in boot["model_pool"]))
 
 
 if __name__ == "__main__":

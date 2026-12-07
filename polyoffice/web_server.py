@@ -35,6 +35,7 @@ from .auto_planner import (
     approved_skills_catalog,
     collect_model_pool,
     ensure_sample_skills_approved,
+    infer_model_family,
     materialize_plan,
     plan_deterministic,
     plan_with_manager_ai,
@@ -393,7 +394,7 @@ class StudioBackend:
         accounts = self.all_accounts()
         with self._lock:
             cache_copy = dict(self.model_cache)
-        pool = collect_model_pool(accounts, model_cache=cache_copy, allow_paid_api=True)
+        pool = collect_model_pool(accounts, model_cache=cache_copy, allow_paid_api=True, include_mock=True)
         return [
             {
                 "account_id": c.account_id,
@@ -673,6 +674,14 @@ class StudioBackend:
         threading.Thread(target=worker, daemon=True, name=f"polyoffice-{plan_id}").start()
         return {"plan_id": plan_id, "status": "planning"}
 
+    def cancel_ai_plan(self, plan_id: str) -> dict:
+        with self._lock:
+            ev = self.plan_cancels.get(plan_id)
+        if ev:
+            ev.set()
+            return {"cancelled": True, "plan_id": plan_id}
+        return {"cancelled": False, "plan_id": plan_id}
+
     # ---- Parallel DAG Jobs ----
 
     def _build_consent(self, bindings: list[AgentBinding], *, allow_paid_api: bool, confirmed: bool) -> ExecutionConsent:
@@ -861,7 +870,7 @@ class StudioBackend:
                     "department": ag.get("department", ""),
                     "account_id": n["account_id"],
                     "account_label": acc.label if acc else n["account_id"],
-                    "family": provider_family(acc.kind) if acc else "unknown",
+                    "family": infer_model_family(n["model"], acc.kind) if acc else "unknown",
                     "model": n["model"],
                     "effort": n["effort"],
                     "task": n["task"],
@@ -1113,7 +1122,20 @@ def make_handler(backend: StudioBackend):
             # Quiet local desktop server logs
             pass
 
+        def _host_ok(self) -> bool:
+            host = (self.headers.get("Host") or "").strip().lower()
+            if not host:
+                return True
+            # Strip optional port (handling IPv6 [::1]:port too)
+            if host.startswith("["):
+                hostname = host.split("]", 1)[0] + "]"
+            else:
+                hostname = host.split(":", 1)[0]
+            return hostname in ("127.0.0.1", "localhost", "[::1]")
+
         def _origin_ok(self) -> bool:
+            if not self._host_ok():
+                return False
             origin = self.headers.get("Origin")
             if not origin:
                 return True
@@ -1235,6 +1257,10 @@ def make_handler(backend: StudioBackend):
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             query = urllib.parse.parse_qs(parsed.query)
+
+            if not self._host_ok():
+                self._send_error_json("Geçersiz Host başlığı.", 403)
+                return
 
             if path == "/" or path == "/index.html":
                 if not self._authorized(query):
@@ -1425,6 +1451,11 @@ def make_handler(backend: StudioBackend):
 
                 if path == "/api/plan/ai":
                     self._send_json(backend.start_ai_plan(body))
+                    return
+
+                if path.startswith("/api/plan/") and path.endswith("/cancel"):
+                    pid = urllib.parse.unquote(path[len("/api/plan/") : -len("/cancel")])
+                    self._send_json(backend.cancel_ai_plan(pid))
                     return
 
                 if path == "/api/plan/validate":

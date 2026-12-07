@@ -96,7 +96,18 @@ def parse_agy_models_output(text: str) -> list[ModelSpec]:
             continue
         seen.add(slug)
         is_claude = slug.startswith("claude-")
-        efforts = ("high", "medium", "low") if (is_claude or "carbon" in slug) else ("xhigh", "high", "medium", "low") if "neon" in slug or "hydrogen" in slug else ("default",)
+        if is_claude or "carbon" in slug:
+            base_efforts = ("high", "medium", "low")
+        elif "neon" in slug or "hydrogen" in slug:
+            base_efforts = ("high", "medium", "low", "xhigh")
+        else:
+            base_efforts = ("default",)
+        # Put the slug's own explicit tier first so selecting `-high` never silently promotes to `xhigh`.
+        own_tier = next((t for t in ("xhigh", "high", "medium", "low") if slug.endswith(f"-{t}")), None)
+        if own_tier and own_tier in base_efforts:
+            efforts = (own_tier, *(e for e in base_efforts if e != own_tier))
+        else:
+            efforts = base_efforts
         specs.append(
             ModelSpec(
                 id=slug,

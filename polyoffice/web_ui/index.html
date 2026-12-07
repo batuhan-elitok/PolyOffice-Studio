@@ -198,6 +198,7 @@
                     <strong>Yönetici AI ekip ve paralel DAG planı üretiyor…</strong>
                     <div id="aiPlanningStream" class="planning-preview mono"></div>
                   </div>
+                  <button id="btnCancelAIPlan" type="button" class="btn btn-sm btn-danger">■ İptal</button>
                 </div>
               </div>
             </div>
@@ -464,6 +465,9 @@
             </div>
           </div>
         </section>
+
+        <!-- TOAST NOTIFICATIONS (strictly anchored inside main stage so sidebars are never overlapped) -->
+        <div id="toastHost" class="toast-host" aria-live="polite"></div>
       </main>
 
       <!-- COLLAPSIBLE RIGHT OBSERVER (DANIŞMAN) PANEL -->
@@ -541,9 +545,6 @@
       <div id="modalFooter" class="modal-footer"></div>
     </div>
   </div>
-
-  <!-- TOAST NOTIFICATIONS -->
-  <div id="toastHost" class="toast-host" aria-live="polite"></div>
 
   <script src="/assets/app.js"></script>
 </body>

@@ -29,12 +29,51 @@ from .process_guard import (
 )
 
 FALLBACK_MODELS = (
-    ("gpt-5.4", ("low", "medium", "high", "xhigh")),
-    ("gpt-5.3-codex", ("low", "medium", "high", "xhigh")),
-    ("gpt-5.2-codex", ("low", "medium", "high")),
-    ("gpt-5.1-codex-mini", ("low", "medium", "high")),
+    ("gpt-6.2-sol", ("high", "medium", "low", "xhigh")),
+    ("gpt-6.2-astra", ("high", "medium", "low", "xhigh")),
+    ("gpt-6.1-terra", ("high", "medium", "low")),
+    ("gpt-6-sol", ("high", "medium", "low")),
+    ("gpt-5.4", ("high", "medium", "low", "xhigh")),
+    ("gpt-5.3-codex", ("high", "medium", "low", "xhigh")),
     ("default", ("default",)),
 )
+
+
+def _format_codex_limits_as_usage(limits: dict) -> list[dict]:
+    """Normalize Codex CLI app-server quota limits into standard Studio usage rows."""
+    if not isinstance(limits, dict):
+        return []
+    from datetime import datetime, timezone
+
+    rows = []
+    for key, fallback_win in (("primary", "5 Saatlik Kalan"), ("secondary", "Haftalık Kalan")):
+        entry = limits.get(key)
+        if not isinstance(entry, dict):
+            continue
+        used = entry.get("usedPercent")
+        if not isinstance(used, (int, float)):
+            continue
+        rem = max(0, min(100, int(round(100 - float(used)))))
+        mins = entry.get("windowDurationMins")
+        if mins == 300:
+            win = "Five Hour Limit Remaining"
+        elif mins == 10080:
+            win = "Weekly Limit Remaining"
+        else:
+            win = fallback_win
+        reset_at = ""
+        raw_reset = entry.get("resetsAt")
+        if isinstance(raw_reset, (int, float)) and raw_reset > 0:
+            reset_at = datetime.fromtimestamp(float(raw_reset), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rows.append(
+            {
+                "bucket": "Codex (GPT)",
+                "window": win,
+                "remaining": f"{rem}%",
+                "reset_at": reset_at,
+            }
+        )
+    return rows
 
 
 class CodexCliAdapter:
@@ -61,15 +100,21 @@ class CodexCliAdapter:
         diag: dict = {}
         try:
             meta = self._metadata_fn(cmd[0], diagnostic=diag)
+            limits = meta.get("limits", {})
+            usage_rows = _format_codex_limits_as_usage(limits)
+            quota_str = " · ".join(f"{r['window']}: {r['remaining']}" for r in usage_rows[:2])
+            detail = f"Codex CLI hazır · {len(meta.get('catalog', {}))} canlı model"
+            if quota_str:
+                detail += f" · {quota_str}"
             return HealthStatus(
                 True,
                 self.kind,
-                f"Codex CLI hazır · {len(meta.get('catalog', {}))} model",
+                detail,
                 version=ver,
                 authenticated=True,
                 binary_path=cmd[0],
                 models_count=len(meta.get("catalog", {})),
-                diagnostics={"stages": diag, "limits": meta.get("limits", {})},
+                diagnostics={"stages": diag, "limits": limits, "usage": usage_rows},
             )
         except Exception as exc:
             return HealthStatus(
@@ -90,19 +135,23 @@ class CodexCliAdapter:
                 meta = self._metadata_fn(cmd[0])
                 catalog = meta.get("catalog") or {}
                 if catalog:
-                    models = [
-                        ModelSpec(
-                            id=mid,
-                            provider=self.kind,
-                            display_name=f"{mid} (Codex CLI)",
-                            efforts=tuple(efforts) if efforts else ("default",),
-                            supports_streaming=True,
-                            supports_thinking=bool(efforts),
-                            supports_tools=False,
-                            source="codex_app_server",
+                    pref_order = ("high", "medium", "xhigh", "low", "default")
+                    models = []
+                    for mid, efforts in sorted(catalog.items()):
+                        eff_list = list(efforts) if efforts else ["default"]
+                        eff_list.sort(key=lambda e: pref_order.index(e) if e in pref_order else 99)
+                        models.append(
+                            ModelSpec(
+                                id=mid,
+                                provider=self.kind,
+                                display_name=f"{mid} (Codex CLI)",
+                                efforts=tuple(eff_list),
+                                supports_streaming=True,
+                                supports_thinking=bool(efforts),
+                                supports_tools=False,
+                                source="codex_app_server",
+                            )
                         )
-                        for mid, efforts in sorted(catalog.items())
-                    ]
                     return models
             except Exception:
                 pass

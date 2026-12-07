@@ -107,10 +107,20 @@ html, body {
   gap: 12px;
 }
 
-.topbar-left, .topbar-center, .topbar-right {
+.topbar-left, .topbar-right {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
+}
+.topbar-center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  padding: 0 4px;
 }
 
 .brand {
@@ -173,8 +183,15 @@ html, body {
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 500;
+  max-width: 100%;
+  overflow: hidden;
   cursor: pointer;
   transition: border-color var(--ease), background var(--ease);
+}
+#globalStatusText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .status-pill:hover {
   border-color: var(--border-strong);
@@ -218,8 +235,15 @@ html, body {
   color: #a7f3d0;
   font-size: 11.5px;
   font-weight: 500;
+  max-width: 240px;
+  overflow: hidden;
   cursor: pointer;
   transition: background var(--ease);
+}
+#quotaMiniText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .quota-mini:hover {
   background: rgba(52, 211, 153, 0.16);
@@ -415,7 +439,7 @@ html, body {
   flex-shrink: 0;
 }
 
-/* MAIN STAGE */
+/* MAIN STAGE (CSS Container Queries eliminate clipping at ANY sidebar combination!) */
 .main-stage {
   flex: 1;
   min-width: 0;
@@ -424,6 +448,8 @@ html, body {
   flex-direction: column;
   overflow: hidden;
   position: relative;
+  container-type: inline-size;
+  container-name: stage;
 }
 
 .screen {
@@ -618,6 +644,7 @@ select option {
   font-weight: 600;
   padding: 4px 10px;
   border-radius: 4px;
+  white-space: nowrap;
   cursor: pointer;
   transition: background var(--ease), color var(--ease);
 }
@@ -789,8 +816,9 @@ select option {
   letter-spacing: 0.04em;
 }
 #managerSelect {
-  min-width: 240px;
-  max-width: 340px;
+  min-width: 190px;
+  width: 265px;
+  max-width: 100%;
 }
 
 .chip-toggle {
@@ -992,7 +1020,7 @@ select option {
 
 .specialist-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(275px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
   gap: 12px;
 }
 
@@ -1122,17 +1150,15 @@ select option {
   background: rgba(52, 211, 153, 0.04);
 }
 
-/* PARALLEL DAG WAVE BOARD */
+/* PARALLEL DAG WAVE BOARD (Responsive grid: zero horizontal clipping!) */
 .dag-wave-board {
-  display: flex;
-  gap: 14px;
-  overflow-x: auto;
-  padding-bottom: 6px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(235px, 1fr));
+  gap: 12px;
 }
 
 .dag-wave-col {
-  min-width: 280px;
-  flex: 1;
+  min-width: 0;
   background: var(--bg-panel);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
@@ -1204,9 +1230,9 @@ select option {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  padding: 16px 22px;
+  padding: 16px 22px 24px;
   gap: 12px;
-  overflow: hidden;
+  overflow-y: auto;
 }
 
 .live-toolbar {
@@ -1221,15 +1247,21 @@ select option {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
+}
+.live-toolbar-left {
+  flex: 1;
+  min-width: 220px;
 }
 .job-select {
-  min-width: 320px;
-  max-width: 520px;
+  min-width: 200px;
+  max-width: 100%;
+  flex: 1;
 }
 
 .live-kpi-strip {
   display: grid;
-  grid-template-columns: repeat(5, minmax(110px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
   gap: 10px;
 }
 .kpi-mini {
@@ -1240,12 +1272,16 @@ select option {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
 }
 .kpi-k {
   font-size: 10.5px;
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .kpi-mini strong {
   font-size: 14.5px;
@@ -1254,16 +1290,13 @@ select option {
 }
 
 .live-dag-strip {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
   gap: 10px;
-  overflow-x: auto;
-  padding: 2px 0 6px;
-  min-height: 106px;
 }
 
 .live-node-card {
-  min-width: 185px;
-  max-width: 235px;
+  min-width: 0;
   background: var(--bg-panel);
   border: 1px solid var(--border-default);
   border-radius: var(--radius-md);
@@ -1272,7 +1305,6 @@ select option {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  flex-shrink: 0;
   transition: all var(--ease);
 }
 .live-node-card:hover {
@@ -1312,8 +1344,8 @@ select option {
 }
 
 .theater-card {
-  flex: 1;
-  min-height: 0;
+  flex: 1 0 360px;
+  min-height: 340px;
   background: var(--bg-panel);
   border: 1px solid var(--border-default);
   border-radius: var(--radius-md);
@@ -1436,13 +1468,14 @@ select option {
   overflow: hidden;
 }
 .files-topbar {
-  height: 48px;
   min-height: 48px;
-  padding: 0 16px;
+  height: auto;
+  padding: 8px 14px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
+  flex-wrap: wrap;
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -1450,10 +1483,16 @@ select option {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 .breadcrumb {
   font-size: 12px;
   color: var(--text-secondary);
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .dirty-dot {
   width: 8px;
@@ -1523,8 +1562,8 @@ select option {
   overflow: hidden;
 }
 .art-list-pane {
-  width: 280px;
-  min-width: 240px;
+  width: 245px;
+  min-width: 210px;
   border-right: 1px solid var(--border-subtle);
   background: var(--bg-panel);
   display: flex;
@@ -1586,6 +1625,8 @@ select option {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-panel);
 }
@@ -1633,14 +1674,14 @@ select option {
   flex-wrap: wrap;
 }
 .search-input {
-  min-width: 280px;
+  min-width: 200px;
   flex: 1;
   max-width: 420px;
 }
 
 .skills-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(255px, 1fr));
   gap: 12px;
 }
 .skill-card {
@@ -1750,7 +1791,7 @@ select option {
 
 .cli-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
   gap: 10px;
 }
 .cli-card {
@@ -1779,7 +1820,7 @@ select option {
 
 .accounts-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: 12px;
 }
 .account-card {
@@ -1851,7 +1892,7 @@ select option {
 
 .analytics-split {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
   gap: 14px;
   margin-bottom: 18px;
 }
@@ -2248,11 +2289,13 @@ select option {
 }
 
 .toast-host {
-  position: fixed;
+  position: absolute;
   left: 50%;
   transform: translateX(-50%);
-  bottom: 34px;
-  z-index: 200;
+  bottom: 16px;
+  width: max-content;
+  max-width: min(440px, calc(100% - 28px));
+  z-index: 80;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -2261,14 +2304,15 @@ select option {
 }
 .toast {
   pointer-events: auto;
-  min-width: 240px;
-  max-width: 390px;
-  padding: 10px 14px;
+  min-width: 220px;
+  max-width: 100%;
+  padding: 9px 14px;
   border-radius: var(--radius-md);
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
   color: var(--text-primary);
   font-size: 12.5px;
+  word-break: break-word;
   box-shadow: var(--shadow-lg);
 }
 .toast.ok { border-left: 3px solid var(--accent-emerald); }
@@ -2276,8 +2320,28 @@ select option {
 .toast.err { border-left: 3px solid var(--accent-red); }
 .toast.info { border-left: 3px solid var(--accent-sky); }
 
-@media (max-width: 1120px) {
-  .sidebar-left { width: 190px; min-width: 190px; }
-  .sidebar-right { width: 270px; min-width: 270px; }
-  .live-kpi-strip { grid-template-columns: repeat(3, 1fr); }
+/* Stage-width Container Queries: guarantees ZERO overlap at ANY sidebar combo */
+@container stage (max-width: 740px) {
+  .screen-scroll { padding: 16px 16px 32px; }
+  .live-layout { padding: 12px 14px 20px; }
+  .artifacts-workbench { flex-direction: column; }
+  .art-list-pane {
+    width: 100%;
+    min-width: 0;
+    max-height: 170px;
+    border-right: none;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .composer-actions { width: 100%; justify-content: flex-end; }
+  #managerSelect { width: 100%; min-width: 0; }
+}
+
+@media (max-width: 1280px) {
+  .sidebar-left { width: 196px; min-width: 196px; }
+  .sidebar-right { width: 278px; min-width: 278px; }
+}
+
+@media (max-width: 980px) {
+  .brand-badge, .picker-label { display: none; }
+  .quota-mini { max-width: 210px; }
 }
