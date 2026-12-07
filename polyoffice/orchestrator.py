@@ -9,15 +9,17 @@ revision rounds.
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import difflib
 import json
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
 from typing import Callable
 from uuid import uuid4
 
-from .agent_tools import unique_pairs, unwrap_json
+from .agent_tools import safe_path, sha, unique_pairs, unwrap_json
 from .budget_guard import (
     BudgetExceededError,
     ExecutionConsent,
@@ -42,6 +44,8 @@ MAX_TEAM_AGENTS = 12
 MAX_DAG_TASKS = 16
 MAX_CONTEXT_BYTES = 96_000
 MAX_HANDOFF_BYTES = 6_000
+MAX_ARTIFACT_BYTES = 256 * 1024
+_FILE_BLOCK_RE = re.compile(r"<<<FILE:\s*([^\r\n>]+?)\s*>>>\r?\n(.*?)\r?\n<<<END_FILE>>>", re.S)
 ROLES = set(ROLE_INSTRUCTIONS) | {"Observer"}
 REVIEW_ROLES = frozenset({"QA", "Critic"})
 WORK_ROLES = frozenset({"Developer", "UX", "Researcher", "Prompt Architect"})
@@ -239,6 +243,26 @@ def parse_qa_verdict(text: str) -> dict:
     return {"decision": "unknown", "summary": raw[:400], "findings": []}
 
 
+def extract_file_artifacts(text: str) -> list[tuple[str, str]]:
+    """Extract safe <<<FILE: path>>> ... <<<END_FILE>>> blocks up to 256 KB each."""
+    extracted: dict[str, str] = {}
+    for match in _FILE_BLOCK_RE.finditer(text or ""):
+        raw_path = match.group(1).strip().replace("\\", "/")
+        content = match.group(2)
+        try:
+            clean_path = safe_path(raw_path)
+        except ValueError:
+            continue
+        if len(content.encode("utf-8")) > MAX_ARTIFACT_BYTES:
+            continue
+        try:
+            reject_credentials(content)
+        except ValueError:
+            continue
+        extracted[clean_path] = content
+    return list(extracted.items())
+
+
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS dag_job(
         id TEXT PRIMARY KEY,
@@ -291,6 +315,17 @@ SCHEMA = (
         node_id TEXT,
         kind TEXT NOT NULL,
         detail TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS dag_artifact(
+        job_id TEXT NOT NULL REFERENCES dag_job(id),
+        path TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        content TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        published INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(job_id, path)
     )""",
     "CREATE INDEX IF NOT EXISTS dag_job_project_idx ON dag_job(project, created_at)",
     "CREATE INDEX IF NOT EXISTS dag_node_state_idx ON dag_node(job_id, state)",
@@ -347,12 +382,13 @@ class MultiAgentOrchestrator:
         reference: str = "",
         autonomy: int = 2,
         max_revisions: int = 2,
+        prebuilt_tasks: list[dict] | None = None,
     ) -> str:
         if not isinstance(project, str) or not project.strip():
             raise ValueError("Proje adı gerekli.")
         if not isinstance(goal, str) or not 1 <= len(goal.strip()) <= 16_000:
             raise ValueError("Hedef 1–16000 karakter olmalı.")
-        if not isinstance(reference, str) or len(reference.encode("utf-8")) > 32_000:
+        if not isinstance(reference, str) or len(reference.encode("utf-8")) > 64_000:
             raise ValueError("Referans bağlamı çok büyük.")
         if type(autonomy) is not int or not 0 <= autonomy <= 5:
             raise ValueError("Otonomi 0–5 arasında olmalı.")
@@ -363,6 +399,17 @@ class MultiAgentOrchestrator:
         if reference:
             reject_credentials(reference)
         parsed_team = validate_team(team)
+        if prebuilt_tasks is not None:
+            if len(parsed_team) < 2:
+                raise ValueError("Ön planlı DAG için Yönetici ve en az bir uzman gerekli.")
+            by_id = {a.id: a for a in parsed_team[1:]}
+            dag_check = []
+            for t in prebuilt_tasks:
+                if t.get("agent") not in by_id:
+                    raise ValueError(f"Ön planda kayıtlı olmayan çalışan: {t.get('agent')}")
+                dag_check.append({"id": str(t["id"]), "depends_on": list(t.get("depends_on") or [])})
+            _check_acyclic(dag_check)
+
         job_id = str(uuid4())
         now = int(time.time())
         lead = parsed_team[0]
@@ -386,25 +433,70 @@ class MultiAgentOrchestrator:
                     now,
                 ),
             )
-            self.db.execute(
-                """INSERT INTO dag_node(job_id, node_id, round, ordinal, agent_id, account_id, model, effort,
-                   kind, task, depends_on, state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    job_id,
-                    "plan" if first_kind == "plan" else "single",
-                    0,
-                    0,
-                    lead.id,
-                    lead.account_id,
-                    lead.model,
-                    lead.effort,
-                    first_kind,
-                    goal.strip(),
-                    "[]",
-                    "ready",
-                ),
-            )
-            self._event(job_id, "created", f"Ekip: {len(parsed_team)} çalışan · Karma DAG motoru")
+            if prebuilt_tasks:
+                by_id = {a.id: a for a in parsed_team}
+                for ord_i, item in enumerate(prebuilt_tasks, 1):
+                    agent = by_id[item["agent"]]
+                    nkind = "qa" if agent.role in REVIEW_ROLES else "worker"
+                    self.db.execute(
+                        """INSERT INTO dag_node(job_id, node_id, round, ordinal, agent_id, account_id, model, effort,
+                           kind, task, depends_on, state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            job_id,
+                            str(item["id"]),
+                            0,
+                            ord_i,
+                            agent.id,
+                            agent.account_id,
+                            agent.model,
+                            agent.effort,
+                            nkind,
+                            str(item["task"]).strip()[:2500],
+                            json.dumps(list(item.get("depends_on") or []), ensure_ascii=False),
+                            "ready",
+                        ),
+                    )
+                depended = {d for item in prebuilt_tasks for d in (item.get("depends_on") or [])}
+                leaves = [str(item["id"]) for item in prebuilt_tasks if str(item["id"]) not in depended] or [str(prebuilt_tasks[-1]["id"])]
+                self.db.execute(
+                    """INSERT INTO dag_node(job_id, node_id, round, ordinal, agent_id, account_id, model, effort,
+                       kind, task, depends_on, state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        job_id,
+                        "final",
+                        0,
+                        len(prebuilt_tasks) + 1,
+                        lead.id,
+                        lead.account_id,
+                        lead.model,
+                        lead.effort,
+                        "final",
+                        "Uzman ve QA çıktılarını birleştir; nihai teslim özeti ve açık noktaları raporla.",
+                        json.dumps(leaves, ensure_ascii=False),
+                        "ready",
+                    ),
+                )
+                self._event(job_id, "created", f"Onaylı DAG planı: {len(prebuilt_tasks)} paralel/bağımlı görev + Yönetici sentez")
+            else:
+                self.db.execute(
+                    """INSERT INTO dag_node(job_id, node_id, round, ordinal, agent_id, account_id, model, effort,
+                       kind, task, depends_on, state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        job_id,
+                        "plan" if first_kind == "plan" else "single",
+                        0,
+                        0,
+                        lead.id,
+                        lead.account_id,
+                        lead.model,
+                        lead.effort,
+                        first_kind,
+                        goal.strip(),
+                        "[]",
+                        "ready",
+                    ),
+                )
+                self._event(job_id, "created", f"Ekip: {len(parsed_team)} çalışan · Karma DAG motoru")
         return job_id
 
     def get_job(self, job_id: str) -> dict:
@@ -524,6 +616,11 @@ class MultiAgentOrchestrator:
             instruction += "\nTüm uzman ve QA çıktılarını birleştir; nihai teslim özeti, çözülen revizyonlar ve açık kalan riskleri listele."
             extra = None
         else:
+            if agent.role == "Developer":
+                instruction += (
+                    "\nDosya üretiyorsan veya güncelliyorsan her dosya için şu bloğu kullan "
+                    "(en fazla 256 KB):\n<<<FILE: goreli/dosya_yolu.py>>>\n<tam dosya içeriği>\n<<<END_FILE>>>"
+                )
             extra = None
 
         deps = set(json.loads(node["depends_on"]))
@@ -870,6 +967,14 @@ class MultiAgentOrchestrator:
                             ),
                         )
                         self.db.execute("DELETE FROM dag_claim WHERE job_id=? AND node_id=?", (job_id, nid))
+                        if node["kind"] in ("worker", "single"):
+                            for fpath, fcontent in extract_file_artifacts(result.text):
+                                self.db.execute(
+                                    """INSERT OR REPLACE INTO dag_artifact(
+                                        job_id, path, node_id, agent_id, content, sha256, published, updated_at
+                                    ) VALUES(?,?,?,?,?,?,0,?)""",
+                                    (job_id, fpath, nid, agent.id, fcontent, sha(fcontent), int(time.time())),
+                                )
                         self._event(job_id, "node_completed", f"{agent.name} ({result.model})", nid)
 
                     if node["kind"] == "plan":
@@ -954,6 +1059,68 @@ class MultiAgentOrchestrator:
                 )
                 self._event(job_id, "job_" + job_state, job_detail)
             return job_state
+
+    def artifacts(self, job_id: str) -> list[dict]:
+        with self._db_lock:
+            return [
+                dict(r)
+                for r in self.db.execute(
+                    "SELECT * FROM dag_artifact WHERE job_id=? ORDER BY path", (job_id,)
+                )
+            ]
+
+    def artifact_diff(self, job_id: str, path: str, workspace, project: str) -> str:
+        row = next((a for a in self.artifacts(job_id) if a["path"] == path), None)
+        if not row:
+            raise LookupError("Aday dosya bulunamadı.")
+        try:
+            old_text, _ = workspace.read(project, path)
+            from_label = f"workspace/{path}"
+        except (ValueError, OSError, LookupError):
+            old_text = ""
+            from_label = "/dev/null"
+        diff_lines = difflib.unified_diff(
+            old_text.splitlines(keepends=True),
+            row["content"].splitlines(keepends=True),
+            fromfile=from_label,
+            tofile=f"candidate/{path}",
+        )
+        return "".join(diff_lines) or "(Değişiklik yok)"
+
+    def publish_artifacts(self, job_id: str, paths: list[str], workspace, project: str) -> list[str]:
+        """Atomically apply selected staged artifacts to the workspace after backing up originals."""
+        job = self.get_job(job_id)
+        if job["project"] != project:
+            raise ValueError("Görev bu projeye ait değil.")
+        by_path = {a["path"]: a for a in self.artifacts(job_id)}
+        written = []
+        for path in paths:
+            if path not in by_path:
+                raise LookupError(f"Aday dosya bulunamadı: {path}")
+            art = by_path[path]
+            clean = safe_path(path)
+            parts = clean.split("/")
+            # Ensure parent folders inside workspace exist cleanly
+            for i in range(1, len(parts)):
+                parent_rel = "/".join(parts[:i])
+                p_path = workspace.path(project, parent_rel)
+                if not p_path.exists():
+                    workspace.create(project, parent_rel, directory=True)
+            target = workspace.path(project, clean)
+            if not target.exists():
+                workspace.create(project, clean, directory=False)
+                expected_sha = sha("")
+            else:
+                _, expected_sha = workspace.read(project, clean)
+            workspace.save(project, clean, art["content"], expected_sha)
+            with self.tx():
+                self.db.execute(
+                    "UPDATE dag_artifact SET published=1, updated_at=? WHERE job_id=? AND path=?",
+                    (int(time.time()), job_id, clean),
+                )
+                self._event(job_id, "artifact_published", clean)
+            written.append(clean)
+        return written
 
     def usage_summary(self, project: str) -> dict[str, dict]:
         """Aggregate reported token and estimated USD usage across agents, models, accounts."""

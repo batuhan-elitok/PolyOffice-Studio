@@ -17,6 +17,12 @@ import time
 import unittest
 from unittest.mock import Mock
 
+from polyoffice.auto_planner import (
+    ensure_sample_skills_approved,
+    materialize_plan,
+    plan_deterministic,
+    plan_with_manager_ai,
+)
 from polyoffice.budget_guard import (
     AccountProfile,
     BillingMode,
@@ -36,6 +42,7 @@ from polyoffice.orchestrator import (
     parse_qa_verdict,
 )
 from polyoffice.providers import (
+    AntigravityCliAdapter,
     AnthropicApiAdapter,
     ClaudeCliAdapter,
     CodexCliAdapter,
@@ -56,8 +63,10 @@ from polyoffice.providers import (
     TurnResult,
     detect_local_providers,
 )
+from polyoffice.providers.antigravity_cli import resolve_agy_model_flag
 from polyoffice.providers.process_guard import run_streaming_cli
 from polyoffice.vault_v2 import ProviderVault
+from polyoffice.workspace import Workspace
 
 
 class _XorCipher:
@@ -315,14 +324,60 @@ class Phase1ProcessAndCliAdapterTests(unittest.TestCase):
         with self.assertRaises(ProviderAuthError):
             auth_adapter.run_turn(prof, TurnRequest("c1", "sonnet", "default", "sys", "hi"))
 
+    def test_antigravity_cli_adapter_neon_streaming_and_errors(self):
+        self.assertEqual(resolve_agy_model_flag("gemini-4-neon", "xhigh"), "gemini-4-neon-xhigh")
+        self.assertEqual(resolve_agy_model_flag("gemini-4-neon-medium", "high"), "gemini-4-neon-high")
+        lines = [
+            json.dumps({"type": "thinking_delta", "delta": "mimari analiz", "session_id": "agy-s1"}).encode(),
+            json.dumps({"type": "text_delta", "delta": "Neon "}).encode(),
+            json.dumps({"type": "text_delta", "delta": "ajan hazır!"}).encode(),
+            json.dumps({"type": "result", "status": "ok", "usage": {"input_tokens": 120, "output_tokens": 45, "total_tokens": 165}}).encode(),
+        ]
+
+        def fake_runner(argv, stdin_text, *, cwd, env, timeout, cancel_event, on_line):
+            self.assertIn("--model", argv)
+            self.assertIn("gemini-4-neon-xhigh", argv)
+            self.assertIn("stream-json", argv)
+            for ln in lines:
+                on_line(ln + b"\n")
+            return 0, "", True
+
+        adapter = AntigravityCliAdapter(runner=fake_runner)
+        prof = AccountProfile("ag1", "Antigravity", ProviderKind.ANTIGRAVITY_CLI, BillingMode.SUBSCRIPTION_CLI, cli_path=sys.executable)
+        models = adapter.list_models(prof)
+        self.assertTrue(any(m.id == "gemini-4-neon-xhigh" for m in models))
+        events: list[TurnEvent] = []
+        res = adapter.run_turn(prof, TurnRequest("ag1", "gemini-4-neon", "xhigh", "sys", "gorev"), on_event=events.append)
+        self.assertEqual(res.text, "Neon ajan hazır!")
+        self.assertEqual(res.thinking, "mimari analiz")
+        self.assertEqual(res.usage["total_tokens"], 165)
+        self.assertEqual(res.session_id, "agy-s1")
+
+        # Auth & quota errors
+        with self.assertRaises(ProviderAuthError):
+            AntigravityCliAdapter(runner=lambda *a, **kw: (1, "Error: not authenticated, please sign in", True)).run_turn(
+                prof, TurnRequest("ag1", "gemini-4-neon-high", "high", "sys", "hi")
+            )
+        with self.assertRaises(ProviderQuotaError):
+            AntigravityCliAdapter(runner=lambda *a, **kw: (1, "429 resource_exhausted capacity", True)).run_turn(
+                prof, TurnRequest("ag1", "gemini-4-neon-high", "high", "sys", "hi")
+            )
+
     def test_detect_local_providers_is_safe_readonly(self):
         found = detect_local_providers()
         self.assertEqual(
             set(found.keys()),
-            {ProviderKind.CODEX_CLI, ProviderKind.GEMINI_CLI, ProviderKind.CLAUDE_CLI, ProviderKind.OLLAMA_LOCAL},
+            {
+                ProviderKind.ANTIGRAVITY_CLI,
+                ProviderKind.CODEX_CLI,
+                ProviderKind.GEMINI_CLI,
+                ProviderKind.CLAUDE_CLI,
+                ProviderKind.OLLAMA_LOCAL,
+            },
         )
         for info in found.values():
             self.assertIn("installed", info)
+            self.assertIn("install_hint", info)
 
 
 class Phase1ApiAndOllamaStreamingTests(unittest.TestCase):
@@ -664,6 +719,115 @@ class Phase2ParallelMixedModelOrchestratorTests(unittest.TestCase):
         self.assertEqual(v["decision"], "reject")
         self.assertEqual(v["findings"], ["f1", "f2"])
 
+    def test_auto_planner_cross_model_skills_locks_and_artifact_publish(self):
+        from polyoffice.demo import DemoOffice
+
+        office = DemoOffice(self.root / "demo.sqlite")
+        self.addCleanup(office.close)
+        office.create_project("ASIC")
+        office.seed_base("ASIC")
+        office.db.execute(
+            "CREATE TABLE IF NOT EXISTS ui_multimodel_binding(agent TEXT PRIMARY KEY, account_id TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL)"
+        )
+        approved = ensure_sample_skills_approved(office, "ASIC")
+        self.assertGreaterEqual(approved, 10)
+
+        acc_agy = self.vault.add_account("Antigravity Neon", ProviderKind.ANTIGRAVITY_CLI, default_model="gemini-4-neon-high")
+        acc_paid = self.vault.add_account(
+            "Paid Claude API",
+            ProviderKind.ANTHROPIC_API,
+            billing_mode=BillingMode.API_BUDGETED,
+            secret="sk-ant-test-secret-00000000000",
+            max_daily_usd=5.0,
+        )
+        accounts = self.vault.list_accounts()
+
+        # 1) Deterministic planner chooses best non-paid models, cross-model QA, and RTL skills
+        draft = plan_deterministic(
+            office,
+            "ASIC",
+            "Verilog RTL UART modulu gelistir ve testbench ile dogrula",
+            accounts=accounts,
+            allow_paid_api=False,
+        )
+        all_members = [draft.manager, *draft.members]
+        # Paid API must NOT be selected when allow_paid_api=False
+        self.assertTrue(all(m.account_id != acc_paid.id for m in all_members))
+        dev = next(m for m in draft.members if m.role == "Developer")
+        qa = next(m for m in draft.members if m.role == "QA")
+        self.assertIn("rtl-designer", dev.skills)
+        self.assertIn("testbench-engineer", qa.skills)
+        # Cross-model QA diversity: QA picks a different provider family than Developer
+        acc_map = {a.id: a for a in accounts}
+        self.assertNotEqual(acc_map[dev.account_id].family, acc_map[qa.account_id].family)
+
+        # 2) Manager AI planner + direct prebuilt DAG execution + 20KB multi-file artifact staging & publish
+        big_code = "# Auto-generated controller\n" + ("VALUE = 42\n" * 1800)  # > 19 KB (> old 6 KB cap!)
+        self.assertGreater(len(big_code.encode("utf-8")), 18_000)
+
+        def ai_responder(profile: AccountProfile, req: TurnRequest):
+            if req.metadata.get("kind") == "auto_plan":
+                return json.dumps(
+                    {
+                        "rationale": "Neon yönetici, Codex geliştirici, Claude QA seçildi.",
+                        "team": [
+                            {"id": "dev1", "name": "RTL Dev", "role": "Developer", "account_id": self.acc_codex.id, "model": "gpt-5.4", "effort": "high", "skills": ["implementation-engineer", "rtl-designer"]},
+                            {"id": "qa1", "name": "QA Denetci", "role": "QA", "account_id": self.acc_claude.id, "model": "sonnet", "effort": "high", "skills": ["qa-bug-hunter"]},
+                        ],
+                        "tasks": [
+                            {"id": "code1", "member": "dev1", "task": "Kontrol modulu yaz", "depends_on": []},
+                            {"id": "verify1", "member": "qa1", "task": "Incele", "depends_on": ["code1"]},
+                        ],
+                    }
+                )
+            nid = req.metadata.get("node_id", "")
+            if nid == "code1":
+                return f"Modül oluşturuldu.\n<<<FILE: src/controller.py>>>\n{big_code}\n<<<END_FILE>>>\n<<<FILE: tests/test_ctrl.py>>>\nassert True\n<<<END_FILE>>>"
+            if nid == "verify1":
+                return json.dumps({"decision": "approve", "summary": "2 dosya temiz", "findings": []})
+            return "Nihai sentez tamamlandı."
+
+        mock = MockProviderAdapter(responder=ai_responder)
+        reg = ProviderRegistry(
+            self.vault,
+            self.budget,
+            adapters={k: mock for k in (ProviderKind.ANTIGRAVITY_CLI, ProviderKind.CODEX_CLI, ProviderKind.CLAUDE_CLI, ProviderKind.GEMINI_CLI, ProviderKind.OLLAMA_LOCAL)},
+        )
+        consent = ExecutionConsent(
+            allowed_accounts=frozenset({acc_agy.id, self.acc_codex.id, self.acc_claude.id}),
+            allow_paid_api=False,
+            max_calls=20,
+            expires_at=time.time() + 600,
+            confirmed_by_user=True,
+        )
+        ai_draft = plan_with_manager_ai(
+            office,
+            reg,
+            "ASIC",
+            "Python kontrol modulu yaz",
+            consent,
+            accounts=accounts,
+            manager_choice=(acc_agy.id, "gemini-4-neon-high", "high"),
+            allow_paid_api=False,
+        )
+        self.assertEqual(ai_draft.source, "manager_ai")
+        bindings, prebuilt = materialize_plan(office, "ASIC", ai_draft)
+        orch = MultiAgentOrchestrator(self.root / "orch_plan.sqlite", reg)
+        self.addCleanup(orch.close)
+        job_id = orch.create_job("ASIC", ai_draft.goal, bindings, prebuilt_tasks=prebuilt)
+        self.assertEqual(orch.run(job_id, consent), "completed")
+
+        # Verify >18KB artifact + second file captured, diffed, and published atomically
+        arts = orch.artifacts(job_id)
+        self.assertEqual([a["path"] for a in arts], ["src/controller.py", "tests/test_ctrl.py"])
+        ws = Workspace(self.root / "ws", lambda p: p == "ASIC")
+        diff_txt = orch.artifact_diff(job_id, "src/controller.py", ws, "ASIC")
+        self.assertIn("VALUE = 42", diff_txt)
+        written = orch.publish_artifacts(job_id, ["src/controller.py", "tests/test_ctrl.py"], ws, "ASIC")
+        self.assertEqual(written, ["src/controller.py", "tests/test_ctrl.py"])
+        self.assertEqual(ws.read("ASIC", "src/controller.py")[0], big_code)
+        self.assertEqual(ws.read("ASIC", "tests/test_ctrl.py")[0], "assert True")
+
 
 @unittest.skipUnless(os.environ.get("POLYOFFICE_UI_TEST") == "1", "Opt-in: desktop display required")
 class MultiModelUiTests(unittest.TestCase):
@@ -679,21 +843,51 @@ class MultiModelUiTests(unittest.TestCase):
         self.root.update()
         self.addCleanup(self.app.close)
 
-    def test_multimodel_panel_opens_and_runs_mock_solo_job(self):
+    def test_multimodel_ui_zero_button_clipping_and_auto_plan_execution(self):
         a = self.app
         a.open_page("multimodel")
-        self.root.update()
-        self.assertIn(str(a.pages["multimodel"]), a.tabs.tabs())
         panel = a.multimodel_panel
-        panel.mode_var.set("Tek Çalışan")
-        first_emp = panel.emp_tree.get_children()[0]
-        panel.emp_tree.selection_set(first_emp)
-        panel.goal_text.insert("1.0", "UI çoklu model mock testi")
-        panel.submit_job()
-        panel.thread.join(timeout=5)
+
+        # Verify ZERO horizontal clipping of ANY WrapToolbar button across all 3 views & window sizes
+        for width, height in ((1280, 720), (1050, 620)):
+            self.root.geometry(f"{width}x{height}+0+0")
+            for view_key, toolbars in (
+                ("plan", (panel.plan_toolbar, panel.team_toolbar, panel.dag_toolbar)),
+                ("live", (panel.live_toolbar,)),
+                ("providers", (panel.cli_toolbar, panel.acc_toolbar)),
+            ):
+                panel.show_view(view_key)
+                self.root.update()
+                panel.relayout_toolbars()
+                self.root.update()
+                for tb in toolbars:
+                    tb_w = tb.winfo_width()
+                    self.assertGreater(tb_w, 100)
+                    for btn in tb._items:
+                        bx = btn.winfo_x()
+                        bw = btn.winfo_width()
+                        self.assertGreaterEqual(bx, 0, f"Negative x in {view_key} at {width}x{height}")
+                        self.assertLessEqual(
+                            bx + bw,
+                            tb_w + 3,
+                            f"Button clipped in {view_key} at {width}x{height}: {bx}+{bw} > {tb_w}",
+                        )
+
+        # End-to-end UI flow: local smart plan -> start prebuilt parallel DAG -> verify completion
+        panel.show_view("plan")
+        self.root.update()
+        panel.goal_text.insert("1.0", "Python modulu gelistir ve test et")
+        panel.run_local_planner()
+        self.assertIsNotNone(panel.current_draft)
+        self.assertGreaterEqual(len(panel.team_tree.get_children()), 2)
+        self.assertGreaterEqual(len(panel.dag_tree.get_children()), 1)
+
+        panel.start_plan()
+        panel.thread.join(timeout=8)
         panel.poll()
         self.root.update()
-        self.assertEqual(len(panel.node_tree.get_children()), 1)
+        self.assertEqual(panel.switcher.current, "live")
+        self.assertGreaterEqual(len(panel.node_tree.get_children()), 2)
         self.assertIn("SİMÜLASYON", panel.stream_log.get("1.0", "end"))
 
 

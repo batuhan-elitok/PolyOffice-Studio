@@ -1,22 +1,30 @@
-# PolyOffice v1.0.0-dev.1 — Çoklu Model (Gemini · Claude · GPT · Ollama) AI Ofis
+# PolyOffice v1.0.0-dev.2 — Çoklu Model (Antigravity Neon · Gemini · Claude · GPT · Ollama) AI Ofis
 
-Öncelik **abonelik / resmî yerel CLI** (`codex`, `gemini`, `claude`) + yerel **Ollama**, ikinci öncelik **bütçe korumalı resmî API Key** (Gemini API, Anthropic API, OpenAI API) olacak şekilde birleşik çok-sağlayıcılı paralel DAG mimarisi eklendi.
+Öncelik **abonelik / resmî yerel CLI** (`agy` [Antigravity: Gemini 4 Neon / Carbon / Hydrogen & partner Claude], `codex`, `gemini`, `claude`) + yerel **Ollama**, ikinci öncelik **bütçe korumalı resmî API Key** (Gemini API, Anthropic API, OpenAI API) olacak şekilde birleşik çok-sağlayıcılı, otomatik + manuel düzenlenebilir paralel DAG mimarisi eklendi.
 
-## Yeni Yetenekler (Faz 0 · Faz 1 · Faz 2)
+## Yeni Yetenekler
 
-- **Çoklu Sağlayıcı Kasası (`polyoffice/vault_v2.py`)**: Windows DPAPI şifreli `providers.dpapi` kasası (eski `accounts.dpapi` ile çakışmaz). API anahtarları hiçbir zaman SQLite, log veya UI özetine yazılmaz.
-- **Bütçe ve Kota Koruyucu (`polyoffice/budget_guard.py`)**: Görev/günlük çağrı ve USD tavanları, açık kullanıcı onayı (`ExecutionConsent`), ücretsiz/abonelik/yerel hesaptan ücretli API'ye otomatik geçiş yasağı ve hesap bazlı kota bekleme izolasyonu.
-- **Ortak Sağlayıcı Adaptörleri (`polyoffice/providers/`)**:
-  - **1. Öncelik (Abonelik / Yerel):** `CodexCliAdapter` (JSONL streaming), `GeminiCliAdapter` (`stream-json`), `ClaudeCliAdapter` (yerel resmî `claude` CLI `stream-json`), `OllamaLocalAdapter` (127.0.0.1 NDJSON). Tüm CLI alt süreçleri Windows **Job Object** (`ProcessTreeGuard`) ile korunur; durdurma/zaman aşımında yetim süreç kalmaz.
-  - **2. Öncelik (API Key + Bütçe):** `GeminiApiAdapter` (AI Studio Free/Paid SSE), `AnthropicApiAdapter` (Messages SSE), `OpenAiApiAdapter` (Responses SSE) ve çevrimdışı testler için `MockProviderAdapter`.
-- **Karma Modelli Paralel DAG Orkestratörü (`polyoffice/orchestrator.py`)**: Aynı görevde her çalışan farklı sağlayıcı/hesap/model kullanabilir; bağımsız adımlar paralel yürür, bir hesabın kotası dolsa diğer sağlayıcılar devam eder; QA reddi durumunda sınırlı otomatik geliştirici revizyon döngüsü (`max_revisions` + tekrar durdurma) çalışır.
-- **Çoklu AI Ofis Arayüzü (`polyoffice/multimodel_panel.py`)**: Sol menüdeki **◈ Çoklu AI Ofis** sekmesinden yerel CLI/Ollama tarama, hesap ekleme, çalışan başına sağlayıcı/model atama ve canlı akan (streaming) paralel DAG takibi yapılabilir.
+- **Otomatik + Manuel Ekip, Model ve Skill Planlayıcı (`polyoffice/auto_planner.py`)**:
+  - Yönetici AI'a (ör. Gemini 4 Neon veya Codex GPT-5.4) görev verildiğinde tüm etkin sağlayıcı modellerini ve onaylı Skill havuzunu inceleyerek rol bazlı en uygun alt modelleri, **çapraz-model QA denetimini** (Geliştirici ve QA farklı model ailesinden) ve paralel DAG planını otomatik kurar.
+  - **Tam Manuel Kontrol:** Kullanıcı planı başlatmadan önce (veya istediği anda) herhangi bir çalışanın rolünü, sağlayıcı hesabını, modelini, düşünme/efor seviyesini, Skill'lerini (checkbox ile), kilidini ve DAG görev/bağımlılıklarını elle düzenleyebilir.
+- **Antigravity (`agy` · Gemini 4 Neon) + Codex + Gemini + Claude + Ollama + API Adaptörleri (`polyoffice/providers/`)**:
+  - `AntigravityCliAdapter`: Resmî `agy -p --output-format stream-json --model gemini-4-neon-{low|medium|high|xhigh}` desteği (Gemini 4 Neon, Carbon, Hydrogen, 3.8 Flash ve partner Claude modelleri).
+  - `CodexCliAdapter`, `GeminiCliAdapter`, `ClaudeCliAdapter`, `OllamaLocalAdapter` ve resmî REST/SSE API adaptörleri (`GeminiApiAdapter`, `AnthropicApiAdapter`, `OpenAiApiAdapter`).
+  - Tüm CLI alt süreçleri Windows **Job Object** (`ProcessTreeGuard`) ile korunur; durdurma/zaman aşımında yetim süreç kalmaz.
+- **Paralel DAG Orkestratörü & 256 KB Çok Dosyalı Diff/Yayın (`polyoffice/orchestrator.py`)**:
+  - Bağımsız görevler aynı anda farklı sağlayıcılarda paralel çalışır, hesap-bazlı kota izolasyonu sağlanır, QA reddi durumunda sınırlı otomatik geliştirici revizyon döngüsü işler.
+  - Ajanların ürettiği `<<<FILE: yol>>>...<<<END_FILE>>>` dosya çıktıları 256 KB'a kadar aşamalandırılır, unified diff ile incelenir ve tek onayla çalışma alanına atomik uygulanır.
+- **Yenilenen Yüksek DPI Uyumlu Arayüz (`polyoffice/ui_widgets.py`, `polyoffice/multimodel_panel.py`)**:
+  - Çift sekme karmaşası kaldırıldı; tek satır 3'lü görünüm seçici (**1 · Görev & Ekip Planı**, **2 · Canlı DAG & Dosyalar**, **3 · Sağlayıcılar**), otomatik alt satıra sarmalanan taşmasız araç çubukları (`WrapToolbar`), kartlı tasarım ve tek tıkla kopyalanabilir CLI kurulum komutları eklendi.
 
 ## Hızlı Başlangıç
 
-- Masaüstünü açmak için `BASLAT.bat` çalıştırın → sol menüden **◈ Çoklu AI Ofis** → **Sağlayıcılar & Hesaplar** → **Yerel CLI & Ollama Tara** → **Bulunanları Ekle**.
-- Gemini CLI kurulumu (opsiyonel): `npm install -g @google/gemini-cli` ardından `gemini` ile Google girişi.
-- Claude Code CLI kurulumu (opsiyonel): `npm install -g @anthropic-ai/claude-code` ardından `claude login`.
+- Masaüstünü açmak için `BASLAT.bat` çalıştırın → sol menüden **◈ Çoklu AI Ofis**.
+- **3 · Sağlayıcılar (CLI · API)** → **Yerel CLI'ları Tara** → **Bulunanları Hesaplara Ekle**.
+  - Antigravity CLI (`agy` — Gemini 4 Neon / Carbon / Hydrogen): `irm https://antigravity.google/cli/install.ps1 | iex` ardından `agy` ile giriş.
+  - Gemini CLI (`gemini`): `npm install -g @google/gemini-cli` ardından `gemini` ile giriş.
+  - Claude Code CLI (`claude`): `npm install -g @anthropic-ai/claude-code` ardından `claude login`.
+- **1 · Görev & Ekip Planı** → **Örnek Skill'leri Yükle** → hedefi yaz → **Yönetici AI ile Planla** (veya **Hızlı Plan (Yerel)**) → istersen ekibi/modelleri/Skill'leri manuel düzenle → **Planı Başlat**.
 - Testler: `python -B -m unittest discover -s tests -p "test_*.py"`
 
 ---

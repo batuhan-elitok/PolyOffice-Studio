@@ -303,6 +303,7 @@ class ProviderVault:
     def ensure_detected_accounts(self, detected: dict[ProviderKind, str]) -> list[AccountProfile]:
         """Register missing CLI/local accounts for explicitly detected local tools."""
         labels = {
+            ProviderKind.ANTIGRAVITY_CLI: "Antigravity CLI (Neon / Carbon / Claude)",
             ProviderKind.CODEX_CLI: "Codex CLI (ChatGPT Abonelik)",
             ProviderKind.GEMINI_CLI: "Gemini CLI (Google Abonelik)",
             ProviderKind.CLAUDE_CLI: "Claude Code CLI (Abonelik)",

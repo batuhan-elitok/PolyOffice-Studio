@@ -7,6 +7,7 @@ from ..budget_guard import (
     ProviderKind,
 )
 from ..vault_v2 import ProviderVault
+from .antigravity_cli import AntigravityCliAdapter
 from .api_adapters import AnthropicApiAdapter, GeminiApiAdapter, OpenAiApiAdapter
 from .base import (
     EventCallback,
@@ -41,6 +42,7 @@ class ProviderRegistry:
         self.vault = vault
         self.budget = budget
         self._adapters: dict[ProviderKind, ProviderAdapter] = {
+            ProviderKind.ANTIGRAVITY_CLI: AntigravityCliAdapter(),
             ProviderKind.CODEX_CLI: CodexCliAdapter(),
             ProviderKind.GEMINI_CLI: GeminiCliAdapter(),
             ProviderKind.CLAUDE_CLI: ClaudeCliAdapter(),

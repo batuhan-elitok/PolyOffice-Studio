@@ -203,6 +203,27 @@ def resolve_cli_command(kind: ProviderKind, override_path: str = "") -> list[str
             return [str(p.resolve())]
         return None
 
+    if kind is ProviderKind.ANTIGRAVITY_CLI:
+        direct = shutil.which("agy.exe" if os.name == "nt" else "agy")
+        if direct and (os.name != "nt" or Path(direct).suffix.lower() == ".exe"):
+            return [str(Path(direct).resolve())]
+        if os.name == "nt":
+            for candidate in (
+                Path(os.environ.get("LOCALAPPDATA", "")) / "agy" / "bin" / "agy.exe",
+                Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe",
+                Path.home() / ".local" / "bin" / "agy.exe",
+            ):
+                if candidate.is_file():
+                    return [str(candidate.resolve())]
+            shim = shutil.which("agy.cmd") or shutil.which("agy.ps1")
+            if shim and shim.lower().endswith(".cmd"):
+                resolved = _resolve_cmd_shim(Path(shim))
+                if resolved:
+                    return resolved
+                cmd_exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "cmd.exe"
+                return [str(cmd_exe), "/d", "/c", str(Path(shim).resolve())]
+        return None
+
     if kind is ProviderKind.CODEX_CLI:
         direct = shutil.which("codex.exe" if os.name == "nt" else "codex")
         if direct and (os.name != "nt" or Path(direct).suffix.lower() == ".exe"):
@@ -296,10 +317,24 @@ def probe_ollama_loopback(port: int = 11434, timeout: float = 0.25) -> bool:
         return False
 
 
+INSTALL_HINTS = {
+    ProviderKind.ANTIGRAVITY_CLI: "irm https://antigravity.google/cli/install.ps1 | iex",
+    ProviderKind.CODEX_CLI: "npm install -g @openai/codex",
+    ProviderKind.GEMINI_CLI: "npm install -g @google/gemini-cli",
+    ProviderKind.CLAUDE_CLI: "npm install -g @anthropic-ai/claude-code",
+    ProviderKind.OLLAMA_LOCAL: "https://ollama.com/download",
+}
+
+
 def detect_local_providers() -> dict[ProviderKind, dict]:
     """Read-only discovery of installed official CLIs and local Ollama service."""
     found: dict[ProviderKind, dict] = {}
-    for kind in (ProviderKind.CODEX_CLI, ProviderKind.GEMINI_CLI, ProviderKind.CLAUDE_CLI):
+    for kind in (
+        ProviderKind.ANTIGRAVITY_CLI,
+        ProviderKind.CODEX_CLI,
+        ProviderKind.GEMINI_CLI,
+        ProviderKind.CLAUDE_CLI,
+    ):
         cmd = resolve_cli_command(kind)
         if cmd:
             ver = probe_cli_version(cmd)
@@ -308,6 +343,7 @@ def detect_local_providers() -> dict[ProviderKind, dict]:
                 "command": cmd,
                 "display_path": cmd[-1],
                 "version": ver,
+                "install_hint": INSTALL_HINTS[kind],
             }
         else:
             found[kind] = {
@@ -315,6 +351,7 @@ def detect_local_providers() -> dict[ProviderKind, dict]:
                 "command": None,
                 "display_path": "",
                 "version": "",
+                "install_hint": INSTALL_HINTS[kind],
             }
     ollama_up = probe_ollama_loopback(11434)
     found[ProviderKind.OLLAMA_LOCAL] = {
@@ -322,6 +359,7 @@ def detect_local_providers() -> dict[ProviderKind, dict]:
         "running": ollama_up,
         "display_path": "http://127.0.0.1:11434",
         "version": "loopback-ready" if ollama_up else "",
+        "install_hint": INSTALL_HINTS[ProviderKind.OLLAMA_LOCAL],
     }
     return found
 

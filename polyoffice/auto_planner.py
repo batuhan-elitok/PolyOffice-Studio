@@ -1,0 +1,803 @@
+"""Automatic & Manually-Editable Team, Model, Skill, and Parallel DAG Planner.
+
+Given a user goal and the pool of ALL enabled providers/models (Antigravity/Neon,
+Codex/GPT, Gemini, Claude, Ollama, APIs, Mock) plus approved Skills, this engine:
+  1) Builds a complete PlanDraft either via the Manager AI model or instantly via
+     the local capability-routing heuristic (with cross-model QA diversity).
+  2) Strictly respects locked employees and billing policies (never silently picks
+     paid API accounts unless explicitly allowed).
+  3) Lets the user manually edit EVERY agent, account, model, effort, Skill,
+     subtask, and dependency before execution — or launch automatically in 1 click.
+"""
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import re
+from uuid import uuid4
+
+from .agent_tools import unique_pairs, unwrap_json
+from .budget_guard import (
+    AccountProfile,
+    BillingMode,
+    ExecutionConsent,
+    ProviderKind,
+    provider_family,
+)
+from .dispatch_context import digest
+from .limits import MAX_AGENT_SKILLS
+from .orchestrator import AgentBinding, REVIEW_ROLES, ROLES, _check_acyclic
+from .providers.base import EventCallback, TurnRequest
+from .providers.registry import ProviderRegistry
+from .team import ROLE_DEPARTMENTS, plan_roles, suggested_skill_names
+
+
+@dataclass(frozen=True)
+class ModelCandidate:
+    account_id: str
+    account_label: str
+    kind: ProviderKind
+    family: str
+    billing_mode: BillingMode
+    model: str
+    effort: str
+    display_name: str
+
+
+@dataclass
+class DraftMember:
+    temp_id: str
+    name: str
+    role: str
+    department: str
+    account_id: str
+    account_label: str
+    model: str
+    effort: str = "default"
+    skills: list[str] = field(default_factory=list)
+    employee_id: str | None = None
+    locked: bool = False
+    rationale: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "temp_id": self.temp_id,
+            "employee_id": self.employee_id,
+            "name": self.name,
+            "role": self.role,
+            "department": self.department,
+            "account_id": self.account_id,
+            "account_label": self.account_label,
+            "model": self.model,
+            "effort": self.effort,
+            "skills": list(self.skills),
+            "locked": self.locked,
+            "rationale": self.rationale,
+        }
+
+
+@dataclass
+class DraftTask:
+    id: str
+    member_id: str
+    agent_name: str
+    role: str
+    task: str
+    depends_on: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "member_id": self.member_id,
+            "agent_name": self.agent_name,
+            "role": self.role,
+            "task": self.task,
+            "depends_on": list(self.depends_on),
+        }
+
+
+@dataclass
+class PlanDraft:
+    project: str
+    goal: str
+    manager: DraftMember
+    members: list[DraftMember]
+    tasks: list[DraftTask]
+    rationale: str = ""
+    source: str = "deterministic"  # manager_ai | deterministic | manual
+    reference: str = ""
+    max_revisions: int = 2
+
+    def validate(self) -> None:
+        if self.manager.role != "Manager":
+            raise ValueError("Plan yöneticisi Manager rolünde olmalı.")
+        ids = {m.temp_id for m in self.members}
+        if not self.members:
+            raise ValueError("Planda en az bir uzman çalışan olmalı.")
+        if len(ids) != len(self.members):
+            raise ValueError("Ekip çalışan kimlikleri benzersiz olmalı.")
+        if not self.tasks:
+            raise ValueError("Planda en az bir görev olmalı.")
+        dag_nodes = []
+        seen_t = set()
+        for t in self.tasks:
+            if not t.id.strip() or t.id in seen_t:
+                raise ValueError(f"Geçersiz veya tekrarlanan görev kimliği: {t.id}")
+            seen_t.add(t.id)
+            if t.member_id not in ids:
+                raise ValueError(f"Görev ({t.id}) ekipte olmayan bir çalışana bağlı.")
+            if not t.task.strip():
+                raise ValueError(f"Görev metni boş olamaz ({t.id}).")
+            dag_nodes.append({"id": t.id, "depends_on": list(t.depends_on)})
+        _check_acyclic(dag_nodes)
+
+
+# Curated capability weights by model pattern and office role (higher = stronger match)
+_ROLE_BONUSES: dict[str, tuple[tuple[str, int, str], ...]] = {
+    "Manager": (
+        ("gemini-4-neon-xhigh", 98, "xhigh"),
+        ("gemini-4-neon-high", 96, "high"),
+        ("gemini-4-carbon", 95, "high"),
+        ("claude-opus", 95, "high"),
+        ("opus", 94, "high"),
+        ("gpt-5.4", 93, "high"),
+        ("claude-sonnet", 90, "high"),
+        ("sonnet", 89, "high"),
+        ("gemini-2.5-pro", 88, "high"),
+        ("gpt-5.3-codex", 86, "high"),
+        ("gemini-4-hydrogen", 80, "medium"),
+    ),
+    "Prompt Architect": (
+        ("gemini-4-carbon", 95, "high"),
+        ("gemini-4-neon-high", 94, "high"),
+        ("claude-opus", 93, "high"),
+        ("claude-sonnet", 90, "medium"),
+        ("gpt-5.4", 90, "medium"),
+        ("gemini-2.5-pro", 88, "medium"),
+    ),
+    "Developer": (
+        ("gemini-4-neon-high", 97, "high"),
+        ("gemini-4-neon-xhigh", 96, "xhigh"),
+        ("gpt-5.3-codex", 96, "high"),
+        ("gpt-5.4", 95, "high"),
+        ("claude-sonnet", 94, "high"),
+        ("sonnet", 93, "high"),
+        ("claude-opus", 92, "high"),
+        ("gpt-5.2-codex", 90, "high"),
+        ("gemini-4-hydrogen", 87, "medium"),
+        ("gemini-2.5-pro", 86, "medium"),
+        ("coder", 82, "default"),
+    ),
+    "Researcher": (
+        ("gemini-4-neon-medium", 96, "medium"),
+        ("gemini-4-neon-high", 95, "high"),
+        ("gemini-4-carbon", 95, "high"),
+        ("gemini-2.5-pro", 94, "high"),
+        ("gemini-3.8-flash", 89, "default"),
+        ("gemini-2.5-flash", 86, "medium"),
+        ("claude-sonnet", 85, "medium"),
+        ("gpt-5.4", 84, "medium"),
+    ),
+    "QA": (
+        ("claude-sonnet", 95, "high"),
+        ("sonnet", 94, "high"),
+        ("gemini-4-neon-high", 94, "high"),
+        ("gpt-5.4", 93, "high"),
+        ("gemini-2.5-pro", 90, "high"),
+        ("claude-opus", 91, "high"),
+        ("gpt-5.3-codex", 90, "high"),
+        ("gemini-4-hydrogen", 85, "medium"),
+    ),
+    "Critic": (
+        ("claude-opus", 97, "high"),
+        ("opus", 96, "high"),
+        ("gemini-4-neon-xhigh", 96, "xhigh"),
+        ("gemini-4-carbon", 95, "high"),
+        ("gpt-5.4", 93, "high"),
+        ("claude-sonnet", 92, "high"),
+        ("gemini-2.5-pro", 90, "high"),
+    ),
+    "UX": (
+        ("claude-sonnet", 94, "medium"),
+        ("sonnet", 93, "medium"),
+        ("gemini-4-neon-medium", 93, "medium"),
+        ("gemini-4-hydrogen", 89, "medium"),
+        ("gpt-5.4", 88, "medium"),
+        ("gemini-2.5-pro", 86, "medium"),
+    ),
+}
+
+_DEFAULT_MODELS_BY_KIND: dict[ProviderKind, tuple[tuple[str, str, str], ...]] = {
+    ProviderKind.ANTIGRAVITY_CLI: (
+        ("gemini-4-neon-xhigh", "xhigh", "Gemini 4 Neon (XHigh)"),
+        ("gemini-4-neon-high", "high", "Gemini 4 Neon (High)"),
+        ("gemini-4-neon-medium", "medium", "Gemini 4 Neon (Medium)"),
+        ("gemini-4-carbon-high", "high", "Gemini 4 Carbon (High)"),
+        ("gemini-4-hydrogen", "default", "Gemini 4 Hydrogen"),
+        ("claude-sonnet-5.5", "high", "Claude Sonnet 5.5 (Antigravity)"),
+    ),
+    ProviderKind.CODEX_CLI: (
+        ("gpt-5.4", "high", "GPT-5.4 (Codex CLI)"),
+        ("gpt-5.3-codex", "high", "GPT-5.3 Codex (Codex CLI)"),
+        ("gpt-5.1-codex-mini", "medium", "GPT-5.1 Codex Mini"),
+    ),
+    ProviderKind.GEMINI_CLI: (
+        ("gemini-4-neon-high", "high", "Gemini 4 Neon (Gemini CLI)"),
+        ("gemini-2.5-pro", "high", "Gemini 2.5 Pro (Gemini CLI)"),
+        ("gemini-2.5-flash", "medium", "Gemini 2.5 Flash (Gemini CLI)"),
+    ),
+    ProviderKind.CLAUDE_CLI: (
+        ("sonnet", "high", "Claude Sonnet (CLI)"),
+        ("opus", "high", "Claude Opus (CLI)"),
+        ("haiku", "default", "Claude Haiku (CLI)"),
+    ),
+    ProviderKind.OLLAMA_LOCAL: (
+        ("default", "default", "Ollama Yerel Model"),
+    ),
+    ProviderKind.GEMINI_API: (
+        ("gemini-2.5-pro", "high", "Gemini 2.5 Pro (API)"),
+        ("gemini-2.5-flash", "medium", "Gemini 2.5 Flash (API)"),
+    ),
+    ProviderKind.ANTHROPIC_API: (
+        ("claude-sonnet-4-6", "high", "Claude Sonnet 4.6 (API)"),
+        ("claude-opus-4-6", "high", "Claude Opus 4.6 (API)"),
+    ),
+    ProviderKind.OPENAI_API: (
+        ("gpt-5.4", "high", "GPT-5.4 (API)"),
+        ("gpt-5.3-codex", "high", "GPT-5.3 Codex (API)"),
+    ),
+    ProviderKind.MOCK: (
+        ("mock-manager", "medium", "Mock Yönetici"),
+        ("mock-coder", "medium", "Mock Geliştirici"),
+        ("mock-qa", "medium", "Mock QA"),
+    ),
+}
+
+
+def collect_model_pool(
+    accounts: list[AccountProfile],
+    *,
+    model_cache: dict[str, list] | None = None,
+    allow_paid_api: bool = False,
+) -> list[ModelCandidate]:
+    """Gather all eligible (account, model, effort) candidates respecting billing policy."""
+    cache = model_cache or {}
+    eligible_accounts = [
+        a for a in accounts if a.enabled and (not a.is_paid_api or allow_paid_api)
+    ]
+    # Prefer real accounts whenever at least one real account is enabled
+    real_accounts = [a for a in eligible_accounts if a.kind is not ProviderKind.MOCK]
+    chosen_accounts = real_accounts if real_accounts else eligible_accounts
+
+    pool: list[ModelCandidate] = []
+    for acc in chosen_accounts:
+        fam = provider_family(acc.kind)
+        cached = cache.get(acc.id)
+        if cached:
+            for spec in cached:
+                eff = acc.default_effort if acc.default_effort != "default" else (spec.efforts[0] if spec.efforts else "default")
+                pool.append(
+                    ModelCandidate(
+                        account_id=acc.id,
+                        account_label=acc.label,
+                        kind=acc.kind,
+                        family=fam,
+                        billing_mode=acc.billing_mode,
+                        model=spec.id,
+                        effort=eff,
+                        display_name=spec.display_name,
+                    )
+                )
+        else:
+            defaults = list(_DEFAULT_MODELS_BY_KIND.get(acc.kind, (("default", "default", acc.label),)))
+            if acc.default_model and all(m[0] != acc.default_model for m in defaults):
+                defaults.insert(0, (acc.default_model, acc.default_effort, f"{acc.default_model} ({acc.label})"))
+            for mid, eff, title in defaults:
+                pool.append(
+                    ModelCandidate(
+                        account_id=acc.id,
+                        account_label=acc.label,
+                        kind=acc.kind,
+                        family=fam,
+                        billing_mode=acc.billing_mode,
+                        model=mid,
+                        effort=eff,
+                        display_name=title,
+                    )
+                )
+    return pool
+
+
+def score_candidate(cand: ModelCandidate, role: str, *, avoid_families: set[str] | None = None) -> int:
+    low = cand.model.lower()
+    base = 55
+    for needle, pts, _ in _ROLE_BONUSES.get(role, ()):
+        if needle in low:
+            base = max(base, pts)
+            break
+    # Prefer subscription CLI / free tier / local over paid API when comparable
+    if cand.billing_mode in (BillingMode.SUBSCRIPTION_CLI, BillingMode.LOCAL_ZERO_COST, BillingMode.FREE_TIER):
+        base += 6
+    # Cross-model diversity bonus for QA / Critic (avoid grading own homework!)
+    if avoid_families and role in REVIEW_ROLES and cand.family not in avoid_families:
+        base += 14
+    # Slight diversity bonus for spreading different specialist roles across multiple families
+    elif avoid_families and cand.family not in avoid_families:
+        base += 4
+    if cand.kind is ProviderKind.MOCK:
+        base -= 40
+    return base
+
+
+def best_candidate_for_role(
+    pool: list[ModelCandidate],
+    role: str,
+    *,
+    avoid_families: set[str] | None = None,
+) -> tuple[ModelCandidate, str]:
+    if not pool:
+        raise ValueError("Hiç etkin sağlayıcı hesabı bulunamadı.")
+    scored = sorted(pool, key=lambda c: (-score_candidate(c, role, avoid_families=avoid_families), c.account_label, c.model))
+    top = scored[0]
+    if avoid_families and role in REVIEW_ROLES and top.family not in avoid_families:
+        why = f"Çapraz-model denetim için {top.model} ({top.account_label}) seçildi."
+    else:
+        why = f"{role} rolü için en uygun model: {top.model} ({top.account_label})."
+    return top, why
+
+
+def approved_skills_catalog(office) -> list[dict]:
+    """Return all approved, intact, non-archived skills with parsed descriptions."""
+    out = []
+    for s in office.skills():
+        if s.get("state") != "approved" or s.get("archived"):
+            continue
+        if digest(s["content"]) != s["digest"]:
+            continue
+        desc_match = re.search(r"^description:[ \t]*(.+)$", s["content"], re.M)
+        desc = desc_match.group(1).strip()[:200] if desc_match else ""
+        out.append({"id": s["id"], "name": s["name"], "digest": s["digest"], "description": desc, "content": s["content"]})
+    return out
+
+
+def ensure_sample_skills_approved(office, project: str) -> int:
+    """Import bundled samples/skills and approve passing lab skills (explicit user action)."""
+    base = Path(__file__).resolve().parent.parent / "samples" / "skills"
+    if base.is_dir():
+        for f in sorted(base.glob("*/SKILL.md")):
+            try:
+                office.import_text(f.read_text(encoding="utf-8"), f"SUBU v0.1 / {f.parent.name}")
+            except Exception:
+                pass
+    approved_count = 0
+    for s in office.skills():
+        if s["state"] == "lab" and not s.get("archived"):
+            report = office.inspect_skill(s["id"])
+            if report.get("passed"):
+                office.decide_skill(s["id"], True, confirmed=True)
+                approved_count += 1
+    return approved_count
+
+
+def _roles_for_goal(goal: str) -> list[str]:
+    planned = list(plan_roles(goal))
+    specialists = [r for r in planned if r != "Manager"]
+    if not specialists:
+        specialists = ["Developer", "QA"]
+    if "QA" not in specialists:
+        specialists.append("QA")
+    return specialists
+
+
+def _default_task_for_role(role: str, goal: str) -> str:
+    templates = {
+        "Prompt Architect": f"Görevin kapsam, kısıt ve net kabul ölçütlerini çıkar: {goal}",
+        "Researcher": f"Görev için teknik araştırma, mimari seçenekler ve risk analizini çıkar: {goal}",
+        "Developer": f"Görevi temiz, modüler ve test edilebilir biçimde uygula; ürettiğin dosyaları <<<FILE: yol>>> bloklarıyla ver: {goal}",
+        "UX": f"Kullanıcı akışı, yerleşim ve kullanılabilirlik tasarımını oluştur: {goal}",
+        "QA": f"Uzman çıktılarını kapsamlı incele, kenar durumları ve eksikleri denetle; JSON karar (approve/reject + findings) ver: {goal}",
+        "Critic": f"Mimari kalite, güvenlik ve sürdürülebilirlik açısından bağımsız eleştirel inceleme yap: {goal}",
+    }
+    return templates.get(role, goal)[:2400]
+
+
+def _saved_bindings(office) -> dict[str, tuple[str, str, str]]:
+    try:
+        rows = office.db.execute("SELECT agent, account_id, model, effort FROM ui_multimodel_binding").fetchall()
+        return {r[0]: (r[1], r[2], r[3]) for r in rows}
+    except Exception:
+        return {}
+
+
+def plan_deterministic(
+    office,
+    project: str,
+    goal: str,
+    *,
+    accounts: list[AccountProfile],
+    model_cache: dict[str, list] | None = None,
+    manager_choice: tuple[str, str, str] | None = None,
+    allow_paid_api: bool = False,
+    reference: str = "",
+    max_revisions: int = 2,
+) -> PlanDraft:
+    """Instant, zero-cost smart multi-model + skill + parallel DAG planner."""
+    if not isinstance(goal, str) or not goal.strip():
+        raise ValueError("Önce görev hedefini yazın.")
+    pool = collect_model_pool(accounts, model_cache=model_cache, allow_paid_api=allow_paid_api)
+    acc_map = {a.id: a for a in accounts}
+    skills_by_name = {s["name"]: s for s in approved_skills_catalog(office)}
+    existing_agents = office.agents(project)
+    bindings = _saved_bindings(office)
+
+    # 1) Manager selection
+    existing_mgr = next((a for a in existing_agents if a["role"] == "Manager"), None)
+    if manager_choice and manager_choice[0] in acc_map:
+        m_acc = acc_map[manager_choice[0]]
+        m_model, m_eff = manager_choice[1], manager_choice[2]
+        m_why = "Kullanıcı tarafından seçilen Yönetici modeli."
+    elif existing_mgr and existing_mgr["locked"] and existing_mgr["id"] in bindings and bindings[existing_mgr["id"]][0] in acc_map:
+        b_acc, b_mod, b_eff = bindings[existing_mgr["id"]]
+        m_acc, m_model, m_eff = acc_map[b_acc], b_mod, b_eff
+        m_why = "Kilitli yönetici profili korundu."
+    else:
+        cand, m_why = best_candidate_for_role(pool, "Manager")
+        m_acc, m_model, m_eff = acc_map[cand.account_id], cand.model, cand.effort
+
+    mgr_skills = [n for n in suggested_skill_names("Manager", goal) if n in skills_by_name][:MAX_AGENT_SKILLS]
+    manager = DraftMember(
+        temp_id="mgr",
+        employee_id=existing_mgr["id"] if existing_mgr else None,
+        name=existing_mgr["name"] if existing_mgr else "Yönetici",
+        role="Manager",
+        department="Yönetim",
+        account_id=m_acc.id,
+        account_label=m_acc.label,
+        model=m_model,
+        effort=m_eff,
+        skills=mgr_skills,
+        locked=bool(existing_mgr["locked"]) if existing_mgr else False,
+        rationale=m_why,
+    )
+
+    # 2) Specialists with cross-model diversity & skill matching
+    needed_roles = _roles_for_goal(goal)
+    members: list[DraftMember] = []
+    dev_families: set[str] = set()
+    used_families: set[str] = set()
+    used_emp_ids: set[str] = set()
+
+    for idx, role in enumerate(needed_roles, 1):
+        reused = next((a for a in existing_agents if a["role"] == role and a["id"] not in used_emp_ids), None)
+        if reused:
+            used_emp_ids.add(reused["id"])
+
+        locked = bool(reused["locked"]) if reused else False
+        if locked and reused["id"] in bindings and bindings[reused["id"]][0] in acc_map:
+            b_acc, b_mod, b_eff = bindings[reused["id"]]
+            acc = acc_map[b_acc]
+            chosen_model, chosen_effort = b_mod, b_eff
+            why = "Kilitli çalışan profili korundu."
+            skill_names = [s["name"] for s in office.assigned(reused["id"]) if s["name"] in skills_by_name][:MAX_AGENT_SKILLS]
+        else:
+            avoid = dev_families if role in REVIEW_ROLES else used_families
+            cand, why = best_candidate_for_role(pool, role, avoid_families=avoid)
+            acc = acc_map[cand.account_id]
+            chosen_model, chosen_effort = cand.model, cand.effort
+            skill_names = [n for n in suggested_skill_names(role, goal) if n in skills_by_name][:MAX_AGENT_SKILLS]
+
+        fam = provider_family(acc.kind)
+        used_families.add(fam)
+        if role not in REVIEW_ROLES:
+            dev_families.add(fam)
+
+        members.append(
+            DraftMember(
+                temp_id=f"m{idx}",
+                employee_id=reused["id"] if reused else None,
+                name=reused["name"] if reused else f"{role} {idx}" if sum(r == role for r in needed_roles) > 1 else role,
+                role=role,
+                department=ROLE_DEPARTMENTS.get(role, "Mühendislik"),
+                account_id=acc.id,
+                account_label=acc.label,
+                model=chosen_model,
+                effort=chosen_effort,
+                skills=skill_names,
+                locked=locked,
+                rationale=why,
+            )
+        )
+
+    # 3) Parallel DAG tasks: independent work roles run simultaneously; QA/Critic depend on work roles
+    tasks: list[DraftTask] = []
+    work_task_ids: list[str] = []
+    prompt_arch_ids: list[str] = []
+
+    for m in members:
+        if m.role == "Prompt Architect":
+            tid = f"pa_{len(prompt_arch_ids) + 1}"
+            prompt_arch_ids.append(tid)
+            tasks.append(DraftTask(tid, m.temp_id, m.name, m.role, _default_task_for_role(m.role, goal), []))
+
+    for m in members:
+        if m.role not in REVIEW_ROLES and m.role != "Prompt Architect":
+            tid = f"{m.role.lower()[:3]}{len(work_task_ids) + 1}"
+            work_task_ids.append(tid)
+            tasks.append(DraftTask(tid, m.temp_id, m.name, m.role, _default_task_for_role(m.role, goal), list(prompt_arch_ids)))
+
+    for m in members:
+        if m.role in REVIEW_ROLES:
+            tid = f"{m.role.lower()[:3]}{len(tasks) + 1}"
+            deps = list(work_task_ids) if work_task_ids else list(prompt_arch_ids)
+            tasks.append(DraftTask(tid, m.temp_id, m.name, m.role, _default_task_for_role(m.role, goal), deps))
+
+    families_used = sorted({provider_family(acc_map[m.account_id].kind) for m in [manager, *members]})
+    rationale = (
+        f"Görev analiziyle {len(members)} uzman + 1 Yönetici seçildi "
+        f"(sağlayıcı aileleri: {', '.join(families_used)}). Bağımsız uzmanlar paralel, QA/Eleştirmen bağımlı çalışacak."
+    )
+    draft = PlanDraft(
+        project=project,
+        goal=goal.strip(),
+        manager=manager,
+        members=members,
+        tasks=tasks,
+        rationale=rationale,
+        source="deterministic",
+        reference=reference,
+        max_revisions=max_revisions,
+    )
+    draft.validate()
+    return draft
+
+
+def plan_with_manager_ai(
+    office,
+    registry: ProviderRegistry,
+    project: str,
+    goal: str,
+    consent: ExecutionConsent,
+    *,
+    accounts: list[AccountProfile],
+    manager_choice: tuple[str, str, str],
+    model_cache: dict[str, list] | None = None,
+    allow_paid_api: bool = False,
+    reference: str = "",
+    max_revisions: int = 2,
+    on_event: EventCallback | None = None,
+    cancel_event=None,
+) -> PlanDraft:
+    """Ask the chosen Manager AI to compose the optimal multi-model team, Skills, and parallel DAG."""
+    if not isinstance(goal, str) or not goal.strip():
+        raise ValueError("Önce görev hedefini yazın.")
+    pool = collect_model_pool(accounts, model_cache=model_cache, allow_paid_api=allow_paid_api)
+    acc_map = {a.id: a for a in accounts}
+    skills_catalog = approved_skills_catalog(office)
+    skills_by_name = {s["name"]: s for s in skills_catalog}
+    existing_agents = office.agents(project)
+
+    m_acc_id, m_model, m_effort = manager_choice
+    if m_acc_id not in acc_map:
+        raise ValueError("Seçilen Yönetici sağlayıcı hesabı bulunamadı.")
+    m_acc = acc_map[m_acc_id]
+
+    instruction = (
+        "Sen PolyOffice Baş Yöneticisisin (Orchestrator Manager). Verilen görevi incele ve kullanılabilir "
+        "AI modelleri + onaylı Skill havuzundan EN UYGUN paralel ekibi ve DAG görev planını oluştur.\n"
+        "Kurallar:\n"
+        "- YALNIZCA geçerli tek bir JSON nesnesi döndür.\n"
+        "- Farklı sağlayıcı ailelerini akıllıca dağıt (ör. Geliştirici ve QA mümkünse farklı model ailelerinden olsun).\n"
+        "- Bağımsız alt görevlerde depends_on boş bırak ki paralel yürüsünler; QA/Critic mutlaka inceleyeceği görevlere depends_on ile bağlı olsun.\n"
+        "- Yalnızca listedeki account_id, model ve approved_skills adlarını kullan.\n"
+        "- Kilitli (locked=true) mevcut çalışanların model/skill ayarını değiştirme.\n"
+        'JSON Şeması: {"rationale":"kısa strateji","team":[{"id":"m1","name":"Ad","role":"Developer|Researcher|QA|Critic|UX|Prompt Architect",'
+        '"account_id":"...","model":"...","effort":"default|low|medium|high|xhigh","skills":["skill-name"]}],'
+        '"tasks":[{"id":"t1","member":"m1","task":"net görev tanımı","depends_on":[]}]}'
+    )
+    payload = {
+        "goal": goal.strip(),
+        "reference": reference[:8000] if reference else "",
+        "available_models": [
+            {
+                "account_id": c.account_id,
+                "account_label": c.account_label,
+                "provider": c.kind.value,
+                "family": c.family,
+                "model": c.model,
+                "default_effort": c.effort,
+                "billing": c.billing_mode.value,
+            }
+            for c in pool[:40]
+        ],
+        "approved_skills": [{"name": s["name"], "description": s["description"]} for s in skills_catalog[:30]],
+        "existing_employees": [
+            {
+                "id": a["id"],
+                "name": a["name"],
+                "role": a["role"],
+                "locked": bool(a["locked"]),
+                "assigned_skills": [x["name"] for x in office.assigned(a["id"])],
+            }
+            for a in existing_agents
+            if a["role"] != "Observer"
+        ],
+    }
+
+    req = TurnRequest(
+        account_id=m_acc_id,
+        model=m_model,
+        effort=m_effort,
+        instruction=instruction,
+        prompt=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+        metadata={"kind": "auto_plan", "project": project},
+    )
+    res = registry.execute_turn(req, consent, job_id="plan-" + str(uuid4())[:8], step_id="manager_plan", on_event=on_event, cancel_event=cancel_event)
+
+    raw_text = unwrap_json(res.text.strip())
+    data = json.loads(raw_text, object_pairs_hook=unique_pairs)
+    if not isinstance(data, dict) or not isinstance(data.get("team"), list) or not isinstance(data.get("tasks"), list):
+        raise ValueError("Yönetici AI geçerli ekip/görev JSON planı döndürmedi.")
+
+    allowed_accounts = {c.account_id for c in pool}
+    bindings = _saved_bindings(office)
+    existing_mgr = next((a for a in existing_agents if a["role"] == "Manager"), None)
+    mgr_skills = [n for n in suggested_skill_names("Manager", goal) if n in skills_by_name][:MAX_AGENT_SKILLS]
+    manager = DraftMember(
+        temp_id="mgr",
+        employee_id=existing_mgr["id"] if existing_mgr else None,
+        name=existing_mgr["name"] if existing_mgr else "Yönetici",
+        role="Manager",
+        department="Yönetim",
+        account_id=m_acc.id,
+        account_label=m_acc.label,
+        model=m_model,
+        effort=m_effort,
+        skills=mgr_skills,
+        locked=bool(existing_mgr["locked"]) if existing_mgr else False,
+        rationale="Yönetici AI planlayıcısı",
+    )
+
+    members: list[DraftMember] = []
+    member_by_id: dict[str, DraftMember] = {}
+    used_emp_ids: set[str] = set()
+    for idx, item in enumerate(data["team"][:11], 1):
+        if not isinstance(item, dict):
+            raise ValueError("Ekip üyesi biçimi geçersiz.")
+        role = str(item.get("role", "Developer"))
+        if role not in ROLES or role in ("Manager", "Observer"):
+            raise ValueError(f"İzin verilmeyen uzman rolü: {role}")
+        mid = str(item.get("id") or f"m{idx}").strip()
+        if not mid or mid in member_by_id:
+            raise ValueError(f"Tekrarlanan veya boş ekip ID'si: {mid}")
+        acc_id = str(item.get("account_id", ""))
+        if acc_id not in allowed_accounts:
+            # Safe fallback to best eligible candidate for this role
+            cand, _ = best_candidate_for_role(pool, role)
+            acc_id = cand.account_id
+            model = cand.model
+            effort = cand.effort
+        else:
+            model = str(item.get("model") or acc_map[acc_id].default_model or "default").strip()
+            effort = str(item.get("effort") or "default").strip()
+            if effort not in ("default", "none", "minimal", "low", "medium", "high", "xhigh", "max"):
+                effort = "default"
+        req_skills = [str(s) for s in (item.get("skills") or []) if str(s) in skills_by_name][:MAX_AGENT_SKILLS]
+
+        reused = next((a for a in existing_agents if a["role"] == role and a["id"] not in used_emp_ids), None)
+        if reused:
+            used_emp_ids.add(reused["id"])
+        locked = bool(reused["locked"]) if reused else False
+        if locked and reused["id"] in bindings and bindings[reused["id"]][0] in acc_map:
+            acc_id, model, effort = bindings[reused["id"]]
+            req_skills = [s["name"] for s in office.assigned(reused["id"]) if s["name"] in skills_by_name][:MAX_AGENT_SKILLS]
+
+        acc = acc_map[acc_id]
+        dm = DraftMember(
+            temp_id=mid,
+            employee_id=reused["id"] if reused else None,
+            name=str(item.get("name") or (reused["name"] if reused else role)).strip()[:60],
+            role=role,
+            department=ROLE_DEPARTMENTS.get(role, "Mühendislik"),
+            account_id=acc.id,
+            account_label=acc.label,
+            model=model,
+            effort=effort,
+            skills=req_skills,
+            locked=locked,
+            rationale="Yönetici AI seçimi",
+        )
+        members.append(dm)
+        member_by_id[mid] = dm
+
+    tasks: list[DraftTask] = []
+    for idx, item in enumerate(data["tasks"][:16], 1):
+        if not isinstance(item, dict):
+            raise ValueError("Görev biçimi geçersiz.")
+        tid = str(item.get("id") or f"t{idx}").strip()
+        member_ref = str(item.get("member") or item.get("agent") or "").strip()
+        if member_ref not in member_by_id:
+            raise ValueError(f"Görev bilinmeyen ekip üyesine bağlı: {member_ref}")
+        task_text = str(item.get("task") or "").strip()[:2400]
+        deps = [str(d).strip() for d in (item.get("depends_on") or []) if str(d).strip()]
+        m = member_by_id[member_ref]
+        tasks.append(DraftTask(tid, m.temp_id, m.name, m.role, task_text, deps))
+
+    draft = PlanDraft(
+        project=project,
+        goal=goal.strip(),
+        manager=manager,
+        members=members,
+        tasks=tasks,
+        rationale=str(data.get("rationale") or "Yönetici AI tarafından oluşturulan paralel çok-modelli plan.").strip()[:800],
+        source="manager_ai",
+        reference=reference,
+        max_revisions=max_revisions,
+    )
+    draft.validate()
+    return draft
+
+
+def materialize_plan(office, project: str, draft: PlanDraft) -> tuple[list[AgentBinding], list[dict]]:
+    """Sync a user-reviewed PlanDraft into project employees/skills and return orchestrator inputs."""
+    draft.validate()
+    skills_by_name = {s["name"]: s for s in approved_skills_catalog(office)}
+    all_members = [draft.manager, *draft.members]
+    temp_to_real: dict[str, str] = {}
+    bindings: list[AgentBinding] = []
+
+    with office.office.transaction():
+        existing_by_id = {a["id"]: a for a in office.agents(project)}
+        for m in all_members:
+            if m.employee_id and m.employee_id in existing_by_id:
+                aid = m.employee_id
+            else:
+                aid = office._add_role(project, m.role)
+                m.employee_id = aid
+            emp = office.agent(project, aid)
+            temp_to_real[m.temp_id] = aid
+
+            # Respect locked employees' assigned skills & bindings
+            if not emp["locked"]:
+                desired_ids = [skills_by_name[n]["id"] for n in m.skills if n in skills_by_name][:MAX_AGENT_SKILLS]
+                current_ids = [s["id"] for s in office.assigned(aid)]
+                for old_sid in current_ids:
+                    if old_sid not in desired_ids:
+                        office._assign_skill(project, aid, old_sid, remove=True)
+                for sid in desired_ids:
+                    office._activate_skill(project, sid)
+                    if sid not in current_ids:
+                        office._assign_skill(project, aid, sid)
+                office.db.execute(
+                    "INSERT OR REPLACE INTO ui_multimodel_binding(agent, account_id, model, effort) VALUES(?,?,?,?)",
+                    (aid, m.account_id, m.model, m.effort),
+                )
+
+            pinned_skills = []
+            for s in office.assigned(aid):
+                full = office.db.execute("SELECT * FROM demo_skill WHERE id=? AND state='approved'", (s["id"],)).fetchone()
+                if full and digest(full["content"]) == s["digest"]:
+                    pinned_skills.append({"name": s["name"], "digest": s["digest"], "content": full["content"]})
+
+            bindings.append(
+                AgentBinding(
+                    id=aid,
+                    name=m.name,
+                    role=m.role,
+                    department=m.department,
+                    account_id=m.account_id,
+                    model=m.model,
+                    effort=m.effort,
+                    skills=tuple(pinned_skills),
+                )
+            )
+
+    prebuilt_tasks = [
+        {
+            "id": t.id,
+            "agent": temp_to_real[t.member_id],
+            "role": t.role,
+            "task": t.task,
+            "depends_on": list(t.depends_on),
+        }
+        for t in draft.tasks
+    ]
+    return bindings, prebuilt_tasks

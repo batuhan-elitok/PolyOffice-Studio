@@ -27,9 +27,12 @@ from .process_guard import (
 )
 
 GEMINI_CLI_MODELS = (
-    ("gemini-2.5-pro", "Gemini 2.5 Pro (CLI)", 1_048_576, True),
-    ("gemini-2.5-flash", "Gemini 2.5 Flash (CLI)", 1_048_576, True),
-    ("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite (CLI)", 1_048_576, False),
+    ("gemini-4-neon-high", "Gemini 4 Neon (High · Gemini CLI)", 1_048_576, True),
+    ("gemini-4-hydrogen", "Gemini 4 Hydrogen (Gemini CLI)", 1_048_576, False),
+    ("gemini-3.8-flash", "Gemini 3.8 Flash (Gemini CLI)", 1_048_576, True),
+    ("gemini-2.5-pro", "Gemini 2.5 Pro (Gemini CLI)", 1_048_576, True),
+    ("gemini-2.5-flash", "Gemini 2.5 Flash (Gemini CLI)", 1_048_576, True),
+    ("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite (Gemini CLI)", 1_048_576, False),
     ("default", "Gemini CLI Varsayılan", None, True),
 )
 

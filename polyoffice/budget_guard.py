@@ -18,6 +18,7 @@ from uuid import uuid4
 
 class ProviderKind(str, Enum):
     # Priority 1: Official subscription CLIs & zero-cost local runtime
+    ANTIGRAVITY_CLI = "antigravity_cli"
     CODEX_CLI = "codex_cli"
     GEMINI_CLI = "gemini_cli"
     CLAUDE_CLI = "claude_cli"
@@ -39,6 +40,7 @@ class BillingMode(str, Enum):
 
 
 PROVIDER_FAMILIES = {
+    ProviderKind.ANTIGRAVITY_CLI: "google_antigravity",
     ProviderKind.CODEX_CLI: "openai",
     ProviderKind.OPENAI_API: "openai",
     ProviderKind.GEMINI_CLI: "google",
@@ -50,6 +52,7 @@ PROVIDER_FAMILIES = {
 }
 
 DEFAULT_BILLING = {
+    ProviderKind.ANTIGRAVITY_CLI: BillingMode.SUBSCRIPTION_CLI,
     ProviderKind.CODEX_CLI: BillingMode.SUBSCRIPTION_CLI,
     ProviderKind.GEMINI_CLI: BillingMode.SUBSCRIPTION_CLI,
     ProviderKind.CLAUDE_CLI: BillingMode.SUBSCRIPTION_CLI,
@@ -61,6 +64,7 @@ DEFAULT_BILLING = {
 }
 
 ALLOWED_BILLING_BY_KIND = {
+    ProviderKind.ANTIGRAVITY_CLI: frozenset({BillingMode.SUBSCRIPTION_CLI, BillingMode.FREE_TIER}),
     ProviderKind.CODEX_CLI: frozenset({BillingMode.SUBSCRIPTION_CLI}),
     ProviderKind.GEMINI_CLI: frozenset({BillingMode.SUBSCRIPTION_CLI, BillingMode.FREE_TIER}),
     ProviderKind.CLAUDE_CLI: frozenset({BillingMode.SUBSCRIPTION_CLI}),
@@ -156,7 +160,12 @@ class AccountProfile:
 
     @property
     def is_cli(self) -> bool:
-        return self.kind in (ProviderKind.CODEX_CLI, ProviderKind.GEMINI_CLI, ProviderKind.CLAUDE_CLI)
+        return self.kind in (
+            ProviderKind.ANTIGRAVITY_CLI,
+            ProviderKind.CODEX_CLI,
+            ProviderKind.GEMINI_CLI,
+            ProviderKind.CLAUDE_CLI,
+        )
 
     def to_public_dict(self) -> dict:
         return {
