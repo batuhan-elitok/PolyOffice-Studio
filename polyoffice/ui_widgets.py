@@ -195,17 +195,19 @@ class SectionCard(tk.Frame):
 
 
 class WrapLabel(tk.Label):
-    """Label that dynamically wraps text to its live rendered width (never clips horizontally)."""
+    """Label that dynamically wraps text to its rendered width without resize-loop jitter."""
 
     def __init__(self, parent, **kwargs):
         kwargs.setdefault("anchor", "w")
         kwargs.setdefault("justify", "left")
         super().__init__(parent, **kwargs)
+        self._last_wrap = 0
         self.bind("<Configure>", self._sync_wrap)
 
     def _sync_wrap(self, event):
-        w = max(120, event.width - 8)
-        if int(self.cget("wraplength") or 0) != w:
+        w = max(120, event.width - 10)
+        if self._last_wrap == 0 or abs(w - self._last_wrap) >= 16:
+            self._last_wrap = w
             self.configure(wraplength=w)
 
 
