@@ -1,0 +1,2376 @@
+/* PolyOffice Studio — Obsidian Dark Multi-AI Office Client (Zero Dependencies) */
+(() => {
+  'use strict';
+
+  const state = {
+    view: 'planner',
+    filesMode: 'workspace',
+    diffView: 'diff',
+    execMode: 'review', // 'review' | 'auto'
+    skillFilter: 'all',
+    bootstrap: null,
+    project: '',
+    draft: null,
+    jobs: [],
+    currentJobId: null,
+    currentJob: null,
+    selectedNodeTab: '__all__',
+    liveStreamByNode: {}, // { jobId: { nodeId: text } }
+    files: [],
+    openFile: null, // { path, content, sha256, dirty }
+    artJobId: null,
+    artSelectedPath: null,
+    artDiffData: null,
+    skills: [],
+    observerMessages: [],
+    observerStreamingId: null,
+    observerStreamingText: '',
+    analytics: null,
+    pendingAutoLaunchPlanId: null,
+    sse: null,
+    rafPending: false,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function esc(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function fmtNum(n) {
+    return Number(n || 0).toLocaleString('tr-TR');
+  }
+
+  function fmtTime(ts) {
+    if (!ts) return '—';
+    const d = new Date(ts * 1000);
+    return d.toLocaleString('tr-TR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+  }
+
+  function famClass(family) {
+    const f = String(family || '').toLowerCase();
+    if (f.includes('gemini') || f.includes('google') || f.includes('antigravity')) return 'fam-gemini';
+    if (f.includes('anthropic') || f.includes('claude')) return 'fam-anthropic';
+    if (f.includes('openai') || f.includes('codex') || f.includes('gpt')) return 'fam-openai';
+    if (f.includes('ollama')) return 'fam-ollama';
+    return 'fam-mock';
+  }
+
+  function famPillClass(family) {
+    const c = famClass(family);
+    if (c === 'fam-gemini') return 'pill-emerald';
+    if (c === 'fam-anthropic') return 'pill-violet';
+    if (c === 'fam-openai') return 'pill-sky';
+    if (c === 'fam-ollama') return 'pill-amber';
+    return 'pill-muted';
+  }
+
+  function statePillClass(st) {
+    if (st === 'completed' || st === 'approved') return 'pill-emerald';
+    if (st === 'running' || st === 'dispatching') return 'pill-sky';
+    if (st === 'quota_paused' || st === 'needs_review' || st === 'lab') return 'pill-amber';
+    if (st === 'failed' || st === 'uncertain' || st === 'cancelled' || st === 'rejected') return 'pill-red';
+    return 'pill-muted';
+  }
+
+  function stateLabel(st) {
+    const map = {
+      ready: 'Hazır',
+      running: 'Çalışıyor',
+      completed: 'Tamamlandı',
+      quota_paused: 'Kota Bekliyor',
+      needs_review: 'İnceleme Gerekli',
+      uncertain: 'Belirsiz',
+      failed: 'Başarısız',
+      cancelled: 'İptal',
+      approved: 'Onaylı',
+      lab: 'Lab',
+      rejected: 'Reddedildi',
+    };
+    return map[st] || st || '—';
+  }
+
+  function toast(msg, tone = 'info', duration = 3800) {
+    const host = $('toastHost');
+    const el = document.createElement('div');
+    el.className = `toast ${tone}`;
+    el.textContent = msg;
+    host.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = '0';
+      el.style.transform = 'translateY(6px)';
+      el.style.transition = 'opacity 180ms, transform 180ms';
+      setTimeout(() => el.remove(), 200);
+    }, duration);
+  }
+
+  async function api(url, opts = {}) {
+    const res = await fetch(url, {
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+      ...opts,
+      body: opts.body !== undefined && typeof opts.body !== 'string' ? JSON.stringify(opts.body) : opts.body,
+    });
+    let data = {};
+    try {
+      data = await res.json();
+    } catch {
+      data = {};
+    }
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    return data;
+  }
+
+  // =========================================================================
+  // MODAL & DRAWER HELPERS
+  // =========================================================================
+  function openDrawer(title, subtitle, bodyHtml, footerHtml) {
+    $('drawerTitle').textContent = title;
+    $('drawerSubtitle').textContent = subtitle || '';
+    $('drawerBody').innerHTML = bodyHtml;
+    $('drawerFooter').innerHTML = footerHtml;
+    $('drawerBackdrop').classList.remove('hidden');
+  }
+
+  function closeDrawer() {
+    $('drawerBackdrop').classList.add('hidden');
+  }
+
+  function openModal(title, bodyHtml, footerHtml) {
+    $('modalTitle').textContent = title;
+    $('modalBody').innerHTML = bodyHtml;
+    $('modalFooter').innerHTML = footerHtml;
+    $('modalBackdrop').classList.remove('hidden');
+  }
+
+  function closeModal() {
+    $('modalBackdrop').classList.add('hidden');
+  }
+
+  function confirmModal(title, bodyHtml, confirmLabel = 'Onayla', confirmClass = 'btn-primary') {
+    return new Promise((resolve) => {
+      openModal(
+        title,
+        bodyHtml,
+        `<button class="btn btn-ghost" id="_mCancel">Vazgeç</button>
+         <button class="btn ${confirmClass}" id="_mOk">${esc(confirmLabel)}</button>`
+      );
+      const cleanup = (val) => {
+        closeModal();
+        resolve(val);
+      };
+      $('_mCancel').onclick = () => cleanup(false);
+      $('_mOk').onclick = () => cleanup(true);
+    });
+  }
+
+  // =========================================================================
+  // NAVIGATION & GLOBAL STATUS
+  // =========================================================================
+  function setView(view) {
+    state.view = view;
+    document.querySelectorAll('.act-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.view === view);
+    });
+    document.querySelectorAll('.screen').forEach((s) => {
+      s.classList.toggle('active', s.id === `view-${view}`);
+    });
+    if (view === 'live') loadJobs(state.currentJobId);
+    if (view === 'files') {
+      loadFiles();
+      if (state.filesMode === 'artifacts') renderArtifactsWorkbench();
+    }
+    if (view === 'skills') loadSkills();
+    if (view === 'providers') renderProvidersView();
+    if (view === 'analytics') loadAnalytics();
+  }
+
+  function setGlobalStatus(text, tone = 'ready') {
+    const pill = $('globalStatusPill');
+    pill.className = `status-pill status-${tone}`;
+    $('globalStatusText').textContent = text;
+  }
+
+  // =========================================================================
+  // BOOTSTRAP & SSE REAL-TIME STREAM
+  // =========================================================================
+  async function loadBootstrap(requestedProject = null) {
+    const q = requestedProject ? `?project=${encodeURIComponent(requestedProject)}` : '';
+    const data = await api(`/api/bootstrap${q}`);
+    state.bootstrap = data;
+    state.project = data.active_project || '';
+
+    // Project select
+    const psel = $('projectSelect');
+    psel.innerHTML = (data.projects || [])
+      .map((p) => `<option value="${esc(p.name)}" ${p.name === state.project ? 'selected' : ''}>${esc(p.name)}</option>`)
+      .join('');
+    $('expProjectName').textContent = state.project || 'Proje Yok';
+    $('sbProject').textContent = state.project || '—';
+    $('sbVersion').textContent = `v${data.version}`;
+    $('sbMode').textContent = data.enabled ? 'CANLI MOD' : 'İZOLASYON TEST MODU';
+
+    updateModelSelectors();
+    updateTopbarQuotaAndCounts();
+    renderPlannerQuickStats();
+
+    if (state.view === 'providers') renderProvidersView();
+
+    await Promise.all([loadFiles(), loadJobs(state.currentJobId), loadObserverHistory()]);
+  }
+
+  function updateModelSelectors() {
+    const pool = state.bootstrap?.model_pool || [];
+    const accounts = state.bootstrap?.accounts || [];
+    const prevMgr = $('managerSelect').value;
+    const prevObs = $('observerModelSelect').value;
+
+    const optsHtml = pool
+      .map((c) => {
+        const val = `${c.account_id}::${c.model}::${c.effort}`;
+        const paid = c.is_paid_api ? ' [Ücretli API]' : '';
+        return `<option value="${esc(val)}">${esc(c.account_label)} · ${esc(c.model)} (${esc(c.effort)})${paid}</option>`;
+      })
+      .join('');
+
+    $('managerSelect').innerHTML = optsHtml || '<option value="mock-local::mock-manager::medium">Mock · mock-manager</option>';
+    if (prevMgr && [...$('managerSelect').options].some((o) => o.value === prevMgr)) {
+      $('managerSelect').value = prevMgr;
+    }
+
+    $('observerModelSelect').innerHTML = optsHtml || '<option value="mock-local::mock-coder::medium">Mock · mock-coder</option>';
+    if (prevObs && [...$('observerModelSelect').options].some((o) => o.value === prevObs)) {
+      $('observerModelSelect').value = prevObs;
+    }
+
+    const nonMockCount = accounts.filter((a) => a.kind !== 'mock').length;
+    $('sbProviders').textContent = `${nonMockCount} Sağlayıcı`;
+    $('sbSkills').textContent = `${(state.bootstrap?.approved_skills || []).length} Onaylı Skill`;
+  }
+
+  function updateTopbarQuotaAndCounts() {
+    const accounts = state.bootstrap?.accounts || [];
+    const activeJobs = state.bootstrap?.active_jobs || [];
+    const realAccs = accounts.filter((a) => a.kind !== 'mock');
+
+    // Find live agy usage rows
+    const agy = accounts.find((a) => a.kind === 'antigravity_cli' && a.health?.usage?.length);
+    if (agy) {
+      const rows = agy.health.usage;
+      const g5 = rows.find((r) => r.bucket.toLowerCase().includes('gemini') && r.window.toLowerCase().includes('five')) || rows[0];
+      const c5 = rows.find((r) => r.bucket.toLowerCase().includes('claude') && r.window.toLowerCase().includes('five'));
+      const summary = c5 ? `Gemini ${g5.remaining} · Claude ${c5.remaining}` : `${g5.bucket}: ${g5.remaining}`;
+      $('quotaMiniText').textContent = summary;
+      $('quotaMiniBtn').classList.remove('hidden');
+    } else {
+      $('quotaMiniBtn').classList.add('hidden');
+    }
+
+    if (activeJobs.length > 0) {
+      $('badgeLive').textContent = String(activeJobs.length);
+      $('badgeLive').classList.remove('hidden');
+      setGlobalStatus(`Paralel DAG Çalışıyor (${activeJobs.length} aktif)`, 'running');
+    } else {
+      $('badgeLive').classList.add('hidden');
+      const names = realAccs.map((a) => a.kind_short).slice(0, 3).join(' · ');
+      setGlobalStatus(realAccs.length ? `Hazır · ${names}` : 'Hazır · Sağlayıcı ekle veya Mock kullan', 'ready');
+    }
+  }
+
+  function renderPlannerQuickStats() {
+    const accounts = (state.bootstrap?.accounts || []).filter((a) => a.kind !== 'mock');
+    const modelsCount = (state.bootstrap?.model_pool || []).filter((m) => m.kind !== 'mock').length;
+    const skillsCount = (state.bootstrap?.approved_skills || []).length;
+    $('plannerQuickStats').innerHTML = `
+      <span class="pill ${accounts.length ? 'pill-emerald' : 'pill-muted'}">${accounts.length} Canlı Sağlayıcı</span>
+      <span class="pill pill-sky">${modelsCount || (state.bootstrap?.model_pool || []).length} Model</span>
+      <span class="pill pill-violet">${skillsCount} Onaylı Skill</span>
+    `;
+  }
+
+  function connectSSE() {
+    if (state.sse) {
+      try { state.sse.close(); } catch {}
+    }
+    const es = new EventSource('/api/events');
+    state.sse = es;
+
+    es.addEventListener('hello', () => {
+      $('sseStatus').className = 'sb-item sb-ok';
+      $('sseStatus').innerHTML = '<span class="sb-dot"></span> Canlı Bağlantı';
+    });
+
+    es.onerror = () => {
+      $('sseStatus').className = 'sb-item sb-err';
+      $('sseStatus').innerHTML = '<span class="sb-dot"></span> Yeniden Bağlanıyor…';
+    };
+
+    es.addEventListener('providers_updated', async () => {
+      const data = await api(`/api/bootstrap?project=${encodeURIComponent(state.project)}`);
+      state.bootstrap = data;
+      updateModelSelectors();
+      updateTopbarQuotaAndCounts();
+      renderPlannerQuickStats();
+      if (state.view === 'providers') renderProvidersView();
+    });
+
+    es.addEventListener('files_updated', () => {
+      loadFiles();
+    });
+
+    es.addEventListener('plan_delta', (e) => {
+      const d = JSON.parse(e.data);
+      const box = $('aiPlanningStream');
+      if (d.text) {
+        box.textContent = (box.textContent + d.text).slice(-320);
+      }
+    });
+
+    es.addEventListener('plan_done', async (e) => {
+      const d = JSON.parse(e.data);
+      $('aiPlanningBanner').classList.add('hidden');
+      $('btnPlanAI').disabled = false;
+      state.draft = d.draft;
+      renderDraft();
+      toast('Yönetici AI karma ekip ve paralel DAG planını oluşturdu!', 'ok');
+      setGlobalStatus('Ekip planı hazır · Düzenleyebilir veya başlatabilirsin', 'ready');
+      if (state.pendingAutoLaunchPlanId && state.pendingAutoLaunchPlanId === d.plan_id) {
+        state.pendingAutoLaunchPlanId = null;
+        await startPlan();
+      }
+    });
+
+    es.addEventListener('plan_error', (e) => {
+      const d = JSON.parse(e.data);
+      $('aiPlanningBanner').classList.add('hidden');
+      $('btnPlanAI').disabled = false;
+      state.pendingAutoLaunchPlanId = null;
+      toast(`Planlama hatası: ${d.error}`, 'err', 6000);
+      setGlobalStatus('Planlama hatası', 'err');
+    });
+
+    es.addEventListener('stream', (e) => {
+      const d = JSON.parse(e.data);
+      if (d.kind === 'text_delta' && d.text) {
+        const byNode = (state.liveStreamByNode[d.job_id] ||= {});
+        byNode[d.node_id] = (byNode[d.node_id] || '') + d.text;
+        scheduleLiveOutputRender();
+      }
+    });
+
+    es.addEventListener('job_update', (e) => {
+      const d = JSON.parse(e.data);
+      if (state.currentJobId === d.job_id && d.job) {
+        state.currentJob = d.job;
+        renderLiveJob();
+      }
+      updateRunningBadge(d.job_id, d.job?.is_active);
+    });
+
+    es.addEventListener('job_done', async (e) => {
+      const d = JSON.parse(e.data);
+      if (state.currentJobId === d.job_id && d.job) {
+        state.currentJob = d.job;
+        renderLiveJob();
+      }
+      await loadJobs(state.currentJobId || d.job_id);
+      const tone = d.state === 'completed' ? 'ok' : d.state === 'quota_paused' ? 'warn' : 'err';
+      toast(`Görev tamamlandı: ${stateLabel(d.state)} (${d.job_id.slice(0, 8)})`, tone, 5000);
+      if ((d.job?.artifacts || []).length > 0) {
+        toast(`${d.job.artifacts.length} aday dosya üretildi — Dosyalar & Diff sekmesinden inceleyebilirsin.`, 'ok', 6000);
+      }
+    });
+
+    es.addEventListener('job_error', async (e) => {
+      const d = JSON.parse(e.data);
+      toast(`Görev hatası: ${d.error}`, 'err', 6000);
+      await loadJobs(state.currentJobId || d.job_id);
+    });
+
+    es.addEventListener('observer_delta', (e) => {
+      const d = JSON.parse(e.data);
+      if (d.project !== state.project) return;
+      if (d.kind === 'text_delta' && d.text) {
+        state.observerStreamingId = d.ask_id;
+        state.observerStreamingText += d.text;
+        renderObserverMessages();
+      }
+    });
+
+    es.addEventListener('observer_done', (e) => {
+      const d = JSON.parse(e.data);
+      if (d.project !== state.project) return;
+      state.observerStreamingId = null;
+      state.observerStreamingText = '';
+      state.observerMessages.push(d.message);
+      renderObserverMessages();
+    });
+
+    es.addEventListener('observer_error', (e) => {
+      const d = JSON.parse(e.data);
+      if (d.project !== state.project) return;
+      state.observerStreamingId = null;
+      state.observerStreamingText = '';
+      toast(`Danışman hatası: ${d.error}`, 'err', 5000);
+      renderObserverMessages();
+    });
+  }
+
+  function updateRunningBadge(jobId, isActive) {
+    const active = new Set(state.bootstrap?.active_jobs || []);
+    if (isActive) active.add(jobId);
+    else active.delete(jobId);
+    if (state.bootstrap) state.bootstrap.active_jobs = [...active];
+    updateTopbarQuotaAndCounts();
+  }
+
+  function scheduleLiveOutputRender() {
+    if (state.rafPending || state.view !== 'live') return;
+    state.rafPending = true;
+    requestAnimationFrame(() => {
+      state.rafPending = false;
+      renderTheaterOutput();
+    });
+  }
+
+  // =========================================================================
+  // SCREEN 1: PLANNER (AUTO + FULL MANUAL EDITING)
+  // =========================================================================
+  function selectedManagerChoice() {
+    const raw = $('managerSelect').value || 'mock-local::mock-manager::medium';
+    const [account_id, model, effort] = raw.split('::');
+    return { account_id, model, effort: effort || 'default' };
+  }
+
+  function accountById(id) {
+    return (state.bootstrap?.accounts || []).find((a) => a.id === id);
+  }
+
+  async function runLocalPlan() {
+    const goal = $('goalInput').value.trim();
+    if (!goal) return toast('Önce görev hedefini yazın.', 'warn');
+    try {
+      const res = await api('/api/plan/local', {
+        method: 'POST',
+        body: {
+          project: state.project,
+          goal,
+          manager_choice: selectedManagerChoice(),
+          allow_paid_api: $('chkAllowPaid').checked,
+          include_files: $('chkIncludeFiles').checked,
+          max_revisions: Number($('revSelect').value),
+        },
+      });
+      state.draft = res.draft;
+      renderDraft();
+      toast('Hızlı çoklu-model ekip & paralel DAG planı oluşturuldu.', 'ok');
+      if (state.execMode === 'auto') {
+        await startPlan();
+      }
+    } catch (err) {
+      toast(err.message, 'err', 5000);
+    }
+  }
+
+  async function runAIPlan() {
+    const goal = $('goalInput').value.trim();
+    if (!goal) return toast('Önce görev hedefini yazın.', 'warn');
+    const mgr = selectedManagerChoice();
+    const acc = accountById(mgr.account_id);
+    if (!acc) return toast('Seçilen Yönetici hesabı bulunamadı.', 'err');
+
+    let confirmed = true;
+    if (acc.kind !== 'mock') {
+      confirmed = await confirmModal(
+        'Yönetici AI Planlama Onayı',
+        `<p>Seçilen Yönetici modeli (<strong>${esc(acc.label)} · <span class="mono">${esc(mgr.model)}</span></strong>),
+        tüm kurulu sağlayıcı modellerini ve onaylı Skill havuzunu inceleyerek optimal karma ekip ve paralel DAG planı üretecek.</p>
+        <p class="muted-sm">Plan hazır olduğunda her ajanı, modeli ve Skill'i başlatmadan önce manuel düzenleyebilirsin.</p>`,
+        'Yönetici AI ile Planla',
+        'btn-primary'
+      );
+      if (!confirmed) return;
+    }
+
+    try {
+      $('btnPlanAI').disabled = true;
+      $('aiPlanningStream').textContent = '';
+      $('aiPlanningBanner').classList.remove('hidden');
+      setGlobalStatus(`Yönetici AI (${mgr.model}) planlıyor…`, 'running');
+      const res = await api('/api/plan/ai', {
+        method: 'POST',
+        body: {
+          project: state.project,
+          goal,
+          manager_choice: mgr,
+          allow_paid_api: $('chkAllowPaid').checked,
+          include_files: $('chkIncludeFiles').checked,
+          max_revisions: Number($('revSelect').value),
+          confirmed: true,
+        },
+      });
+      if (state.execMode === 'auto') {
+        state.pendingAutoLaunchPlanId = res.plan_id;
+      }
+    } catch (err) {
+      $('aiPlanningBanner').classList.add('hidden');
+      $('btnPlanAI').disabled = false;
+      setGlobalStatus('Planlama başlatılamadı', 'err');
+      toast(err.message, 'err', 5000);
+    }
+  }
+
+  function renderDraft() {
+    const d = state.draft;
+    if (!d) {
+      $('planSourceBadge').className = 'pill pill-muted';
+      $('planSourceBadge').textContent = 'Plan bekleniyor';
+      $('planRationale').classList.add('hidden');
+      $('teamEmptyState').classList.remove('hidden');
+      $('teamBlueprint').classList.add('hidden');
+      $('dagWaveBoard').innerHTML = '<div class="empty-inline">Plan oluşturulduğunda paralel yürütme dalgaları burada görsel olarak listelenir.</div>';
+      return;
+    }
+
+    const srcMap = {
+      manager_ai: ['Yönetici AI Planı', 'pill-emerald'],
+      manual: ['Manuel Düzenlendi', 'pill-sky'],
+      deterministic: ['Yerel Akıllı Plan', 'pill-violet'],
+    };
+    const [srcText, srcCls] = srcMap[d.source] || ['Plan Hazır', 'pill-muted'];
+    $('planSourceBadge').className = `pill ${srcCls}`;
+    $('planSourceBadge').textContent = `${srcText} · ${d.members.length + 1} Ajan · ${d.tasks.length} Görev`;
+
+    if (d.rationale) {
+      $('planRationale').textContent = d.rationale;
+      $('planRationale').classList.remove('hidden');
+    } else {
+      $('planRationale').classList.add('hidden');
+    }
+
+    $('teamEmptyState').classList.add('hidden');
+    $('teamBlueprint').classList.remove('hidden');
+
+    const renderAgentCard = (m, isManager) => {
+      const acc = accountById(m.account_id);
+      const family = acc?.family || 'mock';
+      const roleTitle = state.bootstrap?.role_titles?.[m.role] || m.role;
+      const skillsHtml = (m.skills || []).length
+        ? m.skills.map((s) => `<span class="skill-tag">${esc(s)}</span>`).join('')
+        : '<span class="muted-sm">Skill atanmadı</span>';
+      return `
+        <div class="agent-card ${famClass(family)} ${isManager ? 'is-manager' : ''}" data-member-id="${esc(m.temp_id)}">
+          <div class="agent-card-top">
+            <div>
+              <div class="agent-role-badge">${esc(roleTitle)} · ${esc(m.role)}</div>
+              <div class="agent-name">${esc(m.name)} ${m.locked ? '<span title="Kilitli">🔒</span>' : ''}</div>
+            </div>
+            <div class="agent-card-btns">
+              <button type="button" class="icon-btn-sm" data-act="lock" data-id="${esc(m.temp_id)}" title="${m.locked ? 'Kilidi Aç' : 'Kilitle'}">${m.locked ? '🔓' : '🔒'}</button>
+              <button type="button" class="icon-btn-sm" data-act="edit" data-id="${esc(m.temp_id)}" title="Model, Efor ve Skill Düzenle">✎</button>
+              ${isManager ? '' : `<button type="button" class="icon-btn-sm" data-act="del" data-id="${esc(m.temp_id)}" title="Uzmanı Çıkar">✕</button>`}
+            </div>
+          </div>
+          <div class="agent-model-row">
+            <span class="pill ${famPillClass(family)}">${esc(acc?.kind_short || m.account_label)}</span>
+            <span class="model-chip">${esc(m.model)}</span>
+            <span class="effort-chip">${esc(m.effort)}</span>
+          </div>
+          <div class="agent-skills-row">${skillsHtml}</div>
+          ${m.rationale ? `<div class="agent-rationale">${esc(m.rationale)}</div>` : ''}
+        </div>
+      `;
+    };
+
+    $('managerCardSlot').innerHTML = renderAgentCard(d.manager, true);
+    $('specialistGrid').innerHTML =
+      d.members.map((m) => renderAgentCard(m, false)).join('') +
+      `<button type="button" class="add-member-card" id="btnAddMemberCard">
+         <span style="font-size:20px;">+</span>
+         <span>Yeni Uzman Ekle</span>
+       </button>`;
+
+    $('btnAddMemberCard').onclick = addDraftMember;
+
+    // Bind card actions
+    document.querySelectorAll('.agent-card [data-act]').forEach((btn) => {
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        const id = btn.dataset.id;
+        const act = btn.dataset.act;
+        if (act === 'edit') openEditMemberDrawer(id);
+        if (act === 'lock') toggleMemberLock(id);
+        if (act === 'del') removeDraftMember(id);
+      };
+    });
+
+    // Render DAG Wave Board
+    renderDagWaveBoard();
+  }
+
+  function renderDagWaveBoard() {
+    const d = state.draft;
+    if (!d || !d.tasks.length) {
+      $('dagWaveBoard').innerHTML = '<div class="empty-inline">Henüz görev tanımlı değil. "+ Görev Ekle" ile adım ekleyebilirsin.</div>';
+      return;
+    }
+
+    // Group tasks by wave
+    const wavesMap = new Map();
+    for (const t of d.tasks) {
+      const w = Number.isInteger(t.wave) ? t.wave : 0;
+      if (!wavesMap.has(w)) wavesMap.set(w, []);
+      wavesMap.get(w).push(t);
+    }
+    const sortedWaves = [...wavesMap.entries()].sort((a, b) => a[0] - b[0]);
+
+    $('dagWaveBoard').innerHTML = sortedWaves
+      .map(([wIdx, tasks]) => {
+        const isParallel = tasks.length > 1;
+        const cards = tasks
+          .map((t) => {
+            const mem = d.members.find((m) => m.temp_id === t.member_id);
+            const depPill = (t.depends_on || []).length
+              ? `<span class="pill pill-muted">← ${esc(t.depends_on.join(', '))}</span>`
+              : `<span class="pill pill-emerald">PARALEL</span>`;
+            return `
+              <div class="dag-task-card" data-task-id="${esc(t.id)}">
+                <div class="dag-task-top">
+                  <span class="dag-task-id">${esc(t.id)}</span>
+                  ${depPill}
+                </div>
+                <div class="dag-task-agent">${esc(t.agent_name)} <span class="muted-sm">· ${esc(mem?.model || t.role)}</span></div>
+                <div class="dag-task-desc">${esc(t.task)}</div>
+              </div>
+            `;
+          })
+          .join('');
+        return `
+          <div class="dag-wave-col">
+            <div class="dag-wave-head">
+              <span class="dag-wave-title">Dalga ${wIdx + 1}</span>
+              <span class="pill ${isParallel ? 'pill-emerald' : 'pill-sky'}">${isParallel ? `${tasks.length} Eşzamanlı` : 'Tekil Adım'}</span>
+            </div>
+            ${cards}
+          </div>
+        `;
+      })
+      .join('');
+
+    document.querySelectorAll('.dag-task-card').forEach((card) => {
+      card.onclick = () => openEditTaskDrawer(card.dataset.taskId);
+    });
+  }
+
+  async function ensureDraftExists() {
+    if (!state.draft) {
+      const goal = $('goalInput').value.trim() || 'Manuel çoklu-model ekip planı';
+      if (!$('goalInput').value.trim()) $('goalInput').value = goal;
+      const res = await api('/api/plan/local', {
+        method: 'POST',
+        body: {
+          project: state.project,
+          goal,
+          manager_choice: selectedManagerChoice(),
+          allow_paid_api: $('chkAllowPaid').checked,
+          max_revisions: Number($('revSelect').value),
+        },
+      });
+      state.draft = res.draft;
+    }
+    return state.draft;
+  }
+
+  async function addDraftMember() {
+    try {
+      const d = await ensureDraftExists();
+      const accs = state.bootstrap?.accounts || [];
+      const acc = accs[0] || { id: 'mock-local', label: 'Mock', default_model: 'mock-coder' };
+      const tid = `m${d.members.length + 1}_${Date.now() % 1000}`;
+      d.members.push({
+        temp_id: tid,
+        employee_id: null,
+        name: `Uzman ${d.members.length + 1}`,
+        role: 'Developer',
+        department: 'Mühendislik',
+        account_id: acc.id,
+        account_label: acc.label,
+        model: acc.default_model || 'default',
+        effort: 'medium',
+        skills: [],
+        locked: false,
+        rationale: 'Manuel eklendi',
+      });
+      d.source = 'manual';
+      renderDraft();
+      openEditMemberDrawer(tid);
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  function toggleMemberLock(tempId) {
+    const d = state.draft;
+    if (!d) return;
+    const m = d.manager.temp_id === tempId ? d.manager : d.members.find((x) => x.temp_id === tempId);
+    if (!m) return;
+    m.locked = !m.locked;
+    renderDraft();
+  }
+
+  async function removeDraftMember(tempId) {
+    const d = state.draft;
+    if (!d || d.manager.temp_id === tempId) return;
+    d.members = d.members.filter((m) => m.temp_id !== tempId);
+    const removedTaskIds = new Set(d.tasks.filter((t) => t.member_id === tempId).map((t) => t.id));
+    d.tasks = d.tasks.filter((t) => t.member_id !== tempId);
+    for (const t of d.tasks) {
+      t.depends_on = (t.depends_on || []).filter((dep) => !removedTaskIds.has(dep));
+    }
+    d.source = 'manual';
+    await revalidateDraftWaves();
+    renderDraft();
+  }
+
+  function openEditMemberDrawer(tempId) {
+    const d = state.draft;
+    if (!d) return;
+    const isMgr = d.manager.temp_id === tempId;
+    const m = isMgr ? d.manager : d.members.find((x) => x.temp_id === tempId);
+    if (!m) return;
+    if (m.locked) return toast('Bu çalışan kilitli. Önce kart üzerindeki kilit simgesiyle kilidi açın.', 'warn');
+
+    const accounts = state.bootstrap?.accounts || [];
+    const roles = state.bootstrap?.roles || ['Developer', 'Researcher', 'QA', 'Critic', 'UX', 'Prompt Architect'];
+    const efforts = state.bootstrap?.efforts || ['default', 'low', 'medium', 'high', 'xhigh'];
+    const skills = state.bootstrap?.approved_skills || [];
+
+    const accOpts = accounts
+      .map((a) => `<option value="${esc(a.id)}" ${a.id === m.account_id ? 'selected' : ''}>${esc(a.label)} [${esc(a.kind_short)}]</option>`)
+      .join('');
+    const roleOpts = roles
+      .map((r) => `<option value="${esc(r)}" ${r === m.role ? 'selected' : ''}>${esc(r)} (${esc(state.bootstrap?.role_titles?.[r] || r)})</option>`)
+      .join('');
+    const effOpts = efforts
+      .map((ef) => `<option value="${esc(ef)}" ${ef === m.effort ? 'selected' : ''}>${esc(ef)}</option>`)
+      .join('');
+    const skillsHtml = skills.length
+      ? skills
+          .map(
+            (s) => `
+            <label class="skill-check-item">
+              <input type="checkbox" class="ed-skill-cb" value="${esc(s.name)}" ${(m.skills || []).includes(s.name) ? 'checked' : ''} />
+              <span class="mono">${esc(s.name)}</span>
+            </label>`
+          )
+          .join('')
+      : '<span class="muted-sm">Onaylı Skill yok. "Örnek Skill\'leri Yükle" ile 15 hazır Skill eklenebilir.</span>';
+
+    openDrawer(
+      `Çalışan Düzenle · ${m.name}`,
+      isMgr ? 'Yönetici Modeli ve Skill Ayarları' : 'Manuel Sağlayıcı, Model, Efor ve Skill Ataması',
+      `
+        <div class="form-field">
+          <label>Çalışan Adı</label>
+          <input id="edMemName" class="input-dark" value="${esc(m.name)}" />
+        </div>
+        ${isMgr ? '' : `<div class="form-field"><label>Rol</label><select id="edMemRole" class="select-dark">${roleOpts}</select></div>`}
+        <div class="form-field">
+          <label>Sağlayıcı Hesabı</label>
+          <select id="edMemAcc" class="select-dark">${accOpts}</select>
+        </div>
+        <div class="form-row-2">
+          <div class="form-field">
+            <label>Model</label>
+            <select id="edMemModel" class="select-dark"></select>
+          </div>
+          <div class="form-field">
+            <label>Düşünme / Efor</label>
+            <select id="edMemEffort" class="select-dark">${effOpts}</select>
+          </div>
+        </div>
+        <div class="form-field">
+          <label>Özel Model Kimliği (isteğe bağlı, boş bırakırsan yukarıdaki seçilir)</label>
+          <input id="edMemCustomModel" class="input-dark mono" placeholder="Örn: gemini-4-neon-xhigh" />
+        </div>
+        <div class="form-field">
+          <label>Atanacak Onaylı Skill'ler (en fazla 3)</label>
+          <div class="skill-picker-grid">${skillsHtml}</div>
+        </div>
+      `,
+      `
+        <button class="btn btn-ghost" id="btnCancelEdMem">Vazgeç</button>
+        <button class="btn btn-primary" id="btnSaveEdMem">Değişiklikleri Kaydet</button>
+      `
+    );
+
+    const populateModels = () => {
+      const aid = $('edMemAcc').value;
+      const pool = (state.bootstrap?.model_pool || []).filter((c) => c.account_id === aid);
+      const ids = [...new Set(pool.map((c) => c.model))];
+      const acc = accountById(aid);
+      if (acc?.default_model && !ids.includes(acc.default_model)) ids.unshift(acc.default_model);
+      if (m.account_id === aid && m.model && !ids.includes(m.model)) ids.unshift(m.model);
+      if (!ids.length) ids.push('default');
+      $('edMemModel').innerHTML = ids.map((id) => `<option value="${esc(id)}" ${id === m.model ? 'selected' : ''}>${esc(id)}</option>`).join('');
+    };
+    $('edMemAcc').onchange = populateModels;
+    populateModels();
+
+    $('btnCancelEdMem').onclick = closeDrawer;
+    $('btnSaveEdMem').onclick = () => {
+      const chosenSkills = [...document.querySelectorAll('.ed-skill-cb:checked')].map((cb) => cb.value);
+      if (chosenSkills.length > 3) {
+        return toast('Bir çalışana en fazla 3 Skill atanabilir.', 'warn');
+      }
+      const acc = accountById($('edMemAcc').value);
+      m.name = $('edMemName').value.trim() || m.name;
+      if (!isMgr && $('edMemRole')) m.role = $('edMemRole').value;
+      m.account_id = acc ? acc.id : $('edMemAcc').value;
+      m.account_label = acc ? acc.label : m.account_id;
+      m.model = $('edMemCustomModel').value.trim() || $('edMemModel').value || 'default';
+      m.effort = $('edMemEffort').value || 'default';
+      m.skills = chosenSkills;
+      m.rationale = 'Kullanıcı tarafından manuel ayarlandı';
+      for (const t of d.tasks) {
+        if (t.member_id === m.temp_id) {
+          t.agent_name = m.name;
+          t.role = m.role;
+        }
+      }
+      d.source = 'manual';
+      closeDrawer();
+      renderDraft();
+      toast(`${m.name} güncellendi (${m.model}).`, 'ok');
+    };
+  }
+
+  async function addDraftTask() {
+    try {
+      const d = await ensureDraftExists();
+      if (!d.members.length) return toast('Önce ekibe en az bir uzman ekleyin.', 'warn');
+      const m = d.members[0];
+      let tid = `t${d.tasks.length + 1}`;
+      while (d.tasks.some((t) => t.id === tid)) tid += 'x';
+      d.tasks.push({
+        id: tid,
+        member_id: m.temp_id,
+        agent_name: m.name,
+        role: m.role,
+        task: 'Yeni paralel alt görev talimatı',
+        depends_on: [],
+        wave: 0,
+      });
+      d.source = 'manual';
+      await revalidateDraftWaves();
+      renderDraft();
+      openEditTaskDrawer(tid);
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  function openEditTaskDrawer(taskId) {
+    const d = state.draft;
+    if (!d) return;
+    const task = d.tasks.find((t) => t.id === taskId);
+    if (!task) return;
+
+    const memOpts = d.members
+      .map((m) => `<option value="${esc(m.temp_id)}" ${m.temp_id === task.member_id ? 'selected' : ''}>${esc(m.name)} (${esc(m.role)} · ${esc(m.model)})</option>`)
+      .join('');
+    const otherTasks = d.tasks.filter((t) => t.id !== task.id);
+    const depChecks = otherTasks.length
+      ? otherTasks
+          .map(
+            (ot) => `
+            <label class="skill-check-item">
+              <input type="checkbox" class="ed-dep-cb" value="${esc(ot.id)}" ${(task.depends_on || []).includes(ot.id) ? 'checked' : ''} />
+              <span class="mono">${esc(ot.id)}</span> · ${esc(ot.agent_name)}
+            </label>`
+          )
+          .join('')
+      : '<span class="muted-sm">Bağımlı olunabilecek başka görev yok (PARALEL çalışır).</span>';
+
+    openDrawer(
+      `Görev Düzenle · ${task.id}`,
+      'Bağımlılık seçilmezse görev 1. dalgada paralel yürür',
+      `
+        <div class="form-field">
+          <label>Atanan Uzman</label>
+          <select id="edTaskMem" class="select-dark">${memOpts}</select>
+        </div>
+        <div class="form-field">
+          <label>Ön Koşul Görevler (Depends On — boş bırakırsan PARALEL)</label>
+          <div class="skill-picker-grid">${depChecks}</div>
+        </div>
+        <div class="form-field">
+          <label>Görev Talimatı</label>
+          <textarea id="edTaskText" class="form-textarea" rows="6">${esc(task.task)}</textarea>
+        </div>
+      `,
+      `
+        <button class="btn btn-danger" id="btnDelEdTask" style="margin-right:auto;">Görevi Sil</button>
+        <button class="btn btn-ghost" id="btnCancelEdTask">Vazgeç</button>
+        <button class="btn btn-primary" id="btnSaveEdTask">Kaydet</button>
+      `
+    );
+
+    $('btnCancelEdTask').onclick = closeDrawer;
+    $('btnDelEdTask').onclick = async () => {
+      d.tasks = d.tasks.filter((t) => t.id !== task.id);
+      for (const t of d.tasks) t.depends_on = (t.depends_on || []).filter((dep) => dep !== task.id);
+      d.source = 'manual';
+      closeDrawer();
+      await revalidateDraftWaves();
+      renderDraft();
+    };
+    $('btnSaveEdTask').onclick = async () => {
+      const m = d.members.find((x) => x.temp_id === $('edTaskMem').value);
+      const newDeps = [...document.querySelectorAll('.ed-dep-cb:checked')].map((cb) => cb.value);
+      const newText = $('edTaskText').value.trim();
+      if (!newText) return toast('Görev talimatı boş olamaz.', 'warn');
+      const snap = { ...task, depends_on: [...(task.depends_on || [])] };
+      if (m) {
+        task.member_id = m.temp_id;
+        task.agent_name = m.name;
+        task.role = m.role;
+      }
+      task.depends_on = newDeps;
+      task.task = newText;
+      try {
+        await revalidateDraftWaves();
+        d.source = 'manual';
+        closeDrawer();
+        renderDraft();
+        toast(`Görev (${task.id}) güncellendi.`, 'ok');
+      } catch (err) {
+        Object.assign(task, snap);
+        toast(`DAG Hatası: ${err.message}`, 'err', 5000);
+      }
+    };
+  }
+
+  async function revalidateDraftWaves() {
+    if (!state.draft || !state.draft.tasks.length) return;
+    const res = await api('/api/plan/validate', { method: 'POST', body: { draft: state.draft } });
+    state.draft = res.draft;
+  }
+
+  async function startPlan() {
+    try {
+      if (!state.draft) {
+        const goal = $('goalInput').value.trim();
+        if (!goal) return toast('Önce görev hedefini yazın.', 'warn');
+        const res = await api('/api/plan/local', {
+          method: 'POST',
+          body: {
+            project: state.project,
+            goal,
+            manager_choice: selectedManagerChoice(),
+            allow_paid_api: $('chkAllowPaid').checked,
+            include_files: $('chkIncludeFiles').checked,
+            max_revisions: Number($('revSelect').value),
+          },
+        });
+        state.draft = res.draft;
+        renderDraft();
+      }
+      const d = state.draft;
+      d.max_revisions = Number($('revSelect').value);
+
+      const allMembers = [d.manager, ...d.members];
+      const hasNonMock = allMembers.some((m) => (accountById(m.account_id)?.kind || 'mock') !== 'mock');
+      const paidMembers = allMembers.filter((m) => accountById(m.account_id)?.is_paid_api);
+
+      let confirmed = true;
+      if (hasNonMock) {
+        const listHtml = allMembers
+          .map((m) => {
+            const acc = accountById(m.account_id);
+            const sk = (m.skills || []).length ? ` · Skill: ${esc(m.skills.join(', '))}` : '';
+            return `<div>• <strong>${esc(m.name)}</strong> (${esc(m.role)}) → <span class="mono">${esc(acc?.label || m.account_id)} / ${esc(m.model)}</span>${sk}</div>`;
+          })
+          .join('');
+        const paidNote = paidMembers.length
+          ? `<p style="color:#fcd34d;margin:8px 0 0;"><strong>DİKKAT:</strong> Ekipte ücretli API hesabı var (${esc(paidMembers.map((x) => x.account_label).join(', '))}).</p>`
+          : `<p style="color:#6ee7b7;margin:8px 0 0;">Ücretli API kullanılmıyor (abonelik CLI / yerel ücretsiz).</p>`;
+
+        confirmed = await confirmModal(
+          'Paralel Çoklu-Model DAG Çalıştırma Onayı',
+          `<p>Aşağıdaki karma ekip paralel DAG motorunda başlatılacak:</p>
+           <div class="confirm-team-list">${listHtml}</div>
+           ${paidNote}`,
+          'Onayla ve Başlat',
+          'btn-primary'
+        );
+        if (!confirmed) return;
+      }
+
+      const res = await api('/api/jobs/start', {
+        method: 'POST',
+        body: {
+          project: state.project,
+          draft: d,
+          allow_paid_api: $('chkAllowPaid').checked || paidMembers.length > 0,
+          confirmed: true,
+        },
+      });
+      state.currentJobId = res.job_id;
+      state.currentJob = res.job;
+      state.selectedNodeTab = '__all__';
+      state.liveStreamByNode[res.job_id] = {};
+      setView('live');
+      renderLiveJob();
+      toast(`Paralel DAG görevi başlatıldı (${res.job_id.slice(0, 8)}).`, 'ok');
+    } catch (err) {
+      toast(err.message, 'err', 6000);
+    }
+  }
+
+  // =========================================================================
+  // SCREEN 2: LIVE DAG & STREAM THEATER
+  // =========================================================================
+  async function loadJobs(selectId = null) {
+    if (!state.project) return;
+    const res = await api(`/api/jobs?project=${encodeURIComponent(state.project)}`);
+    state.jobs = res.jobs || [];
+
+    // Update artifact badge from latest job
+    const latestWithArts = state.jobs.find((j) => j.artifact_count > 0);
+    if (latestWithArts) {
+      $('badgeArtifacts').textContent = String(latestWithArts.artifact_count);
+      $('badgeArtifacts').classList.remove('hidden');
+      $('filesArtCount').textContent = String(latestWithArts.artifact_count);
+    } else {
+      $('badgeArtifacts').classList.add('hidden');
+      $('filesArtCount').textContent = '0';
+    }
+
+    const sel = $('jobSelect');
+    if (!state.jobs.length) {
+      sel.innerHTML = '<option value="">Görev yok</option>';
+      state.currentJobId = null;
+      state.currentJob = null;
+      renderLiveJob();
+      return;
+    }
+
+    const chosen = selectId && state.jobs.some((j) => j.id === selectId)
+      ? selectId
+      : state.currentJobId && state.jobs.some((j) => j.id === state.currentJobId)
+      ? state.currentJobId
+      : state.jobs[0].id;
+    state.currentJobId = chosen;
+
+    sel.innerHTML = state.jobs
+      .map((j) => `<option value="${esc(j.id)}" ${j.id === chosen ? 'selected' : ''}>${esc(j.id.slice(0, 8))} · ${esc(stateLabel(j.state))} · ${esc(j.goal.slice(0, 56))}</option>`)
+      .join('');
+
+    const detail = await api(`/api/jobs/${encodeURIComponent(chosen)}`);
+    state.currentJob = detail;
+    if (detail.stream_buffer?.length) {
+      const byNode = (state.liveStreamByNode[chosen] ||= {});
+      if (!Object.keys(byNode).length) {
+        for (const ev of detail.stream_buffer) {
+          if (ev.kind === 'text_delta' && ev.text) {
+            byNode[ev.node_id] = (byNode[ev.node_id] || '') + ev.text;
+          }
+        }
+      }
+    }
+    renderLiveJob();
+    renderExplorerArtifacts();
+  }
+
+  function renderLiveJob() {
+    const j = state.currentJob;
+    if (!j) {
+      $('liveJobStatePill').className = 'pill pill-muted';
+      $('liveJobStatePill').textContent = '—';
+      $('lkState').textContent = '—';
+      $('lkRound').textContent = '0 / 0';
+      $('lkNodes').textContent = '0 / 0';
+      $('lkTokens').textContent = '0';
+      $('lkArtifacts').textContent = '0';
+      $('btnLiveStop').classList.add('hidden');
+      $('btnLiveResume').classList.add('hidden');
+      $('btnLiveArtifacts').textContent = 'Üretilen Dosyalar (0)';
+      $('liveDagStrip').innerHTML = '<div class="empty-inline">Henüz çalışan veya tamamlanmış görev yok. Ofis sekmesinden plan başlatabilirsin.</div>';
+      $('theaterGoalBanner').classList.add('hidden');
+      $('theaterOutput').innerHTML = '<div class="empty-inline">Canlı ajan çıktıları burada anlık olarak akacak.</div>';
+      return;
+    }
+
+    const doneNodes = (j.nodes || []).filter((n) => n.state === 'completed').length;
+    $('liveJobStatePill').className = `pill ${statePillClass(j.state)}`;
+    $('liveJobStatePill').textContent = stateLabel(j.state);
+    $('lkState').textContent = stateLabel(j.state);
+    $('lkRound').textContent = `${j.round} / ${j.max_revisions}`;
+    $('lkNodes').textContent = `${doneNodes} / ${(j.nodes || []).length}`;
+    $('lkTokens').textContent = fmtNum(j.total_tokens);
+    $('lkArtifacts').textContent = String((j.artifacts || []).length);
+
+    $('btnLiveStop').classList.toggle('hidden', !j.is_active);
+    $('btnLiveResume').classList.toggle('hidden', j.state !== 'quota_paused' || j.is_active);
+    $('btnLiveArtifacts').textContent = `Üretilen Dosyalar (${(j.artifacts || []).length})`;
+
+    // Visual Live DAG Nodes
+    $('liveDagStrip').innerHTML = (j.nodes || [])
+      .map((n) => {
+        const tok = n.usage?.total_tokens ? `${fmtNum(n.usage.total_tokens)} tok` : '—';
+        const qa = n.verdict ? `<span class="pill ${n.verdict === 'approve' ? 'pill-emerald' : 'pill-red'}">${esc(n.verdict.toUpperCase())}</span>` : '';
+        return `
+          <div class="live-node-card state-${esc(n.state)} ${state.selectedNodeTab === n.node_id ? 'selected' : ''}" data-nid="${esc(n.node_id)}">
+            <div class="live-node-top">
+              <span class="dag-task-id">${esc(n.node_id)}</span>
+              <span class="pill ${statePillClass(n.state)}">${esc(stateLabel(n.state))}</span>
+            </div>
+            <div style="font-weight:700;font-size:13px;">${esc(n.agent_name)}</div>
+            <div class="mono muted-sm" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(n.model)}</div>
+            <div class="live-node-meta">
+              <span>Dalga ${(n.wave ?? 0) + 1} · Tur ${n.round}</span>
+              <span>${tok}</span>
+            </div>
+            ${qa ? `<div>${qa}</div>` : ''}
+          </div>
+        `;
+      })
+      .join('');
+
+    document.querySelectorAll('.live-node-card').forEach((c) => {
+      c.onclick = () => {
+        state.selectedNodeTab = state.selectedNodeTab === c.dataset.nid ? '__all__' : c.dataset.nid;
+        renderLiveJob();
+      };
+    });
+
+    // Theater tabs
+    const tabs = [
+      { id: '__all__', label: 'Tüm Akış' },
+      ...(j.nodes || []).map((n) => ({ id: n.node_id, label: `${n.node_id} · ${n.agent_name}` })),
+      { id: '__events__', label: `Olay Günlüğü (${(j.events || []).length})` },
+    ];
+    $('theaterTabs').innerHTML = tabs
+      .map((t) => `<button class="tab-chip ${state.selectedNodeTab === t.id ? 'active' : ''}" data-tab="${esc(t.id)}">${esc(t.label)}</button>`)
+      .join('');
+    document.querySelectorAll('#theaterTabs .tab-chip').forEach((btn) => {
+      btn.onclick = () => {
+        state.selectedNodeTab = btn.dataset.tab;
+        renderLiveJob();
+      };
+    });
+
+    $('theaterGoalBanner').innerHTML = `<strong>Hedef:</strong> ${esc(j.goal)}${j.detail ? ` <span class="muted-sm">· ${esc(j.detail)}</span>` : ''}`;
+    $('theaterGoalBanner').classList.remove('hidden');
+
+    renderTheaterOutput();
+  }
+
+  function formatRichText(text) {
+    // Safe formatting with fenced code blocks preserved cleanly
+    const parts = String(text || '').split(/(```[\s\S]*?```)/g);
+    return parts
+      .map((part) => {
+        if (part.startsWith('```') && part.endsWith('```')) {
+          const inner = part.slice(3, -3).replace(/^[a-zA-Z0-9_+-]*\r?\n/, '');
+          return `<pre><code>${esc(inner)}</code></pre>`;
+        }
+        return esc(part);
+      })
+      .join('');
+  }
+
+  function renderTheaterOutput() {
+    const j = state.currentJob;
+    const out = $('theaterOutput');
+    if (!j) return;
+
+    if (state.selectedNodeTab === '__events__') {
+      const evs = (j.events || []).slice().reverse();
+      out.innerHTML = evs.length
+        ? evs
+            .map(
+              (ev) => `
+              <div class="output-block">
+                <div class="output-block-head">
+                  <span class="mono">${esc(ev.kind)} ${ev.node_id ? `· ${esc(ev.node_id)}` : ''}</span>
+                  <span class="muted-sm">${fmtTime(ev.at)}</span>
+                </div>
+                <div class="output-block-body">${esc(ev.detail)}</div>
+              </div>`
+            )
+            .join('')
+        : '<div class="empty-inline">Olay kaydı yok.</div>';
+      return;
+    }
+
+    const nodes = state.selectedNodeTab === '__all__'
+      ? j.nodes || []
+      : (j.nodes || []).filter((n) => n.node_id === state.selectedNodeTab);
+    const liveMap = state.liveStreamByNode[j.id] || {};
+
+    out.innerHTML = nodes
+      .map((n) => {
+        const bodyText = n.answer || liveMap[n.node_id] || (n.state === 'running' ? 'Model yanıt üretiyor…' : 'Henüz çıktı yok.');
+        const thinkingHtml = n.thinking
+          ? `<details class="thinking-details"><summary>Düşünce Süreci (Thinking)</summary><pre>${esc(n.thinking)}</pre></details>`
+          : '';
+        return `
+          <div class="output-block">
+            <div class="output-block-head">
+              <div>
+                <span class="dag-task-id">${esc(n.node_id)}</span>
+                <strong style="margin-left:6px;">${esc(n.agent_name)}</strong>
+                <span class="muted-sm mono" style="margin-left:6px;">${esc(n.model)}</span>
+              </div>
+              <span class="pill ${statePillClass(n.state)}">${esc(stateLabel(n.state))}</span>
+            </div>
+            ${thinkingHtml}
+            <div class="output-block-body">${formatRichText(bodyText)}</div>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  // =========================================================================
+  // SCREEN 3: WORKSPACE EXPLORER, CODE EDITOR & AI DIFF REVIEW
+  // =========================================================================
+  async function loadFiles() {
+    if (!state.project) return;
+    try {
+      const res = await api(`/api/files?project=${encodeURIComponent(state.project)}`);
+      state.files = res.entries || [];
+      renderExplorerTree();
+    } catch {
+      state.files = [];
+      renderExplorerTree();
+    }
+  }
+
+  function renderExplorerTree() {
+    const tree = $('explorerTree');
+    if (!state.files.length) {
+      tree.innerHTML = '<div class="muted-sm" style="padding:8px;">Klasör boş · "+" ile dosya ekle</div>';
+      return;
+    }
+    tree.innerHTML = state.files
+      .map((f) => {
+        const depth = f.path.split('/').length - 1;
+        const name = f.path.split('/').pop();
+        const isActive = state.openFile?.path === f.path;
+        return `
+          <div class="tree-item ${isActive ? 'active' : ''}" style="padding-left:${8 + depth * 12}px" data-path="${esc(f.path)}" data-dir="${f.is_dir ? '1' : '0'}">
+            <span class="tree-icon">${f.is_dir ? '▸' : '◇'}</span>
+            <span>${esc(name)}</span>
+          </div>
+        `;
+      })
+      .join('');
+
+    tree.querySelectorAll('.tree-item').forEach((el) => {
+      if (el.dataset.dir === '1') return;
+      el.onclick = () => openWorkspaceFile(el.dataset.path);
+    });
+  }
+
+  function renderExplorerArtifacts() {
+    const arts = state.currentJob?.artifacts || [];
+    const box = $('explorerArtifactsBox');
+    if (!arts.length) {
+      box.classList.add('hidden');
+      return;
+    }
+    box.classList.remove('hidden');
+    $('explorerArtifactsList').innerHTML = arts
+      .map(
+        (a) => `
+        <div class="tree-item" data-art-path="${esc(a.path)}">
+          <span class="tree-icon" style="color:var(--accent-emerald);">✦</span>
+          <span>${esc(a.path)}</span>
+        </div>`
+      )
+      .join('');
+    $('explorerArtifactsList').querySelectorAll('.tree-item').forEach((el) => {
+      el.onclick = () => {
+        state.artJobId = state.currentJob.id;
+        state.artSelectedPath = el.dataset.artPath;
+        setFilesMode('artifacts');
+        setView('files');
+      };
+    });
+  }
+
+  async function openWorkspaceFile(relPath) {
+    try {
+      const data = await api(`/api/files/read?project=${encodeURIComponent(state.project)}&path=${encodeURIComponent(relPath)}`);
+      state.openFile = { path: data.path, content: data.content, sha256: data.sha256, dirty: false };
+      setFilesMode('workspace');
+      setView('files');
+      renderWorkspaceEditor();
+      renderExplorerTree();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  function renderWorkspaceEditor() {
+    const f = state.openFile;
+    if (!f) {
+      $('editorBreadcrumb').textContent = 'Dosya seçilmedi';
+      $('editorDirtyDot').classList.add('hidden');
+      $('btnSaveFile').disabled = true;
+      $('btnDeleteFile').disabled = true;
+      $('editorEmpty').classList.remove('hidden');
+      $('codeEditorWrap').classList.add('hidden');
+      return;
+    }
+    $('editorBreadcrumb').textContent = `${state.project} / ${f.path}`;
+    $('editorDirtyDot').classList.toggle('hidden', !f.dirty);
+    $('btnSaveFile').disabled = !f.dirty;
+    $('btnDeleteFile').disabled = false;
+    $('editorEmpty').classList.add('hidden');
+    $('codeEditorWrap').classList.remove('hidden');
+    if ($('codeEditor').value !== f.content) {
+      $('codeEditor').value = f.content;
+    }
+    updateLineNumbers();
+  }
+
+  function updateLineNumbers() {
+    const lines = ($('codeEditor').value || '').split('\n').length;
+    $('lineNumbers').textContent = Array.from({ length: Math.max(1, lines) }, (_, i) => i + 1).join('\n');
+  }
+
+  async function saveWorkspaceFile() {
+    const f = state.openFile;
+    if (!f || !f.dirty) return;
+    try {
+      const res = await api('/api/files/save', {
+        method: 'POST',
+        body: { project: state.project, path: f.path, content: f.content, expected_sha: f.sha256 },
+      });
+      f.sha256 = res.sha256;
+      f.dirty = false;
+      renderWorkspaceEditor();
+      toast(`Kaydedildi: ${f.path}`, 'ok');
+    } catch (err) {
+      toast(err.message, 'err', 5000);
+    }
+  }
+
+  async function createWorkspaceEntry(isDir = false) {
+    const title = isDir ? 'Yeni Klasör Oluştur' : 'Yeni Dosya Oluştur';
+    openModal(
+      title,
+      `<div class="form-field">
+         <label>${isDir ? 'Klasör yolu (örn: src/utils)' : 'Dosya yolu (örn: todo.py veya docs/plan.md)'}</label>
+         <input id="newEntryPath" class="input-dark mono" placeholder="${isDir ? 'src' : 'app.py'}" />
+       </div>`,
+      `<button class="btn btn-ghost" id="_cCancel">Vazgeç</button>
+       <button class="btn btn-primary" id="_cOk">Oluştur</button>`
+    );
+    $('newEntryPath').focus();
+    $('_cCancel').onclick = closeModal;
+    $('_cOk').onclick = async () => {
+      const rel = $('newEntryPath').value.trim();
+      if (!rel) return;
+      try {
+        await api('/api/files/create', { method: 'POST', body: { project: state.project, path: rel, is_dir: isDir } });
+        closeModal();
+        await loadFiles();
+        if (!isDir) await openWorkspaceFile(rel);
+        toast(`Oluşturuldu: ${rel}`, 'ok');
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    };
+  }
+
+  function setFilesMode(mode) {
+    state.filesMode = mode;
+    document.querySelectorAll('#filesModeToggle .seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.fmode === mode);
+    });
+    $('workspaceModePane').classList.toggle('hidden', mode !== 'workspace');
+    $('wsEditorActions').classList.toggle('hidden', mode !== 'workspace');
+    $('artifactsModePane').classList.toggle('hidden', mode !== 'artifacts');
+    $('artDiffActions').classList.toggle('hidden', mode !== 'artifacts');
+    if (mode === 'artifacts') renderArtifactsWorkbench();
+  }
+
+  async function renderArtifactsWorkbench() {
+    const jobsWithArts = state.jobs.filter((j) => j.artifact_count > 0);
+    const sel = $('artJobSelect');
+    if (!jobsWithArts.length) {
+      sel.innerHTML = '<option value="">Dosya üreten görev yok</option>';
+      $('artFileList').innerHTML = '<div class="empty-inline">Henüz AI ajanlarının ürettiği aday dosya yok.</div>';
+      $('diffFilePath').textContent = 'Aday dosya yok';
+      $('diffViewer').innerHTML = '<div class="empty-inline" style="margin:20px;">Geliştirici/UX ajanları <code>&lt;&lt;&lt;FILE: yol&gt;&gt;&gt;</code> bloğu ürettiğinde burada satır satır Unified Diff ile inceleyebilirsin.</div>';
+      return;
+    }
+    const chosenJobId = state.artJobId && jobsWithArts.some((j) => j.id === state.artJobId)
+      ? state.artJobId
+      : jobsWithArts[0].id;
+    state.artJobId = chosenJobId;
+    sel.innerHTML = jobsWithArts
+      .map((j) => `<option value="${esc(j.id)}" ${j.id === chosenJobId ? 'selected' : ''}>${esc(j.id.slice(0, 8))} · ${j.artifact_count} dosya · ${esc(j.goal.slice(0, 34))}</option>`)
+      .join('');
+
+    const detail = await api(`/api/jobs/${encodeURIComponent(chosenJobId)}`);
+    const arts = detail.artifacts || [];
+    if (!state.artSelectedPath || !arts.some((a) => a.path === state.artSelectedPath)) {
+      state.artSelectedPath = arts[0]?.path || null;
+    }
+
+    $('artFileList').innerHTML = arts
+      .map(
+        (a) => `
+        <div class="art-item ${a.path === state.artSelectedPath ? 'active' : ''}" data-ap="${esc(a.path)}">
+          <div class="art-item-top">
+            <span class="mono" style="font-weight:600;font-size:12px;">${esc(a.path)}</span>
+            <span class="pill ${a.published ? 'pill-emerald' : 'pill-amber'}">${a.published ? 'Uygulandı' : 'Aday'}</span>
+          </div>
+          <div class="muted-sm">${esc(a.agent_name)} · ${(a.bytes / 1024).toFixed(1)} KB</div>
+        </div>`
+      )
+      .join('');
+
+    $('artFileList').querySelectorAll('.art-item').forEach((el) => {
+      el.onclick = () => {
+        state.artSelectedPath = el.dataset.ap;
+        renderArtifactsWorkbench();
+      };
+    });
+
+    if (state.artSelectedPath) {
+      await loadArtifactDiff(chosenJobId, state.artSelectedPath);
+    }
+  }
+
+  async function loadArtifactDiff(jobId, relPath) {
+    try {
+      const data = await api(`/api/jobs/${encodeURIComponent(jobId)}/artifacts/${encodeURIComponent(relPath)}/diff`);
+      state.artDiffData = data;
+      $('diffFilePath').textContent = `${data.path} (${(data.bytes / 1024).toFixed(1)} KB · ${data.workspace_exists ? 'Güncelleme' : 'Yeni Dosya'})`;
+      renderDiffContent();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  function renderDiffContent() {
+    const d = state.artDiffData;
+    if (!d) return;
+    const viewer = $('diffViewer');
+    if (state.diffView === 'raw') {
+      viewer.innerHTML = (d.content || '')
+        .split('\n')
+        .map((ln, idx) => `<div class="diff-line diff-ctx"><span class="muted-sm" style="display:inline-block;width:36px;">${idx + 1}</span>${esc(ln)}</div>`)
+        .join('');
+      return;
+    }
+    viewer.innerHTML = (d.diff || '(Değişiklik yok)')
+      .split('\n')
+      .map((ln) => {
+        let cls = 'diff-ctx';
+        if (ln.startsWith('@@')) cls = 'diff-hunk';
+        else if (ln.startsWith('+') && !ln.startsWith('+++')) cls = 'diff-add';
+        else if (ln.startsWith('-') && !ln.startsWith('---')) cls = 'diff-del';
+        return `<div class="diff-line ${cls}">${esc(ln)}</div>`;
+      })
+      .join('');
+  }
+
+  async function publishArtifacts(allFiles = false) {
+    if (!state.artJobId) return;
+    const detail = await api(`/api/jobs/${encodeURIComponent(state.artJobId)}`);
+    const paths = allFiles
+      ? (detail.artifacts || []).map((a) => a.path)
+      : state.artSelectedPath
+      ? [state.artSelectedPath]
+      : [];
+    if (!paths.length) return toast('Uygulanacak dosya seçin.', 'warn');
+
+    const ok = await confirmModal(
+      'Dosyaları Projeye Uygula',
+      `<p><strong>${paths.length}</strong> dosya <span class="mono">${esc(state.project)}</span> çalışma alanına atomik olarak yazılacak:</p>
+       <div class="confirm-team-list mono">${paths.map((p) => `<div>• ${esc(p)}</div>`).join('')}</div>`,
+      'Projeye Yaz',
+      'btn-emerald'
+    );
+    if (!ok) return;
+
+    try {
+      const res = await api(`/api/jobs/${encodeURIComponent(state.artJobId)}/artifacts/publish`, {
+        method: 'POST',
+        body: { project: state.project, paths, confirmed: true },
+      });
+      toast(`${res.written.length} dosya projeye uygulandı!`, 'ok');
+      await loadFiles();
+      await renderArtifactsWorkbench();
+    } catch (err) {
+      toast(err.message, 'err', 5000);
+    }
+  }
+
+  // =========================================================================
+  // SCREEN 4: SKILL CENTER
+  // =========================================================================
+  async function loadSkills() {
+    const res = await api('/api/skills');
+    state.skills = res.skills || [];
+    renderSkillsGrid();
+  }
+
+  function renderSkillsGrid() {
+    const q = ($('skillSearch').value || '').trim().toLowerCase();
+    const list = state.skills.filter((s) => {
+      if (state.skillFilter === 'approved' && (s.state !== 'approved' || s.archived)) return false;
+      if (state.skillFilter === 'lab' && s.state !== 'lab') return false;
+      if (q && !`${s.name} ${s.description} ${s.content}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    const grid = $('skillsGrid');
+    if (!list.length) {
+      grid.innerHTML = `
+        <div class="empty-blueprint" style="grid-column:1/-1;">
+          <div class="empty-icon">✦</div>
+          <div class="empty-title">Gösterilecek Skill bulunamadı</div>
+          <div class="empty-desc"><strong>15 Örnek Skill'i Yükle</strong> düğmesine basarak yazılım, mimari, QA, güvenlik, Verilog, UX ve analiz Skill'lerini anında ekleyebilirsin.</div>
+        </div>`;
+      return;
+    }
+
+    grid.innerHTML = list
+      .map(
+        (s) => `
+        <div class="skill-card" data-sid="${esc(s.id)}">
+          <div class="skill-card-head">
+            <span class="skill-card-name">${esc(s.name)}</span>
+            <span class="pill ${statePillClass(s.state)}">${esc(stateLabel(s.state))}</span>
+          </div>
+          <div class="skill-card-desc">${esc(s.description || 'Açıklama yok.')}</div>
+          <div class="skill-card-foot">
+            <span>Kaynak: ${esc(s.source)}</span>
+            <span style="color:var(--accent-violet);font-weight:600;">İncele →</span>
+          </div>
+        </div>`
+      )
+      .join('');
+
+    grid.querySelectorAll('.skill-card').forEach((c) => {
+      c.onclick = () => openSkillDrawer(c.dataset.sid);
+    });
+  }
+
+  function openSkillDrawer(sid) {
+    const s = state.skills.find((x) => x.id === sid);
+    if (!s) return;
+    const footer = s.state === 'lab'
+      ? `<button class="btn btn-danger" id="btnRejectSk">Reddet</button>
+         <button class="btn btn-emerald" id="btnApproveSk">Onayla ve Aktifleştir</button>`
+      : `<button class="btn btn-ghost" id="btnCloseSk">Kapat</button>`;
+
+    openDrawer(
+      s.name,
+      `Durum: ${stateLabel(s.state)} · Kaynak: ${s.source}`,
+      `<pre class="mono" style="background:var(--bg-void);padding:12px;border-radius:8px;border:1px solid var(--border-subtle);white-space:pre-wrap;font-size:12px;margin:0;">${esc(s.content)}</pre>`,
+      footer
+    );
+    if ($('btnCloseSk')) $('btnCloseSk').onclick = closeDrawer;
+    if ($('btnApproveSk')) {
+      $('btnApproveSk').onclick = async () => {
+        try {
+          const res = await api(`/api/skills/${encodeURIComponent(sid)}/decide`, {
+            method: 'POST',
+            body: { approve: true, confirmed: true },
+          });
+          state.skills = res.skills;
+          closeDrawer();
+          renderSkillsGrid();
+          await loadBootstrap(state.project);
+          toast(`Skill onaylandı: ${s.name}`, 'ok');
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      };
+    }
+    if ($('btnRejectSk')) {
+      $('btnRejectSk').onclick = async () => {
+        const res = await api(`/api/skills/${encodeURIComponent(sid)}/decide`, {
+          method: 'POST',
+          body: { approve: false, confirmed: true },
+        });
+        state.skills = res.skills;
+        closeDrawer();
+        renderSkillsGrid();
+        toast(`Skill reddedildi: ${s.name}`, 'warn');
+      };
+    }
+  }
+
+  async function loadSampleSkills() {
+    try {
+      const res = await api('/api/skills/load-samples', { method: 'POST', body: { project: state.project } });
+      state.skills = res.skills;
+      renderSkillsGrid();
+      await loadBootstrap(state.project);
+      toast(`${res.added} yeni örnek Skill onaylandı (toplam ${res.approved_count} onaylı).`, 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  function openNewSkillModal() {
+    openModal(
+      'Yeni Özel Skill Oluştur',
+      `
+        <div class="form-field">
+          <label>Skill Adı (küçük harf, tireli — örn: python-clean-code)</label>
+          <input id="skName" class="input-dark mono" placeholder="python-clean-code" />
+        </div>
+        <div class="form-field">
+          <label>Kısa Açıklama</label>
+          <input id="skDesc" class="input-dark" placeholder="Temiz, test edilebilir Python kodu yazma standartları" />
+        </div>
+        <div class="form-field">
+          <label>Skill Yönergesi (Markdown)</label>
+          <textarea id="skBody" class="form-textarea mono" rows="7" placeholder="## Kurallar\n- Tüm fonksiyonlarda tip açıklaması kullan\n- Kenar durumları için unittest yaz"></textarea>
+        </div>
+        <label class="chip-toggle">
+          <input type="checkbox" id="skAutoApprove" checked />
+          <span>Güvenlik analizinden geçerse doğrudan onayla</span>
+        </label>
+      `,
+      `<button class="btn btn-ghost" id="_skCancel">Vazgeç</button>
+       <button class="btn btn-primary" id="_skSave">Skill Oluştur</button>`
+    );
+    $('_skCancel').onclick = closeModal;
+    $('_skSave').onclick = async () => {
+      try {
+        const res = await api('/api/skills/create', {
+          method: 'POST',
+          body: {
+            name: $('skName').value.trim(),
+            description: $('skDesc').value.trim(),
+            body: $('skBody').value.trim(),
+            auto_approve: $('skAutoApprove').checked,
+            confirmed: true,
+          },
+        });
+        state.skills = res.skills;
+        closeModal();
+        renderSkillsGrid();
+        await loadBootstrap(state.project);
+        toast('Yeni Skill eklendi!', 'ok');
+      } catch (err) {
+        toast(err.message, 'err', 5000);
+      }
+    };
+  }
+
+  // =========================================================================
+  // SCREEN 5: PROVIDERS & LIVE QUOTA
+  // =========================================================================
+  function renderProvidersView() {
+    const accounts = state.bootstrap?.accounts || [];
+    const detected = state.bootstrap?.detected || {};
+    const pool = state.bootstrap?.model_pool || [];
+
+    // 1. Live Quota Hero
+    const allUsageRows = [];
+    for (const acc of accounts) {
+      for (const ur of acc.health?.usage || []) {
+        allUsageRows.push({ account: acc.label, ...ur });
+      }
+    }
+    if (allUsageRows.length) {
+      $('liveQuotaSection').classList.remove('hidden');
+      $('quotaBarsGrid').innerHTML = allUsageRows
+        .map((r) => {
+          const pct = parseInt(String(r.remaining || '0').replace('%', ''), 10) || 0;
+          const fill = pct >= 50 ? 'fill-ok' : pct >= 20 ? 'fill-warn' : 'fill-low';
+          let resetLabel = 'Kota tam (aktif pencere başlamadı)';
+          if (r.reset_at && !String(r.reset_at).startsWith('1970-')) {
+            const parsed = new Date(r.reset_at);
+            resetLabel = Number.isNaN(parsed.getTime())
+              ? `Yenileme: ${r.reset_at}`
+              : `Yenileme: ${parsed.toLocaleString('tr-TR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}`;
+          }
+          return `
+            <div class="quota-card">
+              <div class="quota-card-top">
+                <div>
+                  <div style="font-weight:700;font-size:13px;">${esc(r.bucket)}</div>
+                  <div class="muted-sm">${esc(r.window)}</div>
+                </div>
+                <span class="quota-pct">${esc(r.remaining)}</span>
+              </div>
+              <div class="quota-track"><div class="quota-fill ${fill}" style="width:${Math.max(0, Math.min(100, pct))}%"></div></div>
+              <div class="muted-sm">${esc(resetLabel)}</div>
+            </div>`;
+        })
+        .join('');
+    } else {
+      $('liveQuotaSection').classList.add('hidden');
+    }
+
+    // 2. Local CLI Discovery Grid
+    const cliKinds = ['antigravity_cli', 'codex_cli', 'gemini_cli', 'claude_cli', 'ollama_local'];
+    const kindMeta = Object.fromEntries((state.bootstrap?.provider_kinds || []).map((k) => [k.kind, k]));
+    $('cliDiscoveryGrid').innerHTML = cliKinds
+      .map((k) => {
+        const info = detected[k];
+        const meta = kindMeta[k] || { short: k, install_hint: '' };
+        const installed = Boolean(info?.installed);
+        const pill = info
+          ? `<span class="pill ${installed ? 'pill-emerald' : 'pill-muted'}">${installed ? 'KURULU' : 'YOK'}</span>`
+          : '<span class="pill pill-muted">TARANMADI</span>';
+        const sub = info
+          ? installed
+            ? `${info.version || 'kurulu'}`
+            : `Kurulum: ${info.install_hint || meta.install_hint}`
+          : 'Taramak için yukarıdan "Yerel CLI\'ları Tara" tıklayın.';
+        const hasAccount = accounts.some((a) => a.kind === k);
+        const footerAction = installed
+          ? hasAccount
+            ? '<span class="pill pill-emerald">✓ Hesaplara Bağlı</span>'
+            : '<button class="btn btn-sm btn-emerald quick-add-detected-btn">Hesaplara Ekle</button>'
+          : `<button class="btn btn-sm btn-ghost copy-hint-btn" data-hint="${esc(info?.install_hint || meta.install_hint)}">Kurulum Komutunu Kopyala</button>`;
+        return `
+          <div class="cli-card ${installed ? 'installed' : ''}">
+            <div class="cli-card-head">
+              <strong>${esc(meta.short)}</strong>
+              ${pill}
+            </div>
+            <div class="muted-sm">${esc(sub)}</div>
+            ${installed && info.display_path ? `<div class="cli-path mono">${esc(info.display_path)}</div>` : ''}
+            <div>${footerAction}</div>
+          </div>`;
+      })
+      .join('');
+
+    document.querySelectorAll('.quick-add-detected-btn').forEach((b) => {
+      b.onclick = () => $('btnAddDetected').click();
+    });
+
+    document.querySelectorAll('.copy-hint-btn').forEach((b) => {
+      b.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(b.dataset.hint);
+          toast(`Panoya kopyalandı: ${b.dataset.hint}`, 'ok');
+        } catch {
+          toast(b.dataset.hint, 'info', 5000);
+        }
+      };
+    });
+
+    // 3. Registered Accounts Grid
+    $('accountsGrid').innerHTML = accounts
+      .map((a) => {
+        const accModels = pool.filter((m) => m.account_id === a.id);
+        const healthBadge = a.health
+          ? `<span class="pill ${a.health.ok ? 'pill-emerald' : 'pill-red'}">${a.health.ok ? 'ÇEVRİMİÇİ' : 'HATA'}</span>`
+          : a.kind === 'mock'
+          ? '<span class="pill pill-muted">YEREL</span>'
+          : '<span class="pill pill-sky">HAZIR</span>';
+        const chips = accModels
+          .slice(0, 24)
+          .map((m) => `<span class="model-chip">${esc(m.model)}</span>`)
+          .join('');
+        return `
+          <div class="account-card">
+            <div class="account-head">
+              <div>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <strong>${esc(a.label)}</strong>
+                  <span class="pill ${famPillClass(a.family)}">${esc(a.kind_short)}</span>
+                </div>
+                <div class="muted-sm" style="margin-top:3px;">${esc(a.health?.detail || a.kind_label)}</div>
+              </div>
+              ${healthBadge}
+            </div>
+            <div class="account-meta">
+              <span>Mod: <strong>${esc(a.billing_label)}</strong></span>
+              <span>Paralel: <strong>${a.max_concurrency}</strong></span>
+              <span>Günlük: <strong>${a.max_daily_calls} çağrı${a.is_paid_api ? ` / $${a.max_daily_usd}` : ''}</strong></span>
+            </div>
+            <div class="model-chips-cloud">${chips || '<span class="muted-sm">Model listesi için sağlık kontrolü yapın.</span>'}</div>
+            <div class="account-actions">
+              <button class="btn btn-sm btn-secondary acc-health-btn" data-aid="${esc(a.id)}">Sağlık &amp; Modelleri Oku</button>
+              ${a.id !== 'mock-local' ? `<button class="btn btn-sm btn-ghost acc-del-btn" data-aid="${esc(a.id)}">Sil</button>` : ''}
+            </div>
+          </div>`;
+      })
+      .join('');
+
+    document.querySelectorAll('.acc-health-btn').forEach((b) => {
+      b.onclick = async () => {
+        b.disabled = true;
+        b.textContent = 'Kontrol ediliyor…';
+        try {
+          const res = await api(`/api/providers/accounts/${encodeURIComponent(b.dataset.aid)}/health`, { method: 'POST', body: {} });
+          if (state.bootstrap) {
+            state.bootstrap.accounts = res.accounts;
+            state.bootstrap.model_pool = res.model_pool;
+          }
+          updateModelSelectors();
+          updateTopbarQuotaAndCounts();
+          renderProvidersView();
+          toast(res.health.detail || 'Sağlık kontrolü tamamlandı.', res.health.ok ? 'ok' : 'warn');
+        } catch (err) {
+          toast(err.message, 'err', 5000);
+          renderProvidersView();
+        }
+      };
+    });
+
+    document.querySelectorAll('.acc-del-btn').forEach((b) => {
+      b.onclick = async () => {
+        const ok = await confirmModal('Hesabı Sil', '<p>Seçili hesap Windows DPAPI kasasından silinsin mi?</p>', 'Sil', 'btn-danger');
+        if (!ok) return;
+        try {
+          const res = await api(`/api/providers/accounts/${encodeURIComponent(b.dataset.aid)}`, { method: 'DELETE' });
+          state.bootstrap.accounts = res.accounts;
+          state.bootstrap.model_pool = res.model_pool;
+          updateModelSelectors();
+          updateTopbarQuotaAndCounts();
+          renderProvidersView();
+          toast('Hesap silindi.', 'ok');
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      };
+    });
+  }
+
+  function openAddAccountModal() {
+    const kinds = state.bootstrap?.provider_kinds || [];
+    const billings = state.bootstrap?.billing_modes || [];
+    openModal(
+      'Yeni Sağlayıcı Hesabı / API Anahtarı Ekle',
+      `
+        <div class="form-field">
+          <label>Sağlayıcı Türü</label>
+          <select id="naKind" class="select-dark">
+            ${kinds.map((k) => `<option value="${esc(k.kind)}">${esc(k.label)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="form-row-2">
+          <div class="form-field">
+            <label>Hesap Etiketi</label>
+            <input id="naLabel" class="input-dark" value="Antigravity" />
+          </div>
+          <div class="form-field">
+            <label>Faturalama Modu</label>
+            <select id="naBilling" class="select-dark">
+              ${billings.map((b) => `<option value="${esc(b.value)}">${esc(b.label)}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <div class="form-field" id="naSecretWrap">
+          <label>API Anahtarı (Yalnızca Windows DPAPI ile şifrelenir)</label>
+          <input id="naSecret" type="password" class="input-dark mono" placeholder="sk-... / AIza..." />
+        </div>
+        <div class="form-row-2">
+          <div class="form-field">
+            <label>Varsayılan Model</label>
+            <input id="naModel" class="input-dark mono" value="gemini-4-neon-high" />
+          </div>
+          <div class="form-field">
+            <label>CLI Yolu veya Ollama URL (isteğe bağlı)</label>
+            <input id="naPath" class="input-dark mono" placeholder="Otomatik tespit" />
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="form-field">
+            <label>Paralel İşçi Sınırı (1–8)</label>
+            <input id="naConc" type="number" min="1" max="8" class="input-dark" value="2" />
+          </div>
+          <div class="form-field">
+            <label>Günlük Çağrı / USD Tavanı</label>
+            <div style="display:flex;gap:6px;">
+              <input id="naCalls" type="number" min="1" class="input-dark" value="200" style="width:50%;" />
+              <input id="naUsd" type="number" step="0.5" min="0" class="input-dark" value="0" style="width:50%;" />
+            </div>
+          </div>
+        </div>
+      `,
+      `<button class="btn btn-ghost" id="_naCancel">Vazgeç</button>
+       <button class="btn btn-primary" id="_naSave">Kasaya Kaydet</button>`
+    );
+
+    const defaults = {
+      antigravity_cli: ['Antigravity', 'gemini-4-neon-high', '0'],
+      codex_cli: ['Codex CLI', 'gpt-5.4', '0'],
+      gemini_cli: ['Gemini CLI', 'gemini-2.5-pro', '0'],
+      claude_cli: ['Claude CLI', 'sonnet', '0'],
+      ollama_local: ['Ollama Yerel', 'qwen2.5-coder:14b', '0'],
+      gemini_api: ['Gemini API', 'gemini-2.5-pro', '5'],
+      anthropic_api: ['Anthropic API', 'claude-sonnet-4-6', '5'],
+      openai_api: ['OpenAI API', 'gpt-5.4', '5'],
+    };
+
+    const syncKind = () => {
+      const k = $('naKind').value;
+      const meta = kinds.find((x) => x.kind === k);
+      if (meta) $('naBilling').value = meta.default_billing;
+      const [lbl, mod, usd] = defaults[k] || [k, 'default', '0'];
+      $('naLabel').value = lbl;
+      $('naModel').value = mod;
+      $('naUsd').value = usd;
+      $('naSecretWrap').classList.toggle('hidden', !meta?.is_api);
+    };
+    $('naKind').onchange = syncKind;
+    syncKind();
+
+    $('_naCancel').onclick = closeModal;
+    $('_naSave').onclick = async () => {
+      try {
+        const k = $('naKind').value;
+        const res = await api('/api/providers/accounts', {
+          method: 'POST',
+          body: {
+            kind: k,
+            label: $('naLabel').value.trim(),
+            billing_mode: $('naBilling').value,
+            secret: $('naSecret').value.trim(),
+            default_model: $('naModel').value.trim(),
+            cli_path: k.endsWith('_cli') ? $('naPath').value.trim() : '',
+            base_url: k === 'ollama_local' ? $('naPath').value.trim() : '',
+            max_concurrency: Number($('naConc').value),
+            max_daily_calls: Number($('naCalls').value),
+            max_daily_usd: Number($('naUsd').value),
+          },
+        });
+        state.bootstrap.accounts = res.accounts;
+        state.bootstrap.model_pool = res.model_pool;
+        closeModal();
+        updateModelSelectors();
+        updateTopbarQuotaAndCounts();
+        renderProvidersView();
+        toast(`Hesap kaydedildi: ${res.account.label}`, 'ok');
+      } catch (err) {
+        toast(err.message, 'err', 5000);
+      }
+    };
+  }
+
+  // =========================================================================
+  // SCREEN 6: ANALYTICS & HISTORY
+  // =========================================================================
+  async function loadAnalytics() {
+    if (!state.project) return;
+    const data = await api(`/api/analytics?project=${encodeURIComponent(state.project)}`);
+    state.analytics = data;
+    const k = data.kpi;
+
+    $('analyticsKpiGrid').innerHTML = `
+      <div class="kpi-card"><div class="kpi-card-label">Toplam Görev</div><div class="kpi-card-val">${fmtNum(k.total_jobs)}</div></div>
+      <div class="kpi-card"><div class="kpi-card-label">Tamamlanan</div><div class="kpi-card-val" style="color:var(--accent-emerald);">${fmtNum(k.completed_jobs)}</div></div>
+      <div class="kpi-card"><div class="kpi-card-label">Toplam Token</div><div class="kpi-card-val">${fmtNum(k.total_tokens)}</div></div>
+      <div class="kpi-card"><div class="kpi-card-label">Üretilen Dosya</div><div class="kpi-card-val" style="color:var(--accent-sky);">${fmtNum(k.total_artifacts)}</div></div>
+      <div class="kpi-card"><div class="kpi-card-label">Tahmini API Maliyeti</div><div class="kpi-card-val">$${Number(k.total_usd || 0).toFixed(4)}</div></div>
+    `;
+
+    const renderBreakdown = (el, rows) => {
+      if (!rows.length) {
+        el.innerHTML = '<div class="empty-inline">Henüz kayıtlı kullanım verisi yok.</div>';
+        return;
+      }
+      const maxTok = Math.max(1, ...rows.map((r) => r.total_tokens || 1));
+      el.innerHTML = rows
+        .map(
+          (r) => `
+          <div class="breakdown-row">
+            <div class="breakdown-top">
+              <span class="mono">${esc(r.label)}</span>
+              <span class="muted-sm">${fmtNum(r.total_tokens)} tok · ${r.calls} çağrı</span>
+            </div>
+            <div class="breakdown-bar"><span style="width:${Math.max(4, Math.round((r.total_tokens / maxTok) * 100))}%"></span></div>
+          </div>`
+        )
+        .join('');
+    };
+
+    renderBreakdown($('analyticsByModel'), data.by_model || []);
+    renderBreakdown($('analyticsByAgent'), data.by_agent || []);
+
+    const jobs = data.jobs || [];
+    $('analyticsJobsTable').innerHTML = jobs.length
+      ? `<table class="data-table">
+           <thead><tr><th>ID</th><th>Hedef</th><th>Durum</th><th>Düğüm</th><th>Dosya</th><th>Token</th><th>Tarih</th></tr></thead>
+           <tbody>
+             ${jobs
+               .map(
+                 (j) => `
+                 <tr data-jid="${esc(j.id)}">
+                   <td class="mono">${esc(j.id.slice(0, 8))}</td>
+                   <td style="color:var(--text-primary);">${esc(j.goal.slice(0, 72))}</td>
+                   <td><span class="pill ${statePillClass(j.state)}">${esc(stateLabel(j.state))}</span></td>
+                   <td>${j.completed_nodes}/${j.node_count}</td>
+                   <td>${j.artifact_count}</td>
+                   <td class="mono">${fmtNum(j.total_tokens)}</td>
+                   <td>${fmtTime(j.created_at)}</td>
+                 </tr>`
+               )
+               .join('')}
+           </tbody>
+         </table>`
+      : '<div class="empty-inline">Bu projede henüz görev geçmişi yok.</div>';
+
+    document.querySelectorAll('#analyticsJobsTable tbody tr').forEach((tr) => {
+      tr.onclick = () => {
+        state.currentJobId = tr.dataset.jid;
+        setView('live');
+      };
+    });
+  }
+
+  // =========================================================================
+  // RIGHT OBSERVER (DANIŞMAN) SIDEBAR
+  // =========================================================================
+  async function loadObserverHistory() {
+    if (!state.project) return;
+    const res = await api(`/api/observer?project=${encodeURIComponent(state.project)}`);
+    state.observerMessages = res.messages || [];
+    renderObserverMessages();
+  }
+
+  function renderObserverMessages() {
+    const box = $('observerMessages');
+    if (!state.observerMessages.length && !state.observerStreamingId) {
+      box.innerHTML = `
+        <div class="obs-welcome">
+          <div class="obs-welcome-icon">✦</div>
+          <div class="obs-welcome-title">Bağımsız Proje Danışmanı</div>
+          <p>İstediğin modeli (Gemini 4 Neon, Claude 5.5, GPT-5.4…) seçip projen hakkında mimari, hata ayıklama veya görev fikri sorabilirsin. Dosya yazmaz, güvenli ve salt okunurdur.</p>
+        </div>`;
+      return;
+    }
+    let html = state.observerMessages
+      .map(
+        (m) => `
+        <div class="obs-msg ${esc(m.role)}">
+          ${m.model ? `<div class="obs-msg-meta mono">${esc(m.model)}</div>` : ''}
+          <div>${formatRichText(m.text)}</div>
+        </div>`
+      )
+      .join('');
+    if (state.observerStreamingId) {
+      html += `
+        <div class="obs-msg assistant">
+          <div class="obs-msg-meta">Yanıtlanıyor…</div>
+          <div>${formatRichText(state.observerStreamingText || '…')}</div>
+        </div>`;
+    }
+    box.innerHTML = html;
+    box.scrollTop = box.scrollHeight;
+  }
+
+  async function sendObserverPrompt() {
+    const prompt = $('observerInput').value.trim();
+    if (!prompt) return;
+    const raw = $('observerModelSelect').value || 'mock-local::mock-coder::medium';
+    const [account_id, model, effort] = raw.split('::');
+    const acc = accountById(account_id);
+
+    $('observerInput').value = '';
+    state.observerMessages.push({ id: `tmp-${Date.now()}`, role: 'user', text: prompt });
+    state.observerStreamingId = 'pending';
+    state.observerStreamingText = '';
+    renderObserverMessages();
+
+    try {
+      await api('/api/observer/ask', {
+        method: 'POST',
+        body: {
+          project: state.project,
+          prompt,
+          account_id,
+          model,
+          effort: effort || 'default',
+          include_files: $('chkObserverFiles').checked,
+          allow_paid_api: Boolean(acc?.is_paid_api && $('chkAllowPaid').checked),
+          confirmed: true,
+        },
+      });
+    } catch (err) {
+      state.observerStreamingId = null;
+      toast(err.message, 'err', 5000);
+      renderObserverMessages();
+    }
+  }
+
+  // =========================================================================
+  // EVENT BINDINGS & INIT
+  // =========================================================================
+  function bindEvents() {
+    // Activity bar navigation
+    document.querySelectorAll('.act-btn').forEach((btn) => {
+      btn.onclick = () => setView(btn.dataset.view);
+    });
+
+    // Global status pill jumps to live view if jobs exist
+    $('globalStatusPill').onclick = () => {
+      if (state.jobs.length) setView('live');
+      else setView('providers');
+    };
+    $('quotaMiniBtn').onclick = () => setView('providers');
+
+    // Toggle sidebars
+    $('btnToggleExplorer').onclick = () => {
+      const hidden = $('explorerPane').classList.toggle('hidden');
+      $('btnToggleExplorer').classList.toggle('active', !hidden);
+    };
+    $('btnToggleObserver').onclick = () => {
+      const hidden = $('observerPane').classList.toggle('hidden');
+      $('btnToggleObserver').classList.toggle('active', !hidden);
+    };
+
+    // Project picker & new project
+    $('projectSelect').onchange = async () => {
+      state.draft = null;
+      state.openFile = null;
+      state.currentJobId = null;
+      await loadBootstrap($('projectSelect').value);
+      renderDraft();
+      renderWorkspaceEditor();
+    };
+    $('btnNewProject').onclick = () => {
+      openModal(
+        'Yeni Proje Oluştur',
+        `<div class="form-field"><label>Proje Adı</label><input id="npName" class="input-dark" placeholder="Örn: AI Araştırma Ofisi" /></div>`,
+        `<button class="btn btn-ghost" id="_npCancel">Vazgeç</button><button class="btn btn-primary" id="_npSave">Oluştur</button>`
+      );
+      $('npName').focus();
+      $('_npCancel').onclick = closeModal;
+      $('_npSave').onclick = async () => {
+        const name = $('npName').value.trim();
+        if (!name) return;
+        try {
+          await api('/api/projects', { method: 'POST', body: { name } });
+          closeModal();
+          state.draft = null;
+          await loadBootstrap(name);
+          renderDraft();
+          toast(`Proje oluşturuldu: ${name}`, 'ok');
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      };
+    };
+
+    // Planner actions
+    document.querySelectorAll('#execModeToggle .seg-btn').forEach((b) => {
+      b.onclick = () => {
+        state.execMode = b.dataset.mode;
+        document.querySelectorAll('#execModeToggle .seg-btn').forEach((x) => x.classList.toggle('active', x === b));
+      };
+    });
+    document.querySelectorAll('.starter-chip').forEach((c) => {
+      c.onclick = () => {
+        $('goalInput').value = c.dataset.prompt;
+        $('goalInput').focus();
+      };
+    });
+    $('btnPlanLocal').onclick = runLocalPlan;
+    $('btnPlanAI').onclick = runAIPlan;
+    $('btnStartPlan').onclick = startPlan;
+    $('btnAddMember').onclick = addDraftMember;
+    $('btnAddTask').onclick = addDraftTask;
+    $('btnLoadSamplesQuick').onclick = loadSampleSkills;
+    $('goalInput').addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        if (state.draft) startPlan();
+        else runLocalPlan();
+      }
+    });
+
+    // Live view controls
+    $('jobSelect').onchange = () => loadJobs($('jobSelect').value);
+    $('btnLiveStop').onclick = async () => {
+      if (!state.currentJobId) return;
+      await api(`/api/jobs/${encodeURIComponent(state.currentJobId)}/stop`, { method: 'POST', body: {} });
+      toast('Görev durdurma sinyali gönderildi.', 'warn');
+    };
+    $('btnLiveResume').onclick = async () => {
+      if (!state.currentJobId) return;
+      const ok = await confirmModal('Kotayı Devam Ettir', '<p>Kota bekleyen düğümler yeniden başlatılsın mı?</p>', 'Devam Ettir', 'btn-primary');
+      if (!ok) return;
+      try {
+        await api(`/api/jobs/${encodeURIComponent(state.currentJobId)}/resume`, {
+          method: 'POST',
+          body: { allow_paid_api: $('chkAllowPaid').checked, confirmed: true },
+        });
+        toast('Görev devam ettirildi.', 'ok');
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    };
+    $('btnLiveArtifacts').onclick = () => {
+      if (state.currentJobId) state.artJobId = state.currentJobId;
+      setFilesMode('artifacts');
+      setView('files');
+    };
+
+    // Explorer & Files view
+    $('btnExpNewFile').onclick = () => createWorkspaceEntry(false);
+    $('btnExpNewDir').onclick = () => createWorkspaceEntry(true);
+    $('btnExpRefresh').onclick = loadFiles;
+    $('btnCreateFirstFile').onclick = () => createWorkspaceEntry(false);
+    document.querySelectorAll('#filesModeToggle .seg-btn').forEach((b) => {
+      b.onclick = () => setFilesMode(b.dataset.fmode);
+    });
+    document.querySelectorAll('#diffViewToggle .seg-btn').forEach((b) => {
+      b.onclick = () => {
+        state.diffView = b.dataset.dview;
+        document.querySelectorAll('#diffViewToggle .seg-btn').forEach((x) => x.classList.toggle('active', x === b));
+        renderDiffContent();
+      };
+    });
+    $('artJobSelect').onchange = () => {
+      state.artJobId = $('artJobSelect').value;
+      state.artSelectedPath = null;
+      renderArtifactsWorkbench();
+    };
+    $('btnApplySelectedArt').onclick = () => publishArtifacts(false);
+    $('btnApplyAllArt').onclick = () => publishArtifacts(true);
+
+    $('codeEditor').addEventListener('input', () => {
+      if (!state.openFile) return;
+      state.openFile.content = $('codeEditor').value;
+      state.openFile.dirty = true;
+      $('editorDirtyDot').classList.remove('hidden');
+      $('btnSaveFile').disabled = false;
+      updateLineNumbers();
+    });
+    $('codeEditor').addEventListener('scroll', () => {
+      $('lineNumbers').scrollTop = $('codeEditor').scrollTop;
+    });
+    $('btnSaveFile').onclick = saveWorkspaceFile;
+    $('btnDeleteFile').onclick = async () => {
+      if (!state.openFile) return;
+      const p = state.openFile.path;
+      const ok = await confirmModal('Dosyayı Sil', `<p><strong class="mono">${esc(p)}</strong> silinsin mi?</p>`, 'Sil', 'btn-danger');
+      if (!ok) return;
+      try {
+        await api('/api/files/delete', { method: 'POST', body: { project: state.project, path: p, confirmed: true } });
+        state.openFile = null;
+        renderWorkspaceEditor();
+        await loadFiles();
+        toast(`Silindi: ${p}`, 'ok');
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    };
+    window.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && state.view === 'files' && state.filesMode === 'workspace') {
+        e.preventDefault();
+        saveWorkspaceFile();
+      }
+      if (e.key === 'Escape') {
+        closeDrawer();
+        closeModal();
+      }
+    });
+
+    // Skills view
+    $('btnLoadSamples').onclick = loadSampleSkills;
+    $('btnNewSkill').onclick = openNewSkillModal;
+    $('skillSearch').oninput = renderSkillsGrid;
+    document.querySelectorAll('#skillFilterToggle .seg-btn').forEach((b) => {
+      b.onclick = () => {
+        state.skillFilter = b.dataset.sfilter;
+        document.querySelectorAll('#skillFilterToggle .seg-btn').forEach((x) => x.classList.toggle('active', x === b));
+        renderSkillsGrid();
+      };
+    });
+
+    // Providers view
+    $('btnScanLocal').onclick = async () => {
+      try {
+        const res = await api('/api/providers/scan', { method: 'POST', body: {} });
+        state.bootstrap.detected = res.detected;
+        renderProvidersView();
+        toast('Yerel CLI ve Ollama taraması tamamlandı.', 'ok');
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    };
+    $('btnAddDetected').onclick = async () => {
+      try {
+        const res = await api('/api/providers/add-detected', { method: 'POST', body: {} });
+        state.bootstrap.accounts = res.accounts;
+        state.bootstrap.model_pool = res.model_pool;
+        updateModelSelectors();
+        updateTopbarQuotaAndCounts();
+        renderProvidersView();
+        toast(res.added.length ? `${res.added.length} yerel sağlayıcı eklendi!` : 'Kurulu CLI hesapları zaten kayıtlı.', 'ok');
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    };
+    $('btnRefreshAllHealth').onclick = async () => {
+      toast('Sağlayıcı sağlığı, canlı modeller ve kota okunuyor…', 'info');
+      try {
+        const res = await api('/api/providers/refresh-all', { method: 'POST', body: {} });
+        state.bootstrap.accounts = res.accounts;
+        state.bootstrap.model_pool = res.model_pool;
+        updateModelSelectors();
+        updateTopbarQuotaAndCounts();
+        renderProvidersView();
+        toast('Canlı kota ve model katalogları güncellendi!', 'ok');
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    };
+    $('btnAddAccount').onclick = openAddAccountModal;
+
+    // Analytics view
+    $('btnRefreshAnalytics').onclick = loadAnalytics;
+
+    // Observer sidebar
+    $('btnObserverSend').onclick = sendObserverPrompt;
+    $('observerInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendObserverPrompt();
+      }
+    });
+    $('btnClearObserver').onclick = async () => {
+      await api('/api/observer/clear', { method: 'POST', body: { project: state.project } });
+      state.observerMessages = [];
+      renderObserverMessages();
+    };
+
+    // Drawer / Modal backdrop close
+    $('btnCloseDrawer').onclick = closeDrawer;
+    $('drawerBackdrop').onclick = (e) => { if (e.target === $('drawerBackdrop')) closeDrawer(); };
+    $('btnCloseModal').onclick = closeModal;
+    $('modalBackdrop').onclick = (e) => { if (e.target === $('modalBackdrop')) closeModal(); };
+  }
+
+  async function init() {
+    bindEvents();
+    connectSSE();
+    try {
+      await loadBootstrap();
+    } catch (err) {
+      toast(`Başlatma hatası: ${err.message}`, 'err', 8000);
+    }
+  }
+
+  init();
+})();

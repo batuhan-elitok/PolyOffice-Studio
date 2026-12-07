@@ -746,6 +746,14 @@ def materialize_plan(office, project: str, draft: PlanDraft) -> tuple[list[Agent
     bindings: list[AgentBinding] = []
 
     with office.office.transaction():
+        office.db.execute(
+            """CREATE TABLE IF NOT EXISTS ui_multimodel_binding(
+                agent TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                effort TEXT NOT NULL
+            )"""
+        )
         existing_by_id = {a["id"]: a for a in office.agents(project)}
         for m in all_members:
             if m.employee_id and m.employee_id in existing_by_id:

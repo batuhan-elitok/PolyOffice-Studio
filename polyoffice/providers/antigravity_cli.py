@@ -254,16 +254,24 @@ class AntigravityCliAdapter:
         return models
 
     def build_argv(self, cmd_prefix: list[str], request: TurnRequest) -> list[str]:
-        argv = [*cmd_prefix, "--print", "--output-format", "stream-json", "--disable-slash-commands"]
-        if not request.allow_native_tools:
-            argv += ["--mode", "plan"]
+        argv = [
+            *cmd_prefix,
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+        ]
         model_flag = resolve_agy_model_flag(request.model, request.effort)
         if model_flag:
             argv += ["--model", model_flag]
-        if request.effort in ("low", "medium", "high", "xhigh", "max"):
+        # Avoid redundant --effort when slug already carries a tier suffix (e.g. gemini-4-neon-high)
+        if request.effort in ("low", "medium", "high", "xhigh", "max") and not (
+            model_flag and any(model_flag.endswith(suf) for suf in _TIER_SUFFIXES)
+        ):
             argv += ["--effort", request.effort]
         if request.session_id:
-            argv += ["--resume", request.session_id]
+            argv += ["--conversation", request.session_id]
         return argv
 
     def run_turn(
@@ -283,6 +291,7 @@ class AntigravityCliAdapter:
             else "Do not run shell commands, browser actions or modify local files directly. Reply only with the requested text/JSON.\n"
         )
         combined = f"{guard_prefix}{request.instruction}\n--- TASK DATA ---\n{request.prompt}"
+        stdin_payload = json.dumps({"event": "user", "message": {"content": combined}}, ensure_ascii=False) + "\n"
         resolved_model = resolve_agy_model_flag(request.model, request.effort) or request.model
 
         state = {
@@ -297,6 +306,27 @@ class AntigravityCliAdapter:
             "error_msg": "",
         }
 
+        def _capture_usage(u: dict):
+            if not isinstance(u, dict) or not u:
+                return
+            usage = normalize_usage(
+                {
+                    "input_tokens": u.get("input_tokens") or u.get("prompt_tokens"),
+                    "output_tokens": u.get("output_tokens") or u.get("completion_tokens") or u.get("candidates_tokens"),
+                    "cached_tokens": u.get("cached_tokens") or u.get("cache_read_tokens") or u.get("cache_read_input_tokens"),
+                    "reasoning_tokens": u.get("reasoning_tokens") or u.get("thinking_tokens") or u.get("thoughts_tokens"),
+                    "total_tokens": u.get("total_tokens"),
+                }
+            )
+            if usage:
+                state["usage"] = usage
+                safe_emit(on_event, TurnEvent("usage", usage=usage))
+
+        def _capture_session(sid):
+            if isinstance(sid, str) and sid and sid != state["session_id"]:
+                state["session_id"] = sid
+                safe_emit(on_event, TurnEvent("session", session_id=sid))
+
         def handle_line(raw_line: bytes):
             line = raw_line.strip()
             if not line:
@@ -307,15 +337,34 @@ class AntigravityCliAdapter:
                 return
             if not isinstance(ev, dict):
                 return
-            sid = ev.get("session_id") or ev.get("conversation_id")
-            if isinstance(sid, str) and sid and sid != state["session_id"]:
-                state["session_id"] = sid
-                safe_emit(on_event, TurnEvent("session", session_id=sid))
+            _capture_session(ev.get("session_id") or ev.get("conversation_id"))
             if isinstance(ev.get("model"), str) and ev["model"]:
                 state["model"] = ev["model"]
 
-            etype = str(ev.get("type", "")).lower()
-            if etype in ("delta", "text_delta", "message", "assistant", "content"):
+            etype = str(ev.get("event") or ev.get("type") or "").lower()
+
+            if etype == "init":
+                init_obj = ev.get("init") if isinstance(ev.get("init"), dict) else {}
+                _capture_session(init_obj.get("conversation_id"))
+                if isinstance(init_obj.get("model"), str) and init_obj["model"]:
+                    state["model"] = init_obj["model"]
+                safe_emit(on_event, TurnEvent("progress", detail="agy_init", model=state["model"]))
+            elif etype == "step_update":
+                su = ev.get("step_update") if isinstance(ev.get("step_update"), dict) else ev
+                _capture_session(su.get("conversation_id"))
+                td = su.get("text_delta")
+                if isinstance(td, str) and td:
+                    state["chunks"].append(td)
+                    safe_emit(on_event, TurnEvent("text_delta", text=td))
+                th = su.get("thinking_delta") or su.get("thinking") or su.get("thought")
+                if isinstance(th, str) and th:
+                    state["thinking"].append(th)
+                    safe_emit(on_event, TurnEvent("thinking_delta", text=th))
+                if isinstance(su.get("usage"), dict):
+                    _capture_usage(su["usage"])
+                if su.get("step_type") == "tool" and su.get("tool_name"):
+                    safe_emit(on_event, TurnEvent("progress", detail=f"tool:{su['tool_name']}"))
+            elif etype in ("delta", "text_delta", "message", "assistant", "content"):
                 text = ev.get("delta") or ev.get("text") or ev.get("content")
                 if isinstance(text, str) and text:
                     state["chunks"].append(text)
@@ -333,28 +382,18 @@ class AntigravityCliAdapter:
                 state["failed"] = True
                 msg = ev.get("message") or ev.get("error") or ""
                 state["error_msg"] = str(msg)[:240]
-            elif etype in ("result", "completed", "done") or ("response" in ev and "type" not in ev):
+            elif etype in ("result", "completed", "done") or ("response" in ev and not etype):
                 state["done"] = True
-                if ev.get("is_error") is True or str(ev.get("status", "ok")).lower() in ("error", "failed"):
+                res_obj = ev.get("result") if isinstance(ev.get("result"), dict) else ev
+                _capture_session(res_obj.get("conversation_id") or res_obj.get("session_id"))
+                status_val = str(res_obj.get("status", "ok")).lower()
+                if res_obj.get("is_error") is True or status_val in ("error", "failed", "canceled", "interrupted", "invalid"):
                     state["failed"] = True
-                    state["error_msg"] = str(ev.get("error") or ev.get("message") or "")[:240]
-                text = ev.get("result") or ev.get("response") or ev.get("text")
+                    state["error_msg"] = str(res_obj.get("error") or res_obj.get("message") or status_val)[:240]
+                text = res_obj.get("response") or (res_obj.get("result") if isinstance(res_obj.get("result"), str) else None) or res_obj.get("text")
                 if isinstance(text, str) and text:
                     state["result_text"] = text
-                u = ev.get("usage") or ev.get("stats") or {}
-                if isinstance(u, dict):
-                    usage = normalize_usage(
-                        {
-                            "input_tokens": u.get("input_tokens") or u.get("prompt_tokens"),
-                            "output_tokens": u.get("output_tokens") or u.get("completion_tokens") or u.get("candidates_tokens"),
-                            "cached_tokens": u.get("cached_tokens") or u.get("cache_read_input_tokens"),
-                            "reasoning_tokens": u.get("reasoning_tokens") or u.get("thoughts_tokens"),
-                            "total_tokens": u.get("total_tokens"),
-                        }
-                    )
-                    if usage:
-                        state["usage"] = usage
-                        safe_emit(on_event, TurnEvent("usage", usage=usage))
+                _capture_usage(res_obj.get("usage") or res_obj.get("stats") or {})
 
         with tempfile.TemporaryDirectory(prefix="polyoffice-agy-") as tmpdir:
             cwd = request.workdir or tmpdir
@@ -362,7 +401,7 @@ class AntigravityCliAdapter:
             env = sanitized_cli_env(strip_api_keys=True)
             returncode, stderr_text, _ = self._runner(
                 argv,
-                combined,
+                stdin_payload,
                 cwd=cwd,
                 env=env,
                 timeout=request.timeout_seconds,
@@ -375,12 +414,14 @@ class AntigravityCliAdapter:
             raise ProviderAuthError("Antigravity CLI oturumu açık değil. Terminalde `agy` çalıştırıp giriş yapın.", reason=diag)
         if diag == "agy_quota_limit":
             raise ProviderQuotaError("Antigravity CLI kota/kapasite sınırına ulaştı.", reason=diag, retryable=True)
-        final_text = "".join(state["chunks"]).strip() or state["result_text"]
+        final_text = "".join(state["chunks"]).strip() or state["result_text"].strip()
         if returncode != 0 or state["failed"] or (not state["done"] and not final_text):
+            raw_hint = state["error_msg"] or (stderr_text.strip().splitlines()[0] if stderr_text.strip() else "")
+            err_hint = f" — {raw_hint[:200]}" if raw_hint else ""
             raise ProviderUncertainError(
-                f"Antigravity CLI turu tamamlanmadı (kod={returncode}, tanı={diag}).",
+                f"Antigravity CLI turu tamamlanmadı (kod={returncode}, tanı={diag}){err_hint}.",
                 reason=diag,
-                diagnostics={"exit_code": returncode, "diagnostic": diag},
+                diagnostics={"exit_code": returncode, "diagnostic": diag, "error": raw_hint[:200]},
             )
         final_text = check_output_safety(final_text)
         safe_emit(

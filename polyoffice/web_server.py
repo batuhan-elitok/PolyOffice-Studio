@@ -1,0 +1,1670 @@
+"""PolyOffice Studio — Local Loopback HTTP + SSE Backend & Native Desktop App Launcher.
+
+Pure Python stdlib (`ThreadingHTTPServer`), zero external dependencies, strict 127.0.0.1
+binding with per-launch random session token + Origin CSRF protection.
+Reuses the exact same `DemoOffice`, `Workspace`, `ProviderVault` (Windows DPAPI),
+`BudgetGuard`, `ProviderRegistry`, `MultiAgentOrchestrator`, and `auto_planner` stores.
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from http import HTTPStatus
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import mimetypes
+import os
+from pathlib import Path
+import queue
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from uuid import uuid4
+import webbrowser
+
+from . import __version__
+from .auto_planner import (
+    DraftMember,
+    DraftTask,
+    PlanDraft,
+    approved_skills_catalog,
+    collect_model_pool,
+    ensure_sample_skills_approved,
+    materialize_plan,
+    plan_deterministic,
+    plan_with_manager_ai,
+)
+from .backup_bundle import _directory, maintenance_lock
+from .budget_guard import (
+    AccountProfile,
+    BillingMode,
+    BudgetGuard,
+    EFFORT_LEVELS,
+    ExecutionConsent,
+    ProviderKind,
+    default_billing_mode,
+    provider_family,
+)
+from .demo import DemoOffice, TITLES
+from .orchestrator import AgentBinding, MultiAgentOrchestrator
+from .providers import INSTALL_HINTS, ModelSpec, ProviderRegistry, TurnEvent, TurnRequest
+from .team import ROLE_DEPARTMENTS
+from .vault_v2 import ProviderVault
+from .workspace import Workspace
+
+WEB_UI_DIR = Path(__file__).resolve().parent / "web_ui"
+MAX_BODY_BYTES = 2 * 1024 * 1024
+
+KIND_LABELS = {
+    ProviderKind.ANTIGRAVITY_CLI: "Antigravity CLI (Gemini 4 Neon · Carbon · Claude 5.5)",
+    ProviderKind.CODEX_CLI: "Codex CLI (ChatGPT · GPT-5.4)",
+    ProviderKind.GEMINI_CLI: "Gemini CLI (Google Abonelik)",
+    ProviderKind.CLAUDE_CLI: "Claude Code CLI (Anthropic Abonelik)",
+    ProviderKind.OLLAMA_LOCAL: "Ollama (Yerel Loopback)",
+    ProviderKind.GEMINI_API: "Gemini API (Google AI Studio)",
+    ProviderKind.ANTHROPIC_API: "Anthropic Claude API",
+    ProviderKind.OPENAI_API: "OpenAI GPT API",
+    ProviderKind.MOCK: "Yerel Simülasyon (Mock)",
+}
+
+KIND_SHORT = {
+    ProviderKind.ANTIGRAVITY_CLI: "Antigravity",
+    ProviderKind.CODEX_CLI: "Codex CLI",
+    ProviderKind.GEMINI_CLI: "Gemini CLI",
+    ProviderKind.CLAUDE_CLI: "Claude CLI",
+    ProviderKind.OLLAMA_LOCAL: "Ollama",
+    ProviderKind.GEMINI_API: "Gemini API",
+    ProviderKind.ANTHROPIC_API: "Claude API",
+    ProviderKind.OPENAI_API: "OpenAI API",
+    ProviderKind.MOCK: "Mock",
+}
+
+BILLING_LABELS = {
+    BillingMode.SUBSCRIPTION_CLI: "Abonelik CLI",
+    BillingMode.LOCAL_ZERO_COST: "Yerel Ücretsiz",
+    BillingMode.FREE_TIER: "Ücretsiz Katman",
+    BillingMode.API_BUDGETED: "API (Bütçeli)",
+    BillingMode.MOCK: "Simülasyon",
+}
+
+SPECIALIST_ROLES = ("Developer", "Researcher", "QA", "Critic", "UX", "Prompt Architect")
+
+
+class _TestVaultCipher:
+    """In-memory XOR cipher used ONLY in isolated test mode (never Windows production)."""
+
+    def seal(self, raw: bytes) -> bytes:
+        return bytes(b ^ 0x5A for b in raw)
+
+    def unseal(self, raw: bytes) -> bytes:
+        return bytes(b ^ 0x5A for b in raw)
+
+
+class _OfficeActor:
+    """Owns a single DemoOffice SQLite connection on one dedicated thread."""
+
+    def __init__(self, db_path: Path):
+        self._db_path = db_path
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="polyoffice-db")
+        self._office: DemoOffice | None = None
+        self._closed = False
+        self._pool.submit(self._init_on_thread).result()
+
+    def _init_on_thread(self):
+        office = DemoOffice(self._db_path)
+        office.recover()
+        office.db.execute(
+            """CREATE TABLE IF NOT EXISTS ui_multimodel_binding(
+                agent TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                effort TEXT NOT NULL
+            )"""
+        )
+        if not office.projects():
+            office.create_project("SUBÜ ASIC")
+            office.seed_base("SUBÜ ASIC")
+        self._office = office
+
+    def call(self, fn):
+        if self._closed:
+            raise RuntimeError("OfficeActor kapalı.")
+        return self._pool.submit(lambda: fn(self._office)).result()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._pool.submit(lambda: self._office.close() if self._office else None).result(timeout=5)
+        except Exception:
+            pass
+        self._pool.shutdown(wait=False)
+
+
+class SSEHub:
+    """Thread-safe Server-Sent Events pub/sub broadcaster."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._clients: set[queue.Queue] = set()
+
+    def subscribe(self) -> queue.Queue:
+        q: queue.Queue = queue.Queue(maxsize=500)
+        with self._lock:
+            self._clients.add(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue) -> None:
+        with self._lock:
+            self._clients.discard(q)
+
+    def publish(self, event_type: str, data: dict) -> None:
+        payload = {"type": event_type, "at": time.time(), **data}
+        with self._lock:
+            clients = list(self._clients)
+        for q in clients:
+            try:
+                q.put_nowait(payload)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(payload)
+                except (queue.Empty, queue.Full):
+                    pass
+
+
+def compute_dag_waves(tasks: list[dict]) -> dict[str, int]:
+    """Compute 0-based parallel execution wave index for every DAG task."""
+    by_id = {t["id"]: list(t.get("depends_on") or []) for t in tasks}
+    memo: dict[str, int] = {}
+
+    def wave(tid: str, seen: set[str]) -> int:
+        if tid in memo:
+            return memo[tid]
+        if tid in seen or tid not in by_id:
+            return 0
+        deps = [d for d in by_id[tid] if d in by_id]
+        if not deps:
+            memo[tid] = 0
+            return 0
+        w = 1 + max(wave(d, seen | {tid}) for d in deps)
+        memo[tid] = w
+        return w
+
+    for tid in by_id:
+        wave(tid, set())
+    return memo
+
+
+def serialize_draft(draft: PlanDraft) -> dict:
+    tasks = [t.to_dict() for t in draft.tasks]
+    waves = compute_dag_waves(tasks)
+    for t in tasks:
+        t["wave"] = waves.get(t["id"], 0)
+    return {
+        "project": draft.project,
+        "goal": draft.goal,
+        "manager": draft.manager.to_dict(),
+        "members": [m.to_dict() for m in draft.members],
+        "tasks": tasks,
+        "rationale": draft.rationale,
+        "source": draft.source,
+        "reference": draft.reference,
+        "max_revisions": draft.max_revisions,
+    }
+
+
+def deserialize_draft(raw: dict, fallback_project: str = "") -> PlanDraft:
+    if not isinstance(raw, dict):
+        raise ValueError("Geçersiz plan verisi.")
+    m_raw = raw.get("manager")
+    if not isinstance(m_raw, dict):
+        raise ValueError("Yönetici bilgisi eksik.")
+
+    def _mk_member(item: dict) -> DraftMember:
+        return DraftMember(
+            temp_id=str(item.get("temp_id") or "m").strip(),
+            employee_id=item.get("employee_id") or None,
+            name=str(item.get("name") or "Uzman").strip(),
+            role=str(item.get("role") or "Developer").strip(),
+            department=str(item.get("department") or ROLE_DEPARTMENTS.get(str(item.get("role", "")), "Mühendislik")).strip(),
+            account_id=str(item.get("account_id") or "mock-local").strip(),
+            account_label=str(item.get("account_label") or item.get("account_id") or "Mock").strip(),
+            model=str(item.get("model") or "default").strip(),
+            effort=str(item.get("effort") or "default").strip() or "default",
+            skills=[str(s).strip() for s in (item.get("skills") or []) if str(s).strip()][:3],
+            locked=bool(item.get("locked", False)),
+            rationale=str(item.get("rationale") or ""),
+        )
+
+    members = [_mk_member(x) for x in (raw.get("members") or []) if isinstance(x, dict)]
+    tasks = []
+    for t in raw.get("tasks") or []:
+        if not isinstance(t, dict):
+            continue
+        tasks.append(
+            DraftTask(
+                id=str(t.get("id") or "").strip(),
+                member_id=str(t.get("member_id") or "").strip(),
+                agent_name=str(t.get("agent_name") or "").strip(),
+                role=str(t.get("role") or "Developer").strip(),
+                task=str(t.get("task") or "").strip(),
+                depends_on=[str(d).strip() for d in (t.get("depends_on") or []) if str(d).strip()],
+            )
+        )
+
+    draft = PlanDraft(
+        project=str(raw.get("project") or fallback_project).strip(),
+        goal=str(raw.get("goal") or "").strip(),
+        manager=_mk_member(m_raw),
+        members=members,
+        tasks=tasks,
+        rationale=str(raw.get("rationale") or ""),
+        source=str(raw.get("source") or "manual"),
+        reference=str(raw.get("reference") or ""),
+        max_revisions=max(0, min(5, int(raw.get("max_revisions", 2)))),
+    )
+    draft.validate()
+    return draft
+
+
+class StudioBackend:
+    """Core thread-safe state and service layer behind PolyOffice Studio."""
+
+    def __init__(self, base_dir: Path, *, enabled: bool = True, vault_dir: Path | None = None):
+        self.base_dir = Path(base_dir).resolve()
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        self.enabled = enabled
+        self.token = secrets.token_urlsafe(32)
+        self.db_path = self.base_dir / "demo.sqlite"
+
+        self.office_actor = _OfficeActor(self.db_path)
+        self.workspace = Workspace(
+            self.base_dir / "workspaces",
+            lambda p: self.office_actor.call(lambda o: any(x["name"] == p for x in o.projects())),
+        )
+
+        cipher = None if (enabled and os.name == "nt") else _TestVaultCipher()
+        resolved_vault = (
+            vault_dir
+            if vault_dir is not None
+            else (Path(os.environ["LOCALAPPDATA"]) / "PolyOffice")
+            if (enabled and os.name == "nt")
+            else (self.base_dir / "vault_test")
+        )
+        self.vault = ProviderVault(resolved_vault, cipher=cipher)
+        self.budget = BudgetGuard(self.base_dir / "multimodel-budget.sqlite")
+        self.registry = ProviderRegistry(self.vault, self.budget)
+        self.orchestrator = MultiAgentOrchestrator(self.base_dir / "multimodel-office.sqlite", self.registry)
+        self.orchestrator.recover()
+
+        self.sse = SSEHub()
+        self._lock = threading.RLock()
+        self.model_cache: dict[str, list[ModelSpec]] = {}
+        self.health_cache: dict[str, dict] = {}
+        self.detected_cache: dict[str, dict] = {}
+        self.job_cancels: dict[str, threading.Event] = {}
+        self.stream_buffers: dict[str, list[dict]] = {}
+        self.observer_history: dict[str, list[dict]] = {}
+        self.plan_cancels: dict[str, threading.Event] = {}
+        self.closed = False
+
+    def start_background_discovery(self) -> None:
+        """Warm up local CLI detection & live model/quota metadata in background without blocking startup."""
+        if not self.enabled:
+            return
+
+        def worker():
+            try:
+                self.scan_local()
+                accounts = self.vault.list_accounts()
+                local_cli_ids = [
+                    a.id
+                    for a in accounts
+                    if a.enabled and a.kind in (ProviderKind.ANTIGRAVITY_CLI, ProviderKind.CODEX_CLI, ProviderKind.GEMINI_CLI, ProviderKind.CLAUDE_CLI, ProviderKind.OLLAMA_LOCAL)
+                ]
+                for aid in local_cli_ids:
+                    if self.closed:
+                        return
+                    try:
+                        self.check_account_health(aid, publish=False)
+                    except Exception:
+                        pass
+                self.sse.publish("providers_updated", {"reason": "startup_discovery"})
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True, name="polyoffice-discovery").start()
+
+    def close(self) -> None:
+        self.closed = True
+        with self._lock:
+            for ev in list(self.job_cancels.values()) + list(self.plan_cancels.values()):
+                ev.set()
+        self.orchestrator.close()
+        self.budget.close()
+        self.office_actor.close()
+
+    # ---- Accounts & Providers ----
+
+    def all_accounts(self) -> list[AccountProfile]:
+        mock_acc = AccountProfile(
+            id="mock-local",
+            label="Yerel Simülasyon (Mock)",
+            kind=ProviderKind.MOCK,
+            billing_mode=BillingMode.MOCK,
+            default_model="mock-coder",
+        )
+        return [*self.vault.list_accounts(), mock_acc]
+
+    def serialize_account(self, acc: AccountProfile) -> dict:
+        with self._lock:
+            health = self.health_cache.get(acc.id)
+            models = self.model_cache.get(acc.id)
+        return {
+            "id": acc.id,
+            "label": acc.label,
+            "kind": acc.kind.value,
+            "kind_short": KIND_SHORT.get(acc.kind, acc.kind.value),
+            "kind_label": KIND_LABELS.get(acc.kind, acc.kind.value),
+            "family": provider_family(acc.kind),
+            "billing_mode": acc.billing_mode.value,
+            "billing_label": BILLING_LABELS.get(acc.billing_mode, acc.billing_mode.value),
+            "is_paid_api": acc.is_paid_api,
+            "enabled": acc.enabled,
+            "default_model": acc.default_model,
+            "cli_path": acc.cli_path,
+            "base_url": acc.base_url,
+            "max_concurrency": acc.max_concurrency,
+            "max_daily_calls": acc.max_daily_calls,
+            "max_daily_usd": acc.max_daily_usd,
+            "has_secret": acc.has_secret,
+            "health": health,
+            "models_cached": len(models) if models is not None else 0,
+        }
+
+    def serialize_model_pool(self) -> list[dict]:
+        accounts = self.all_accounts()
+        with self._lock:
+            cache_copy = dict(self.model_cache)
+        pool = collect_model_pool(accounts, model_cache=cache_copy, allow_paid_api=True)
+        return [
+            {
+                "account_id": c.account_id,
+                "account_label": c.account_label,
+                "kind": c.kind.value,
+                "kind_short": KIND_SHORT.get(c.kind, c.kind.value),
+                "family": c.family,
+                "billing_mode": c.billing_mode.value,
+                "is_paid_api": c.billing_mode is BillingMode.API_BUDGETED,
+                "model": c.model,
+                "effort": c.effort,
+                "display_name": c.display_name,
+            }
+            for c in pool
+        ]
+
+    def scan_local(self) -> dict[str, dict]:
+        found = self.registry.detect_local()
+        serialized: dict[str, dict] = {}
+        for pk, info in found.items():
+            serialized[pk.value] = {
+                "kind": pk.value,
+                "label": KIND_LABELS.get(pk, pk.value),
+                "short": KIND_SHORT.get(pk, pk.value),
+                "family": provider_family(pk),
+                "installed": bool(info.get("installed")),
+                "running": info.get("running"),
+                "version": info.get("version") or "",
+                "display_path": info.get("display_path") or "",
+                "install_hint": info.get("install_hint") or INSTALL_HINTS.get(pk, ""),
+            }
+        with self._lock:
+            self.detected_cache = serialized
+        return serialized
+
+    def add_detected_accounts(self) -> dict:
+        found = self.registry.detect_local()
+        to_add = {kind: info.get("display_path", "") for kind, info in found.items() if info.get("installed")}
+        added = self.vault.ensure_detected_accounts(to_add)
+        self.scan_local()
+        for acc in added:
+            if self.enabled:
+                try:
+                    self.check_account_health(acc.id, publish=False)
+                except Exception:
+                    pass
+        self.sse.publish("providers_updated", {"reason": "add_detected"})
+        return {
+            "added": [self.serialize_account(a) for a in added],
+            "accounts": [self.serialize_account(a) for a in self.all_accounts()],
+            "model_pool": self.serialize_model_pool(),
+        }
+
+    def check_account_health(self, acc_id: str, *, publish: bool = True) -> dict:
+        if not self.enabled and acc_id != "mock-local":
+            raise ValueError("İzole test modunda dış sağlayıcı taraması kapalı.")
+        health = self.registry.health_check(acc_id)
+        models = self.registry.list_models(acc_id) if health.ok else []
+        health_dict = {
+            "ok": health.ok,
+            "detail": health.detail,
+            "version": health.version,
+            "authenticated": health.authenticated,
+            "binary_path": health.binary_path,
+            "models_count": len(models) or health.models_count,
+            "usage": (health.diagnostics or {}).get("usage") or [],
+            "limits": (health.diagnostics or {}).get("limits") or {},
+            "checked_at": int(time.time()),
+        }
+        with self._lock:
+            self.health_cache[acc_id] = health_dict
+            if models:
+                self.model_cache[acc_id] = models
+        if publish:
+            self.sse.publish("providers_updated", {"account_id": acc_id})
+        return {
+            "account_id": acc_id,
+            "health": health_dict,
+            "models": [
+                {
+                    "id": m.id,
+                    "display_name": m.display_name,
+                    "efforts": list(m.efforts),
+                    "context_window": m.context_window,
+                    "supports_thinking": m.supports_thinking,
+                    "source": m.source,
+                }
+                for m in models
+            ],
+        }
+
+    # ---- Bootstrap & Projects ----
+
+    def bootstrap(self, requested_project: str | None = None) -> dict:
+        def _read_office(office: DemoOffice):
+            projects = office.projects()
+            active = requested_project if any(p["name"] == requested_project for p in projects) else (projects[0]["name"] if projects else "")
+            skills = approved_skills_catalog(office)
+            all_skills_count = len(office.skills())
+            return projects, active, skills, all_skills_count
+
+        projects, active, approved_skills, all_skills_count = self.office_actor.call(_read_office)
+        accounts = self.all_accounts()
+        with self._lock:
+            detected = dict(self.detected_cache)
+            active_jobs = list(self.job_cancels.keys())
+
+        return {
+            "version": __version__,
+            "enabled": self.enabled,
+            "projects": projects,
+            "active_project": active,
+            "accounts": [self.serialize_account(a) for a in accounts],
+            "model_pool": self.serialize_model_pool(),
+            "detected": detected,
+            "approved_skills": approved_skills,
+            "total_skills": all_skills_count,
+            "active_jobs": active_jobs,
+            "roles": list(SPECIALIST_ROLES),
+            "role_titles": TITLES,
+            "efforts": list(EFFORT_LEVELS),
+            "provider_kinds": [
+                {
+                    "kind": k.value,
+                    "label": KIND_LABELS[k],
+                    "short": KIND_SHORT[k],
+                    "default_billing": default_billing_mode(k).value,
+                    "install_hint": INSTALL_HINTS.get(k, ""),
+                    "is_api": k in (ProviderKind.OPENAI_API, ProviderKind.GEMINI_API, ProviderKind.ANTHROPIC_API),
+                }
+                for k in ProviderKind
+                if k is not ProviderKind.MOCK
+            ],
+            "billing_modes": [
+                {"value": b.value, "label": BILLING_LABELS[b]}
+                for b in BillingMode
+                if b is not BillingMode.MOCK
+            ],
+        }
+
+    def collect_reference_context(self, project: str, include_files: bool) -> str:
+        if not include_files or not project:
+            return ""
+        chunks = []
+        total = 0
+        for path, is_dir in self.workspace.entries(project):
+            if is_dir:
+                continue
+            try:
+                text, _ = self.workspace.read(project, path)
+            except (ValueError, OSError):
+                continue
+            piece = f"### {path}\n{text[:4000]}\n"
+            if total + len(piece.encode("utf-8")) > 40_000:
+                break
+            chunks.append(piece)
+            total += len(piece.encode("utf-8"))
+        return "\n".join(chunks)
+
+    # ---- Planning ----
+
+    def plan_local(self, body: dict) -> dict:
+        project = str(body.get("project") or "").strip()
+        goal = str(body.get("goal") or "").strip()
+        if not project:
+            raise ValueError("Proje belirtilmedi.")
+        if not goal:
+            raise ValueError("Önce görev hedefini yazın.")
+
+        mgr_choice = body.get("manager_choice")
+        mgr_tuple = None
+        if isinstance(mgr_choice, dict) and mgr_choice.get("account_id") and mgr_choice.get("model"):
+            mgr_tuple = (
+                str(mgr_choice["account_id"]),
+                str(mgr_choice["model"]),
+                str(mgr_choice.get("effort") or "default"),
+            )
+        allow_paid = bool(body.get("allow_paid_api", False))
+        include_files = bool(body.get("include_files", False))
+        max_revisions = max(0, min(5, int(body.get("max_revisions", 2))))
+        ref = self.collect_reference_context(project, include_files)
+        accounts = self.all_accounts()
+        with self._lock:
+            cache_copy = dict(self.model_cache)
+
+        draft = self.office_actor.call(
+            lambda office: plan_deterministic(
+                office,
+                project,
+                goal,
+                accounts=accounts,
+                model_cache=cache_copy,
+                manager_choice=mgr_tuple,
+                allow_paid_api=allow_paid,
+                reference=ref,
+                max_revisions=max_revisions,
+            )
+        )
+        return serialize_draft(draft)
+
+    def start_ai_plan(self, body: dict) -> dict:
+        project = str(body.get("project") or "").strip()
+        goal = str(body.get("goal") or "").strip()
+        if not project or not goal:
+            raise ValueError("Proje ve görev hedefi gerekli.")
+        mgr_choice = body.get("manager_choice") or {}
+        mgr_acc_id = str(mgr_choice.get("account_id") or "")
+        mgr_model = str(mgr_choice.get("model") or "")
+        mgr_effort = str(mgr_choice.get("effort") or "default")
+        accounts = self.all_accounts()
+        acc_map = {a.id: a for a in accounts}
+        mgr_acc = acc_map.get(mgr_acc_id)
+        if not mgr_acc:
+            raise ValueError("Seçilen Yönetici hesabı bulunamadı.")
+        if mgr_acc.kind is not ProviderKind.MOCK:
+            if not self.enabled:
+                raise ValueError("İzole test modunda dış AI çağrısı kapalı; Hızlı Plan veya Mock kullanın.")
+            if body.get("confirmed") is not True:
+                raise ValueError("Yönetici AI planlama için kullanıcı onayı gerekli.")
+
+        allow_paid = bool(body.get("allow_paid_api", False))
+        include_files = bool(body.get("include_files", False))
+        max_revisions = max(0, min(5, int(body.get("max_revisions", 2))))
+        ref = self.collect_reference_context(project, include_files)
+        plan_id = "plan-" + str(uuid4())[:8]
+        cancel_ev = threading.Event()
+        with self._lock:
+            self.plan_cancels[plan_id] = cancel_ev
+            cache_copy = dict(self.model_cache)
+
+        consent = ExecutionConsent(
+            allowed_accounts=frozenset({mgr_acc_id}),
+            allow_paid_api=allow_paid or mgr_acc.is_paid_api,
+            max_calls=2,
+            expires_at=time.time() + 300,
+            confirmed_by_user=True,
+        )
+
+        def on_event(ev: TurnEvent):
+            if ev.kind in ("text_delta", "thinking_delta", "progress") and (ev.text or ev.detail):
+                self.sse.publish(
+                    "plan_delta",
+                    {"plan_id": plan_id, "kind": ev.kind, "text": ev.text or "", "detail": ev.detail or ""},
+                )
+
+        def worker():
+            local_office = None
+            try:
+                local_office = DemoOffice(self.db_path)
+                draft = plan_with_manager_ai(
+                    local_office,
+                    self.registry,
+                    project,
+                    goal,
+                    consent,
+                    accounts=accounts,
+                    manager_choice=(mgr_acc_id, mgr_model, mgr_effort),
+                    model_cache=cache_copy,
+                    allow_paid_api=allow_paid,
+                    reference=ref,
+                    max_revisions=max_revisions,
+                    on_event=on_event,
+                    cancel_event=cancel_ev,
+                )
+                self.sse.publish("plan_done", {"plan_id": plan_id, "draft": serialize_draft(draft)})
+            except Exception as exc:
+                self.sse.publish("plan_error", {"plan_id": plan_id, "error": str(exc)})
+            finally:
+                if local_office is not None:
+                    try:
+                        local_office.close()
+                    except Exception:
+                        pass
+                with self._lock:
+                    self.plan_cancels.pop(plan_id, None)
+
+        threading.Thread(target=worker, daemon=True, name=f"polyoffice-{plan_id}").start()
+        return {"plan_id": plan_id, "status": "planning"}
+
+    # ---- Parallel DAG Jobs ----
+
+    def _build_consent(self, bindings: list[AgentBinding], *, allow_paid_api: bool, confirmed: bool) -> ExecutionConsent:
+        accounts = {a.id: a for a in self.all_accounts()}
+        paid_accounts = []
+        non_mock = False
+        for b in bindings:
+            acc = accounts.get(b.account_id)
+            if not acc:
+                raise ValueError(f"{b.name} için sağlayıcı hesabı bulunamadı.")
+            if acc.kind is not ProviderKind.MOCK:
+                non_mock = True
+                if not self.enabled:
+                    raise ValueError("İzole test modunda dış sağlayıcı çağrısı kapalı (Mock kullanın).")
+            if acc.is_paid_api:
+                paid_accounts.append(acc)
+        if non_mock and not confirmed:
+            raise ValueError("Canlı AI çalıştırması için açık kullanıcı onayı gerekli.")
+        if paid_accounts and not allow_paid_api:
+            names = ", ".join(a.label for a in paid_accounts)
+            raise ValueError(f"Ekipte ücretli API hesabı var ({names}). Devam etmek için ücretli API iznini onaylayın.")
+        return ExecutionConsent(
+            allowed_accounts=frozenset(b.account_id for b in bindings),
+            allow_paid_api=bool(paid_accounts and allow_paid_api),
+            allow_native_cli_tools=False,
+            max_calls=40,
+            expires_at=time.time() + 1800,
+            confirmed_by_user=True,
+        )
+
+    def start_job(self, body: dict) -> dict:
+        project = str(body.get("project") or "").strip()
+        draft_raw = body.get("draft")
+        if not project or not isinstance(draft_raw, dict):
+            raise ValueError("Geçerli proje ve plan verisi gerekli.")
+        draft = deserialize_draft(draft_raw, fallback_project=project)
+        autonomy = max(0, min(5, int(body.get("autonomy", 2))))
+        allow_paid = bool(body.get("allow_paid_api", False))
+        confirmed = bool(body.get("confirmed", False))
+
+        bindings, prebuilt_tasks = self.office_actor.call(lambda office: materialize_plan(office, project, draft))
+        consent = self._build_consent(bindings, allow_paid_api=allow_paid, confirmed=confirmed)
+        job_id = self.orchestrator.create_job(
+            project,
+            draft.goal,
+            bindings,
+            reference=draft.reference,
+            autonomy=autonomy,
+            max_revisions=draft.max_revisions,
+            prebuilt_tasks=prebuilt_tasks,
+        )
+        self._spawn_job_thread(job_id, consent)
+        return {"job_id": job_id, "job": self.serialize_job_detail(job_id)}
+
+    def resume_job(self, job_id: str, body: dict) -> dict:
+        job = self.orchestrator.get_job(job_id)
+        bindings = [AgentBinding.from_dict(a) for a in json.loads(job["agents"])]
+        consent = self._build_consent(
+            bindings,
+            allow_paid_api=bool(body.get("allow_paid_api", False)),
+            confirmed=bool(body.get("confirmed", False)),
+        )
+        self.orchestrator.resume_quota_paused(job_id)
+        self._spawn_job_thread(job_id, consent)
+        return {"job_id": job_id, "job": self.serialize_job_detail(job_id)}
+
+    def stop_job(self, job_id: str) -> dict:
+        with self._lock:
+            ev = self.job_cancels.get(job_id)
+        if ev:
+            ev.set()
+            self.sse.publish("job_stopping", {"job_id": job_id})
+            return {"stopped": True, "job_id": job_id}
+        return {"stopped": False, "job_id": job_id}
+
+    def _spawn_job_thread(self, job_id: str, consent: ExecutionConsent) -> None:
+        cancel_ev = threading.Event()
+        with self._lock:
+            self.job_cancels[job_id] = cancel_ev
+            self.stream_buffers[job_id] = []
+
+        last_snapshot_push = {"t": 0.0}
+
+        def on_stream(jid: str, nid: str, aname: str, ev: TurnEvent):
+            item = {
+                "job_id": jid,
+                "node_id": nid,
+                "agent_name": aname,
+                "kind": ev.kind,
+                "text": ev.text or "",
+                "detail": ev.detail or "",
+                "usage": ev.usage or {},
+                "model": ev.model or "",
+            }
+            if ev.kind in ("text_delta", "thinking_delta"):
+                with self._lock:
+                    buf = self.stream_buffers.setdefault(jid, [])
+                    buf.append(item)
+                    if len(buf) > 1500:
+                        del buf[:300]
+            self.sse.publish("stream", item)
+            now = time.monotonic()
+            if ev.kind in ("completed", "usage", "session") or (now - last_snapshot_push["t"] > 1.2):
+                last_snapshot_push["t"] = now
+                try:
+                    self.sse.publish("job_update", {"job_id": jid, "job": self.serialize_job_detail(jid, include_buffers=False)})
+                except Exception:
+                    pass
+
+        def worker():
+            try:
+                self.sse.publish("job_update", {"job_id": job_id, "job": self.serialize_job_detail(job_id, include_buffers=False)})
+                state = self.orchestrator.run(job_id, consent, cancel_event=cancel_ev, on_stream=on_stream)
+                self.sse.publish("job_done", {"job_id": job_id, "state": state, "job": self.serialize_job_detail(job_id, include_buffers=False)})
+            except Exception as exc:
+                self.sse.publish("job_error", {"job_id": job_id, "error": str(exc)})
+            finally:
+                with self._lock:
+                    self.job_cancels.pop(job_id, None)
+
+        threading.Thread(target=worker, daemon=True, name=f"polyoffice-job-{job_id[:8]}").start()
+
+    def list_jobs(self, project: str) -> list[dict]:
+        jobs = self.orchestrator.list_jobs(project)
+        out = []
+        with self._lock:
+            running_ids = set(self.job_cancels.keys())
+        for j in jobs:
+            nodes = self.orchestrator.nodes(j["id"])
+            arts = self.orchestrator.artifacts(j["id"])
+            total_tok = 0
+            completed_n = 0
+            for n in nodes:
+                if n["state"] == "completed":
+                    completed_n += 1
+                u = json.loads(n["usage"] or "{}")
+                if isinstance(u.get("total_tokens"), int):
+                    total_tok += u["total_tokens"]
+            out.append(
+                {
+                    "id": j["id"],
+                    "project": j["project"],
+                    "goal": j["goal"],
+                    "state": j["state"],
+                    "detail": j["detail"] or "",
+                    "round": j["round"],
+                    "max_revisions": j["max_revisions"],
+                    "created_at": j["created_at"],
+                    "updated_at": j["updated_at"],
+                    "node_count": len(nodes),
+                    "completed_nodes": completed_n,
+                    "artifact_count": len(arts),
+                    "total_tokens": total_tok,
+                    "is_active": j["id"] in running_ids,
+                }
+            )
+        return out
+
+    def serialize_job_detail(self, job_id: str, *, include_buffers: bool = True) -> dict:
+        job = self.orchestrator.get_job(job_id)
+        agents_list = json.loads(job["agents"])
+        agents_by_id = {a["id"]: a for a in agents_list}
+        acc_by_id = {a.id: a for a in self.all_accounts()}
+        raw_nodes = self.orchestrator.nodes(job_id)
+        waves = compute_dag_waves([{"id": n["node_id"], "depends_on": json.loads(n["depends_on"] or "[]")} for n in raw_nodes])
+
+        nodes_out = []
+        total_tokens = 0
+        total_usd = 0.0
+        for n in raw_nodes:
+            ag = agents_by_id.get(n["agent_id"], {})
+            acc = acc_by_id.get(n["account_id"])
+            usage = json.loads(n["usage"] or "{}")
+            findings = json.loads(n["findings"] or "[]")
+            if isinstance(usage.get("total_tokens"), int):
+                total_tokens += usage["total_tokens"]
+            total_usd += float(n["estimated_usd"] or 0.0)
+            nodes_out.append(
+                {
+                    "node_id": n["node_id"],
+                    "round": n["round"],
+                    "kind": n["kind"],
+                    "agent_id": n["agent_id"],
+                    "agent_name": ag.get("name", n["agent_id"]),
+                    "role": ag.get("role", ""),
+                    "department": ag.get("department", ""),
+                    "account_id": n["account_id"],
+                    "account_label": acc.label if acc else n["account_id"],
+                    "family": provider_family(acc.kind) if acc else "unknown",
+                    "model": n["model"],
+                    "effort": n["effort"],
+                    "task": n["task"],
+                    "depends_on": json.loads(n["depends_on"] or "[]"),
+                    "wave": waves.get(n["node_id"], 0),
+                    "state": n["state"],
+                    "answer": n["answer"] or "",
+                    "thinking": n["thinking"] or "",
+                    "usage": usage,
+                    "verdict": n["verdict"] or "",
+                    "findings": findings,
+                    "estimated_usd": float(n["estimated_usd"] or 0.0),
+                    "started_at": n["started_at"],
+                    "finished_at": n["finished_at"],
+                }
+            )
+
+        arts_out = [
+            {
+                "path": a["path"],
+                "node_id": a["node_id"],
+                "agent_id": a["agent_id"],
+                "agent_name": agents_by_id.get(a["agent_id"], {}).get("name", a["agent_id"]),
+                "bytes": len((a["content"] or "").encode("utf-8")),
+                "sha256": a["sha256"],
+                "published": bool(a["published"]),
+                "updated_at": a["updated_at"],
+            }
+            for a in self.orchestrator.artifacts(job_id)
+        ]
+
+        with self._lock:
+            is_active = job_id in self.job_cancels
+            buf = list(self.stream_buffers.get(job_id, [])) if include_buffers else []
+
+        return {
+            "id": job["id"],
+            "project": job["project"],
+            "goal": job["goal"],
+            "state": job["state"],
+            "detail": job["detail"] or "",
+            "round": job["round"],
+            "max_revisions": job["max_revisions"],
+            "created_at": job["created_at"],
+            "updated_at": job["updated_at"],
+            "is_active": is_active,
+            "agents": agents_list,
+            "nodes": nodes_out,
+            "artifacts": arts_out,
+            "total_tokens": total_tokens,
+            "total_usd": round(total_usd, 6),
+            "events": self.orchestrator.events(job_id)[-80:],
+            "stream_buffer": buf[-400:],
+        }
+
+    # ---- Skills ----
+
+    def list_skills(self) -> list[dict]:
+        def _load(office: DemoOffice):
+            rows = office.skills()
+            out = []
+            for r in rows:
+                desc = ""
+                for ln in (r.get("content") or "").splitlines():
+                    if ln.lower().startswith("description:"):
+                        desc = ln.split(":", 1)[1].strip()
+                        break
+                report = None
+                if r.get("report"):
+                    try:
+                        report = json.loads(r["report"])
+                    except ValueError:
+                        report = None
+                out.append(
+                    {
+                        "id": r["id"],
+                        "name": r["name"],
+                        "source": r["source"],
+                        "state": r["state"],
+                        "archived": bool(r.get("archived")),
+                        "description": desc,
+                        "content": r["content"],
+                        "report": report,
+                    }
+                )
+            return out
+
+        return self.office_actor.call(_load)
+
+    def load_sample_skills(self, project: str) -> dict:
+        added = self.office_actor.call(lambda office: ensure_sample_skills_approved(office, project))
+        skills = self.list_skills()
+        approved = [s for s in skills if s["state"] == "approved" and not s["archived"]]
+        return {"added": added, "approved_count": len(approved), "skills": skills}
+
+    def create_skill(self, body: dict) -> dict:
+        name = str(body.get("name") or "").strip().lower()
+        description = str(body.get("description") or "").strip()
+        content_body = str(body.get("body") or "").strip()
+        raw_md = str(body.get("raw_markdown") or "").strip()
+        if raw_md:
+            md = raw_md
+        else:
+            if not name or not content_body:
+                raise ValueError("Skill adı (kebab-case) ve içerik gerekli.")
+            md = f"---\nname: {name}\ndescription: {description or name}\n---\n\n{content_body}\n"
+
+        auto_approve = bool(body.get("auto_approve", False))
+        confirmed = bool(body.get("confirmed", False))
+
+        def _create(office: DemoOffice):
+            sid = office.import_text(md, "studio-ui")
+            report = office.inspect_skill(sid)
+            if auto_approve and confirmed and report.get("passed"):
+                office.decide_skill(sid, True, confirmed=True)
+            return sid, report
+
+        sid, report = self.office_actor.call(_create)
+        return {"id": sid, "report": report, "skills": self.list_skills()}
+
+    def decide_skill(self, sid: str, body: dict) -> dict:
+        approve = bool(body.get("approve", True))
+        confirmed = bool(body.get("confirmed", False))
+
+        def _decide(office: DemoOffice):
+            row = office.db.execute("SELECT state, report FROM demo_skill WHERE id=?", (sid,)).fetchone()
+            if not row:
+                raise LookupError("Skill bulunamadı.")
+            if row["state"] == "lab" and not row["report"]:
+                office.inspect_skill(sid)
+            office.decide_skill(sid, approve, confirmed=confirmed)
+
+        self.office_actor.call(_decide)
+        return {"id": sid, "skills": self.list_skills()}
+
+    # ---- Observer (Danışman) ----
+
+    def ask_observer(self, body: dict) -> dict:
+        project = str(body.get("project") or "").strip()
+        prompt = str(body.get("prompt") or "").strip()
+        account_id = str(body.get("account_id") or "mock-local").strip()
+        model = str(body.get("model") or "mock-coder").strip()
+        effort = str(body.get("effort") or "default").strip()
+        include_files = bool(body.get("include_files", True))
+        confirmed = bool(body.get("confirmed", False))
+        if not project or not prompt:
+            raise ValueError("Proje ve soru metni gerekli.")
+
+        accounts = {a.id: a for a in self.all_accounts()}
+        acc = accounts.get(account_id)
+        if not acc:
+            raise ValueError("Seçilen Danışman hesabı bulunamadı.")
+        if acc.kind is not ProviderKind.MOCK:
+            if not self.enabled:
+                raise ValueError("İzole test modunda dış Danışman çağrısı kapalı (Mock seçin).")
+            if not confirmed:
+                raise ValueError("Canlı Danışman çağrısı için onay gerekli.")
+
+        ask_id = "obs-" + str(uuid4())[:8]
+        ref = self.collect_reference_context(project, include_files)
+        with self._lock:
+            hist = self.observer_history.setdefault(project, [])
+            hist.append({"id": ask_id + "-u", "role": "user", "text": prompt, "at": int(time.time())})
+            recent = hist[-8:]
+
+        transcript = "\n".join(f"{'Kullanıcı' if m['role'] == 'user' else 'Danışman'}: {m['text'][:1500]}" for m in recent)
+        full_prompt = f"Proje: {project}\n\nSon Sohbet:\n{transcript}"
+        if ref:
+            full_prompt += f"\n\nProje Dosyaları:\n{ref[:16000]}"
+
+        consent = ExecutionConsent(
+            allowed_accounts=frozenset({account_id}),
+            allow_paid_api=acc.is_paid_api and bool(body.get("allow_paid_api", False)),
+            max_calls=2,
+            expires_at=time.time() + 300,
+            confirmed_by_user=True,
+        )
+
+        def on_event(ev: TurnEvent):
+            if ev.kind in ("text_delta", "thinking_delta") and ev.text:
+                self.sse.publish("observer_delta", {"ask_id": ask_id, "project": project, "kind": ev.kind, "text": ev.text})
+
+        def worker():
+            try:
+                req = TurnRequest(
+                    account_id=account_id,
+                    model=model,
+                    effort=effort,
+                    instruction=(
+                        "Sen PolyOffice Danışmanısın (bağımsız, salt-okunur mimari ve geliştirme asistanı). "
+                        "Doğrudan dosya değiştirme veya görev tetikleme yetkin yok; kullanıcıya net, teknik, "
+                        "kısa ve uygulanabilir Türkçe yanıt ver."
+                    ),
+                    prompt=full_prompt,
+                    metadata={"kind": "observer", "project": project},
+                )
+                res = self.registry.execute_turn(req, consent, job_id=ask_id, step_id="observer", on_event=on_event)
+                msg = {
+                    "id": ask_id,
+                    "role": "assistant",
+                    "text": res.text,
+                    "model": res.model,
+                    "usage": res.usage,
+                    "at": int(time.time()),
+                }
+                with self._lock:
+                    self.observer_history.setdefault(project, []).append(msg)
+                self.sse.publish("observer_done", {"ask_id": ask_id, "project": project, "message": msg})
+            except Exception as exc:
+                self.sse.publish("observer_error", {"ask_id": ask_id, "project": project, "error": str(exc)})
+
+        threading.Thread(target=worker, daemon=True, name=f"polyoffice-{ask_id}").start()
+        return {"ask_id": ask_id}
+
+    # ---- Analytics ----
+
+    def analytics(self, project: str) -> dict:
+        jobs = self.list_jobs(project)
+        groups = self.orchestrator.usage_summary(project)
+        by_model = sorted([g for g in groups.values() if g["dimension"] == "model"], key=lambda x: x["total_tokens"], reverse=True)
+        by_agent = sorted([g for g in groups.values() if g["dimension"] == "agent"], key=lambda x: x["total_tokens"], reverse=True)
+        by_account = sorted([g for g in groups.values() if g["dimension"] == "account"], key=lambda x: x["total_tokens"], reverse=True)
+        total_tokens = sum(g["total_tokens"] for g in by_model)
+        total_calls = sum(g["calls"] for g in by_model)
+        total_usd = round(sum(g["estimated_usd"] for g in by_model), 6)
+        completed = sum(1 for j in jobs if j["state"] == "completed")
+        artifacts = sum(j["artifact_count"] for j in jobs)
+        return {
+            "kpi": {
+                "total_jobs": len(jobs),
+                "completed_jobs": completed,
+                "total_calls": total_calls,
+                "total_tokens": total_tokens,
+                "total_usd": total_usd,
+                "total_artifacts": artifacts,
+            },
+            "by_model": by_model,
+            "by_agent": by_agent,
+            "by_account": by_account,
+            "jobs": jobs,
+        }
+
+
+def make_handler(backend: StudioBackend):
+    class StudioHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            # Quiet local desktop server logs
+            pass
+
+        def _origin_ok(self) -> bool:
+            origin = self.headers.get("Origin")
+            if not origin:
+                return True
+            parsed = urllib.parse.urlparse(origin)
+            return parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost")
+
+        def _extract_token(self, query: dict[str, list[str]]) -> str:
+            hdr = self.headers.get("X-PolyOffice-Token", "").strip()
+            if hdr:
+                return hdr
+            qtok = (query.get("token") or [""])[0].strip()
+            if qtok:
+                return qtok
+            raw_cookie = self.headers.get("Cookie", "")
+            if raw_cookie:
+                c = SimpleCookie()
+                try:
+                    c.load(raw_cookie)
+                except Exception:
+                    pass
+                if "po_session" in c:
+                    return c["po_session"].value.strip()
+            return ""
+
+        def _authorized(self, query: dict[str, list[str]]) -> bool:
+            tok = self._extract_token(query)
+            return bool(tok) and secrets.compare_digest(tok, backend.token)
+
+        def _send_common_headers(self, content_type: str, length: int | None = None, *, extra_headers: list[tuple[str, str]] | None = None):
+            self.send_header("Content-Type", content_type)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'",
+            )
+            if length is not None:
+                self.send_header("Content-Length", str(length))
+            for k, v in (extra_headers or ()):
+                self.send_header(k, v)
+
+        def _send_json(self, payload: dict | list, status: int = 200):
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self._send_common_headers("application/json; charset=utf-8", len(raw))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_error_json(self, message: str, status: int = 400):
+            self._send_json({"error": message}, status=status)
+
+        def _read_json(self) -> dict:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length < 0 or length > MAX_BODY_BYTES:
+                raise ValueError("İstek gövdesi izin verilen boyutu aşıyor.")
+            raw = self.rfile.read(length) if length else b"{}"
+            if not raw.strip():
+                return {}
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("JSON nesnesi bekleniyordu.")
+            return data
+
+        def _serve_static(self, rel_name: str, *, set_cookie: bool = False):
+            clean = Path(rel_name).name
+            target = (WEB_UI_DIR / clean).resolve()
+            if target.parent != WEB_UI_DIR.resolve() or not target.is_file():
+                self._send_error_json("Dosya bulunamadı.", 404)
+                return
+            data = target.read_bytes()
+            ctype, _ = mimetypes.guess_type(str(target))
+            if clean.endswith(".js"):
+                ctype = "application/javascript; charset=utf-8"
+            elif clean.endswith(".css"):
+                ctype = "text/css; charset=utf-8"
+            elif clean.endswith(".html"):
+                ctype = "text/html; charset=utf-8"
+            elif clean.endswith(".svg"):
+                ctype = "image/svg+xml"
+            else:
+                ctype = ctype or "application/octet-stream"
+            extra = []
+            if set_cookie:
+                extra.append(("Set-Cookie", f"po_session={backend.token}; HttpOnly; SameSite=Strict; Path=/"))
+            self.send_response(200)
+            self._send_common_headers(ctype, len(data), extra_headers=extra)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _handle_sse(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            q = backend.sse.subscribe()
+            try:
+                hello = json.dumps({"type": "hello", "version": __version__}).encode("utf-8")
+                self.wfile.write(b"event: hello\ndata: " + hello + b"\n\n")
+                self.wfile.flush()
+                while not backend.closed:
+                    try:
+                        ev = q.get(timeout=12.0)
+                        etype = str(ev.get("type") or "message")
+                        chunk = f"event: {etype}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8")
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                    except queue.Empty:
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                backend.sse.unsubscribe(q)
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            query = urllib.parse.parse_qs(parsed.query)
+
+            if path == "/" or path == "/index.html":
+                if not self._authorized(query):
+                    self.send_response(401)
+                    body = b"<h1>401 Unauthorized</h1><p>PolyOffice Studio must be opened via its authenticated local launcher URL.</p>"
+                    self._send_common_headers("text/html; charset=utf-8", len(body))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self._serve_static("index.html", set_cookie=True)
+                return
+
+            if path.startswith("/assets/"):
+                if not self._authorized(query):
+                    self._send_error_json("Yetkisiz erişim.", 401)
+                    return
+                self._serve_static(path[len("/assets/"):])
+                return
+
+            if not self._origin_ok() or not self._authorized(query):
+                self._send_error_json("Yetkisiz erişim.", 401)
+                return
+
+            try:
+                if path == "/api/events":
+                    self._handle_sse()
+                    return
+                if path == "/api/bootstrap":
+                    proj = (query.get("project") or [None])[0]
+                    self._send_json(backend.bootstrap(proj))
+                    return
+                if path == "/api/skills":
+                    self._send_json({"skills": backend.list_skills()})
+                    return
+                if path == "/api/jobs":
+                    proj = (query.get("project") or [""])[0]
+                    self._send_json({"jobs": backend.list_jobs(proj)})
+                    return
+                if path.startswith("/api/jobs/") and "/artifacts/" in path and path.endswith("/diff"):
+                    rest = path[len("/api/jobs/"):]
+                    job_id, tail = rest.split("/artifacts/", 1)
+                    rel_path = urllib.parse.unquote(tail[: -len("/diff")])
+                    job = backend.orchestrator.get_job(job_id)
+                    arts = backend.orchestrator.artifacts(job_id)
+                    art = next((a for a in arts if a["path"] == rel_path), None)
+                    if not art:
+                        self._send_error_json("Aday dosya bulunamadı.", 404)
+                        return
+                    diff_txt = backend.orchestrator.artifact_diff(job_id, rel_path, backend.workspace, job["project"])
+                    ws_exists = False
+                    try:
+                        backend.workspace.read(job["project"], rel_path)
+                        ws_exists = True
+                    except Exception:
+                        ws_exists = False
+                    self._send_json(
+                        {
+                            "path": rel_path,
+                            "diff": diff_txt,
+                            "content": art["content"],
+                            "published": bool(art["published"]),
+                            "workspace_exists": ws_exists,
+                            "bytes": len((art["content"] or "").encode("utf-8")),
+                        }
+                    )
+                    return
+                if path.startswith("/api/jobs/"):
+                    job_id = urllib.parse.unquote(path[len("/api/jobs/"):])
+                    self._send_json(backend.serialize_job_detail(job_id))
+                    return
+                if path == "/api/files":
+                    proj = (query.get("project") or [""])[0]
+                    entries = backend.workspace.entries(proj)
+                    self._send_json({"project": proj, "entries": [{"path": p, "is_dir": d} for p, d in entries]})
+                    return
+                if path == "/api/files/read":
+                    proj = (query.get("project") or [""])[0]
+                    rel = (query.get("path") or [""])[0]
+                    text, digest_sha = backend.workspace.read(proj, rel)
+                    self._send_json({"project": proj, "path": rel, "content": text, "sha256": digest_sha})
+                    return
+                if path == "/api/observer":
+                    proj = (query.get("project") or [""])[0]
+                    with backend._lock:
+                        msgs = list(backend.observer_history.get(proj, []))
+                    self._send_json({"project": proj, "messages": msgs})
+                    return
+                if path == "/api/analytics":
+                    proj = (query.get("project") or [""])[0]
+                    self._send_json(backend.analytics(proj))
+                    return
+                self._send_error_json("Bilinmeyen uç nokta.", 404)
+            except LookupError as exc:
+                self._send_error_json(str(exc), 404)
+            except Exception as exc:
+                self._send_error_json(str(exc), 400)
+
+        def do_POST(self):
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            query = urllib.parse.parse_qs(parsed.query)
+
+            if not self._origin_ok() or not self._authorized(query):
+                self._send_error_json("Yetkisiz erişim.", 401)
+                return
+
+            try:
+                body = self._read_json()
+
+                if path == "/api/projects":
+                    name = str(body.get("name") or "").strip()
+                    autonomy = int(body.get("autonomy", 2))
+                    created = backend.office_actor.call(
+                        lambda o: (o.create_project(name, autonomy), o.seed_base(name))[0]
+                    )
+                    self._send_json({"project": created, "projects": backend.office_actor.call(lambda o: o.projects())})
+                    return
+
+                if path == "/api/providers/scan":
+                    self._send_json({"detected": backend.scan_local()})
+                    return
+
+                if path == "/api/providers/add-detected":
+                    self._send_json(backend.add_detected_accounts())
+                    return
+
+                if path == "/api/providers/accounts":
+                    kind = ProviderKind(str(body.get("kind") or ""))
+                    if kind is ProviderKind.MOCK:
+                        raise ValueError("Mock hesabı zaten yerleşik olarak mevcut.")
+                    bm = BillingMode(str(body.get("billing_mode") or default_billing_mode(kind).value))
+                    is_api = kind in (ProviderKind.OPENAI_API, ProviderKind.GEMINI_API, ProviderKind.ANTHROPIC_API)
+                    secret = str(body.get("secret") or "").strip() if is_api else None
+                    acc = backend.vault.add_account(
+                        label=str(body.get("label") or KIND_SHORT[kind]).strip(),
+                        kind=kind,
+                        billing_mode=bm,
+                        secret=secret,
+                        cli_path=str(body.get("cli_path") or "").strip() if kind.value.endswith("_cli") else "",
+                        base_url=str(body.get("base_url") or "").strip() if kind is ProviderKind.OLLAMA_LOCAL else "",
+                        default_model=str(body.get("default_model") or "").strip(),
+                        max_concurrency=int(body.get("max_concurrency", 2)),
+                        max_daily_calls=int(body.get("max_daily_calls", 200)),
+                        max_daily_usd=float(body.get("max_daily_usd", 0.0)),
+                    )
+                    backend.sse.publish("providers_updated", {"account_id": acc.id})
+                    self._send_json(
+                        {
+                            "account": backend.serialize_account(acc),
+                            "accounts": [backend.serialize_account(a) for a in backend.all_accounts()],
+                            "model_pool": backend.serialize_model_pool(),
+                        }
+                    )
+                    return
+
+                if path.startswith("/api/providers/accounts/") and path.endswith("/health"):
+                    acc_id = urllib.parse.unquote(path[len("/api/providers/accounts/") : -len("/health")])
+                    res = backend.check_account_health(acc_id)
+                    res["accounts"] = [backend.serialize_account(a) for a in backend.all_accounts()]
+                    res["model_pool"] = backend.serialize_model_pool()
+                    self._send_json(res)
+                    return
+
+                if path == "/api/providers/refresh-all":
+                    results = []
+                    for acc in backend.all_accounts():
+                        if acc.kind is ProviderKind.MOCK:
+                            continue
+                        if not backend.enabled:
+                            continue
+                        try:
+                            results.append(backend.check_account_health(acc.id, publish=False))
+                        except Exception as exc:
+                            results.append({"account_id": acc.id, "error": str(exc)})
+                    backend.sse.publish("providers_updated", {"reason": "refresh_all"})
+                    self._send_json(
+                        {
+                            "results": results,
+                            "accounts": [backend.serialize_account(a) for a in backend.all_accounts()],
+                            "model_pool": backend.serialize_model_pool(),
+                        }
+                    )
+                    return
+
+                if path == "/api/plan/local":
+                    self._send_json({"draft": backend.plan_local(body)})
+                    return
+
+                if path == "/api/plan/ai":
+                    self._send_json(backend.start_ai_plan(body))
+                    return
+
+                if path == "/api/plan/validate":
+                    draft = deserialize_draft(body.get("draft") or {})
+                    self._send_json({"valid": True, "draft": serialize_draft(draft)})
+                    return
+
+                if path == "/api/jobs/start":
+                    self._send_json(backend.start_job(body))
+                    return
+
+                if path.startswith("/api/jobs/") and path.endswith("/stop"):
+                    job_id = urllib.parse.unquote(path[len("/api/jobs/") : -len("/stop")])
+                    self._send_json(backend.stop_job(job_id))
+                    return
+
+                if path.startswith("/api/jobs/") and path.endswith("/resume"):
+                    job_id = urllib.parse.unquote(path[len("/api/jobs/") : -len("/resume")])
+                    self._send_json(backend.resume_job(job_id, body))
+                    return
+
+                if path.startswith("/api/jobs/") and path.endswith("/artifacts/publish"):
+                    job_id = urllib.parse.unquote(path[len("/api/jobs/") : -len("/artifacts/publish")])
+                    if body.get("confirmed") is not True:
+                        raise ValueError("Dosyaları projeye uygulamak için açık kullanıcı onayı gerekli.")
+                    project = str(body.get("project") or "").strip()
+                    paths = [str(p) for p in (body.get("paths") or [])]
+                    if not paths:
+                        raise ValueError("Uygulanacak en az bir dosya seçin.")
+                    written = backend.orchestrator.publish_artifacts(job_id, paths, backend.workspace, project)
+                    backend.sse.publish("files_updated", {"project": project, "paths": written})
+                    self._send_json({"written": written, "job": backend.serialize_job_detail(job_id, include_buffers=False)})
+                    return
+
+                if path == "/api/files/create":
+                    proj = str(body.get("project") or "").strip()
+                    rel = str(body.get("path") or "").strip()
+                    is_dir = bool(body.get("is_dir", False))
+                    backend.workspace.create(proj, rel, directory=is_dir)
+                    backend.sse.publish("files_updated", {"project": proj, "paths": [rel]})
+                    self._send_json({"created": rel, "is_dir": is_dir})
+                    return
+
+                if path == "/api/files/save":
+                    proj = str(body.get("project") or "").strip()
+                    rel = str(body.get("path") or "").strip()
+                    content = str(body.get("content") or "")
+                    expected = str(body.get("expected_sha") or "")
+                    new_sha = backend.workspace.save(proj, rel, content, expected)
+                    self._send_json({"path": rel, "sha256": new_sha})
+                    return
+
+                if path == "/api/files/delete":
+                    proj = str(body.get("project") or "").strip()
+                    rel = str(body.get("path") or "").strip()
+                    confirmed = bool(body.get("confirmed", False))
+                    backend.workspace.delete(proj, rel, confirmed=confirmed)
+                    backend.sse.publish("files_updated", {"project": proj, "paths": [rel]})
+                    self._send_json({"deleted": rel})
+                    return
+
+                if path == "/api/skills/load-samples":
+                    proj = str(body.get("project") or "").strip()
+                    self._send_json(backend.load_sample_skills(proj))
+                    return
+
+                if path == "/api/skills/create":
+                    self._send_json(backend.create_skill(body))
+                    return
+
+                if path.startswith("/api/skills/") and path.endswith("/decide"):
+                    sid = urllib.parse.unquote(path[len("/api/skills/") : -len("/decide")])
+                    self._send_json(backend.decide_skill(sid, body))
+                    return
+
+                if path == "/api/observer/ask":
+                    self._send_json(backend.ask_observer(body))
+                    return
+
+                if path == "/api/observer/clear":
+                    proj = str(body.get("project") or "").strip()
+                    with backend._lock:
+                        backend.observer_history[proj] = []
+                    self._send_json({"cleared": True})
+                    return
+
+                self._send_error_json("Bilinmeyen uç nokta.", 404)
+            except LookupError as exc:
+                self._send_error_json(str(exc), 404)
+            except Exception as exc:
+                self._send_error_json(str(exc), 400)
+
+        def do_DELETE(self):
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            query = urllib.parse.parse_qs(parsed.query)
+
+            if not self._origin_ok() or not self._authorized(query):
+                self._send_error_json("Yetkisiz erişim.", 401)
+                return
+
+            try:
+                if path.startswith("/api/providers/accounts/"):
+                    acc_id = urllib.parse.unquote(path[len("/api/providers/accounts/"):])
+                    if acc_id == "mock-local":
+                        raise ValueError("Yerleşik Mock hesabı silinemez.")
+                    backend.vault.delete_account(acc_id)
+                    with backend._lock:
+                        backend.model_cache.pop(acc_id, None)
+                        backend.health_cache.pop(acc_id, None)
+                    backend.sse.publish("providers_updated", {"deleted": acc_id})
+                    self._send_json(
+                        {
+                            "deleted": acc_id,
+                            "accounts": [backend.serialize_account(a) for a in backend.all_accounts()],
+                            "model_pool": backend.serialize_model_pool(),
+                        }
+                    )
+                    return
+                self._send_error_json("Bilinmeyen uç nokta.", 404)
+            except Exception as exc:
+                self._send_error_json(str(exc), 400)
+
+    return StudioHandler
+
+
+class StudioServer:
+    """Lifecycle wrapper around ThreadingHTTPServer + StudioBackend."""
+
+    def __init__(self, base_dir: Path, *, port: int = 0, enabled: bool = True, vault_dir: Path | None = None):
+        self.backend = StudioBackend(base_dir, enabled=enabled, vault_dir=vault_dir)
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(self.backend))
+        self.httpd.daemon_threads = True
+        self.port = int(self.httpd.server_address[1])
+        self._thread: threading.Thread | None = None
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/?token={self.backend.token}"
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def start(self, *, background_discovery: bool = True) -> None:
+        if background_discovery:
+            self.backend.start_background_discovery()
+        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True, name="polyoffice-http")
+        self._thread.start()
+
+    def stop(self) -> None:
+        try:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+        except Exception:
+            pass
+        self.backend.close()
+
+
+def _find_chromium_app_browser() -> str | None:
+    if os.name == "nt":
+        candidates = (
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Google" / "Chrome" / "Application" / "chrome.exe",
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Google" / "Chrome" / "Application" / "chrome.exe",
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Google" / "Chrome" / "Application" / "chrome.exe",
+        )
+        for p in candidates:
+            if p.is_file():
+                return str(p)
+    for name in ("msedge", "google-chrome", "chromium", "chromium-browser"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def launch_desktop_window(url: str, data_dir: Path) -> subprocess.Popen | None:
+    """Open PolyOffice Studio in a frameless native Edge/Chrome app window."""
+    browser = _find_chromium_app_browser()
+    if browser:
+        profile_dir = data_dir / "studio-app-profile"
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        args = [
+            browser,
+            f"--app={url}",
+            "--window-size=1480,920",
+            f"--user-data-dir={profile_dir}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+        ]
+        try:
+            return subprocess.Popen(args)
+        except OSError:
+            pass
+    webbrowser.open(url)
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="PolyOffice Studio — Çoklu AI Ofis Masaüstü Uygulaması")
+    parser.add_argument("--data-dir", type=Path, help="İzole veri klasörü (test modu)")
+    parser.add_argument("--port", type=int, default=0, help="Yerel 127.0.0.1 portu (0 = otomatik)")
+    parser.add_argument("--no-browser", action="store_true", help="Tarayıcı penceresi açmadan yalnız sunucuyu başlat")
+    args = parser.parse_args(argv)
+
+    base = args.data_dir or (
+        Path(os.environ["LOCALAPPDATA"]) / "PolyOfficeDemo"
+        if os.name == "nt"
+        else Path.home() / ".local" / "share" / "PolyOfficeDemo"
+    )
+    enabled = args.data_dir is None
+    base = _directory(base, create=True)
+    with maintenance_lock(base):
+        server = StudioServer(base, port=args.port, enabled=enabled)
+        server.start(background_discovery=enabled)
+        print(f"PolyOffice Studio v{__version__} hazır: {server.url}", flush=True)
+        proc = None
+        t0 = time.monotonic()
+        if not args.no_browser:
+            proc = launch_desktop_window(server.url, base)
+        try:
+            if proc is not None:
+                proc.wait()
+                # If Edge/Chrome handed off the window to an existing browser process immediately,
+                # keep the local server alive until user closes the console / Ctrl+C.
+                if time.monotonic() - t0 < 3.0:
+                    while not server.backend.closed:
+                        time.sleep(0.5)
+            else:
+                while not server.backend.closed:
+                    time.sleep(0.5)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

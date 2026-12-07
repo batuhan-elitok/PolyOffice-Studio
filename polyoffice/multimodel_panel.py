@@ -112,6 +112,7 @@ class MultiModelPanel:
         self.job_map: dict[str, str] = {}
         self._stream_buffers: dict[str, list[str]] = {}
         self._cli_rows: dict[ProviderKind, tuple[StatusPill, tk.Label]] = {}
+        self._rendering_job = False
         self._font = "Segoe UI" if os.name == "nt" else "DejaVu Sans"
 
         db_dir = Path(app.office.db.execute("PRAGMA database_list").fetchone()[2]).parent
@@ -410,7 +411,7 @@ class MultiModelPanel:
         nsb = ttk.Scrollbar(nbox, command=self.node_tree.yview)
         nsb.pack(side="right", fill="y")
         self.node_tree.configure(yscrollcommand=nsb.set)
-        self.node_tree.bind("<<TreeviewSelect>>", lambda e: self.render_selected_job())
+        self.node_tree.bind("<<TreeviewSelect>>", lambda e: None if self._rendering_job else self.render_selected_job())
 
         c3 = SectionCard(root, "Canlı Akış & Ajan Çıktıları", font_family=self._font, px=self.app.px)
         c3.pack(fill="both", expand=True, pady=(0, 8))
@@ -1096,61 +1097,67 @@ class MultiModelPanel:
         self.render_selected_job()
 
     def render_selected_job(self):
-        job_id = self.job_map.get(self.job_var.get())
-        prev_sel = self.node_tree.selection()
-        self.node_tree.delete(*self.node_tree.get_children())
-        if not job_id:
-            self.artifact_btn.configure(text="Dosya Çıktıları (0)")
-            self.app.set_text(self.stream_log, "Henüz çalışan görev yok. '1 · Görev & Ekip Planı' sekmesinden plan oluşturup başlatın.")
+        if self._rendering_job:
             return
+        self._rendering_job = True
+        try:
+            job_id = self.job_map.get(self.job_var.get())
+            prev_sel = self.node_tree.selection()
+            self.node_tree.delete(*self.node_tree.get_children())
+            if not job_id:
+                self.artifact_btn.configure(text="Dosya Çıktıları (0)")
+                self.app.set_text(self.stream_log, "Henüz çalışan görev yok. '1 · Görev & Ekip Planı' sekmesinden plan oluşturup başlatın.")
+                return
 
-        job = self.orchestrator.get_job(job_id)
-        agents = {a["id"]: a for a in json.loads(job["agents"])}
-        nodes = self.orchestrator.nodes(job_id)
-        arts = self.orchestrator.artifacts(job_id)
-        self.artifact_btn.configure(text=f"Dosya Çıktıları ({len(arts)})")
+            job = self.orchestrator.get_job(job_id)
+            agents = {a["id"]: a for a in json.loads(job["agents"])}
+            nodes = self.orchestrator.nodes(job_id)
+            arts = self.orchestrator.artifacts(job_id)
+            self.artifact_btn.configure(text=f"Dosya Çıktıları ({len(arts)})")
 
-        filter_opts = ["Tümü (Özet + Canlı Akış)"]
-        for n in nodes:
-            aname = agents.get(n["agent_id"], {}).get("name", n["agent_id"])
-            usage = json.loads(n["usage"] or "{}")
-            tok = str(usage.get("total_tokens", "—"))
-            self.node_tree.insert(
-                "",
-                "end",
-                iid=n["node_id"],
-                values=(n["node_id"], str(n["round"]), aname, n["model"], n["state"], n["verdict"] or "—", tok),
-            )
-            filter_opts.append(f"{n['node_id']} · {aname}")
-        if prev_sel and self.node_tree.exists(prev_sel[0]):
-            self.node_tree.selection_set(prev_sel[0])
+            filter_opts = ["Tümü (Özet + Canlı Akış)"]
+            for n in nodes:
+                aname = agents.get(n["agent_id"], {}).get("name", n["agent_id"])
+                usage = json.loads(n["usage"] or "{}")
+                tok = str(usage.get("total_tokens", "—"))
+                self.node_tree.insert(
+                    "",
+                    "end",
+                    iid=n["node_id"],
+                    values=(n["node_id"], str(n["round"]), aname, n["model"], n["state"], n["verdict"] or "—", tok),
+                )
+                filter_opts.append(f"{n['node_id']} · {aname}")
+            if prev_sel and self.node_tree.exists(prev_sel[0]):
+                self.node_tree.selection_set(prev_sel[0])
 
-        self.node_filter_box.configure(values=filter_opts)
-        if self.node_filter_var.get() not in filter_opts:
-            self.node_filter_var.set(filter_opts[0])
+            self.node_filter_box.configure(values=filter_opts)
+            if self.node_filter_var.get() not in filter_opts:
+                self.node_filter_var.set(filter_opts[0])
 
-        selected_filter = self.node_filter_var.get()
-        tree_sel = self.node_tree.selection()
-        chosen_node_id = None
-        if selected_filter != "Tümü (Özet + Canlı Akış)":
-            chosen_node_id = selected_filter.split(" · ", 1)[0]
-        elif tree_sel:
-            chosen_node_id = tree_sel[0]
+            selected_filter = self.node_filter_var.get()
+            tree_sel = self.node_tree.selection()
+            chosen_node_id = None
+            if selected_filter != "Tümü (Özet + Canlı Akış)":
+                chosen_node_id = selected_filter.split(" · ", 1)[0]
+            elif tree_sel:
+                chosen_node_id = tree_sel[0]
 
-        lines = [f"Görev [{job['state']}] · Tur {job['round']}/{job['max_revisions']} · Üretilen dosya: {len(arts)}", f"Hedef: {job['goal']}"]
-        if job["detail"]:
-            lines.append(job["detail"])
-        for n in nodes:
-            if chosen_node_id and n["node_id"] != chosen_node_id:
-                continue
-            aname = agents.get(n["agent_id"], {}).get("name", n["agent_id"])
-            lines.append(f"\n── {n['node_id']} | {aname} ({n['model']}) [{n['state']}] ──")
-            if n["answer"]:
-                lines.append(n["answer"])
-        live_buf = self._stream_buffers.get(job_id)
-        if live_buf and job["state"] == "running" and not chosen_node_id:
-            lines.append("\n── CANLI AKIŞ ──\n" + "".join(live_buf[-200:]))
-        self.app.set_text(self.stream_log, "\n".join(lines))
+            lines = [f"Görev [{job['state']}] · Tur {job['round']}/{job['max_revisions']} · Üretilen dosya: {len(arts)}", f"Hedef: {job['goal']}"]
+            if job["detail"]:
+                lines.append(job["detail"])
+            for n in nodes:
+                if chosen_node_id and n["node_id"] != chosen_node_id:
+                    continue
+                aname = agents.get(n["agent_id"], {}).get("name", n["agent_id"])
+                lines.append(f"\n── {n['node_id']} | {aname} ({n['model']}) [{n['state']}] ──")
+                if n["answer"]:
+                    lines.append(n["answer"])
+            live_buf = self._stream_buffers.get(job_id)
+            if live_buf and job["state"] == "running" and not chosen_node_id:
+                lines.append("\n── CANLI AKIŞ ──\n" + "".join(live_buf[-200:]))
+            self.app.set_text(self.stream_log, "\n".join(lines))
+        finally:
+            self._rendering_job = False
 
     def open_artifacts_dialog(self):
         job_id = self.job_map.get(self.job_var.get())

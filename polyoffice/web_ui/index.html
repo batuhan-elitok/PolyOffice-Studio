@@ -1,0 +1,550 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PolyOffice Studio — Çoklu AI Ofis</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <div id="app" class="studio-shell">
+    <!-- TOP COMMAND BAR -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <svg class="brand-logo" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 2L20.5 7V17L12 22L3.5 17V7L12 2Z" stroke="url(#poGrad)" stroke-width="1.8" fill="rgba(52,211,153,0.10)"/>
+            <path d="M12 7L16.5 9.6V14.8L12 17.4L7.5 14.8V9.6L12 7Z" fill="url(#poGrad)"/>
+            <defs>
+              <linearGradient id="poGrad" x1="3" y1="2" x2="21" y2="22" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#34d399"/>
+                <stop offset="0.55" stop-color="#60a5fa"/>
+                <stop offset="1" stop-color="#a78bfa"/>
+              </linearGradient>
+            </defs>
+          </svg>
+          <span class="brand-name">PolyOffice</span>
+          <span class="brand-badge">STUDIO</span>
+        </div>
+
+        <div class="topbar-sep"></div>
+
+        <div class="project-picker">
+          <span class="picker-label">PROJE</span>
+          <select id="projectSelect" class="select-compact" aria-label="Aktif Proje"></select>
+          <button id="btnNewProject" class="icon-btn" title="Yeni Proje Oluştur" aria-label="Yeni Proje">
+            <svg viewBox="0 0 16 16" fill="none"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <button id="globalStatusPill" class="status-pill status-ready" title="Canlı Durum">
+          <span class="status-dot"></span>
+          <span id="globalStatusText">Başlatılıyor…</span>
+        </button>
+      </div>
+
+      <div class="topbar-right">
+        <button id="quotaMiniBtn" class="quota-mini hidden" title="Canlı Kota Detayları">
+          <span class="quota-mini-dot"></span>
+          <span id="quotaMiniText">Kota</span>
+        </button>
+
+        <button id="btnToggleExplorer" class="icon-btn active" title="Proje Gezgini (Sol Panel)" aria-label="Proje Gezgini">
+          <svg viewBox="0 0 18 18" fill="none"><rect x="2" y="3" width="14" height="12" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M6.5 3v12" stroke="currentColor" stroke-width="1.4"/></svg>
+        </button>
+        <button id="btnToggleObserver" class="icon-btn active" title="Bağımsız Danışman Paneli (Sağ Panel)" aria-label="Danışman Paneli">
+          <svg viewBox="0 0 18 18" fill="none"><rect x="2" y="3" width="14" height="12" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M11.5 3v12" stroke="currentColor" stroke-width="1.4"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- MAIN WORKBENCH BODY -->
+    <div class="workbench">
+      <!-- VS CODE ACTIVITY BAR -->
+      <nav class="activity-bar" aria-label="Ana Görünümler">
+        <button class="act-btn active" data-view="planner" title="Ofis & Ekip Planlayıcı">
+          <svg viewBox="0 0 24 24" fill="none"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5" stroke="currentColor" stroke-width="1.5"/></svg>
+          <span class="act-label">Ofis</span>
+        </button>
+        <button class="act-btn" data-view="live" title="Canlı DAG & Akış">
+          <svg viewBox="0 0 24 24" fill="none"><path d="M5 12h4l2-6 4 12 2-6h2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span class="act-label">Akış</span>
+          <span id="badgeLive" class="act-badge hidden">0</span>
+        </button>
+        <button class="act-btn" data-view="files" title="Dosyalar & Diff İnceleme">
+          <svg viewBox="0 0 24 24" fill="none"><path d="M4 6a2 2 0 012-2h4.5l2 2H18a2 2 0 012 2v10a2 2 0 01-2 2H6a2 2 0 01-2-2V6z" stroke="currentColor" stroke-width="1.7"/></svg>
+          <span class="act-label">Dosya</span>
+          <span id="badgeArtifacts" class="act-badge badge-emerald hidden">0</span>
+        </button>
+        <button class="act-btn" data-view="skills" title="Skill Merkezi">
+          <svg viewBox="0 0 24 24" fill="none"><path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4L12 2z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+          <span class="act-label">Skill</span>
+        </button>
+        <button class="act-btn" data-view="providers" title="Sağlayıcılar & Canlı Kota">
+          <svg viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="6" rx="2" stroke="currentColor" stroke-width="1.7"/><rect x="3" y="14" width="18" height="6" rx="2" stroke="currentColor" stroke-width="1.7"/><circle cx="7.5" cy="7" r="1" fill="currentColor"/><circle cx="7.5" cy="17" r="1" fill="currentColor"/></svg>
+          <span class="act-label">Model</span>
+        </button>
+        <button class="act-btn" data-view="analytics" title="Geçmiş & Kaynak Analizi">
+          <svg viewBox="0 0 24 24" fill="none"><path d="M4 19h16M7 16v-5M12 16V8M17 16v-8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <span class="act-label">Analiz</span>
+        </button>
+      </nav>
+
+      <!-- COLLAPSIBLE LEFT PROJECT EXPLORER -->
+      <aside id="explorerPane" class="sidebar-left">
+        <div class="pane-header">
+          <span class="pane-title">GEZGİN</span>
+          <div class="pane-actions">
+            <button id="btnExpNewFile" class="icon-btn-sm" title="Yeni Dosya">+</button>
+            <button id="btnExpNewDir" class="icon-btn-sm" title="Yeni Klasör">
+              <svg viewBox="0 0 16 16" fill="none"><path d="M2.5 4.5h4l1.2 1.5h5.8v6.5h-11V4.5z" stroke="currentColor" stroke-width="1.3"/></svg>
+            </button>
+            <button id="btnExpRefresh" class="icon-btn-sm" title="Yenile">↻</button>
+          </div>
+        </div>
+        <div class="explorer-body">
+          <div class="explorer-section-label" id="expProjectName">SUBÜ ASIC</div>
+          <div id="explorerTree" class="file-tree"></div>
+          <div id="explorerArtifactsBox" class="explorer-artifacts hidden">
+            <div class="explorer-section-label accent-emerald">AI ADAY DOSYALAR</div>
+            <div id="explorerArtifactsList" class="file-tree"></div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- MAIN CONTENT STAGE (6 CUSTOM SCREENS) -->
+      <main class="main-stage">
+        <!-- ========================================================== -->
+        <!-- SCREEN 1: OFİS & OTOMATİK/MANUEL EKİP PLANLAYICI            -->
+        <!-- ========================================================== -->
+        <section id="view-planner" class="screen active">
+          <div class="screen-scroll">
+            <div class="planner-hero">
+              <div class="hero-top">
+                <div>
+                  <h1 class="hero-title">Yönetici Görev Merkezi</h1>
+                  <p class="hero-sub">Görevi yaz — Yönetici AI tüm sağlayıcılar ve onaylı Skill'lerden en güçlü paralel ekibi kursun, ya da her detayı manuel düzenle.</p>
+                </div>
+                <div class="hero-chips" id="plannerQuickStats"></div>
+              </div>
+
+              <!-- CHATGPT / ANTIGRAVITY COMPOSER -->
+              <div class="mission-composer">
+                <textarea id="goalInput" class="composer-textarea" rows="3" placeholder="Örn: Python ile kalıcı SQLite tabanlı görev/not yöneticisi CLI (todo.py) ve kapsamlı birim testlerini (test_todo.py) tasarla, uygula ve farklı model ailesinden QA ile kenar durumları denetle…"></textarea>
+
+                <div class="composer-controls">
+                  <div class="composer-settings">
+                    <label class="ctrl-group">
+                      <span class="ctrl-lbl">Yönetici Model</span>
+                      <select id="managerSelect" class="select-dark"></select>
+                    </label>
+
+                    <div class="ctrl-group">
+                      <span class="ctrl-lbl">Mod</span>
+                      <div class="seg-toggle" id="execModeToggle">
+                        <button type="button" class="seg-btn active" data-mode="review">Önce Planla &amp; Düzenle</button>
+                        <button type="button" class="seg-btn" data-mode="auto">Otomatik Başlat</button>
+                      </div>
+                    </div>
+
+                    <label class="ctrl-group ctrl-sm">
+                      <span class="ctrl-lbl">QA Revizyon</span>
+                      <select id="revSelect" class="select-dark select-mini">
+                        <option value="0">0</option>
+                        <option value="1">1</option>
+                        <option value="2" selected>2</option>
+                        <option value="3">3</option>
+                        <option value="4">4</option>
+                        <option value="5">5</option>
+                      </select>
+                    </label>
+
+                    <label class="chip-toggle">
+                      <input type="checkbox" id="chkIncludeFiles" />
+                      <span>Proje dosyalarını ekle</span>
+                    </label>
+
+                    <label class="chip-toggle chip-warn">
+                      <input type="checkbox" id="chkAllowPaid" />
+                      <span>Ücretli API izni</span>
+                    </label>
+                  </div>
+
+                  <div class="composer-actions">
+                    <button id="btnPlanLocal" class="btn btn-ghost">Hızlı Plan</button>
+                    <button id="btnPlanAI" class="btn btn-secondary">
+                      <span class="spark-icon">✦</span> Yönetici AI ile Planla
+                    </button>
+                    <button id="btnStartPlan" class="btn btn-primary">
+                      <span>▶</span> Planı Başlat
+                    </button>
+                  </div>
+                </div>
+
+                <!-- Starter Prompts -->
+                <div class="starter-row" id="starterPrompts">
+                  <span class="starter-lbl">Hızlı başla:</span>
+                  <button type="button" class="starter-chip" data-prompt="Python ile görev/not yöneticisi CLI modülü (todo.py) ve unittest testlerini (test_todo.py) tasarla, uygula ve QA ile kenar durumları doğrula.">Python CLI + Test</button>
+                  <button type="button" class="starter-chip" data-prompt="Mevcut proje için REST API mimarisi, veri şeması ve güvenlik tehdit modeli dokümanı (docs/architecture.md) hazırla ve Eleştirmen ile açıkları tara.">Mimari &amp; Güvenlik</button>
+                  <button type="button" class="starter-chip" data-prompt="Modern karanlık temalı tek sayfa ürün tanıtım arayüzü (index.html, styles.css) tasarla, erişilebilirlik ve UX açısından denetle.">UX &amp; Arayüz Üret</button>
+                </div>
+
+                <!-- Live AI Planning Progress Bar -->
+                <div id="aiPlanningBanner" class="planning-banner hidden">
+                  <div class="planning-pulse"></div>
+                  <div class="planning-info">
+                    <strong>Yönetici AI ekip ve paralel DAG planı üretiyor…</strong>
+                    <div id="aiPlanningStream" class="planning-preview mono"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- TEAM & MODEL ARCHITECTURE BLUEPRINT -->
+            <div class="section-block">
+              <div class="section-head">
+                <div class="section-title-row">
+                  <h2>Ekip, Model &amp; Skill Mimarisi</h2>
+                  <span id="planSourceBadge" class="pill pill-muted">Plan bekleniyor</span>
+                </div>
+                <div class="section-actions">
+                  <button id="btnLoadSamplesQuick" class="btn btn-sm btn-ghost">Örnek Skill'leri Yükle</button>
+                  <button id="btnAddMember" class="btn btn-sm btn-secondary">+ Uzman Ekle</button>
+                </div>
+              </div>
+
+              <div id="planRationale" class="rationale-box hidden"></div>
+
+              <div id="teamEmptyState" class="empty-blueprint">
+                <div class="empty-icon">◈</div>
+                <div class="empty-title">Henüz ekip planı oluşturulmadı</div>
+                <div class="empty-desc">Yukarıya görevini yazıp <strong>Yönetici AI ile Planla</strong> veya <strong>Hızlı Plan</strong> seç. Yönetici tüm kurulu modeller (Gemini 4 Neon, Claude 5.5, GPT-5.4…) ve onaylı Skill'ler arasından optimal karma ekibi kurar; sonrasında her kartı tek tıkla manuel düzenleyebilirsin.</div>
+              </div>
+
+              <div id="teamBlueprint" class="team-blueprint hidden">
+                <div id="managerCardSlot" class="manager-tier"></div>
+                <div class="blueprint-connector" aria-hidden="true"><span></span></div>
+                <div id="specialistGrid" class="specialist-grid"></div>
+              </div>
+            </div>
+
+            <!-- PARALLEL DAG WAVE BOARD -->
+            <div class="section-block">
+              <div class="section-head">
+                <div class="section-title-row">
+                  <h2>Paralel Görev Akışı (DAG)</h2>
+                  <span class="hint-text">Aynı dalgadaki görevler eşzamanlı yürür · Düzenlemek için karta tıkla</span>
+                </div>
+                <div class="section-actions">
+                  <button id="btnAddTask" class="btn btn-sm btn-secondary">+ Görev Ekle</button>
+                </div>
+              </div>
+              <div id="dagWaveBoard" class="dag-wave-board">
+                <div class="empty-inline">Plan oluşturulduğunda paralel yürütme dalgaları burada görsel olarak listelenir.</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ========================================================== -->
+        <!-- SCREEN 2: CANLI DAG & AKIŞ TİYATROSU                        -->
+        <!-- ========================================================== -->
+        <section id="view-live" class="screen">
+          <div class="live-layout">
+            <div class="live-toolbar">
+              <div class="live-toolbar-left">
+                <select id="jobSelect" class="select-dark job-select"></select>
+                <span id="liveJobStatePill" class="pill pill-muted">—</span>
+              </div>
+              <div class="live-toolbar-right">
+                <button id="btnLiveResume" class="btn btn-sm btn-ghost hidden">Kotayı Devam Ettir</button>
+                <button id="btnLiveStop" class="btn btn-sm btn-danger hidden">■ Durdur</button>
+                <button id="btnLiveArtifacts" class="btn btn-sm btn-emerald">Üretilen Dosyalar (0)</button>
+              </div>
+            </div>
+
+            <!-- Live KPI Strip -->
+            <div class="live-kpi-strip" id="liveKpiStrip">
+              <div class="kpi-mini"><span class="kpi-k">Durum</span><strong id="lkState">—</strong></div>
+              <div class="kpi-mini"><span class="kpi-k">Revizyon Turu</span><strong id="lkRound">0 / 2</strong></div>
+              <div class="kpi-mini"><span class="kpi-k">Düğümler</span><strong id="lkNodes">0 / 0</strong></div>
+              <div class="kpi-mini"><span class="kpi-k">Toplam Token</span><strong id="lkTokens">0</strong></div>
+              <div class="kpi-mini"><span class="kpi-k">Aday Dosya</span><strong id="lkArtifacts">0</strong></div>
+            </div>
+
+            <!-- Visual Live DAG Pipeline -->
+            <div class="live-dag-strip" id="liveDagStrip">
+              <div class="empty-inline">Henüz çalışan veya tamamlanmış görev yok. Ofis sekmesinden plan başlatabilirsin.</div>
+            </div>
+
+            <!-- Live Output Theater -->
+            <div class="theater-card">
+              <div class="theater-tabs" id="theaterTabs">
+                <button class="tab-chip active" data-node="__all__">Tüm Akış</button>
+                <button class="tab-chip" data-node="__events__">Olay Günlüğü</button>
+              </div>
+              <div id="theaterGoalBanner" class="theater-goal hidden"></div>
+              <div id="theaterOutput" class="theater-output"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ========================================================== -->
+        <!-- SCREEN 3: DOSYALAR & DIFF WORKBENCH (VS CODE)               -->
+        <!-- ========================================================== -->
+        <section id="view-files" class="screen">
+          <div class="files-layout">
+            <div class="files-topbar">
+              <div class="seg-toggle" id="filesModeToggle">
+                <button type="button" class="seg-btn active" data-fmode="workspace">Proje Dosyaları</button>
+                <button type="button" class="seg-btn" data-fmode="artifacts">AI Üretilen Dosyalar &amp; Diff <span id="filesArtCount" class="inline-count">0</span></button>
+              </div>
+              <div id="wsEditorActions" class="files-actions">
+                <span id="editorBreadcrumb" class="breadcrumb mono">Dosya seçilmedi</span>
+                <span id="editorDirtyDot" class="dirty-dot hidden" title="Kaydedilmemiş değişiklik"></span>
+                <button id="btnSaveFile" class="btn btn-sm btn-primary" disabled>Kaydet (Ctrl+S)</button>
+                <button id="btnDeleteFile" class="btn btn-sm btn-ghost" disabled>Sil</button>
+              </div>
+              <div id="artDiffActions" class="files-actions hidden">
+                <select id="artJobSelect" class="select-dark select-sm"></select>
+                <button id="btnApplySelectedArt" class="btn btn-sm btn-secondary">Seçileni Uygula</button>
+                <button id="btnApplyAllArt" class="btn btn-sm btn-emerald">Tümünü Projeye Uygula</button>
+              </div>
+            </div>
+
+            <!-- Workspace Editor Mode -->
+            <div id="workspaceModePane" class="editor-workbench">
+              <div id="editorEmpty" class="empty-blueprint">
+                <div class="empty-icon">⌘</div>
+                <div class="empty-title">Düzenlemek için sol Gezgin'den bir dosya seç</div>
+                <div class="empty-desc">Veya yeni dosya oluşturup doğrudan kod yazabilir, AI ajanlarının ürettiği dosyaları <strong>AI Üretilen Dosyalar &amp; Diff</strong> sekmesinden satır satır inceleyip projeye uygulayabilirsin.</div>
+                <button id="btnCreateFirstFile" class="btn btn-secondary" style="margin-top:12px;">+ Yeni Dosya Oluştur</button>
+              </div>
+              <div id="codeEditorWrap" class="code-editor-wrap hidden">
+                <div id="lineNumbers" class="line-numbers mono" aria-hidden="true">1</div>
+                <textarea id="codeEditor" class="code-textarea mono" spellcheck="false"></textarea>
+              </div>
+            </div>
+
+            <!-- AI Artifacts & Diff Review Mode -->
+            <div id="artifactsModePane" class="artifacts-workbench hidden">
+              <div class="art-list-pane">
+                <div class="pane-subhead">Aday Dosyalar (256 KB'a kadar)</div>
+                <div id="artFileList" class="art-file-list"></div>
+              </div>
+              <div class="art-diff-pane">
+                <div class="diff-head">
+                  <span id="diffFilePath" class="mono diff-path">Bir aday dosya seçin</span>
+                  <div class="seg-toggle seg-sm" id="diffViewToggle">
+                    <button type="button" class="seg-btn active" data-dview="diff">Unified Diff</button>
+                    <button type="button" class="seg-btn" data-dview="raw">Tam İçerik</button>
+                  </div>
+                </div>
+                <div id="diffViewer" class="diff-viewer mono"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ========================================================== -->
+        <!-- SCREEN 4: SKILL MERKEZİ                                     -->
+        <!-- ========================================================== -->
+        <section id="view-skills" class="screen">
+          <div class="screen-scroll">
+            <div class="screen-header">
+              <div>
+                <h1>Skill Merkezi</h1>
+                <p class="hero-sub">Yönetici AI, uzmanlara görevlerine uygun onaylı Skill'leri (SKILL.md) otomatik atar; kendi özel Skill'lerini de ekleyebilirsin.</p>
+              </div>
+              <div class="header-actions">
+                <button id="btnLoadSamples" class="btn btn-secondary">15 Örnek Skill'i Yükle</button>
+                <button id="btnNewSkill" class="btn btn-primary">+ Yeni Skill</button>
+              </div>
+            </div>
+
+            <div class="filter-bar">
+              <input id="skillSearch" type="search" class="input-dark search-input" placeholder="Skill ara (örn. qa, security, verilog, api…)" />
+              <div class="seg-toggle" id="skillFilterToggle">
+                <button type="button" class="seg-btn active" data-sfilter="all">Tümü</button>
+                <button type="button" class="seg-btn" data-sfilter="approved">Onaylı</button>
+                <button type="button" class="seg-btn" data-sfilter="lab">Lab / Taslak</button>
+              </div>
+            </div>
+
+            <div id="skillsGrid" class="skills-grid"></div>
+          </div>
+        </section>
+
+        <!-- ========================================================== -->
+        <!-- SCREEN 5: SAĞLAYICILAR & CANLI KOTA                         -->
+        <!-- ========================================================== -->
+        <section id="view-providers" class="screen">
+          <div class="screen-scroll">
+            <div class="screen-header">
+              <div>
+                <h1>Sağlayıcılar &amp; Canlı Kota</h1>
+                <p class="hero-sub">Antigravity (Gemini 4 Neon · Carbon · Claude 5.5), Codex (GPT-5.4), Gemini CLI, Claude CLI, Ollama ve DPAPI şifreli API anahtarları.</p>
+              </div>
+              <div class="header-actions">
+                <button id="btnScanLocal" class="btn btn-ghost">Yerel CLI'ları Tara</button>
+                <button id="btnAddDetected" class="btn btn-secondary">Bulunanları Ekle</button>
+                <button id="btnRefreshAllHealth" class="btn btn-ghost">Kota &amp; Modelleri Yenile</button>
+                <button id="btnAddAccount" class="btn btn-primary">+ Hesap / API Ekle</button>
+              </div>
+            </div>
+
+            <!-- Live Quota Hero (populated from agy usage / codex limits) -->
+            <div id="liveQuotaSection" class="quota-hero hidden">
+              <div class="quota-hero-head">
+                <div>
+                  <span class="pill pill-emerald">CANLI KOTA</span>
+                  <h3>Antigravity &amp; Abonelik Kalan Kullanım</h3>
+                </div>
+                <span id="quotaUpdatedAt" class="muted-sm"></span>
+              </div>
+              <div id="quotaBarsGrid" class="quota-bars-grid"></div>
+            </div>
+
+            <!-- Local CLI & Ollama Discovery Grid -->
+            <div class="section-block">
+              <div class="section-head">
+                <h2>Yerel CLI &amp; Ollama Taraması</h2>
+                <span class="hint-text">Abonelik CLI'ları önceliklidir · Ücretli API'ye sessiz geçiş kesinlikle kapalıdır</span>
+              </div>
+              <div id="cliDiscoveryGrid" class="cli-grid"></div>
+            </div>
+
+            <!-- Registered Accounts -->
+            <div class="section-block">
+              <div class="section-head">
+                <h2>Kayıtlı Hesaplar &amp; Canlı Model Kataloğu</h2>
+                <span class="hint-text">API anahtarları yalnızca Windows DPAPI kasasında şifrelenir</span>
+              </div>
+              <div id="accountsGrid" class="accounts-grid"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ========================================================== -->
+        <!-- SCREEN 6: GEÇMİŞ & KAYNAK ANALİZİ                           -->
+        <!-- ========================================================== -->
+        <section id="view-analytics" class="screen">
+          <div class="screen-scroll">
+            <div class="screen-header">
+              <div>
+                <h1>Geçmiş &amp; Kaynak Analizi</h1>
+                <p class="hero-sub">Model, ajan ve hesap bazlı gerçek bildirilen token kullanımı, tahmini API maliyeti ve tüm DAG görev geçmişi.</p>
+              </div>
+              <div class="header-actions">
+                <button id="btnRefreshAnalytics" class="btn btn-ghost">↻ Yenile</button>
+              </div>
+            </div>
+
+            <div class="analytics-kpi-grid" id="analyticsKpiGrid"></div>
+
+            <div class="analytics-split">
+              <div class="card-panel">
+                <div class="card-panel-head"><h3>Model Bazlı Kullanım</h3></div>
+                <div id="analyticsByModel" class="breakdown-list"></div>
+              </div>
+              <div class="card-panel">
+                <div class="card-panel-head"><h3>Ajan / Çalışan Bazlı Kullanım</h3></div>
+                <div id="analyticsByAgent" class="breakdown-list"></div>
+              </div>
+            </div>
+
+            <div class="card-panel">
+              <div class="card-panel-head">
+                <h3>Görev Geçmişi</h3>
+                <span class="hint-text">Detayı görmek için satıra tıkla</span>
+              </div>
+              <div id="analyticsJobsTable" class="table-wrap"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- COLLAPSIBLE RIGHT OBSERVER (DANIŞMAN) PANEL -->
+      <aside id="observerPane" class="sidebar-right">
+        <div class="pane-header">
+          <div class="obs-title-wrap">
+            <span class="obs-dot"></span>
+            <span class="pane-title">DANIŞMAN</span>
+            <span class="obs-tag">Salt Okunur</span>
+          </div>
+          <button id="btnClearObserver" class="icon-btn-sm" title="Sohbeti Temizle">⌫</button>
+        </div>
+
+        <div class="obs-model-bar">
+          <select id="observerModelSelect" class="select-dark select-sm" aria-label="Danışman Modeli"></select>
+          <label class="obs-files-chk" title="Proje dosyalarını bağlam olarak ekle">
+            <input type="checkbox" id="chkObserverFiles" checked />
+            <span>Dosyalar</span>
+          </label>
+        </div>
+
+        <div id="observerMessages" class="obs-messages">
+          <div class="obs-welcome">
+            <div class="obs-welcome-icon">✦</div>
+            <div class="obs-welcome-title">Bağımsız Proje Danışmanı</div>
+            <p>İstediğin modeli (Gemini 4 Neon, Claude 5.5, GPT-5.4…) seçip projen hakkında mimari, hata ayıklama veya görev fikri sorabilirsin. Dosya yazmaz, güvenli ve salt okunurdur.</p>
+          </div>
+        </div>
+
+        <div class="obs-composer">
+          <textarea id="observerInput" class="obs-textarea" rows="2" placeholder="Proje hakkında sor… (Enter gönderir)"></textarea>
+          <button id="btnObserverSend" class="obs-send-btn" title="Gönder">↑</button>
+        </div>
+      </aside>
+    </div>
+
+    <!-- SLIM VS CODE STATUS BAR -->
+    <footer class="statusbar">
+      <div class="status-left">
+        <span id="sseStatus" class="sb-item sb-ok"><span class="sb-dot"></span> Canlı Bağlantı</span>
+        <span id="sbProject" class="sb-item">SUBÜ ASIC</span>
+        <span id="sbProviders" class="sb-item">0 Sağlayıcı</span>
+        <span id="sbSkills" class="sb-item">0 Onaylı Skill</span>
+      </div>
+      <div class="status-right">
+        <span id="sbMode" class="sb-item">CANLI MOD</span>
+        <span id="sbVersion" class="sb-item mono">v1.0.0</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- SLIDE-OVER DRAWER (Edit Member / Edit Task / Inspect Skill) -->
+  <div id="drawerBackdrop" class="drawer-backdrop hidden">
+    <div id="drawerPanel" class="drawer-panel" role="dialog" aria-modal="true">
+      <div class="drawer-head">
+        <div>
+          <h3 id="drawerTitle">Düzenle</h3>
+          <div id="drawerSubtitle" class="muted-sm"></div>
+        </div>
+        <button id="btnCloseDrawer" class="icon-btn" aria-label="Kapat">✕</button>
+      </div>
+      <div id="drawerBody" class="drawer-body"></div>
+      <div id="drawerFooter" class="drawer-footer"></div>
+    </div>
+  </div>
+
+  <!-- CENTER MODAL (Confirm Launch / Add Account / Create Skill / New Project) -->
+  <div id="modalBackdrop" class="modal-backdrop hidden">
+    <div id="modalCard" class="modal-card" role="dialog" aria-modal="true">
+      <div class="modal-head">
+        <h3 id="modalTitle">Onay</h3>
+        <button id="btnCloseModal" class="icon-btn" aria-label="Kapat">✕</button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+      <div id="modalFooter" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <!-- TOAST NOTIFICATIONS -->
+  <div id="toastHost" class="toast-host" aria-live="polite"></div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

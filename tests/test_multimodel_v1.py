@@ -327,17 +327,25 @@ class Phase1ProcessAndCliAdapterTests(unittest.TestCase):
     def test_antigravity_cli_adapter_neon_streaming_and_errors(self):
         self.assertEqual(resolve_agy_model_flag("gemini-4-neon", "xhigh"), "gemini-4-neon-xhigh")
         self.assertEqual(resolve_agy_model_flag("gemini-4-neon-medium", "high"), "gemini-4-neon-high")
+        # Exact official agy v1.5+ NDJSON `event` stream-json wire format
         lines = [
-            json.dumps({"type": "thinking_delta", "delta": "mimari analiz", "session_id": "agy-s1"}).encode(),
-            json.dumps({"type": "text_delta", "delta": "Neon "}).encode(),
-            json.dumps({"type": "text_delta", "delta": "ajan hazır!"}).encode(),
-            json.dumps({"type": "result", "status": "ok", "usage": {"input_tokens": 120, "output_tokens": 45, "total_tokens": 165}}).encode(),
+            json.dumps({"event": "init", "conversation_id": "agy-s1", "init": {"model": "gemini-4-neon-xhigh", "permission_mode": "request-review"}}).encode(),
+            json.dumps({"event": "step_update", "step_update": {"conversation_id": "agy-s1", "step_index": 0, "state": "DONE", "step_type": "user_input"}}).encode(),
+            json.dumps({"event": "step_update", "step_update": {"conversation_id": "agy-s1", "step_index": 1, "state": "ACTIVE", "step_type": "agent_response", "thinking_delta": "mimari analiz", "text_delta": "Neon "}}).encode(),
+            json.dumps({"event": "step_update", "step_update": {"conversation_id": "agy-s1", "step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "ajan hazır!"}}).encode(),
+            json.dumps({"event": "result", "result": {"conversation_id": "agy-s1", "status": "SUCCESS", "response": "Neon ajan hazır!", "usage": {"input_tokens": 120, "output_tokens": 45, "thinking_tokens": 15, "cache_read_tokens": 20, "total_tokens": 165}}}).encode(),
         ]
 
         def fake_runner(argv, stdin_text, *, cwd, env, timeout, cancel_event, on_line):
+            self.assertIn("--input-format", argv)
+            self.assertIn("--output-format", argv)
+            self.assertNotIn("--print", argv)
             self.assertIn("--model", argv)
             self.assertIn("gemini-4-neon-xhigh", argv)
-            self.assertIn("stream-json", argv)
+            self.assertNotIn("--effort", argv)  # Already suffixed slug
+            payload = json.loads(stdin_text.strip())
+            self.assertEqual(payload["event"], "user")
+            self.assertIn("gorev", payload["message"]["content"])
             for ln in lines:
                 on_line(ln + b"\n")
             return 0, "", True
@@ -355,6 +363,8 @@ class Phase1ProcessAndCliAdapterTests(unittest.TestCase):
         self.assertEqual(res.text, "Neon ajan hazır!")
         self.assertEqual(res.thinking, "mimari analiz")
         self.assertEqual(res.usage["total_tokens"], 165)
+        self.assertEqual(res.usage["reasoning_tokens"], 15)
+        self.assertEqual(res.usage["cached_tokens"], 20)
         self.assertEqual(res.session_id, "agy-s1")
 
         # Auth & quota errors
