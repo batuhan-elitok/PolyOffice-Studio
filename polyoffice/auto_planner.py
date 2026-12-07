@@ -25,6 +25,7 @@ from .budget_guard import (
 )
 from .dispatch_context import digest
 from .limits import MAX_AGENT_SKILLS
+from .model_policy import EFFORT_RANK, ModelPolicy, effective_effort_for_model
 from .orchestrator import AgentBinding, REVIEW_ROLES, ROLES, _check_acyclic
 from .providers.base import EventCallback, TurnRequest
 from .providers.registry import ProviderRegistry
@@ -106,6 +107,7 @@ class PlanDraft:
     source: str = "deterministic"  # manager_ai | deterministic | manual
     reference: str = ""
     max_revisions: int = 2
+    complexity: dict = field(default_factory=dict)
 
     def validate(self) -> None:
         if self.manager.role != "Manager":
@@ -292,19 +294,128 @@ _DEFAULT_MODELS_BY_KIND: dict[ProviderKind, tuple[tuple[str, str, str], ...]] = 
 }
 
 
+def assess_task_complexity(goal: str, reference: str = "", *, override: str = "auto") -> dict:
+    """Estimate task difficulty & target reasoning effort to scale sub-agent models automatically."""
+    text = (goal or "").strip()
+    low = text.lower().replace("i\u0307", "i").translate(str.maketrans("çğıöşü", "cgiosu"))
+    words = [w for w in re.split(r"\s+", low) if w]
+    n_words = len(words)
+    ref_bytes = len((reference or "").encode("utf-8"))
+
+    # Manual profile override if operator explicitly picks Economy / Balanced / Deep
+    ov = (override or "auto").strip().lower()
+    if ov == "economy":
+        return {
+            "level": "simple",
+            "score": 25,
+            "target_effort": "low",
+            "label": "Hafif · Ekonomik (Manuel)",
+            "reason": "Kullanıcı hafif/hızlı efor profilini seçti; düşük eforlu ve hızlı modeller önceliklendirildi.",
+        }
+    if ov == "balanced":
+        return {
+            "level": "medium",
+            "score": 55,
+            "target_effort": "medium",
+            "label": "Orta · Dengeli (Manuel)",
+            "reason": "Kullanıcı dengeli profili seçti; orta/yüksek dengeli modeller seçildi.",
+        }
+    if ov == "deep":
+        return {
+            "level": "critical",
+            "score": 92,
+            "target_effort": "xhigh",
+            "label": "Derin · Maksimum (Manuel)",
+            "reason": "Kullanıcı derin/maksimum düşünme profilini seçti; en güçlü amiral gemisi modeller ve yüksek efor atandı.",
+        }
+
+    # Automatic complexity rubric
+    greeting_re = re.compile(r"^(selam|merhaba|slm|hey|hi|hello|gunaydin|iyi aksamlar|nasilsin|naber|tesekkurler|sagol)[!?. ]*$")
+    if n_words <= 4 and (greeting_re.match(low) or not re.search(r"kod|python|api|mimari|test|dosya|tasar|gelistir|guvenlik|veri|verilog|fpga|sql|html|css", low)):
+        return {
+            "level": "trivial",
+            "score": 10,
+            "target_effort": "low",
+            "label": "Basit · Hızlı",
+            "reason": "Kısa sohbet/hızlı soru algılandı; tek hafif uzman ve düşük düşünme eforu (low) seçildi.",
+        }
+
+    score = 35
+    if n_words <= 10 and ref_bytes == 0:
+        score -= 12
+    elif n_words >= 35:
+        score += 18
+    elif n_words >= 18:
+        score += 10
+
+    if ref_bytes > 12_000:
+        score += 16
+    elif ref_bytes > 2_000:
+        score += 8
+
+    # High-complexity engineering / architecture / security / hardware / concurrency keywords
+    deep_hits = len(
+        re.findall(
+            r"mimari|architecture|guvenlik|security|tehdit|threat|paralel|concurrent|dagit|distributed|compiler|derleyici|verilog|\brtl\b|fpga|asic|kripto|crypto|kernel|performans|optimiz|olceklen|scalab|microservice|refactor|migrasyon|migration|veritabani|database|sqlite|audit|denet|elestir",
+            low,
+        )
+    )
+    score += min(32, deep_hits * 11)
+
+    # Multi-deliverable / multi-file indicators
+    file_mentions = len(re.findall(r"[a-z0-9_/-]+\.(py|ts|tsx|js|jsx|html|css|sql|md|v|sv|rs|go|json)", low))
+    if file_mentions >= 2:
+        score += 12
+    if re.search(r"\bve\b.*\b(test|qa|dogrula|denet|dokuman)\b", low):
+        score += 8
+
+    score = max(10, min(100, score))
+    if score < 32:
+        return {
+            "level": "simple",
+            "score": score,
+            "target_effort": "low",
+            "label": "Hafif · Hızlı",
+            "reason": "Kısa/odaklı görev algılandı; hızlı ve ekonomik modeller ile düşük efor (low) tercih edildi.",
+        }
+    if score < 60:
+        return {
+            "level": "medium",
+            "score": score,
+            "target_effort": "medium",
+            "label": "Orta · Dengeli",
+            "reason": "Standart geliştirme/tasarım görevi algılandı; dengeli modeller ve orta-yüksek efor atandı.",
+        }
+    if score < 82:
+        return {
+            "level": "complex",
+            "score": score,
+            "target_effort": "high",
+            "label": "Zor · Derin",
+            "reason": "Çok katmanlı/kapsamlı mühendislik görevi algılandı; güçlü amiral gemisi modeller ve yüksek efor (high) atandı.",
+        }
+    return {
+        "level": "critical",
+        "score": score,
+        "target_effort": "xhigh",
+        "label": "Kritik · Maksimum",
+        "reason": "Yüksek karmaşıklıklı mimari/güvenlik/donanım görevi algılandı; en üst seviye modeller ve derin düşünme (xhigh/high) atandı.",
+    }
+
+
 def collect_model_pool(
     accounts: list[AccountProfile],
     *,
     model_cache: dict[str, list] | None = None,
     allow_paid_api: bool = False,
     include_mock: bool = False,
+    policy: ModelPolicy | None = None,
 ) -> list[ModelCandidate]:
-    """Gather all eligible (account, model, effort) candidates respecting billing policy."""
+    """Gather all eligible (account, model, effort) candidates respecting billing & ModelPolicy."""
     cache = model_cache or {}
     eligible_accounts = [
         a for a in accounts if a.enabled and (not a.is_paid_api or allow_paid_api)
     ]
-    # Prefer real accounts for automatic planning; optionally append Mock at the end for UI / Observer selection.
     real_accounts = [a for a in eligible_accounts if a.kind is not ProviderKind.MOCK]
     mock_accounts = [a for a in eligible_accounts if a.kind is ProviderKind.MOCK]
     if real_accounts:
@@ -317,13 +428,25 @@ def collect_model_pool(
         cached = cache.get(acc.id)
         if cached:
             for spec in cached:
+                fam = infer_model_family(spec.id, acc.kind)
                 eff = acc.default_effort if acc.default_effort != "default" else (spec.efforts[0] if spec.efforts else "default")
+                if policy is not None and acc.kind is not ProviderKind.MOCK:
+                    if not policy.allows(family=fam, model_id=spec.id, effort=eff):
+                        # If the slug itself has no baked-in tier suffix, try clamping effort to highest allowed
+                        if not any(spec.id.lower().endswith(s) for s in ("-low", "-medium", "-high", "-xhigh")):
+                            clamped = policy.clamp_effort(eff, family=fam, model_id=spec.id)
+                            if policy.allows(family=fam, model_id=spec.id, effort=clamped):
+                                eff = clamped
+                            else:
+                                continue
+                        else:
+                            continue
                 pool.append(
                     ModelCandidate(
                         account_id=acc.id,
                         account_label=acc.label,
                         kind=acc.kind,
-                        family=infer_model_family(spec.id, acc.kind),
+                        family=fam,
                         billing_mode=acc.billing_mode,
                         model=spec.id,
                         effort=eff,
@@ -335,12 +458,23 @@ def collect_model_pool(
             if acc.default_model and all(m[0] != acc.default_model for m in defaults):
                 defaults.insert(0, (acc.default_model, acc.default_effort, f"{acc.default_model} ({acc.label})"))
             for mid, eff, title in defaults:
+                fam = infer_model_family(mid, acc.kind)
+                if policy is not None and acc.kind is not ProviderKind.MOCK:
+                    if not policy.allows(family=fam, model_id=mid, effort=eff):
+                        if not any(mid.lower().endswith(s) for s in ("-low", "-medium", "-high", "-xhigh")):
+                            clamped = policy.clamp_effort(eff, family=fam, model_id=mid)
+                            if policy.allows(family=fam, model_id=mid, effort=clamped):
+                                eff = clamped
+                            else:
+                                continue
+                        else:
+                            continue
                 pool.append(
                     ModelCandidate(
                         account_id=acc.id,
                         account_label=acc.label,
                         kind=acc.kind,
-                        family=infer_model_family(mid, acc.kind),
+                        family=fam,
                         billing_mode=acc.billing_mode,
                         model=mid,
                         effort=eff,
@@ -350,7 +484,13 @@ def collect_model_pool(
     return pool
 
 
-def score_candidate(cand: ModelCandidate, role: str, *, avoid_families: set[str] | None = None) -> int:
+def score_candidate(
+    cand: ModelCandidate,
+    role: str,
+    *,
+    avoid_families: set[str] | None = None,
+    target_effort: str | None = None,
+) -> int:
     low = cand.model.lower()
     base = 55
     for needle, pts, _ in _ROLE_BONUSES.get(role, ()):
@@ -366,6 +506,37 @@ def score_candidate(cand: ModelCandidate, role: str, *, avoid_families: set[str]
     # Slight diversity bonus for spreading different specialist roles across multiple families
     elif avoid_families and cand.family not in avoid_families:
         base += 4
+
+    # Difficulty-aware automatic model & effort tier calibration
+    if target_effort and cand.kind is not ProviderKind.MOCK:
+        eff = effective_effort_for_model(cand.model, cand.effort)
+        if target_effort == "low":
+            if eff == "low" or any(k in low for k in ("hydrogen", "flash", "luna", "mini", "haiku", "carbon-low")):
+                base += 24
+            elif eff == "medium":
+                base += 8
+            elif eff == "xhigh" or "opus" in low:
+                base -= 22
+            elif eff == "high":
+                base -= 10
+        elif target_effort == "medium":
+            if eff == "medium" or any(k in low for k in ("-medium", "sonnet", "gpt-6.1-sol", "gpt-6-sol", "carbon-medium")):
+                base += 12
+            elif eff == "xhigh":
+                base -= 10
+        elif target_effort == "high":
+            if eff == "high":
+                base += 8
+            elif eff == "low":
+                base -= 14
+        elif target_effort == "xhigh":
+            if eff == "xhigh" or "opus" in low or "gpt-6.2" in low:
+                base += 12
+            elif eff == "high":
+                base += 6
+            elif eff == "low":
+                base -= 20
+
     if cand.kind is ProviderKind.MOCK:
         base -= 40
     return base
@@ -376,15 +547,34 @@ def best_candidate_for_role(
     role: str,
     *,
     avoid_families: set[str] | None = None,
+    target_effort: str | None = None,
+    policy: ModelPolicy | None = None,
 ) -> tuple[ModelCandidate, str]:
     if not pool:
-        raise ValueError("Hiç etkin sağlayıcı hesabı bulunamadı.")
-    scored = sorted(pool, key=lambda c: (-score_candidate(c, role, avoid_families=avoid_families), c.account_label, c.model))
+        raise ValueError("Model kurallarınızla eşleşen hiç etkin model kalmadı. Model Kuralları ayarını kontrol edin.")
+    scored = sorted(
+        pool,
+        key=lambda c: (-score_candidate(c, role, avoid_families=avoid_families, target_effort=target_effort), c.account_label, c.model),
+    )
     top = scored[0]
+    # Calibrate non-tiered model effort (e.g. gpt-6.2-sol) to target_effort while respecting policy
+    chosen_effort = top.effort
+    if target_effort and top.kind is not ProviderKind.MOCK and not any(top.model.lower().endswith(s) for s in ("-low", "-medium", "-high", "-xhigh")):
+        chosen_effort = policy.clamp_effort(target_effort, family=top.family, model_id=top.model) if policy else target_effort
+        top = ModelCandidate(
+            account_id=top.account_id,
+            account_label=top.account_label,
+            kind=top.kind,
+            family=top.family,
+            billing_mode=top.billing_mode,
+            model=top.model,
+            effort=chosen_effort,
+            display_name=top.display_name,
+        )
     if avoid_families and role in REVIEW_ROLES and top.family not in avoid_families:
-        why = f"Çapraz-model denetim için {top.model} ({top.account_label}) seçildi."
+        why = f"Çapraz-model denetim ({chosen_effort}) için {top.model} ({top.account_label}) seçildi."
     else:
-        why = f"{role} rolü için en uygun model: {top.model} ({top.account_label})."
+        why = f"{role} rolü için zorluk seviyesine uygun model ({chosen_effort}): {top.model} ({top.account_label})."
     return top, why
 
 
@@ -471,11 +661,22 @@ def plan_deterministic(
     allow_paid_api: bool = False,
     reference: str = "",
     max_revisions: int = 2,
+    policy: ModelPolicy | None = None,
+    complexity_mode: str = "auto",
 ) -> PlanDraft:
-    """Instant, zero-cost smart multi-model + skill + parallel DAG planner."""
+    """Instant, zero-cost smart multi-model + skill + parallel DAG planner with complexity & policy scaling."""
     if not isinstance(goal, str) or not goal.strip():
         raise ValueError("Önce görev hedefini yazın.")
-    pool = collect_model_pool(accounts, model_cache=model_cache, allow_paid_api=allow_paid_api)
+    eff_policy = policy.normalized() if policy is not None else None
+    use_scaling = True if eff_policy is None else eff_policy.auto_scale_complexity
+    complexity = assess_task_complexity(goal, reference, override=complexity_mode if use_scaling or complexity_mode != "auto" else "balanced")
+    target_effort = complexity["target_effort"]
+    if eff_policy is not None:
+        target_effort = eff_policy.clamp_effort(target_effort)
+
+    pool = collect_model_pool(accounts, model_cache=model_cache, allow_paid_api=allow_paid_api, policy=eff_policy)
+    if not pool:
+        raise ValueError("Seçtiğiniz Model Kullanım Kuralları ile eşleşen hiç aktif model kalmadı. Lütfen Model Kurallarını gevşetin.")
     acc_map = {a.id: a for a in accounts}
     skills_by_name = {s["name"]: s for s in approved_skills_catalog(office)}
     existing_agents = office.agents(project)
@@ -486,13 +687,18 @@ def plan_deterministic(
     if manager_choice and manager_choice[0] in acc_map:
         m_acc = acc_map[manager_choice[0]]
         m_model, m_eff = manager_choice[1], manager_choice[2]
-        m_why = "Kullanıcı tarafından seçilen Yönetici modeli."
+        if eff_policy and m_acc.kind is not ProviderKind.MOCK and not eff_policy.allows(family=infer_model_family(m_model, m_acc.kind), model_id=m_model, effort=m_eff):
+            cand, m_why = best_candidate_for_role(pool, "Manager", target_effort=target_effort, policy=eff_policy)
+            m_acc, m_model, m_eff = acc_map[cand.account_id], cand.model, cand.effort
+            m_why = f"Model kuralı nedeniyle Yönetici uyarlandı: {cand.model}."
+        else:
+            m_why = "Kullanıcı tarafından seçilen Yönetici modeli."
     elif existing_mgr and existing_mgr["locked"] and existing_mgr["id"] in bindings and bindings[existing_mgr["id"]][0] in acc_map:
         b_acc, b_mod, b_eff = bindings[existing_mgr["id"]]
         m_acc, m_model, m_eff = acc_map[b_acc], b_mod, b_eff
         m_why = "Kilitli yönetici profili korundu."
     else:
-        cand, m_why = best_candidate_for_role(pool, "Manager")
+        cand, m_why = best_candidate_for_role(pool, "Manager", target_effort=target_effort, policy=eff_policy)
         m_acc, m_model, m_eff = acc_map[cand.account_id], cand.model, cand.effort
 
     mgr_skills = [n for n in suggested_skill_names("Manager", goal) if n in skills_by_name][:MAX_AGENT_SKILLS]
@@ -511,8 +717,11 @@ def plan_deterministic(
         rationale=m_why,
     )
 
-    # 2) Specialists with cross-model diversity & skill matching
-    needed_roles = _roles_for_goal(goal)
+    # 2) Specialists with cross-model diversity, difficulty scaling & skill matching
+    if complexity["level"] == "trivial":
+        needed_roles = ["Prompt Architect"]
+    else:
+        needed_roles = _roles_for_goal(goal)
     members: list[DraftMember] = []
     dev_families: set[str] = set()
     review_families: set[str] = set()
@@ -533,7 +742,12 @@ def plan_deterministic(
             skill_names = [s["name"] for s in office.assigned(reused["id"]) if s["name"] in skills_by_name][:MAX_AGENT_SKILLS]
         else:
             avoid = (dev_families | review_families) if role in REVIEW_ROLES else used_families
-            cand, why = best_candidate_for_role(pool, role, avoid_families=avoid)
+            role_effort = target_effort
+            if role == "Prompt Architect" and complexity["level"] in ("trivial", "simple", "medium"):
+                role_effort = "low" if complexity["level"] == "trivial" else "medium"
+            if eff_policy is not None:
+                role_effort = eff_policy.clamp_effort(role_effort)
+            cand, why = best_candidate_for_role(pool, role, avoid_families=avoid, target_effort=role_effort, policy=eff_policy)
             acc = acc_map[cand.account_id]
             chosen_model, chosen_effort = cand.model, cand.effort
             skill_names = [n for n in suggested_skill_names(role, goal) if n in skills_by_name][:MAX_AGENT_SKILLS]
@@ -571,7 +785,12 @@ def plan_deterministic(
         if m.role == "Prompt Architect":
             tid = f"pa_{len(prompt_arch_ids) + 1}"
             prompt_arch_ids.append(tid)
-            tasks.append(DraftTask(tid, m.temp_id, m.name, m.role, _default_task_for_role(m.role, goal), []))
+            task_txt = (
+                f"Kullanıcıyı kısaca yanıtla ve gerekiyorsa hedefini netleştirmek için 1-2 kısa soru sor: {goal}"
+                if complexity["level"] == "trivial"
+                else _default_task_for_role(m.role, goal)
+            )
+            tasks.append(DraftTask(tid, m.temp_id, m.name, m.role, task_txt, []))
 
     for m in members:
         if m.role not in REVIEW_ROLES and m.role != "Prompt Architect":
@@ -587,8 +806,8 @@ def plan_deterministic(
 
     families_used = sorted({infer_model_family(m.model, acc_map[m.account_id].kind) for m in [manager, *members]})
     rationale = (
-        f"Görev analiziyle {len(members)} uzman + 1 Yönetici seçildi "
-        f"(sağlayıcı aileleri: {', '.join(families_used)}). Bağımsız uzmanlar paralel, QA/Eleştirmen bağımlı çalışacak."
+        f"[{complexity['label']}] {complexity['reason']} "
+        f"{len(members)} uzman + 1 Yönetici seçildi (aileler: {', '.join(families_used)})."
     )
     draft = PlanDraft(
         project=project,
@@ -600,6 +819,7 @@ def plan_deterministic(
         source="deterministic",
         reference=reference,
         max_revisions=max_revisions,
+        complexity=complexity,
     )
     draft.validate()
     return draft
@@ -618,13 +838,19 @@ def plan_with_manager_ai(
     allow_paid_api: bool = False,
     reference: str = "",
     max_revisions: int = 2,
+    policy: ModelPolicy | None = None,
+    complexity_mode: str = "auto",
     on_event: EventCallback | None = None,
     cancel_event=None,
 ) -> PlanDraft:
     """Ask the chosen Manager AI to compose the optimal multi-model team, Skills, and parallel DAG."""
     if not isinstance(goal, str) or not goal.strip():
         raise ValueError("Önce görev hedefini yazın.")
-    pool = collect_model_pool(accounts, model_cache=model_cache, allow_paid_api=allow_paid_api)
+    eff_policy = policy.normalized() if policy is not None else None
+    complexity = assess_task_complexity(goal, reference, override=complexity_mode)
+    pool = collect_model_pool(accounts, model_cache=model_cache, allow_paid_api=allow_paid_api, policy=eff_policy)
+    if not pool:
+        raise ValueError("Seçtiğiniz Model Kullanım Kuralları ile eşleşen hiç aktif model kalmadı.")
     acc_map = {a.id: a for a in accounts}
     skills_catalog = approved_skills_catalog(office)
     skills_by_name = {s["name"]: s for s in skills_catalog}
@@ -640,9 +866,13 @@ def plan_with_manager_ai(
         "AI modelleri + onaylı Skill havuzundan EN UYGUN paralel ekibi ve DAG görev planını oluştur.\n"
         "Kurallar:\n"
         "- YALNIZCA geçerli tek bir JSON nesnesi döndür.\n"
+        "- GÖREV ZORLUĞUNA GÖRE MODEL & DÜŞÜNME EFORU KALİBRASYONU YAP:\n"
+        "  * Basit/sohbet/küçük görevlerde: tek/az uzman, hızlı-ekonomik modeller (low/medium) kullan; gereksiz xhigh veya QA/Critic ekleme.\n"
+        "  * Orta görevlerde: dengeli (medium/high) modeller + farklı aileden QA kullan.\n"
+        "  * Zor/mimari/güvenlik/donanım görevlerinde: amiral gemisi (high/xhigh) modeller + paralel uzmanlar + farklı ailelerden Critic ve QA kullan.\n"
         "- Farklı sağlayıcı ailelerini akıllıca dağıt (ör. Geliştirici ve QA mümkünse farklı model ailelerinden olsun).\n"
         "- Bağımsız alt görevlerde depends_on boş bırak ki paralel yürüsünler; QA/Critic mutlaka inceleyeceği görevlere depends_on ile bağlı olsun.\n"
-        "- Yalnızca listedeki account_id, model ve approved_skills adlarını kullan.\n"
+        "- YALNIZCA payload.available_models listesindeki account_id, model ve izin verilen effort değerlerini kullan (yasaklı aile/model/seviyeler listeden zaten çıkarılmıştır).\n"
         "- Kilitli (locked=true) mevcut çalışanların model/skill ayarını değiştirme.\n"
         'JSON Şeması: {"rationale":"kısa strateji","team":[{"id":"m1","name":"Ad","role":"Developer|Researcher|QA|Critic|UX|Prompt Architect",'
         '"account_id":"...","model":"...","effort":"default|low|medium|high|xhigh","skills":["skill-name"]}],'
@@ -650,6 +880,8 @@ def plan_with_manager_ai(
     )
     payload = {
         "goal": goal.strip(),
+        "task_complexity": complexity,
+        "model_policy": eff_policy.to_dict() if eff_policy else {"mode": "all_except_blocked", "max_effort": "xhigh"},
         "reference": reference[:8000] if reference else "",
         "available_models": [
             {
@@ -725,8 +957,7 @@ def plan_with_manager_ai(
             raise ValueError(f"Tekrarlanan veya boş ekip ID'si: {mid}")
         acc_id = str(item.get("account_id", ""))
         if acc_id not in allowed_accounts:
-            # Safe fallback to best eligible candidate for this role
-            cand, _ = best_candidate_for_role(pool, role)
+            cand, _ = best_candidate_for_role(pool, role, target_effort=complexity["target_effort"], policy=eff_policy)
             acc_id = cand.account_id
             model = cand.model
             effort = cand.effort
@@ -735,6 +966,12 @@ def plan_with_manager_ai(
             effort = str(item.get("effort") or "default").strip()
             if effort not in ("default", "none", "minimal", "low", "medium", "high", "xhigh", "max"):
                 effort = "default"
+            # Hard enforce ModelPolicy even if Manager AI hallucinated a blocked model/family/effort
+            if eff_policy is not None and acc_map[acc_id].kind is not ProviderKind.MOCK:
+                fam = infer_model_family(model, acc_map[acc_id].kind)
+                if not eff_policy.allows(family=fam, model_id=model, effort=effort):
+                    cand, _ = best_candidate_for_role(pool, role, target_effort=complexity["target_effort"], policy=eff_policy)
+                    acc_id, model, effort = cand.account_id, cand.model, cand.effort
         req_skills = [str(s) for s in (item.get("skills") or []) if str(s) in skills_by_name][:MAX_AGENT_SKILLS]
 
         reused = next((a for a in existing_agents if a["role"] == role and a["id"] not in used_emp_ids), None)
@@ -786,6 +1023,7 @@ def plan_with_manager_ai(
         source="manager_ai",
         reference=reference,
         max_revisions=max_revisions,
+        complexity=complexity,
     )
     draft.validate()
     return draft

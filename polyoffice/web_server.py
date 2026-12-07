@@ -52,6 +52,7 @@ from .budget_guard import (
     provider_family,
 )
 from .demo import DemoOffice, TITLES
+from .model_policy import ModelPolicyStore
 from .orchestrator import AgentBinding, MultiAgentOrchestrator
 from .providers import INSTALL_HINTS, ModelSpec, ProviderRegistry, TurnEvent, TurnRequest
 from .team import ROLE_DEPARTMENTS
@@ -218,6 +219,7 @@ def serialize_draft(draft: PlanDraft) -> dict:
         "source": draft.source,
         "reference": draft.reference,
         "max_revisions": draft.max_revisions,
+        "complexity": dict(draft.complexity or {}),
     }
 
 
@@ -300,6 +302,7 @@ class StudioBackend:
             else (self.base_dir / "vault_test")
         )
         self.vault = ProviderVault(resolved_vault, cipher=cipher)
+        self.policy_store = ModelPolicyStore(self.base_dir / "model_policy.json")
         self.budget = BudgetGuard(self.base_dir / "multimodel-budget.sqlite")
         self.registry = ProviderRegistry(self.vault, self.budget)
         self.orchestrator = MultiAgentOrchestrator(self.base_dir / "multimodel-office.sqlite", self.registry)
@@ -502,6 +505,7 @@ class StudioBackend:
             detected = dict(self.detected_cache)
             active_jobs = list(self.job_cancels.keys())
 
+        policy = self.policy_store.load()
         return {
             "version": __version__,
             "enabled": self.enabled,
@@ -509,6 +513,7 @@ class StudioBackend:
             "active_project": active,
             "accounts": [self.serialize_account(a) for a in accounts],
             "model_pool": self.serialize_model_pool(),
+            "policy": policy.to_dict(),
             "detected": detected,
             "approved_skills": approved_skills,
             "total_skills": all_skills_count,
@@ -575,6 +580,8 @@ class StudioBackend:
         allow_paid = bool(body.get("allow_paid_api", False))
         include_files = bool(body.get("include_files", False))
         max_revisions = max(0, min(5, int(body.get("max_revisions", 2))))
+        complexity_mode = str(body.get("complexity_mode") or "auto").strip().lower()
+        policy = self.policy_store.load()
         ref = self.collect_reference_context(project, include_files)
         accounts = self.all_accounts()
         with self._lock:
@@ -591,6 +598,8 @@ class StudioBackend:
                 allow_paid_api=allow_paid,
                 reference=ref,
                 max_revisions=max_revisions,
+                policy=policy,
+                complexity_mode=complexity_mode,
             )
         )
         return serialize_draft(draft)
@@ -618,6 +627,8 @@ class StudioBackend:
         allow_paid = bool(body.get("allow_paid_api", False))
         include_files = bool(body.get("include_files", False))
         max_revisions = max(0, min(5, int(body.get("max_revisions", 2))))
+        complexity_mode = str(body.get("complexity_mode") or "auto").strip().lower()
+        policy = self.policy_store.load()
         ref = self.collect_reference_context(project, include_files)
         plan_id = "plan-" + str(uuid4())[:8]
         cancel_ev = threading.Event()
@@ -656,6 +667,8 @@ class StudioBackend:
                     allow_paid_api=allow_paid,
                     reference=ref,
                     max_revisions=max_revisions,
+                    policy=policy,
+                    complexity_mode=complexity_mode,
                     on_event=on_event,
                     cancel_event=cancel_ev,
                 )
@@ -1216,6 +1229,12 @@ def make_handler(backend: StudioBackend):
                 ctype = "text/html; charset=utf-8"
             elif clean.endswith(".svg"):
                 ctype = "image/svg+xml"
+            elif clean.endswith(".png"):
+                ctype = "image/png"
+            elif clean.endswith(".ico"):
+                ctype = "image/x-icon"
+            elif clean.endswith(".json"):
+                ctype = "application/manifest+json; charset=utf-8"
             else:
                 ctype = ctype or "application/octet-stream"
             extra = []
@@ -1262,6 +1281,14 @@ def make_handler(backend: StudioBackend):
                 self._send_error_json("Geçersiz Host başlığı.", 403)
                 return
 
+            # Static app brand icons (non-sensitive) so Edge/Chrome reliably paints the Windows Taskbar icon
+            if path == "/favicon.ico":
+                self._serve_static("favicon.ico")
+                return
+            if path in ("/assets/favicon.ico", "/assets/favicon.svg", "/assets/icon-256.png", "/assets/manifest.json"):
+                self._serve_static(path[len("/assets/"):])
+                return
+
             if path == "/" or path == "/index.html":
                 if not self._authorized(query):
                     self.send_response(401)
@@ -1291,6 +1318,9 @@ def make_handler(backend: StudioBackend):
                 if path == "/api/bootstrap":
                     proj = (query.get("project") or [None])[0]
                     self._send_json(backend.bootstrap(proj))
+                    return
+                if path == "/api/policy":
+                    self._send_json({"policy": backend.policy_store.load().to_dict()})
                     return
                 if path == "/api/skills":
                     self._send_json({"skills": backend.list_skills()})
@@ -1369,6 +1399,12 @@ def make_handler(backend: StudioBackend):
 
             try:
                 body = self._read_json()
+
+                if path == "/api/policy":
+                    saved = backend.policy_store.save(body)
+                    backend.sse.publish("policy_updated", {"policy": saved.to_dict()})
+                    self._send_json({"policy": saved.to_dict()})
+                    return
 
                 if path == "/api/projects":
                     name = str(body.get("name") or "").strip()
@@ -1635,7 +1671,7 @@ def _find_chromium_app_browser() -> str | None:
 
 
 def launch_desktop_window(url: str, data_dir: Path) -> subprocess.Popen | None:
-    """Open PolyOffice Studio in a frameless native Edge/Chrome app window."""
+    """Open PolyOffice Studio in a maximized native Edge/Chrome desktop app window."""
     browser = _find_chromium_app_browser()
     if browser:
         profile_dir = data_dir / "studio-app-profile"
@@ -1643,14 +1679,20 @@ def launch_desktop_window(url: str, data_dir: Path) -> subprocess.Popen | None:
         args = [
             browser,
             f"--app={url}",
-            "--window-size=1480,920",
+            "--start-maximized",
             f"--user-data-dir={profile_dir}",
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-extensions",
         ]
+        kwargs: dict = {}
+        if os.name == "nt":
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 3  # SW_MAXIMIZE
+            kwargs["startupinfo"] = si
         try:
-            return subprocess.Popen(args)
+            return subprocess.Popen(args, **kwargs)
         except OSError:
             pass
     webbrowser.open(url)

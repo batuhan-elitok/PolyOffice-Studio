@@ -146,6 +146,7 @@
     $('drawerTitle').textContent = title;
     $('drawerSubtitle').textContent = subtitle || '';
     $('drawerBody').innerHTML = bodyHtml;
+    $('drawerBody').scrollTop = 0;
     $('drawerFooter').innerHTML = footerHtml;
     $('drawerBackdrop').classList.remove('hidden');
   }
@@ -216,6 +217,17 @@
     const q = requestedProject ? `?project=${encodeURIComponent(requestedProject)}` : '';
     const data = await api(`/api/bootstrap${q}`);
     state.bootstrap = data;
+    state.policy = data.policy || state.policy || {
+      mode: 'all_except_blocked',
+      disabled_families: [],
+      disabled_models: [],
+      allowed_models: [],
+      disabled_efforts: [],
+      disabled_model_efforts: [],
+      max_effort: 'xhigh',
+      auto_scale_complexity: true,
+      summary: 'Hepsi Açık',
+    };
     state.project = data.active_project || '';
 
     // Project select
@@ -322,11 +334,15 @@
     const accounts = (state.bootstrap?.accounts || []).filter((a) => a.kind !== 'mock');
     const modelsCount = (state.bootstrap?.model_pool || []).filter((m) => m.kind !== 'mock').length;
     const skillsCount = (state.bootstrap?.approved_skills || []).length;
+    const polSummary = state.policy?.summary || 'Hepsi Açık';
+    const polRestricted = polSummary !== 'Hepsi Açık';
     $('plannerQuickStats').innerHTML = `
       <span class="pill ${accounts.length ? 'pill-emerald' : 'pill-muted'}">${accounts.length} Canlı Sağlayıcı</span>
       <span class="pill pill-sky">${modelsCount || (state.bootstrap?.model_pool || []).length} Model</span>
       <span class="pill pill-violet">${skillsCount} Onaylı Skill</span>
+      <button type="button" id="btnPolicyPill" class="pill ${polRestricted ? 'pill-amber' : 'pill-muted'}" style="cursor:pointer;" title="Model & Seviye Kullanım Kurallarını Düzenle">⚙ ${esc(polSummary)}</button>
     `;
+    if ($('btnPolicyPill')) $('btnPolicyPill').onclick = openPolicyDrawer;
   }
 
   function connectSSE() {
@@ -355,6 +371,15 @@
       if (state.view === 'providers') renderProvidersView();
     });
 
+    es.addEventListener('policy_updated', (e) => {
+      const d = JSON.parse(e.data);
+      if (d.policy) {
+        state.policy = d.policy;
+        renderPlannerQuickStats();
+        if (state.view === 'providers') renderPolicyOverview();
+      }
+    });
+
     es.addEventListener('files_updated', () => {
       loadFiles();
     });
@@ -374,9 +399,16 @@
       $('btnPlanAI').disabled = false;
       state.draft = d.draft;
       renderDraft();
-      toast('Yönetici AI karma ekip ve paralel DAG planını oluşturdu!', 'ok');
-      setGlobalStatus('Ekip planı hazır · Düzenleyebilir veya başlatabilirsin', 'ready');
-      if (state.pendingAutoLaunchPlanId && state.pendingAutoLaunchPlanId === d.plan_id) {
+      const autoLaunching = Boolean(state.pendingAutoLaunchPlanId && state.pendingAutoLaunchPlanId === d.plan_id);
+      toast(
+        autoLaunching
+          ? 'Yönetici AI planı hazır, ajanlar başlatılıyor…'
+          : 'Ekip planı hazır! Ajanları çalıştırıp cevabı görmek için "▶ Çalıştır ve Cevabı Gör" tıklayın.',
+        'ok',
+        5500
+      );
+      setGlobalStatus('Ekip planı hazır · Cevabı üretmek için "Planı Başlat" tıklayın', 'ready');
+      if (autoLaunching) {
         state.pendingAutoLaunchPlanId = null;
         await startPlan();
       }
@@ -502,11 +534,18 @@
           allow_paid_api: $('chkAllowPaid').checked,
           include_files: $('chkIncludeFiles').checked,
           max_revisions: Number($('revSelect').value),
+          complexity_mode: $('complexitySelect').value,
         },
       });
       state.draft = res.draft;
       renderDraft();
-      toast('Hızlı çoklu-model ekip & paralel DAG planı oluşturuldu.', 'ok');
+      toast(
+        state.execMode === 'auto'
+          ? 'Hızlı plan hazır, görev başlatılıyor…'
+          : 'Ekip planı hazır! Cevabı üretmek için "▶ Çalıştır ve Cevabı Gör" tıklayın.',
+        'ok',
+        4800
+      );
       if (state.execMode === 'auto') {
         await startPlan();
       }
@@ -549,6 +588,7 @@
           allow_paid_api: $('chkAllowPaid').checked,
           include_files: $('chkIncludeFiles').checked,
           max_revisions: Number($('revSelect').value),
+          complexity_mode: $('complexitySelect').value,
           confirmed: true,
         },
       });
@@ -569,6 +609,7 @@
     if (!d) {
       $('planSourceBadge').className = 'pill pill-muted';
       $('planSourceBadge').textContent = 'Plan bekleniyor';
+      $('planComplexityBadge').classList.add('hidden');
       $('planRationale').classList.add('hidden');
       $('teamEmptyState').classList.remove('hidden');
       $('teamBlueprint').classList.add('hidden');
@@ -585,12 +626,28 @@
     $('planSourceBadge').className = `pill ${srcCls}`;
     $('planSourceBadge').textContent = `${srcText} · ${d.members.length + 1} Ajan · ${d.tasks.length} Görev`;
 
-    if (d.rationale) {
-      $('planRationale').textContent = d.rationale;
-      $('planRationale').classList.remove('hidden');
+    if (d.complexity?.label) {
+      const cTone = d.complexity.level === 'critical' || d.complexity.level === 'complex'
+        ? 'pill-amber'
+        : d.complexity.level === 'trivial' || d.complexity.level === 'simple'
+        ? 'pill-emerald'
+        : 'pill-sky';
+      $('planComplexityBadge').className = `pill ${cTone}`;
+      $('planComplexityBadge').textContent = `Zorluk: ${d.complexity.label} (${d.complexity.target_effort || 'auto'})`;
+      $('planComplexityBadge').classList.remove('hidden');
     } else {
-      $('planRationale').classList.add('hidden');
+      $('planComplexityBadge').classList.add('hidden');
     }
+
+    $('planRationale').innerHTML = `
+      <div class="rationale-text">${esc(d.rationale || 'Ekip planı hazır.')}</div>
+      <div class="rationale-cta">
+        <span class="rationale-hint">Plan aşamasında — cevap henüz üretilmedi</span>
+        <button type="button" id="btnRationaleRun" class="btn btn-sm btn-primary">▶ Çalıştır ve Cevabı Gör</button>
+      </div>
+    `;
+    $('planRationale').classList.remove('hidden');
+    $('btnRationaleRun').onclick = startPlan;
 
     $('teamEmptyState').classList.add('hidden');
     $('teamBlueprint').classList.remove('hidden');
@@ -1737,9 +1794,333 @@
   }
 
   // =========================================================================
+  // MODEL & EFFORT POLICY CENTER (Hepsini Kullan / Sadece Seçtiklerim / Seviye)
+  // =========================================================================
+  const POLICY_FAMILIES = [
+    { id: 'gemini', label: 'Gemini (Google · Neon / Carbon / Hydrogen)' },
+    { id: 'anthropic', label: 'Claude (Anthropic · Opus / Sonnet)' },
+    { id: 'openai', label: 'GPT / Codex (OpenAI)' },
+    { id: 'ollama', label: 'Ollama (Yerel)' },
+  ];
+
+  function modelBaseId(mid) {
+    return String(mid || '').toLowerCase().replace(/-(low|medium|high|xhigh)$/, '');
+  }
+
+  async function savePolicy(nextPolicy) {
+    const res = await api('/api/policy', { method: 'POST', body: nextPolicy });
+    state.policy = res.policy;
+    renderPlannerQuickStats();
+    renderPolicyOverview();
+    return res.policy;
+  }
+
+  function renderPolicyOverview() {
+    const box = $('policyOverviewCard');
+    if (!box) return;
+    const pol = state.policy || {
+      mode: 'all_except_blocked',
+      disabled_families: [],
+      disabled_models: [],
+      allowed_models: [],
+      disabled_efforts: [],
+      disabled_model_efforts: [],
+      max_effort: 'xhigh',
+      auto_scale_complexity: true,
+      summary: 'Hepsi Açık',
+    };
+    const badge = $('policySummaryBadge');
+    if (badge) {
+      const restricted = pol.summary && pol.summary !== 'Hepsi Açık';
+      badge.className = `pill ${restricted ? 'pill-amber' : 'pill-emerald'}`;
+      badge.textContent = pol.summary || 'Hepsi Açık';
+    }
+
+    const famButtons = POLICY_FAMILIES.map((f) => {
+      const off = (pol.disabled_families || []).includes(f.id);
+      return `<button type="button" class="policy-toggle-pill ${off ? 'is-off' : 'is-on'}" data-pfam="${esc(f.id)}" title="${off ? 'Açmak için tıkla' : 'Kapatmak için tıkla'}">
+        <span>${off ? '✕' : '✓'}</span> ${esc(f.label.split(' ')[0])}
+      </button>`;
+    }).join('');
+
+    box.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <div class="policy-fam-row">
+          <span class="muted-sm">Hızlı Aile Anahtarları:</span>
+          ${famButtons}
+        </div>
+        <div class="muted-sm">
+          Mod: <strong>${pol.mode === 'only_allowed' ? 'Sadece Seçili Modeller' : 'Hepsi (Engellenenler Hariç)'}</strong>
+          · Maks. Efor: <strong class="mono">${esc(pol.max_effort || 'xhigh')}</strong>
+          · Zorluğa Göre Ölçekleme: <strong>${pol.auto_scale_complexity !== false ? 'Açık' : 'Kapalı'}</strong>
+        </div>
+      </div>
+      <div class="muted-sm">Örnek kullanım: Tek tıkla <strong>Claude</strong>'u komple kapatabilir veya <strong>⚙ Kuralları Düzenle</strong> ile "Claude Sonnet açık ama high seviyesi kapalı" gibi model/seviye bazlı ince kural koyabilirsin.</div>
+    `;
+
+    box.querySelectorAll('[data-pfam]').forEach((btn) => {
+      btn.onclick = async () => {
+        const fam = btn.dataset.pfam;
+        const cur = new Set(pol.disabled_families || []);
+        if (cur.has(fam)) cur.delete(fam);
+        else cur.add(fam);
+        try {
+          await savePolicy({ ...pol, disabled_families: [...cur] });
+          toast(`${fam.toUpperCase()} ailesi ${cur.has(fam) ? 'devre dışı bırakıldı' : 'etkinleştirildi'}.`, 'ok');
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      };
+    });
+  }
+
+  function openPolicyDrawer() {
+    const pol = JSON.parse(
+      JSON.stringify(
+        state.policy || {
+          mode: 'all_except_blocked',
+          disabled_families: [],
+          disabled_models: [],
+          allowed_models: [],
+          disabled_efforts: [],
+          disabled_model_efforts: [],
+          max_effort: 'xhigh',
+          auto_scale_complexity: true,
+        }
+      )
+    );
+    const pool = (state.bootstrap?.model_pool || []).filter((m) => m.kind !== 'mock');
+
+    // Group live models by family -> base model -> available tiers
+    const grouped = new Map();
+    for (const m of pool) {
+      const fam = inferModelFamily(m.model, m.family);
+      const base = modelBaseId(m.model);
+      if (!grouped.has(fam)) grouped.set(fam, new Map());
+      const byBase = grouped.get(fam);
+      if (!byBase.has(base)) byBase.set(base, new Set());
+      const tierMatch = m.model.toLowerCase().match(/-(low|medium|high|xhigh)$/);
+      if (tierMatch) {
+        byBase.get(base).add(tierMatch[1]);
+      } else {
+        ['low', 'medium', 'high', 'xhigh'].forEach((t) => byBase.get(base).add(t));
+      }
+    }
+
+    const renderBody = () => {
+      const prevScroll = $('drawerBody').scrollTop;
+      const famChecks = POLICY_FAMILIES.map((f) => {
+        const off = pol.disabled_families.includes(f.id);
+        return `<button type="button" class="policy-toggle-pill ${off ? 'is-off' : 'is-on'}" data-dpfam="${esc(f.id)}">
+          ${off ? '✕' : '✓'} ${esc(f.label.split(' (')[0])}
+        </button>`;
+      }).join('');
+
+      const effChips = ['low', 'medium', 'high', 'xhigh']
+        .map((ef) => {
+          const blocked = pol.disabled_efforts.includes(ef);
+          return `<button type="button" class="tier-btn ${blocked ? 'blocked' : 'active'}" data-dpeff="${ef}">${ef}</button>`;
+        })
+        .join('');
+
+      let matrixHtml = '';
+      for (const famObj of POLICY_FAMILIES) {
+        const byBase = grouped.get(famObj.id);
+        if (!byBase || !byBase.size) continue;
+        const famOff = pol.disabled_families.includes(famObj.id);
+        const rows = [...byBase.entries()]
+          .sort((a, b) => a[0].localeCompare(b[0]))
+          .map(([base, tiersSet]) => {
+            const isChecked =
+              pol.mode === 'only_allowed'
+                ? pol.allowed_models.includes(base)
+                : !pol.disabled_models.includes(base);
+            const tiers = ['low', 'medium', 'high', 'xhigh'].filter((t) => tiersSet.has(t));
+            const tierBtns = tiers
+              .map((t) => {
+                const key = `${base}::${t}`;
+                const isBlocked = pol.disabled_model_efforts.includes(key) || pol.disabled_efforts.includes(t);
+                return `<button type="button" class="tier-btn ${isBlocked ? 'blocked' : 'active'}" data-dm-tier="${esc(key)}" title="${isBlocked ? 'Bu seviyeyi aç' : 'Bu seviyeyi kapat'}">${t}</button>`;
+              })
+              .join('');
+            return `
+              <div class="policy-model-row" style="${famOff ? 'opacity:0.45;' : ''}">
+                <label class="policy-model-left">
+                  <input type="checkbox" class="dp-model-cb" data-base="${esc(base)}" ${isChecked ? 'checked' : ''} />
+                  <span class="mono">${esc(base)}</span>
+                </label>
+                <div class="policy-tier-btns">${tierBtns}</div>
+              </div>`;
+          })
+          .join('');
+        matrixHtml += `
+          <div class="policy-group">
+            <div class="policy-group-head">
+              <span>${esc(famObj.label)}</span>
+              <span class="pill ${famOff ? 'pill-red' : 'pill-emerald'}">${famOff ? 'AİLE KAPALI' : 'AKTİF'}</span>
+            </div>
+            ${rows}
+          </div>`;
+      }
+      if (!matrixHtml) {
+        matrixHtml = '<div class="empty-inline">Henüz canlı sağlayıcı modeli yüklenmedi.</div>';
+      }
+
+      $('drawerBody').innerHTML = `
+        <div class="form-field">
+          <label>Genel Kullanım Modu</label>
+          <div class="seg-toggle" id="dpModeToggle">
+            <button type="button" class="seg-btn ${pol.mode === 'all_except_blocked' ? 'active' : ''}" data-pmode="all_except_blocked">Hepsini Kullan (Engellenenler Hariç)</button>
+            <button type="button" class="seg-btn ${pol.mode === 'only_allowed' ? 'active' : ''}" data-pmode="only_allowed">Sadece Seçtiklerimi Kullan</button>
+          </div>
+        </div>
+
+        <div class="form-field">
+          <label>Model Aileleri (1 tıkla komple kapat/aç)</label>
+          <div class="policy-fam-row">${famChecks}</div>
+        </div>
+
+        <div class="form-row-2">
+          <div class="form-field">
+            <label>Maksimum Efor Tavanı</label>
+            <select id="dpMaxEffort" class="select-dark">
+              ${['low', 'medium', 'high', 'xhigh'].map((e) => `<option value="${e}" ${pol.max_effort === e ? 'selected' : ''}>${e}</option>`).join('')}
+            </select>
+          </div>
+          <div class="form-field">
+            <label>Genel Seviye Anahtarları (tıkla kapat/aç)</label>
+            <div class="policy-tier-btns" style="padding-top:4px;">${effChips}</div>
+          </div>
+        </div>
+
+        <label class="chip-toggle">
+          <input type="checkbox" id="dpAutoScale" ${pol.auto_scale_complexity !== false ? 'checked' : ''} />
+          <span>Görev zorluğuna göre alt model ve düşünme süresini otomatik ayarla</span>
+        </label>
+
+        <div class="form-field">
+          <label>Model &amp; Seviye Bazlı İnce Kurallar (${pol.mode === 'only_allowed' ? 'İşaretli modeller İZİNLİ' : 'İşareti kaldırılan model ENGELLİ'} · Seviye butonuna tıkla kapat)</label>
+          <div class="policy-matrix">${matrixHtml}</div>
+        </div>
+      `;
+
+      // Rebind interactive controls inside drawer (stopPropagation prevents accidental backdrop dismiss)
+      $('drawerBody').querySelectorAll('[data-pmode]').forEach((b) => {
+        b.onclick = (e) => {
+          e.stopPropagation();
+          pol.mode = b.dataset.pmode;
+          if (pol.mode === 'only_allowed' && !pol.allowed_models.length) {
+            const allBases = [];
+            grouped.forEach((m) => m.forEach((_, base) => allBases.push(base)));
+            pol.allowed_models = allBases.filter((x) => !pol.disabled_models.includes(x));
+          }
+          renderBody();
+        };
+      });
+      $('drawerBody').querySelectorAll('[data-dpfam]').forEach((b) => {
+        b.onclick = (e) => {
+          e.stopPropagation();
+          const f = b.dataset.dpfam;
+          if (pol.disabled_families.includes(f)) pol.disabled_families = pol.disabled_families.filter((x) => x !== f);
+          else pol.disabled_families.push(f);
+          renderBody();
+        };
+      });
+      $('drawerBody').querySelectorAll('[data-dpeff]').forEach((b) => {
+        b.onclick = (e) => {
+          e.stopPropagation();
+          const ef = b.dataset.dpeff;
+          if (pol.disabled_efforts.includes(ef)) pol.disabled_efforts = pol.disabled_efforts.filter((x) => x !== ef);
+          else pol.disabled_efforts.push(ef);
+          renderBody();
+        };
+      });
+      $('dpMaxEffort').onchange = () => {
+        pol.max_effort = $('dpMaxEffort').value;
+      };
+      $('dpAutoScale').onchange = () => {
+        pol.auto_scale_complexity = $('dpAutoScale').checked;
+      };
+      $('drawerBody').querySelectorAll('.dp-model-cb').forEach((cb) => {
+        cb.onchange = () => {
+          const base = cb.dataset.base;
+          if (pol.mode === 'only_allowed') {
+            if (cb.checked) {
+              if (!pol.allowed_models.includes(base)) pol.allowed_models.push(base);
+            } else {
+              pol.allowed_models = pol.allowed_models.filter((x) => x !== base);
+            }
+          } else {
+            if (cb.checked) {
+              pol.disabled_models = pol.disabled_models.filter((x) => x !== base);
+            } else if (!pol.disabled_models.includes(base)) {
+              pol.disabled_models.push(base);
+            }
+          }
+        };
+      });
+      $('drawerBody').querySelectorAll('[data-dm-tier]').forEach((b) => {
+        b.onclick = (e) => {
+          e.stopPropagation();
+          const key = b.dataset.dmTier;
+          if (pol.disabled_model_efforts.includes(key)) {
+            pol.disabled_model_efforts = pol.disabled_model_efforts.filter((x) => x !== key);
+          } else {
+            pol.disabled_model_efforts.push(key);
+          }
+          renderBody();
+        };
+      });
+      $('drawerBody').scrollTop = prevScroll;
+    };
+
+    openDrawer(
+      'AI Model & Seviye Kullanım Kuralları',
+      'Yönetici AI ve Hızlı Plan bu kurallara kesin olarak uyar',
+      '',
+      `
+        <button class="btn btn-ghost" id="btnResetPolicy" style="margin-right:auto;">Tümünü Aç (Sıfırla)</button>
+        <button class="btn btn-ghost" id="btnCancelPolicy">Vazgeç</button>
+        <button class="btn btn-primary" id="btnSavePolicy">Kuralları Kaydet</button>
+      `
+    );
+    renderBody();
+
+    $('btnCancelPolicy').onclick = closeDrawer;
+    $('btnResetPolicy').onclick = async () => {
+      try {
+        await savePolicy({
+          mode: 'all_except_blocked',
+          disabled_families: [],
+          disabled_models: [],
+          allowed_models: [],
+          disabled_efforts: [],
+          disabled_model_efforts: [],
+          max_effort: 'xhigh',
+          auto_scale_complexity: true,
+        });
+        closeDrawer();
+        toast('Tüm model ve seviyeler tekrar açıldı.', 'ok');
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    };
+    $('btnSavePolicy').onclick = async () => {
+      try {
+        await savePolicy(pol);
+        closeDrawer();
+        toast(`Model kuralları kaydedildi: ${state.policy.summary}`, 'ok');
+      } catch (err) {
+        toast(err.message, 'err', 5000);
+      }
+    };
+  }
+
+  // =========================================================================
   // SCREEN 5: PROVIDERS & LIVE QUOTA
   // =========================================================================
   function renderProvidersView() {
+    renderPolicyOverview();
     const accounts = state.bootstrap?.accounts || [];
     const detected = state.bootstrap?.detected || {};
     const pool = state.bootstrap?.model_pool || [];
@@ -2274,6 +2655,7 @@
     $('btnStartPlan').onclick = startPlan;
     $('btnAddMember').onclick = addDraftMember;
     $('btnAddTask').onclick = addDraftTask;
+    $('btnOpenPolicyQuick').onclick = openPolicyDrawer;
     $('btnLoadSamplesQuick').onclick = loadSampleSkills;
     $('goalInput').addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -2433,6 +2815,7 @@
       }
     };
     $('btnAddAccount').onclick = openAddAccountModal;
+    $('btnConfigurePolicy').onclick = openPolicyDrawer;
 
     // Analytics view
     $('btnRefreshAnalytics').onclick = loadAnalytics;
@@ -2451,11 +2834,13 @@
       renderObserverMessages();
     };
 
-    // Drawer / Modal backdrop close
+    // Drawer / Modal backdrop close (mousedown on backdrop itself prevents detached-button false closes!)
     $('btnCloseDrawer').onclick = closeDrawer;
-    $('drawerBackdrop').onclick = (e) => { if (e.target === $('drawerBackdrop')) closeDrawer(); };
+    $('drawerPanel').onclick = (e) => e.stopPropagation();
+    $('drawerBackdrop').onmousedown = (e) => { if (e.target === $('drawerBackdrop')) closeDrawer(); };
     $('btnCloseModal').onclick = closeModal;
-    $('modalBackdrop').onclick = (e) => { if (e.target === $('modalBackdrop')) closeModal(); };
+    $('modalCard').onclick = (e) => e.stopPropagation();
+    $('modalBackdrop').onmousedown = (e) => { if (e.target === $('modalBackdrop')) closeModal(); };
   }
 
   async function init() {

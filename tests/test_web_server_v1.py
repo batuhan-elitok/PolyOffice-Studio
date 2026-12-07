@@ -250,6 +250,95 @@ class PolyOfficeStudioServerTests(unittest.TestCase):
         self.assertTrue(any(m["kind"] == "mock" for m in boot["model_pool"]))
         self.assertTrue(any(m["kind"] == "antigravity_cli" for m in boot["model_pool"]))
 
+    def test_model_policy_complexity_scaling_and_app_icons(self):
+        from polyoffice.auto_planner import assess_task_complexity, plan_deterministic
+        from polyoffice.budget_guard import AccountProfile, BillingMode, ProviderKind
+        from polyoffice.model_policy import ModelPolicy
+        from polyoffice.providers.antigravity_cli import parse_agy_models_output
+
+        # 1. Brand icons & PWA manifest serve cleanly for Edge/Chrome taskbar
+        ico = urllib.request.urlopen(f"{self.base}/favicon.ico", timeout=5)
+        self.assertEqual(ico.status, 200)
+        self.assertGreater(len(ico.read()), 500)
+        png = urllib.request.urlopen(f"{self.base}/assets/icon-256.png", timeout=5)
+        self.assertEqual(png.status, 200)
+        self.assertTrue(png.read().startswith(b"\x89PNG"))
+        mf = json.loads(urllib.request.urlopen(f"{self.base}/assets/manifest.json", timeout=5).read().decode("utf-8"))
+        self.assertEqual(mf["name"], "PolyOffice Studio")
+
+        # 2. Task complexity automatically scales down for greetings & up for deep architecture
+        c_hi = assess_task_complexity("Selam")
+        self.assertEqual(c_hi["level"], "trivial")
+        self.assertEqual(c_hi["target_effort"], "low")
+        c_deep = assess_task_complexity(
+            "Dağıtık paralel Verilog FPGA RTL mimarisi, güvenlik tehdit modeli, SQLite migrasyonu ve benchmark testleri (rtl.v, tb.v, audit.md) geliştir ve Eleştirmen ile denetle"
+        )
+        self.assertIn(c_deep["level"], ("complex", "critical"))
+        self.assertIn(c_deep["target_effort"], ("high", "xhigh"))
+
+        # 3. Granular ModelPolicy: disable Claude family OR disable Claude Sonnet 'high' tier only
+        p_no_claude = ModelPolicy(disabled_families=["anthropic"])
+        self.assertFalse(p_no_claude.allows(family="anthropic", model_id="claude-sonnet-5-5-high", effort="high"))
+        self.assertTrue(p_no_claude.allows(family="gemini", model_id="gemini-4-neon-high", effort="high"))
+
+        p_tier = ModelPolicy(disabled_model_efforts=["claude-sonnet-5-5::high"])
+        self.assertFalse(p_tier.allows(family="anthropic", model_id="claude-sonnet-5-5-high", effort="high"))
+        self.assertTrue(p_tier.allows(family="anthropic", model_id="claude-sonnet-5-5-medium", effort="medium"))
+
+        p_only = ModelPolicy(mode="only_allowed", allowed_models=["gemini-4-carbon"])
+        self.assertTrue(p_only.allows(family="gemini", model_id="gemini-4-carbon-low", effort="low"))
+        self.assertFalse(p_only.allows(family="gemini", model_id="gemini-4-neon-high", effort="high"))
+
+        # 4. Persisted /api/policy + planner enforcement
+        saved = json.loads(
+            self._req(
+                "/api/policy",
+                method="POST",
+                body={
+                    "mode": "all_except_blocked",
+                    "disabled_families": ["anthropic"],
+                    "disabled_model_efforts": ["gemini-4-neon::xhigh"],
+                    "max_effort": "high",
+                    "auto_scale_complexity": True,
+                },
+            ).read()
+        )["policy"]
+        self.assertIn("anthropic", saved["disabled_families"])
+        self.assertEqual(saved["max_effort"], "high")
+        loaded = json.loads(self._req("/api/policy").read())["policy"]
+        self.assertEqual(loaded["disabled_families"], ["anthropic"])
+
+        # Planner strictly obeys policy AND scales down trivial goal to 1 lightweight agent
+        agy = AccountProfile("ag1", "Antigravity", ProviderKind.ANTIGRAVITY_CLI, BillingMode.SUBSCRIPTION_CLI)
+        specs = parse_agy_models_output(
+            "gemini-4-neon-xhigh\tNeon XHigh\n"
+            "gemini-4-neon-high\tNeon High\n"
+            "gemini-4-carbon-low\tCarbon Low\n"
+            "claude-opus-5-5-high\tOpus High\n"
+            "claude-sonnet-5-5-high\tSonnet High\n"
+        )
+        pol = ModelPolicy.from_dict(loaded)
+        d_triv = self.server.backend.office_actor.call(
+            lambda o: plan_deterministic(o, "SUBÜ ASIC", "Selam", accounts=[agy], model_cache={"ag1": specs}, policy=pol)
+        )
+        self.assertEqual(len(d_triv.members), 1)
+        self.assertEqual(d_triv.members[0].model, "gemini-4-carbon-low")
+        self.assertEqual(d_triv.complexity["level"], "trivial")
+
+        d_arch = self.server.backend.office_actor.call(
+            lambda o: plan_deterministic(
+                o,
+                "SUBÜ ASIC",
+                "REST API mimarisi ve güvenlik tehdit modeli dokümanı hazırla ve Eleştirmen ile açıkları tara",
+                accounts=[agy],
+                model_cache={"ag1": specs},
+                policy=pol,
+            )
+        )
+        for m in [d_arch.manager, *d_arch.members]:
+            self.assertNotIn("claude", m.model.lower())
+            self.assertNotIn("xhigh", m.model.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

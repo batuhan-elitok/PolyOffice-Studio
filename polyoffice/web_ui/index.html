@@ -4,6 +4,11 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>PolyOffice Studio — Çoklu AI Ofis</title>
+  <meta name="theme-color" content="#06080d" />
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="256x256" href="/assets/icon-256.png" />
+  <link rel="shortcut icon" href="/favicon.ico" />
+  <link rel="manifest" href="/assets/manifest.json" />
   <link rel="stylesheet" href="/assets/styles.css" />
 </head>
 <body>
@@ -150,6 +155,16 @@
                     </div>
 
                     <label class="ctrl-group ctrl-sm">
+                      <span class="ctrl-lbl">Zorluk / Efor</span>
+                      <select id="complexitySelect" class="select-dark">
+                        <option value="auto" selected>Otomatik (Zorluğa Göre)</option>
+                        <option value="economy">Hafif · Ekonomik</option>
+                        <option value="balanced">Orta · Dengeli</option>
+                        <option value="deep">Derin · Maksimum</option>
+                      </select>
+                    </label>
+
+                    <label class="ctrl-group ctrl-sm">
                       <span class="ctrl-lbl">QA Revizyon</span>
                       <select id="revSelect" class="select-dark select-mini">
                         <option value="0">0</option>
@@ -209,8 +224,10 @@
                 <div class="section-title-row">
                   <h2>Ekip, Model &amp; Skill Mimarisi</h2>
                   <span id="planSourceBadge" class="pill pill-muted">Plan bekleniyor</span>
+                  <span id="planComplexityBadge" class="pill pill-sky hidden"></span>
                 </div>
                 <div class="section-actions">
+                  <button id="btnOpenPolicyQuick" class="btn btn-sm btn-ghost">⚙ Model Kuralları</button>
                   <button id="btnLoadSamplesQuick" class="btn btn-sm btn-ghost">Örnek Skill'leri Yükle</button>
                   <button id="btnAddMember" class="btn btn-sm btn-secondary">+ Uzman Ekle</button>
                 </div>
@@ -406,6 +423,20 @@
                 <span id="quotaUpdatedAt" class="muted-sm"></span>
               </div>
               <div id="quotaBarsGrid" class="quota-bars-grid"></div>
+            </div>
+
+            <!-- AI Model & Effort Policy Card -->
+            <div class="section-block">
+              <div class="section-head">
+                <div class="section-title-row">
+                  <h2>AI Model &amp; Seviye Kullanım Kuralları</h2>
+                  <span id="policySummaryBadge" class="pill pill-emerald">Hepsi Açık</span>
+                </div>
+                <div class="section-actions">
+                  <button id="btnConfigurePolicy" class="btn btn-sm btn-secondary">⚙ Kuralları Düzenle</button>
+                </div>
+              </div>
+              <div id="policyOverviewCard" class="policy-overview-card"></div>
             </div>
 
             <!-- Local CLI & Ollama Discovery Grid -->
