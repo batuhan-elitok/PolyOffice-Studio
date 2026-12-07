@@ -158,6 +158,7 @@
   function openModal(title, bodyHtml, footerHtml) {
     $('modalTitle').textContent = title;
     $('modalBody').innerHTML = bodyHtml;
+    $('modalBody').scrollTop = 0;
     $('modalFooter').innerHTML = footerHtml;
     $('modalBackdrop').classList.remove('hidden');
   }
@@ -444,6 +445,7 @@
 
     es.addEventListener('job_done', async (e) => {
       const d = JSON.parse(e.data);
+      updateRunningBadge(d.job_id, false);
       if (state.currentJobId === d.job_id && d.job) {
         state.currentJob = d.job;
         renderLiveJob();
@@ -458,6 +460,7 @@
 
     es.addEventListener('job_error', async (e) => {
       const d = JSON.parse(e.data);
+      updateRunningBadge(d.job_id, false);
       toast(`Görev hatası: ${d.error}`, 'err', 6000);
       await loadJobs(state.currentJobId || d.job_id);
     });
@@ -1092,6 +1095,7 @@
             allow_paid_api: $('chkAllowPaid').checked,
             include_files: $('chkIncludeFiles').checked,
             max_revisions: Number($('revSelect').value),
+            complexity_mode: $('complexitySelect').value,
           },
         });
         state.draft = res.draft;
@@ -1154,8 +1158,20 @@
   // =========================================================================
   async function loadJobs(selectId = null) {
     if (!state.project) return;
+    const prevJobId = state.currentJobId;
     const res = await api(`/api/jobs?project=${encodeURIComponent(state.project)}`);
     state.jobs = res.jobs || [];
+
+    // Sync active-job running badge with ground truth from server
+    if (state.bootstrap) {
+      const activeSet = new Set(state.bootstrap.active_jobs || []);
+      for (const j of state.jobs) {
+        if (j.is_active) activeSet.add(j.id);
+        else activeSet.delete(j.id);
+      }
+      state.bootstrap.active_jobs = [...activeSet];
+      updateTopbarQuotaAndCounts();
+    }
 
     // Update artifact badge from latest job
     const latestWithArts = state.jobs.find((j) => j.artifact_count > 0);
@@ -1190,6 +1206,10 @@
 
     const detail = await api(`/api/jobs/${encodeURIComponent(chosen)}`);
     state.currentJob = detail;
+    updateRunningBadge(detail.id, Boolean(detail.is_active));
+    if (chosen !== prevJobId || (state.selectedNodeTab === '__latest__' && !(detail.round > 0))) {
+      state.selectedNodeTab = (detail.round || 0) > 0 ? '__latest__' : '__all__';
+    }
     if (detail.stream_buffer?.length) {
       const byNode = (state.liveStreamByNode[chosen] ||= {});
       if (!Object.keys(byNode).length) {
@@ -1267,11 +1287,17 @@
     });
 
     // Theater tabs
-    const tabs = [
-      { id: '__all__', label: 'Tüm Akış' },
-      ...(j.nodes || []).map((n) => ({ id: n.node_id, label: `${n.node_id} · ${n.agent_name}` })),
-      { id: '__events__', label: `Olay Günlüğü (${(j.events || []).length})` },
-    ];
+    const maxRound = Math.max(0, ...(j.nodes || []).map((n) => Number(n.round || 0)));
+    const tabs = [];
+    if (maxRound > 0) {
+      tabs.push({ id: '__latest__', label: `Son Tur (Tur ${maxRound})` });
+    }
+    tabs.push({ id: '__all__', label: 'Tüm Akış' });
+    tabs.push(...(j.nodes || []).map((n) => ({ id: n.node_id, label: `${n.node_id} · ${n.agent_name}` })));
+    tabs.push({ id: '__events__', label: `Olay Günlüğü (${(j.events || []).length})` });
+    if (!tabs.some((t) => t.id === state.selectedNodeTab)) {
+      state.selectedNodeTab = maxRound > 0 ? '__latest__' : '__all__';
+    }
     $('theaterTabs').innerHTML = tabs
       .map((t) => `<button class="tab-chip ${state.selectedNodeTab === t.id ? 'active' : ''}" data-tab="${esc(t.id)}">${esc(t.label)}</button>`)
       .join('');
@@ -1288,8 +1314,158 @@
     renderTheaterOutput();
   }
 
+  function formatInlineMd(rawLine) {
+    // Strictly escape HTML first so no raw tags or XSS can ever render
+    let s = esc(rawLine);
+    const tokens = [];
+    const stash = (html) => {
+      const idx = tokens.length;
+      tokens.push(html);
+      return `\u0000T${idx}\u0000`;
+    };
+
+    // 1. Inline code spans
+    s = s.replace(/`([^`\n]+)`/g, (_, code) => stash(`<code class="md-code-inline">${code}</code>`));
+
+    // 2. Markdown links [label](https://...)
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) =>
+      stash(`<a class="md-link" href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`)
+    );
+
+    // 3. Bare http/https URLs
+    s = s.replace(/(https?:\/\/[^\s<>"')]+)/g, (match) => {
+      let clean = match;
+      let trailing = '';
+      while (/[.,;:!?]$/.test(clean)) {
+        trailing = clean.slice(-1) + trailing;
+        clean = clean.slice(0, -1);
+      }
+      return stash(`<a class="md-link" href="${clean}" target="_blank" rel="noopener noreferrer">${clean}</a>`) + trailing;
+    });
+
+    // 4. Bold (**text**) and italic (*text*)
+    s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+
+    return s.replace(/\u0000T(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || '');
+  }
+
+  function renderMarkdownSegment(text) {
+    const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+    const out = [];
+    let i = 0;
+
+    const isTableSep = (ln) => /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(ln);
+    const parseTableRow = (ln) =>
+      ln
+        .trim()
+        .replace(/^\|/, '')
+        .replace(/\|$/, '')
+        .split('|')
+        .map((c) => c.trim());
+
+    while (i < lines.length) {
+      const raw = lines[i];
+      const trimmed = raw.trim();
+
+      if (!trimmed) {
+        i += 1;
+        continue;
+      }
+
+      // Horizontal rule
+      if (/^([-*_]){3,}$/.test(trimmed)) {
+        out.push('<hr class="md-hr" />');
+        i += 1;
+        continue;
+      }
+
+      // Headings (# / ## / ### / ####)
+      const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+      if (hMatch) {
+        const level = Math.min(3, hMatch[1].length);
+        out.push(`<div class="md-h md-h${level}">${formatInlineMd(hMatch[2])}</div>`);
+        i += 1;
+        continue;
+      }
+
+      // Markdown pipe tables
+      if (trimmed.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+        const headers = parseTableRow(trimmed);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+          rows.push(parseTableRow(lines[i]));
+          i += 1;
+        }
+        const thHtml = headers.map((h) => `<th>${formatInlineMd(h)}</th>`).join('');
+        const bodyHtml = rows
+          .map((r) => `<tr>${headers.map((_, idx) => `<td>${formatInlineMd(r[idx] || '')}</td>`).join('')}</tr>`)
+          .join('');
+        out.push(`<div class="md-table-wrap"><table class="md-table"><thead><tr>${thHtml}</tr></thead><tbody>${bodyHtml}</tbody></table></div>`);
+        continue;
+      }
+
+      // Blockquote
+      if (/^>\s?/.test(trimmed)) {
+        const qLines = [];
+        while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+          qLines.push(lines[i].trim().replace(/^>\s?/, ''));
+          i += 1;
+        }
+        out.push(`<blockquote class="md-quote">${qLines.map((l) => formatInlineMd(l)).join('<br>')}</blockquote>`);
+        continue;
+      }
+
+      // Unordered list
+      if (/^[-*•]\s+/.test(trimmed)) {
+        const items = [];
+        while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
+          items.push(`<li>${formatInlineMd(lines[i].trim().replace(/^[-*•]\s+/, ''))}</li>`);
+          i += 1;
+        }
+        out.push(`<ul class="md-list">${items.join('')}</ul>`);
+        continue;
+      }
+
+      // Ordered list
+      if (/^\d+[.)]\s+/.test(trimmed)) {
+        const items = [];
+        while (i < lines.length && /^\d+[.)]\s+/.test(lines[i].trim())) {
+          items.push(`<li>${formatInlineMd(lines[i].trim().replace(/^\d+[.)]\s+/, ''))}</li>`);
+          i += 1;
+        }
+        out.push(`<ol class="md-list">${items.join('')}</ol>`);
+        continue;
+      }
+
+      // Regular paragraph (group consecutive plain text lines)
+      const pLines = [];
+      while (i < lines.length) {
+        const cur = lines[i].trim();
+        if (
+          !cur ||
+          /^(#{1,4})\s+/.test(cur) ||
+          /^([-*_]){3,}$/.test(cur) ||
+          /^>\s?/.test(cur) ||
+          /^[-*•]\s+/.test(cur) ||
+          /^\d+[.)]\s+/.test(cur) ||
+          (cur.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1]))
+        ) {
+          break;
+        }
+        pLines.push(formatInlineMd(lines[i]));
+        i += 1;
+      }
+      if (pLines.length) {
+        out.push(`<p class="md-p">${pLines.join('<br>')}</p>`);
+      }
+    }
+    return out.join('');
+  }
+
   function formatRichText(text) {
-    // Safe formatting with fenced code blocks preserved cleanly
+    // Safe formatting with fenced code blocks + structured Markdown
     const parts = String(text || '').split(/(```[\s\S]*?```)/g);
     return parts
       .map((part) => {
@@ -1297,9 +1473,35 @@
           const inner = part.slice(3, -3).replace(/^[a-zA-Z0-9_+-]*\r?\n/, '');
           return `<pre><code>${esc(inner)}</code></pre>`;
         }
-        return esc(part);
+        return renderMarkdownSegment(part);
       })
       .join('');
+  }
+
+  async function copyPlainText(text, btnEl) {
+    const val = String(text || '');
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(val);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = val;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      if (btnEl) {
+        const orig = btnEl.textContent;
+        btnEl.textContent = 'Kopyalandı ✓';
+        setTimeout(() => { btnEl.textContent = orig; }, 1600);
+      }
+      toast('Çıktı panoya kopyalandı.', 'ok', 2200);
+    } catch {
+      toast('Panoya kopyalama başarısız oldu.', 'warn');
+    }
   }
 
   function renderTheaterOutput() {
@@ -1318,7 +1520,7 @@
                   <span class="mono">${esc(ev.kind)} ${ev.node_id ? `· ${esc(ev.node_id)}` : ''}</span>
                   <span class="muted-sm">${fmtTime(ev.at)}</span>
                 </div>
-                <div class="output-block-body">${esc(ev.detail)}</div>
+                <div class="output-block-body">${formatRichText(ev.detail)}</div>
               </div>`
             )
             .join('')
@@ -1326,14 +1528,44 @@
       return;
     }
 
-    const nodes = state.selectedNodeTab === '__all__'
-      ? j.nodes || []
-      : (j.nodes || []).filter((n) => n.node_id === state.selectedNodeTab);
-    const liveMap = state.liveStreamByNode[j.id] || {};
+    const allNodes = j.nodes || [];
+    const maxRound = Math.max(0, ...allNodes.map((n) => Number(n.round || 0)));
+    let nodes = allNodes;
+    if (state.selectedNodeTab === '__latest__') {
+      const finalDone = allNodes.filter((n) => n.kind === 'final' && (n.state === 'completed' || n.answer));
+      const latestRoundNodes = allNodes.filter((n) => n.kind !== 'final' && Number(n.round || 0) === maxRound);
+      nodes = [...finalDone, ...latestRoundNodes];
+      if (!nodes.length) nodes = allNodes;
+    } else if (state.selectedNodeTab !== '__all__') {
+      nodes = allNodes.filter((n) => n.node_id === state.selectedNodeTab);
+    }
 
-    out.innerHTML = nodes
+    const liveMap = state.liveStreamByNode[j.id] || {};
+    const finalNode = allNodes.find((n) => n.kind === 'final');
+    const reviewBanner =
+      j.state === 'needs_review' && (!finalNode || finalNode.state !== 'completed')
+        ? `<div class="output-note-banner"><strong>İnceleme Gerekli (QA revizyon limiti doldu):</strong> QA ajanı onaylamadığı için Yönetici nihai birleştirme adımını beklemede tuttu; ancak uzman ajanların ürettiği tüm yanıtlar aşağıda eksiksiz olarak okunabilir ve kopyalanabilir.</div>`
+        : '';
+
+    const rawByNode = {};
+    const cardsHtml = nodes
       .map((n) => {
-        const bodyText = n.answer || liveMap[n.node_id] || (n.state === 'running' ? 'Model yanıt üretiyor…' : 'Henüz çıktı yok.');
+        const rawText = n.answer || liveMap[n.node_id] || '';
+        rawByNode[n.node_id] = rawText;
+        const fallback =
+          n.state === 'running'
+            ? 'Model yanıt üretiyor…'
+            : n.kind === 'final' && j.state === 'needs_review'
+            ? 'QA onaylamadığı için Yönetici nihai özeti beklemede; uzman ajanların çıktıları yukarıdaki / Son Tur kartlarında eksiksiz olarak yer alıyor.'
+            : 'Henüz çıktı yok.';
+        const bodyText = rawText || fallback;
+        const tokLabel = n.usage?.total_tokens ? `${fmtNum(n.usage.total_tokens)} tok` : '';
+        const qaPill = n.verdict
+          ? `<span class="pill ${n.verdict === 'approve' ? 'pill-emerald' : 'pill-red'}">${esc(n.verdict.toUpperCase())}</span>`
+          : '';
+        const copyBtn = rawText
+          ? `<button type="button" class="copy-out-btn" data-copy-node="${esc(n.node_id)}">Kopyala</button>`
+          : '';
         const thinkingHtml = n.thinking
           ? `<details class="thinking-details"><summary>Düşünce Süreci (Thinking)</summary><pre>${esc(n.thinking)}</pre></details>`
           : '';
@@ -1344,8 +1576,13 @@
                 <span class="dag-task-id">${esc(n.node_id)}</span>
                 <strong style="margin-left:6px;">${esc(n.agent_name)}</strong>
                 <span class="muted-sm mono" style="margin-left:6px;">${esc(n.model)}</span>
+                ${tokLabel ? `<span class="muted-sm" style="margin-left:8px;">· ${esc(tokLabel)}</span>` : ''}
               </div>
-              <span class="pill ${statePillClass(n.state)}">${esc(stateLabel(n.state))}</span>
+              <div class="output-block-actions">
+                ${qaPill}
+                <span class="pill ${statePillClass(n.state)}">${esc(stateLabel(n.state))}</span>
+                ${copyBtn}
+              </div>
             </div>
             ${thinkingHtml}
             <div class="output-block-body">${formatRichText(bodyText)}</div>
@@ -1353,6 +1590,11 @@
         `;
       })
       .join('');
+
+    out.innerHTML = reviewBanner + cardsHtml;
+    out.querySelectorAll('.copy-out-btn').forEach((btn) => {
+      btn.onclick = () => copyPlainText(rawByNode[btn.dataset.copyNode] || '', btn);
+    });
   }
 
   // =========================================================================
@@ -2502,7 +2744,7 @@
         (m) => `
         <div class="obs-msg ${esc(m.role)}">
           ${m.model ? `<div class="obs-msg-meta mono">${esc(m.model)}</div>` : ''}
-          <div>${formatRichText(m.text)}</div>
+          <div class="obs-msg-body">${formatRichText(m.text)}</div>
         </div>`
       )
       .join('');
@@ -2510,7 +2752,7 @@
       html += `
         <div class="obs-msg assistant">
           <div class="obs-msg-meta">Yanıtlanıyor…</div>
-          <div>${formatRichText(state.observerStreamingText || '…')}</div>
+          <div class="obs-msg-body">${formatRichText(state.observerStreamingText || '…')}</div>
         </div>`;
     }
     box.innerHTML = html;

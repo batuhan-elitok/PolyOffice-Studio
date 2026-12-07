@@ -608,8 +608,13 @@ class MultiAgentOrchestrator:
         elif node["kind"] == "qa":
             instruction += (
                 '\nBağımsız kalite incelemesi yap. Yanıtının başında veya tamamında geçerli JSON karar ver: '
-                '{"decision":"approve","summary":"...","findings":[]} veya eksik/hata varsa '
-                '{"decision":"reject","summary":"...","findings":["somut hata 1","somut hata 2"]}.'
+                '{"decision":"approve","summary":"...","findings":[]} veya gerçek bir eksiklik/hata varsa '
+                '{"decision":"reject","summary":"...","findings":["somut hata 1","somut hata 2"]}.\n'
+                "ÖNEMLİ KURAL: Uzman ajanlar canlı internet/tarayıcı/kabuk erişimi olmadan (çevrimdışı salt-okunur modda) çalışabilir. "
+                "Yalnızca canlı URL doğrulaması, güncel yıldız/tarih kontrolü veya harici komut çalıştırılamaması gibi ortam kısıtlarını "
+                "gerekçe göstererek 'reject' verme — içerik kullanıcının hedefini nitelikli biçimde karşılıyorsa bu doğrulama notlarını "
+                "'findings' listesine uyarı olarak ekleyip 'approve' kararı ver. 'reject' kararını yalnızca somut kapsam eksikliği, "
+                "mantık/kod hatası veya talimat ihlali olduğunda kullan."
             )
             extra = None
         elif node["kind"] == "final":
