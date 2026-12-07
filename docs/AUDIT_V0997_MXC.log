@@ -1,0 +1,23 @@
+{
+  "command": {
+    "project_read": true,
+    "neighbor_blocked": true,
+    "child_project_read": true,
+    "child_neighbor_blocked": true,
+    "project_write_blocked": true,
+    "private_scratch_writable": true,
+    "loopback_connect_blocked": true
+  },
+  "app_server": {
+    "status": "blocked_or_unavailable",
+    "stage": "initialize",
+    "error": "RpcFault",
+    "reason": "sqlite_startup_failure"
+  },
+  "input_aliases": {
+    "hardlink": "input_hardlink",
+    "symlink": "input_reparse_point"
+  },
+  "live_dispatch_enabled": false,
+  "candidate_execution_enabled": false
+}

@@ -1,0 +1,8 @@
+No installed Python found!
+
+Press any key to continue . . . 
+
+
+Traceback (most recent call last):
+  File "<stdin>", line 30, in <module>
+AssertionError

@@ -1,0 +1,474 @@
+diff --git a/polyoffice/backup_bundle.py b/polyoffice/backup_bundle.py
+index 36e189e..b5d76ce 100644
+--- a/polyoffice/backup_bundle.py
++++ b/polyoffice/backup_bundle.py
+@@ -17,6 +17,7 @@ import stat
+ import tempfile
+ import time
+ import zipfile
++import zlib
+ 
+ from .workspace import components
+ 
+@@ -174,7 +175,7 @@ def create_backup(data_dir, archive, *, closed=False):
+         if total > MAX_TOTAL:
+             raise ValueError('Toplam yedek boyutu sınırı aşıldı.')
+         files[name] = raw
+-    with ExitStack() as stack, tempfile.TemporaryDirectory() as tmp:
++    with ExitStack() as stack, tempfile.TemporaryDirectory(prefix="polyoffice-backup-", dir=archive.parent) as tmp:
+         db_signatures = {name: _signature(_checked(root / name)) for name in DATABASES}
+         dbs = {name: stack.enter_context(closing(_db_open(root / name))) for name in DATABASES}
+         versions = {name: db.execute('PRAGMA data_version').fetchone()[0] for name, db in dbs.items()}
+@@ -210,6 +211,19 @@ def create_backup(data_dir, archive, *, closed=False):
+     return {'files': len(files), 'directories': len(dirs), 'bytes': total}
+ 
+ 
++def _bounded_member(z, info, limit):
++    if not 0 <= info.file_size <= limit:
++        raise ValueError('ZIP üyesi boyutu aşıldı.')
++    try:
++        with z.open(info) as stream:
++            raw = stream.read(limit + 1)
++    except (zlib.error, zipfile.BadZipFile, EOFError):
++        raise ValueError('Bozuk ZIP üyesi.') from None
++    if len(raw) != info.file_size or len(raw) > limit:
++        raise ValueError('ZIP üyesi gerçek boyutu uyuşmuyor.')
++    return raw
++
++
+ def _load(archive):
+     archive = Path(archive).absolute()
+     _directory(archive.parent)
+@@ -235,7 +249,7 @@ def _load(archive):
+                 total += i.file_size
+         if total > MAX_TOTAL:
+             raise ValueError('Açılmış arşiv boyutu sınırı aşıldı.')
+-        manifest = json.loads(z.read(MANIFEST), object_pairs_hook=_unique)
++        manifest = json.loads(_bounded_member(z, z.getinfo(MANIFEST), MAX_MANIFEST), object_pairs_hook=_unique)
+         if (not isinstance(manifest, dict) or set(manifest) != {'format', 'directories', 'files'} or manifest['format'] != FORMAT or
+                 not isinstance(manifest['directories'], list) or not all(isinstance(x, str) for x in manifest['directories']) or not isinstance(manifest['files'], dict)):
+             raise ValueError('Manifest biçimi geçersiz.')
+@@ -244,8 +258,10 @@ def _load(archive):
+         if {i.filename for i in infos} != {MANIFEST, *records}:
+             raise ValueError('Manifest ve ZIP üyeleri uyuşmuyor.')
+         files = {}
++        actual_total = 0
+         for name, record in records.items():
+-            raw = z.read(name)
++            raw = _bounded_member(z, z.getinfo(name), min(MAX_FILE, MAX_TOTAL - actual_total))
++            actual_total += len(raw)
+             if (not isinstance(record, dict) or set(record) != {'size', 'sha256'} or type(record['size']) is not int or
+                     record['size'] != len(raw) or record['sha256'] != _sha(raw)):
+                 raise ValueError('Manifest SHA-256 veya boyut uyuşmazlığı.')
+@@ -257,7 +273,7 @@ def restore_backup(archive, destination):
+     destination = _new_path(destination)
+     dirs, files = _load(archive)
+     # Validate the complete archive and databases before creating the destination.
+-    with tempfile.TemporaryDirectory() as tmp:
++    with tempfile.TemporaryDirectory(prefix="polyoffice-restore-", dir=destination.parent) as tmp:
+         root = Path(tmp)
+         for name in sorted(dirs, key=lambda n: (n.count('/'), n)):
+             (root / name).mkdir()
+diff --git a/polyoffice/codex_probe.py b/polyoffice/codex_probe.py
+index b71f36f..d890728 100644
+--- a/polyoffice/codex_probe.py
++++ b/polyoffice/codex_probe.py
+@@ -157,8 +157,11 @@ def observe(report, key, function, *args):
+ 
+ 
+ def probe(existing):
+-    exe = shutil.which("codex.exe" if os.name == "nt" else "codex")
+-    if not exe:
++    from .cli_runtime import executable
++    from .live_runtime import LiveBlocked
++    try:
++        exe = executable()
++    except LiveBlocked:
+         return {"initialize": {"status": "UNAVAILABLE", "reason": "codex_missing"}}
+     report = {}
+     with tempfile.TemporaryDirectory(prefix="polyoffice-") as temp:
+diff --git a/polyoffice/plan.py b/polyoffice/plan.py
+index 7471f27..80fd059 100644
+--- a/polyoffice/plan.py
++++ b/polyoffice/plan.py
+@@ -69,8 +69,15 @@ def effort_catalog(rpc):
+     cursor = None
+     while True:
+         page = rpc.call("model/list", {"limit": 100, "cursor": cursor})
++        if not isinstance(page, dict) or not isinstance(page.get("data"), list):
++            raise Blocked("invalid_model_catalog")
+         for model in page["data"]:
+-            models[model["id"]] = {x["reasoningEffort"] for x in model["supportedReasoningEfforts"]}
++            if not isinstance(model, dict) or not isinstance(model.get("id"), str) or not model["id"] or model["id"] in models:
++                raise Blocked("invalid_model_catalog")
++            efforts = model.get("supportedReasoningEfforts", [])
++            if not isinstance(efforts, list) or any(not isinstance(x, dict) or not isinstance(x.get("reasoningEffort"), str) for x in efforts):
++                raise Blocked("invalid_model_catalog")
++            models[model["id"]] = {x["reasoningEffort"] for x in efforts}
+         cursor = page.get("nextCursor")
+         if not cursor:
+             return models
+@@ -81,9 +88,12 @@ def effort_catalog(rpc):
+ 
+ @contextmanager
+ def subscription_server(root, session, token):
+-    exe = shutil.which("codex.exe" if os.name == "nt" else "codex")
+-    if not exe:
+-        raise Blocked("codex_unavailable")
++    from .cli_runtime import executable
++    from .live_runtime import LiveBlocked
++    try:
++        exe = executable()
++    except LiveBlocked:
++        raise Blocked("codex_unavailable") from None
+     directory = root / str(UUID(session["account"])) / str(UUID(session["id"]))
+     home, cwd = directory / "codex", directory / "empty"
+     for path in (home, cwd):
+diff --git a/polyoffice/selfdev.py b/polyoffice/selfdev.py
+index 3d03a64..2e20c58 100644
+--- a/polyoffice/selfdev.py
++++ b/polyoffice/selfdev.py
+@@ -13,6 +13,7 @@ import re
+ import stat
+ import tempfile
+ import zipfile
++import zlib
+ from .workspace import components
+ from .agent_tools import safe_path, check_text, unique_pairs, MAX_FILES
+ 
+@@ -21,6 +22,20 @@ MAX_TOTAL = 32 * 1024 * 1024
+ MAX_MEMBER = 2 * 1024 * 1024
+ MAX_ENTRIES = 2048
+ REVIEW = 'SELFDEV_REVIEW.json'
++# These modules form the current execution, authorization and data integrity boundary.
++# This is a preview-layer restriction, not a runtime sandbox or proof of safe code.
++TRUST_ROOT = frozenset({
++    '__init__.py', 'account.py', 'agent_tools.py', 'backup_bundle.py',
++    'cli_pilot.py', 'cli_runtime.py', 'cli_team_pilot.py', 'codex_probe.py',
++    'conversations.py', 'data_guard.py', 'demo.py', 'dispatch_context.py',
++    'functional_check.py', 'limits.py', 'live_bridge.py', 'live_lock.py',
++    'live_management.py', 'live_office.py', 'live_pilot.py', 'live_runtime.py',
++    'manager.py', 'missions.py', 'oauth.py', 'plan.py', 'provider.py',
++    'quota_wait.py', 'selfdev.py', 'skill_lab.py', 'spending.py', 'store.py',
++    'turn_evidence.py', 'vault.py', 'windows_isolation.py', 'workspace.py',
++    'bound_transport.py', 'secure_transport.py', 'secure_runtime.py',
++    'isolated_test.py', 'selfdev_sandbox.py',
++})
+ TOP_FILES = {'AGENTS.md','README.md','POLYOFFICE_MASTER_SPEC.md','START_CODEX.md',
+              'KULLANICI_TESTI.md','requirements.txt','TEST.bat','BASLAT.bat',
+              'BASLAT_TEST.bat','CANLI_PILOT.bat','CLI_KONTROL.bat','CLI_PILOT.bat',
+@@ -79,8 +94,11 @@ def members(raw):
+             total += info.file_size
+             if info.file_size > MAX_MEMBER or total > MAX_TOTAL:
+                 raise ValueError('Açılmış ZIP boyutu sınırı aşıldı.')
+-            with z.open(info) as stream:
+-                data = stream.read(MAX_MEMBER + 1)
++            try:
++                with z.open(info) as stream:
++                    data = stream.read(MAX_MEMBER + 1)
++            except (zlib.error, zipfile.BadZipFile, EOFError):
++                raise ValueError('Bozuk kaynak ZIP üyesi.') from None
+             if len(data) != info.file_size:
+                 raise ValueError('ZIP boyutu uyuşmuyor.')
+             files[name] = data
+@@ -160,6 +178,8 @@ def candidate_changes(raw, base):
+         if (sha(base[path]) if path in base else None) != old:
+             raise ValueError('Orijinal veya referans değişmiş: '+path)
+         if row['changed']:
++            if path.casefold().startswith('polyoffice/') and Path(path).name.casefold() in TRUST_ROOT:
++                raise ValueError('Güven kökü değişikliği normal aday akışında yasak: '+path)
+             data = items.pop('candidate/'+path, None)
+             if data is None or sha(data) != new:
+                 raise ValueError('Aday içerik özeti uyuşmuyor: '+path)
+@@ -221,13 +241,16 @@ def prepare(base_raw,candidate_raw,expected_review,output):
+     if actual != {**{root+'/'+p:data for p,data in files.items()},root+'/'+REVIEW:canonical(report)}:
+         raise ValueError('Hazırlanan ZIP doğrulanamadı.')
+     # No overwrite; no extraction, execution, database modification or active pointer.
+-    # Complete the ZIP in the destination directory, then link without overwrite.
+-    # If hard links are unavailable, fail closed rather than writing a partial release.
++    # Complete the ZIP in the destination directory, then publish without overwrite.
++    # Windows rename is no-replace; POSIX rename would overwrite, so use link there.
+     fd,tmp=tempfile.mkstemp(prefix='polyoffice-preview-',suffix='.tmp',dir=out.parent)
+     try:
+         with os.fdopen(fd,'wb') as stream:
+             stream.write(raw);stream.flush();os.fsync(stream.fileno())
+-        os.link(tmp,out)
++        if os.name == "nt":
++            os.rename(tmp,out)
++        else:
++            os.link(tmp,out)
+     finally:
+         Path(tmp).unlink(missing_ok=True)
+     return {**report,'output_sha256':sha(raw),'status':'PREVIEW_ONLY'}
+diff --git a/polyoffice/workspace.py b/polyoffice/workspace.py
+index 5ede17a..10c02cc 100644
+--- a/polyoffice/workspace.py
++++ b/polyoffice/workspace.py
+@@ -13,7 +13,7 @@ from pathlib import Path
+ 
+ MAX_BYTES = 1024 * 1024
+ MAX_ENTRIES = 2000
+-_RESERVED = re.compile(r'^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)', re.I)
++_RESERVED = re.compile(r'^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³]) *(?:\.|$)', re.I)
+ 
+ 
+ def components(relative):
+@@ -39,9 +39,18 @@ def _check(path):
+     return info
+ 
+ 
++def _check_ancestors(path):
++    for parent in reversed(path.parents):
++        info = _check(parent)
++        if info is not None and not stat.S_ISDIR(info.st_mode):
++            raise ValueError('Üst klasör geçersiz.')
++
++
+ class Workspace:
+     def __init__(self, base, project_exists):
+         self.base=Path(base).absolute()
++        _check_ancestors(self.base)
++        _check(self.base)
+         self.base.mkdir(parents=True,exist_ok=True)
+         _check(self.base)
+         self.project_exists=project_exists
+@@ -49,6 +58,7 @@ class Workspace:
+     def root(self, project):
+         if not self.project_exists(project):
+             raise LookupError('Proje bulunamadı.')
++        _check_ancestors(self.base)
+         _check(self.base)
+         path=self.base / hashlib.sha256(project.encode('utf-8')).hexdigest()
+         path.mkdir(exist_ok=True)
+@@ -99,7 +109,7 @@ class Workspace:
+ 
+     def read(self, project, relative):
+         p=self.path(project,relative); info=_check(p)
+-        if info is None or not stat.S_ISREG(info.st_mode) or info.st_size>MAX_BYTES:
++        if info is None or not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_size>MAX_BYTES:
+             raise ValueError('Yalnızca 1 MiB altındaki normal metin dosyaları açılabilir.')
+         with p.open('rb') as f:raw=f.read(MAX_BYTES+1)
+         if len(raw)>MAX_BYTES or b'\0' in raw:raise ValueError('İkili veya büyük dosya açılamaz.')
+@@ -124,9 +134,10 @@ class Workspace:
+         return hashlib.sha256(raw).hexdigest()
+ 
+     def import_file(self, project, source, relative):
+-        source=Path(source)
++        source=Path(source).absolute()
++        _check_ancestors(source)
+         info=_check(source)
+-        if info is None or not stat.S_ISREG(info.st_mode) or info.st_size>MAX_BYTES:
++        if info is None or not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_size>MAX_BYTES:
+             raise ValueError('Yalnızca 1 MiB altındaki dosyalar içe aktarılır.')
+         with source.open('rb') as f:raw=f.read(MAX_BYTES+1)
+         if len(raw)>MAX_BYTES:raise ValueError('Dosya çok büyük.')
+diff --git a/tests/test_accounts.py b/tests/test_accounts.py
+index 4fab094..a783b4a 100644
+--- a/tests/test_accounts.py
++++ b/tests/test_accounts.py
+@@ -107,7 +107,8 @@ class Accounts(unittest.TestCase):
+         with self.assertRaises(oauth.AuthError):
+             oauth.credentials(self.vault, "other")
+ 
+-    def test_rotated_token_saved_and_reused(self):
++    @patch.object(oauth, "require_verifier", return_value=None)
++    def test_rotated_token_saved_and_reused(self, _verifier):
+         reply = token_reply(refresh_token="rotated")
+         with patch.object(oauth, "request_json", return_value=reply) as post, \
+              patch.object(oauth, "identity", return_value="sub-a"):
+@@ -116,7 +117,8 @@ class Accounts(unittest.TestCase):
+         self.assertEqual(post.call_count, 1)
+         self.assertNotIn("scope", post.call_args.kwargs["form"])
+ 
+-    def test_competing_refreshes_rotate_once(self):
++    @patch.object(oauth, "require_verifier", return_value=None)
++    def test_competing_refreshes_rotate_once(self, _verifier):
+         def exchange(*args, **kwargs):
+             time.sleep(0.1)
+             return token_reply(refresh_token="rotated")
+@@ -126,7 +128,8 @@ class Accounts(unittest.TestCase):
+         self.assertEqual(tokens, ["rotated", "rotated"])
+         self.assertEqual(post.call_count, 1)
+ 
+-    def test_terminal_refresh_invalidates_transient_preserves(self):
++    @patch.object(oauth, "require_verifier", return_value=None)
++    def test_terminal_refresh_invalidates_transient_preserves(self, _verifier):
+         for error in ("http_503", "invalid_grant"):
+             with patch.object(oauth, "request_json", side_effect=oauth.AuthError(error)), \
+                  self.assertRaises(oauth.AuthError):
+@@ -135,9 +138,10 @@ class Accounts(unittest.TestCase):
+                 self.assertEqual("access" in state["accounts"]["a"], error == "http_503")
+                 self.assertEqual(state["accounts"]["a"]["client"], "issued-a")
+ 
+-    def test_refresh_subject_change_rejected(self):
++    @patch.object(oauth, "require_verifier", return_value=None)
++    def test_refresh_subject_change_rejected(self, _verifier):
+         with patch.object(oauth, "request_json", return_value=token_reply()), \
+-             patch.object(oauth, "identity", return_value="sub-other"), self.assertRaises(oauth.AuthError):
++             patch.object(oauth, "identity", return_value="sub-other"), self.assertRaisesRegex(oauth.AuthError, "^identity_mismatch$"):
+             oauth.credentials(self.vault, "a")
+         with self.vault.locked() as state:
+             self.assertEqual(state["accounts"]["a"]["subject"], "sub-a")
+@@ -151,7 +155,8 @@ class Accounts(unittest.TestCase):
+         with self.vault.locked() as state:
+             self.assertEqual(state["accounts"]["a"]["refresh"], "refresh-secret")
+ 
+-    def test_terminal_reason_persists_without_replaying_refresh(self):
++    @patch.object(oauth, "require_verifier", return_value=None)
++    def test_terminal_reason_persists_without_replaying_refresh(self, _verifier):
+         with patch.object(oauth, "request_json", side_effect=oauth.AuthError("invalid_refresh_token")) as post:
+             for vault in (self.vault, Vault(self.root)):
+                 with self.assertRaises(oauth.RenewalRequired) as diagnostic:
+diff --git a/tests/test_audit_v09910.py b/tests/test_audit_v09910.py
+new file mode 100644
+index 0000000..96a5b13
+--- /dev/null
++++ b/tests/test_audit_v09910.py
+@@ -0,0 +1,134 @@
++"""Offline targeted regressions for v0.9.9.10 audit fixes."""
++import io
++import json
++import os
++from pathlib import Path
++import tempfile
++import unittest
++from unittest.mock import MagicMock, Mock, patch
++import zipfile
++import zlib
++
++from polyoffice import backup_bundle as backup, selfdev, workspace, plan, codex_probe
++from polyoffice.conversations import Blocked
++from polyoffice.live_runtime import LiveBlocked
++from tests.test_selfdev import BASE, base_zip, candidate
++
++
++class ArchiveBounds(unittest.TestCase):
++    def test_bounded_read_and_declared_length(self):
++        info = zipfile.ZipInfo('x')
++        info.file_size = 2
++        z = Mock()
++        stream = MagicMock()
++        stream.__enter__.return_value = stream
++        z.open.return_value = stream
++        stream.read.return_value = b'ab'
++        self.assertEqual(backup._bounded_member(z, info, 2), b'ab')
++        stream.read.assert_called_once_with(3)
++        for content in (b'a', b'abc'):
++            stream.read.return_value = content
++            with self.assertRaises(ValueError):
++                backup._bounded_member(z, info, 2)
++
++    def test_no_read_when_declared_exceeds_budget(self):
++        info = zipfile.ZipInfo('x')
++        info.file_size = 3
++        z = Mock()
++        with self.assertRaises(ValueError):
++            backup._bounded_member(z, info, 2)
++        z.open.assert_not_called()
++
++    def test_bad_deflate_is_structured_error(self):
++        info = zipfile.ZipInfo('x')
++        info.file_size = 1
++        z = Mock()
++        z.open.side_effect = zlib.error('bad compressed data')
++        with self.assertRaisesRegex(ValueError, 'Bozuk ZIP'):
++            backup._bounded_member(z, info, 1)
++
++    def test_real_backup_loader_does_not_use_zip_read(self):
++        with tempfile.TemporaryDirectory() as t:
++            p = Path(t) / 'x.zip'
++            content = {'demo.sqlite': b'x', 'live-office.sqlite': b'y'}
++            manifest = {'format': backup.FORMAT, 'directories': ['workspaces'],
++                        'files': {k: {'size': len(v), 'sha256': backup._sha(v)} for k,v in content.items()}}
++            with zipfile.ZipFile(p, 'w', compression=zipfile.ZIP_DEFLATED) as z:
++                z.writestr(backup.MANIFEST, json.dumps(manifest))
++                for k,v in content.items(): z.writestr(k,v)
++            # Only archive parsing; real database schema validated separately during restore.
++            with patch.object(zipfile.ZipFile, 'read', side_effect=AssertionError('unbounded read')):
++                self.assertEqual(backup._load(p), (['workspaces'], content))
++
++    def test_selfdev_corrupt_stream_rejected(self):
++        raw = base_zip()
++        with patch.object(zipfile.ZipFile, 'open', side_effect=zlib.error('bad')):
++            with self.assertRaisesRegex(ValueError, 'Bozuk kaynak ZIP'):
++                selfdev.members(raw)
++
++
++class TrustRoot(unittest.TestCase):
++    def test_protected_existing_files_and_new_names(self):
++        for name in ('spending.py', 'vault.py', 'selfdev.py', 'windows_isolation.py', 'secure_runtime.py', '__init__.py', 'OAUTH.PY'):
++            with self.subTest(name=name):
++                path = 'polyoffice/' + name
++                base = {**BASE, path: b'X=1\n'}
++                with self.assertRaises(ValueError):
++                    selfdev.inspect(base_zip(base), candidate(base=base, changes={path: b'X=2\n'}))
++        with self.assertRaisesRegex(ValueError, 'Güven kökü'):
++            selfdev.inspect(base_zip(), candidate(changes={'polyoffice/spending.py': b'X=2\n'}))
++
++    def test_unmodified_trust_root_preserved(self):
++        base = {**BASE, 'polyoffice/spending.py': b'X=1\n'}
++        report, files = selfdev.inspect(base_zip(base), candidate(base=base))
++        self.assertEqual(files['polyoffice/spending.py'], b'X=1\n')
++        self.assertFalse(report['release_approved'])
++
++
++class WorkspaceSafety(unittest.TestCase):
++    def test_windows_device_aliases(self):
++        for name in ('CONIN$', 'CONOUT$.txt', 'CON .txt', 'NUL .md', 'COM¹ .txt', 'nested/LPT1 .v'):
++            with self.subTest(name=name), self.assertRaises(ValueError):
++                workspace.components(name)
++        self.assertEqual(workspace.components('console.txt'), ['console.txt'])
++
++    def test_read_and_import_external_hardlink_blocked(self):
++        with tempfile.TemporaryDirectory() as t:
++            root = Path(t).resolve()
++            w = workspace.Workspace(root/'ws', lambda _:True)
++            source = root/'outside.txt';source.write_text('private')
++            target = w.root('p')/'link.txt'
++            try: os.link(source,target)
++            except OSError: self.skipTest('Hardlinks unavailable')
++            with self.assertRaises(ValueError): w.read('p','link.txt')
++            with self.assertRaises(ValueError): w.import_file('p',source,'copy.txt')
++            self.assertFalse((w.root('p')/'copy.txt').exists())
++            self.assertEqual(source.read_text(),'private')
++
++    def test_symlink_ancestor_rejected_before_creation(self):
++        with tempfile.TemporaryDirectory() as t:
++            root=Path(t).resolve(); outside=root/'real';outside.mkdir()
++            alias=root/'alias'
++            try: alias.symlink_to(outside,target_is_directory=True)
++            except OSError: self.skipTest('Symlinks unavailable')
++            with self.assertRaises(ValueError): workspace.Workspace(alias/'nested', lambda _:True)
++            self.assertFalse((outside/'nested').exists())
++
++
++class ProviderMetadata(unittest.TestCase):
++    def test_missing_efforts_does_not_authorize_default(self):
++        rpc=Mock();rpc.call.return_value={'data':[{'id':'unknown'},{'id':'known','supportedReasoningEfforts':[{'reasoningEffort':'low'}]}]}
++        self.assertEqual(plan.effort_catalog(rpc),{'unknown':set(),'known':{'low'}})
++
++    def test_invalid_effort_types_and_duplicate_ids(self):
++        for rows in ([{'id':'m','supportedReasoningEfforts':None}], [{'id':'m','supportedReasoningEfforts':[{}]}], [{'id':'m'},{'id':'m'}], [None]):
++            with self.subTest(rows=rows):
++                rpc=Mock();rpc.call.return_value={'data':rows}
++                with self.assertRaisesRegex(Blocked,'invalid_model_catalog'): plan.effort_catalog(rpc)
++
++    def test_common_discovery_unavailable(self):
++        with patch('polyoffice.cli_runtime.executable',side_effect=LiveBlocked('not installed')) as detect:
++            self.assertEqual(codex_probe.probe(False)['initialize']['reason'],'codex_missing')
++            with self.assertRaisesRegex(Blocked,'codex_unavailable'):
++                with plan.subscription_server(Path('.'),{},'fake'): self.fail('server started')
++            self.assertEqual(detect.call_count,2)
+diff --git a/tests/test_selfdev.py b/tests/test_selfdev.py
+index 362b02a..4be1f53 100644
+--- a/tests/test_selfdev.py
++++ b/tests/test_selfdev.py
+@@ -52,7 +52,7 @@ class PreviewTests(unittest.TestCase):
+         self.assertEqual(out.read_bytes(),b'original')
+     def test_failed_final_link_leaves_no_preview(self):
+         out=self.root/'preview.zip';r,_=sd.inspect(self.b,self.c)
+-        with patch('polyoffice.selfdev.os.link',side_effect=OSError('unsupported')),self.assertRaises(OSError):sd.prepare(self.b,self.c,r['review_sha256'],out)
++        with patch('polyoffice.selfdev.os.'+('rename' if sd.os.name=='nt' else 'link'),side_effect=OSError('unsupported')),self.assertRaises(OSError):sd.prepare(self.b,self.c,r['review_sha256'],out)
+         self.assertFalse(out.exists());self.assertEqual(list(self.root.iterdir()),[])
+     def test_real_stage_export_compatible(self):
+         from polyoffice.live_office import LiveOffice

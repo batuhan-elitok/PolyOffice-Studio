@@ -1,0 +1,33 @@
+{
+  "mode": "offline_scripted_provider_no_real_tokens",
+  "legacy": {
+    "status": "PASS",
+    "calls": 6,
+    "functional_cases": {
+      "kind": "bounded_integer_ast_cases",
+      "passed": 4,
+      "total": 4,
+      "ok": true
+    },
+    "independent_sessions": true,
+    "qa_read": true,
+    "published": false,
+    "context_bytes": 11570,
+    "stdin_bytes": 12308
+  },
+  "compact": {
+    "status": "PASS",
+    "calls": 5,
+    "functional_cases": {
+      "kind": "bounded_integer_ast_cases",
+      "passed": 4,
+      "total": 4,
+      "ok": true
+    },
+    "independent_sessions": true,
+    "qa_read": true,
+    "published": false,
+    "context_bytes": 9603,
+    "stdin_bytes": 10218
+  }
+}

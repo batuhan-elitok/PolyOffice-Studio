@@ -1,0 +1,421 @@
+diff --git a/polyoffice/desktop.py b/polyoffice/desktop.py
+index b03569e..b97ca38 100644
+--- a/polyoffice/desktop.py
++++ b/polyoffice/desktop.py
+@@ -20,6 +20,7 @@ from .mission_panel import MissionPanel
+ from .skill_panel import SkillPanel
+ from .live_panel import LivePanel
+ from .live_runtime import LiveBlocked
++from .ui_refresh import revision
+ from .live_bridge import profiles as live_profiles, team_ids, view_jobs, agent_states, usage_rows
+ from . import __version__
+ 
+@@ -654,8 +655,8 @@ class Desktop:
+         plan=self.office.preview_team(project,text)
+         if self.confirm_team(plan):
+             self.office.queue_planned(project,text,expected=plan);self.prompt.delete('1.0','end');self.open_page('office')
+-    def task_details(self):
+-        sel=self.task_tree.selection();t=next((t for t in self.office.tasks(self.project.get()) if sel and t['id']==sel[0]),None)
++    def task_details(self,tasks=None):
++        sel=self.task_tree.selection();t=next((t for t in (self.office.tasks(self.project.get()) if tasks is None else tasks) if t['id']==sel[0]),None) if sel else None
+         text=''
+         if t:
+             text='Girdi\n'+t['prompt']+'\n\nYanıt\n'+(t['answer'] or '—')+'\n\nSabit ayarlar: '+str(t['model'])+' / '+str(t['effort'])+' / inisiyatif '+str(t['autonomy'])+'\nSkill: '+', '.join(s['name'] for s in json.loads(t['skills'] or '[]'))
+@@ -687,11 +688,17 @@ class Desktop:
+     def backup(self):
+         path=filedialog.asksaveasfilename(parent=self.root,defaultextension='.sqlite',initialfile='polyoffice-backup.sqlite',filetypes=[('SQLite','*.sqlite')])
+         if path:self.office.backup(Path(path))
++    def refresh_revision(self):
++        return (self.project.get(), revision(self.office.db), revision(self.live_panel.ledger.db))
++
+     def timer(self):
+         try:
+             results=self.office.tick()
+             if results:self.notice.set('Kuyruk: '+', '.join(STATES.get(s,s) for s in results.values()))
+-            self.refresh()
++            if self.refresh_revision()!=self._rendered_revision:
++                self.refresh()
++            else:
++                self.refresh_status()
+         except (Blocked,sqlite3.Error,OSError,ValueError) as exc:self.notice.set('Kuyruk hatası: '+str(exc))
+         self.after=self.root.after(1000,self.timer)
+ 
+@@ -824,6 +831,9 @@ class Desktop:
+         if tab and tab not in (str(self.pages['chat']),str(self.pages['office'])):self.tabs.hide(tab)
+     def close_current_tab(self):self.close_tab(self.tabs.select())
+     def refresh(self):
++        # Capture before rendering: a concurrent commit during rendering must
++        # invalidate the next timer tick, not be marked as already displayed.
++        observed=self.refresh_revision()
+         projects=self.office.projects();names=[p['name'] for p in projects];self.project_names=names
+         if self.project.get() not in names:self.project.set(names[0] if names else '')
+         p=self.project.get();changed=self.last_project!=p
+@@ -840,7 +850,7 @@ class Desktop:
+         agents=self.office.agents(p);self.agent_ids={a['name']:a['id'] for a in agents if a['role']!='Observer'};self.recipient_box.configure(values=list(self.agent_ids))
+         if self.recipient.get() not in self.agent_ids:self.recipient.set(next((a['name'] for a in agents if a['role']=='Manager'),next(iter(self.agent_ids),'')))
+         self.rows(self.people,[(a['id'],(a['name'],TITLES[a['role']],a['department'],a['model']+' / '+a['effort'],'Açık' if a['locked'] else '—',len(self.office.assigned(a['id'])))) for a in self.office.agents(p,self.show_archive.get())])
+-        tasks=self.office.tasks(p);self.update_chat(tasks);self.rows(self.task_tree,[(t['id'],(t['name'],t['prompt'].replace('\n',' ')[:100],('Önceki görev' if t['state']=='ready' and t['prerequisite_state'] not in (None,'completed') else STATES.get(t['state'],t['state'])),t['effort'])) for t in tasks]);self.task_details()
++        tasks=self.office.tasks(p);self.update_chat(tasks);self.rows(self.task_tree,[(t['id'],(t['name'],t['prompt'].replace('\n',' ')[:100],('Önceki görev' if t['state']=='ready' and t['prerequisite_state'] not in (None,'completed') else STATES.get(t['state'],t['state'])),t['effort'])) for t in tasks]);self.task_details(tasks)
+         self.skill_panel.refresh()
+         groups=self.office.office.totals(self.dimension.get(),None if self.all_projects.get() else p);id_names={a['id']:a['name'] for proj in names for a in self.office.agents(proj)+self.office.agents(proj,True)}
+         def metric(g,k):return g[k]['reported'] if g[k]['reported'] is not None else '—'
+@@ -848,9 +858,12 @@ class Desktop:
+         self.rows(self.usage_tree,usage_rows(self.live_panel.ledger,names if self.all_projects.get() else [p],self.dimension.get()) if self.live_active() else [(k,(id_names.get(k,k),metric(g,'inputTokens'),metric(g,'outputTokens'),metric(g,'totalTokens'),g['totalTokens']['unknown_turns'])) for k,g in sorted(groups.items())]);self.rows(self.audit_tree,[(str(r['seq']),(time.strftime('%d.%m %H:%M:%S',time.localtime(r['at'])),r['action'],r['detail'])) for r in self.office.db.execute('SELECT * FROM demo_audit ORDER BY seq DESC LIMIT 200')])
+         self.mission_panel.refresh(p);self.live_panel.refresh(p)
+         if self.observer_live.get():self.load_observer()
+-        remaining=self.office.quota();live_busy=self.live_panel.thread and self.live_panel.thread.is_alive();self.status.set(('CANLI CLI · İŞLENİYOR  |  ' if live_busy else 'CANLI CLI · ONAYLI GÖREV  |  ' if self.live_active() else 'DEMO · GPT KAPALI  |  ')+('Canlı kota: hesap ekranını kontrol et' if self.live_active() else 'DURAKLATILDI' if self.office.stopped() else f'Kota testi: {remaining} sn' if remaining else 'Kuyruk hazır'))
++        self.refresh_status()
+         if changed or self.file_signature is None:self.refresh_files()
+         if self.tabs.select()==str(self.pages['office']):self.redraw_graph()
++        self._rendered_revision=observed
++    def refresh_status(self):
++        remaining=self.office.quota();live_busy=self.live_panel.thread and self.live_panel.thread.is_alive();self.status.set(('CANLI CLI · İŞLENİYOR  |  ' if live_busy else 'CANLI CLI · ONAYLI GÖREV  |  ' if self.live_active() else 'DEMO · GPT KAPALI  |  ')+('Canlı kota: hesap ekranını kontrol et' if self.live_active() else 'DURAKLATILDI' if self.office.stopped() else f'Kota testi: {remaining} sn' if remaining else 'Kuyruk hazır'))
+     def request_close(self):
+         try:
+             if self.live_panel.thread and self.live_panel.thread.is_alive():
+diff --git a/polyoffice/live_bridge.py b/polyoffice/live_bridge.py
+index 2cc1b3c..f13c552 100644
+--- a/polyoffice/live_bridge.py
++++ b/polyoffice/live_bridge.py
+@@ -60,20 +60,15 @@ def agent_states(ledger,project):
+ def usage_rows(ledger,projects,dimension):
+     combined={}
+     for p in projects:
+-        for j in ledger.jobs(p):
+-            if not j['account'].startswith('cli:'):continue
+-            agents={a['id']:a for a in json.loads(j['agents'])}
+-            for st in ledger.steps(j['id']):
+-                if st['state'] not in ('completed','uncertain','failed'):continue
+-                a=agents[st['agent']];key={'account':j['account'],'agent':a['id'],'department':a['department'],'model':a['model'],'task':j['id'],'project':p,'provider':'codex_cli'}[dimension]
+-                label=a['name'] if dimension=='agent' else key
+-                v=combined.setdefault(key,{'label':label,'input_tokens':0,'output_tokens':0,'total_tokens':0,'input_known':0,'output_known':0,'known':0,'unknown':0})
+-                u=json.loads(st['usage'] or '{}')
+-                for field in ('input_tokens','output_tokens','total_tokens'):
+-                    n=u.get(field)
+-                    if type(n) is int and n>=0:
+-                        v[field]+=n
+-                        if field!='total_tokens':v[field.split('_')[0]+'_known']+=1
+-                if type(u.get('total_tokens')) is int and u['total_tokens']>=0:v['known']+=1
+-                else:v['unknown']+=1
++        for j,a,u in ledger.usage_entries(p,cli_only=True):
++            key={'account':j['account'],'agent':a['id'],'department':a['department'],'model':a['model'],'task':j['id'],'project':p,'provider':'codex_cli'}[dimension]
++            label=a['name'] if dimension=='agent' else key
++            v=combined.setdefault(key,{'label':label,'input_tokens':0,'output_tokens':0,'total_tokens':0,'input_known':0,'output_known':0,'known':0,'unknown':0})
++            for field in ('input_tokens','output_tokens','total_tokens'):
++                n=u.get(field)
++                if type(n) is int and n>=0:
++                    v[field]+=n
++                    if field!='total_tokens':v[field.split('_')[0]+'_known']+=1
++            if type(u.get('total_tokens')) is int and u['total_tokens']>=0:v['known']+=1
++            else:v['unknown']+=1
+     return [(k,(g['label'],g['input_tokens'] if g['input_known'] else '—',g['output_tokens'] if g['output_known'] else '—',g['total_tokens'] if g['known'] else '—',g['unknown'])) for k,g in sorted(combined.items())]
+diff --git a/polyoffice/live_office.py b/polyoffice/live_office.py
+index 105867c..64073c3 100644
+--- a/polyoffice/live_office.py
++++ b/polyoffice/live_office.py
+@@ -488,20 +488,34 @@ class LiveOffice:
+         result['combined_write_finishes']=sum(r['action']=='write_finish' and json.loads(r['result']).get('finished') is True for r in self.stage.receipts(job))
+         return result
+ 
++    def usage_entries(self,project,*,cli_only=False):
++        """Stream reportable turns in the same newest-job/ordinal order.
++
++        One SQL statement gives a consistent read snapshot; no job-by-job
++        queries or repeated agent JSON decoding for each turn.
++        """
++        rows=self.db.execute("""SELECT j.id,j.account,j.agents,s.agent,s.usage
++            FROM live_job j JOIN live_step s ON s.job=j.id
++            WHERE j.project=? AND s.state IN ('completed','uncertain','failed')
++            AND (?=0 OR substr(j.account,1,4)='cli:')
++            ORDER BY j.rowid DESC,s.ordinal""",(project,int(cli_only)))
++        last=None
++        for row in rows:
++            if row['id']!=last:
++                last=row['id']
++                agents={a['id']:a for a in json.loads(row['agents'])}
++            yield row,agents[row['agent']],json.loads(row['usage'] or '{}')
++
+     def usage(self,project):
+         groups={}
+-        for j in self.jobs(project):
+-            agents={a['id']:a for a in json.loads(j['agents'])}
+-            for s in self.steps(j['id']):
+-                if s['state'] not in ('completed','uncertain','failed'):continue
+-                a=agents[s['agent']];u=json.loads(s['usage'] or '{}')
+-                for kind,key in [('agent',a['id']),('department',a['department']),('model',a['model']),('account',j['account']),('job',j['id'])]:
+-                    g=groups.setdefault((kind,key),{'reported':0,'known':0,'unknown':0,'label':a['name'] if kind=='agent' else key,'fields':{k:{'reported':0,'known':0,'unknown':0} for k in ('input_tokens','output_tokens','cached_tokens','reasoning_tokens','total_tokens')}})
+-                    for field,entry in g['fields'].items():
+-                        val=u.get(field)
+-                        if field=='cached_tokens' and not valid_cached_input(u):val=None
+-                        if type(val) is int and val>=0:entry['reported']+=val;entry['known']+=1
+-                        else:entry['unknown']+=1
+-                    if type(u.get('total_tokens')) is int and u['total_tokens']>=0:g['reported']+=u['total_tokens'];g['known']+=1
+-                    else:g['unknown']+=1
++        for j,a,u in self.usage_entries(project):
++            for kind,key in [('agent',a['id']),('department',a['department']),('model',a['model']),('account',j['account']),('job',j['id'])]:
++                g=groups.setdefault((kind,key),{'reported':0,'known':0,'unknown':0,'label':a['name'] if kind=='agent' else key,'fields':{k:{'reported':0,'known':0,'unknown':0} for k in ('input_tokens','output_tokens','cached_tokens','reasoning_tokens','total_tokens')}})
++                for field,entry in g['fields'].items():
++                    val=u.get(field)
++                    if field=='cached_tokens' and not valid_cached_input(u):val=None
++                    if type(val) is int and val>=0:entry['reported']+=val;entry['known']+=1
++                    else:entry['unknown']+=1
++                if type(u.get('total_tokens')) is int and u['total_tokens']>=0:g['reported']+=u['total_tokens'];g['known']+=1
++                else:g['unknown']+=1
+         return groups
+diff --git a/polyoffice/live_panel.py b/polyoffice/live_panel.py
+index 37b0660..d1aafc7 100644
+--- a/polyoffice/live_panel.py
++++ b/polyoffice/live_panel.py
+@@ -18,6 +18,7 @@ from datetime import datetime
+ from .cli_runtime import CliRuntime, CliConsent, metadata as cli_metadata, executable as cli_executable, MAX_CALLS, exhausted, require_dispatch
+ from .appearance import SendButton, ComposerSurface
+ from .dispatch_context import digest
++from .ui_refresh import revision
+ from .live_bridge import profiles
+ from .conversations import Blocked
+ from . import live_management
+@@ -30,7 +31,7 @@ class LivePanel:
+         self.app=app;self.page=page;self.enabled=enabled;self.project=None
+         self.path=Path(app.office.db.execute('PRAGMA database_list').fetchone()[2]).parent/'live-office.sqlite'
+         self.registry_path=Path(app.office.db.execute('PRAGMA database_list').fetchone()[2]);self.ledger=LiveOffice(self.path,registry_path=self.registry_path);self.ledger.recover();self.thread=None;self.stop=threading.Event();self.messages=queue.Queue();self.closed=False
+-        self.cli_info=None;self.cli_loading=False;self.agent_map={};self.job_map={};self.signature=None;self.job_signature=None;self.display_signature=None
++        self.cli_info=None;self.cli_loading=False;self.agent_map={};self.job_map={};self.signature=None;self.job_signature=None;self.display_signature=None;self._poll_revision=None
+         app.office.db.execute('CREATE TABLE IF NOT EXISTS ui_live_profile(agent TEXT PRIMARY KEY, model TEXT NOT NULL, effort TEXT NOT NULL)')
+         header=ttk.Frame(page);header.pack(fill='x',pady=(0,5));ttk.Label(header,text='Canlı ofis',style='Heading.TLabel').pack(side='left');ttk.Label(header,text='CLI · GÖNDERİM KAPALI',style='Muted.TLabel').pack(side='right')
+         self.state=tk.StringVar(value='Hesap metaverisi açık · güvenlik nedeniyle canlı gönderim kapalı' if enabled else 'İzole test modu · gerçek istek kapalı')
+@@ -351,7 +352,20 @@ class LivePanel:
+                     else:self.state.set('Codex CLI · '+e['phase']+(' · '+str(e['elapsed_s'])+' sn' if 'elapsed_s' in e else ''))
+                 else:self.state.set(item)
+         except queue.Empty:pass
+-        self.render();self.timer=self.app.root.after(350,self.poll)
++        # Keep draining worker messages even when this tab is hidden. Only
++        # rebuild the expensive log on a visible/changed view.
++        if self.app.tabs.select()==str(self.page) and self.project is not None:
++            try:
++                stamp=(self.project,self.chosen(),revision(self.ledger.db))
++                if stamp!=self._poll_revision:
++                    self.render()
++                    self._poll_revision=stamp
++            except (sqlite3.Error,OSError,ValueError):
++                self._poll_revision=None
++                self.state.set('Canlı kayıtlar okunamadı; sonraki yenilemede tekrar kontrol edilecek.')
++        else:
++            self._poll_revision=None
++        self.timer=self.app.root.after(350,self.poll)
+     def render(self,force=False,choose=None):
+         if self.project is None:return
+         rows=self.ledger.jobs(self.project);old=self.chosen();sig=tuple((j['id'],j['state']) for j in rows)
+diff --git a/polyoffice/ui_refresh.py b/polyoffice/ui_refresh.py
+new file mode 100644
+index 0000000..b1b12fc
+--- /dev/null
++++ b/polyoffice/ui_refresh.py
+@@ -0,0 +1,10 @@
++"""Read-only SQLite change stamps for UI invalidation, not authorization."""
++
++def revision(db):
++    """Track this connection's writes and other connections' committed writes.
++
++    data_version is meaningful only on the same connection over time.
++    total_changes may also increment for rolled-back writes; extra refreshes
++    are harmless. No cached stamp is used for security or dispatch decisions.
++    """
++    return (db.execute('PRAGMA data_version').fetchone()[0], db.total_changes)
+diff --git a/tests/test_ui_refresh_perf.py b/tests/test_ui_refresh_perf.py
+new file mode 100644
+index 0000000..2e110a4
+--- /dev/null
++++ b/tests/test_ui_refresh_perf.py
+@@ -0,0 +1,192 @@
++"""Offline UI invalidation and aggregate query regression tests."""
++import json
++import os
++import queue
++import sqlite3
++import tempfile
++import unittest
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import Mock, patch
++
++from polyoffice.ui_refresh import revision
++from polyoffice.live_office import LiveOffice
++from polyoffice.live_bridge import usage_rows
++from polyoffice.live_panel import LivePanel
++from polyoffice.desktop import Desktop
++from tests.test_live_office import agent
++
++
++class RevisionTests(unittest.TestCase):
++    def test_local_external_commit_and_rollback(self):
++        with tempfile.TemporaryDirectory() as td:
++            path = Path(td) / 'test.sqlite'
++            a = sqlite3.connect(path, isolation_level=None)
++            b = sqlite3.connect(path, isolation_level=None)
++            try:
++                a.execute('PRAGMA journal_mode=WAL')
++                a.execute('CREATE TABLE t(n)')
++                before = revision(a)
++                self.assertEqual(before, revision(a))
++                a.execute('INSERT INTO t VALUES(1)')
++                self.assertNotEqual(before, revision(a))
++                before = revision(a)
++                b.execute('BEGIN')
++                b.execute('INSERT INTO t VALUES(2)')
++                self.assertEqual(before, revision(a))
++                b.rollback()
++                self.assertEqual(before, revision(a))
++                b.execute('INSERT INTO t VALUES(3)')
++                self.assertNotEqual(before, revision(a))
++            finally:
++                a.close()
++                b.close()
++
++    def test_timer_updates_status_and_keeps_tick_on_idle(self):
++        app = Mock()
++        app.office.tick.return_value = {}
++        app._rendered_revision = (1, 2)
++        app.refresh_revision.return_value = (1, 2)
++        Desktop.timer(app)
++        app.office.tick.assert_called_once()
++        app.refresh.assert_not_called()
++        app.refresh_status.assert_called_once()
++        app.root.after.assert_called_once()
++
++    def test_timer_refreshes_on_change(self):
++        app = Mock()
++        app.office.tick.return_value = {}
++        app._rendered_revision = (1, 2)
++        app.refresh_revision.return_value = (1, 3)
++        Desktop.timer(app)
++        app.refresh.assert_called_once()
++        app.root.after.assert_called_once()
++
++    def test_hidden_poll_drains_messages_without_queries(self):
++        panel = SimpleNamespace(closed=False, messages=queue.Queue(), state=Mock(),
++                                app=Mock(), page='live', project='p', ledger=Mock(),
++                                render=Mock(), _poll_revision=(1,), chosen=Mock())
++        panel.app.tabs.select.return_value = 'chat'
++        panel.poll=lambda:LivePanel.poll(panel)
++        panel.messages.put('completed')
++        with patch('polyoffice.live_panel.revision') as stamp:
++            LivePanel.poll(panel)
++            stamp.assert_not_called()
++        panel.state.set.assert_called_once_with('completed')
++        panel.render.assert_not_called()
++        self.assertIsNone(panel._poll_revision)
++        panel.app.root.after.assert_called_once()
++
++    def test_visible_poll_only_on_revision_or_selection_change(self):
++        panel = SimpleNamespace(closed=False, messages=queue.Queue(), state=Mock(),
++                                app=Mock(), page='live', project='p', ledger=Mock(),
++                                render=Mock(), _poll_revision=None, chosen=Mock(return_value='a'))
++        panel.app.tabs.select.return_value = 'live'
++        panel.poll=lambda:LivePanel.poll(panel)
++        with patch('polyoffice.live_panel.revision', return_value=(1, 2)) as stamp:
++            LivePanel.poll(panel)
++            LivePanel.poll(panel)
++            panel.render.assert_called_once()
++            panel.chosen.return_value='b'
++            LivePanel.poll(panel)
++            self.assertEqual(panel.render.call_count,2)
++            stamp.return_value=(2, 2)
++            LivePanel.poll(panel)
++            self.assertEqual(panel.render.call_count,3)
++
++    def test_poll_db_error_retries_later(self):
++        panel = SimpleNamespace(closed=False, messages=queue.Queue(), state=Mock(),
++                                app=Mock(), page='live', project='p', ledger=Mock(),
++                                render=Mock(side_effect=[sqlite3.OperationalError('busy'),None]),
++                                _poll_revision=None, chosen=Mock(return_value='a'))
++        panel.app.tabs.select.return_value = 'live'
++        panel.poll=lambda:LivePanel.poll(panel)
++        with patch('polyoffice.live_panel.revision', return_value=(1, 2)):
++            LivePanel.poll(panel)
++            self.assertIsNone(panel._poll_revision)
++            LivePanel.poll(panel)
++        self.assertEqual(panel.render.call_count,2)
++        self.assertEqual(panel.app.root.after.call_count,2)
++
++
++class AggregateTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp=tempfile.TemporaryDirectory()
++        self.o=LiveOffice(Path(self.tmp.name)/'live.sqlite')
++        self.addCleanup(self.tmp.cleanup)
++        self.addCleanup(self.o.close)
++
++    def add(self,project='p',account='cli:a',name='a',state='completed',usage=None):
++        a=agent();a['name']=name
++        job=self.o.create(project,account,'goal',[a])
++        self.o.db.execute('UPDATE live_step SET state=?,usage=? WHERE job=?',
++                          (state,json.dumps(usage or {}),job))
++        return job
++
++    def query_count(self,call):
++        statements=[]
++        self.o.db.set_trace_callback(statements.append)
++        try:
++            result=call()
++        finally:
++            self.o.db.set_trace_callback(None)
++        return result,len([s for s in statements if s.lstrip().upper().startswith('SELECT')])
++
++    def test_grouping_order_unknown_and_project_scope(self):
++        self.add(name='older',usage={'total_tokens':5,'input_tokens':4,'cached_tokens':3})
++        self.add(name='newer',usage={'total_tokens':2,'input_tokens':1,'cached_tokens':2})
++        self.add(name='unknown',state='uncertain')
++        self.add(state='ready',usage={'total_tokens':999})
++        self.add(project='other',usage={'total_tokens':888})
++        groups,count=self.query_count(lambda:self.o.usage('p'))
++        g=groups['agent','a']
++        self.assertEqual((g['label'],g['reported'],g['known'],g['unknown']),('unknown',7,2,1))
++        self.assertEqual(g['fields']['cached_tokens'],{'reported':3,'known':1,'unknown':2})
++        self.assertEqual(count,1)
++
++    def test_resource_rows_exclude_non_cli_and_ready(self):
++        self.add(usage={'input_tokens':3,'output_tokens':2,'total_tokens':5})
++        self.add(state='failed')
++        self.add(account='account',usage={'total_tokens':500})
++        self.add(state='ready',usage={'total_tokens':500})
++        self.add(project='other',usage={'total_tokens':500})
++        result,count=self.query_count(lambda:usage_rows(self.o,['p'],'project'))
++        self.assertEqual(result,[('p',('p',3,2,5,1))])
++        self.assertEqual(count,1)
++
++    def test_query_count_constant_with_history(self):
++        for _ in range(100):
++            self.add(usage={'total_tokens':1})
++        result,count=self.query_count(lambda:self.o.usage('p'))
++        self.assertEqual(result['agent','a']['reported'],100)
++        self.assertEqual(count,1)
++        result,count=self.query_count(lambda:usage_rows(self.o,['p'],'agent'))
++        self.assertEqual(result,[('a',('a','—','—',100,0))])
++        self.assertEqual(count,1)
++
++
++@unittest.skipUnless(os.environ.get('POLYOFFICE_UI_TEST')=='1','Opt-in actual Tk display')
++class ActualDesktopRefreshTests(unittest.TestCase):
++    def test_idle_timer_and_external_live_commit(self):
++        import tkinter as tk
++        from polyoffice.demo import DemoOffice
++        with tempfile.TemporaryDirectory() as td:
++            root=tk.Tk()
++            app=Desktop(root,DemoOffice(Path(td)/'demo.sqlite'))
++            other=None
++            try:
++                root.update_idletasks()
++                root.after_cancel(app.after)
++                with patch.object(app,'refresh',wraps=app.refresh) as refresh:
++                    app.timer()
++                    root.after_cancel(app.after)
++                    refresh.assert_not_called()
++                    other=LiveOffice(Path(td)/'live-office.sqlite')
++                    other.create(app.project.get(),'account','external',[agent()])
++                    app.timer()
++                    root.after_cancel(app.after)
++                    refresh.assert_called_once()
++                    self.assertTrue(app.live_panel.job_map)
++            finally:
++                if other:other.close()
++                app.close()

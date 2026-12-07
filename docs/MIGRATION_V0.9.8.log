@@ -1,0 +1,4 @@
+OLD 0.9.0 completed/paused/ready=3; local agents= 3
+OLD 0.9.5 completed/paused/ready=3; local agents= 3
+PASS 0.9.0 -> 0.9.8: old generated databases, 3 jobs, 3 agent IDs, history, usage, paused pool, mock resume once, intact backup/rollback
+PASS 0.9.5 -> 0.9.8: old generated databases, 3 jobs, 3 agent IDs, history, usage, paused pool, mock resume once, intact backup/rollback

@@ -1,0 +1,202 @@
+=== tests.test_agent_tools.ToolUITests.test_scope_enabled_allows_job_budget_above_consent_slice ===
+test_scope_enabled_allows_job_budget_above_consent_slice (tests.test_agent_tools.ToolUITests.test_scope_enabled_allows_job_budget_above_consent_slice) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.934s
+
+OK
+EXIT=0
+=== tests.test_agent_tools.ToolUITests.test_scope_real_modal_only_explicit_selection ===
+test_scope_real_modal_only_explicit_selection (tests.test_agent_tools.ToolUITests.test_scope_real_modal_only_explicit_selection) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 1.084s
+
+OK
+EXIT=0
+=== tests.test_agent_tools.ToolUITests.test_scope_real_modal_cancel_no_model ===
+test_scope_real_modal_cancel_no_model (tests.test_agent_tools.ToolUITests.test_scope_real_modal_cancel_no_model) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.912s
+
+OK
+EXIT=0
+=== tests.test_agent_tools.ToolUITests.test_review_real_modal_approved_publish ===
+test_review_real_modal_approved_publish (tests.test_agent_tools.ToolUITests.test_review_real_modal_approved_publish) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.958s
+
+OK
+EXIT=0
+=== tests.test_agent_tools.ToolUITests.test_review_real_modal_shows_diff_and_rejects_publish ===
+test_review_real_modal_shows_diff_and_rejects_publish (tests.test_agent_tools.ToolUITests.test_review_real_modal_shows_diff_and_rejects_publish) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.938s
+
+OK
+EXIT=0
+=== tests.test_agent_tools.ToolUITests.test_tool_controls_fit_at_small_size ===
+test_tool_controls_fit_at_small_size (tests.test_agent_tools.ToolUITests.test_tool_controls_fit_at_small_size) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 1.011s
+
+OK
+EXIT=0
+=== tests.test_live_management.ManagementUITests.test_mode_submit_and_explicit_apply ===
+test_mode_submit_and_explicit_apply (tests.test_live_management.ManagementUITests.test_mode_submit_and_explicit_apply) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.964s
+
+OK
+EXIT=0
+=== tests.test_agent_tools.ToolUITests.test_test_mode_tool_submit_cannot_use_provider ===
+test_test_mode_tool_submit_cannot_use_provider (tests.test_agent_tools.ToolUITests.test_test_mode_tool_submit_cannot_use_provider) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.866s
+
+OK
+EXIT=0
+=== tests.test_agent_tools.ToolUITests.test_tools_toggle_and_observer_resets ===
+test_tools_toggle_and_observer_resets (tests.test_agent_tools.ToolUITests.test_tools_toggle_and_observer_resets) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.861s
+
+OK
+EXIT=0
+=== tests.test_audit_remediation.AuditUITests.test_lock_changed_during_dialog_rechecked ===
+test_lock_changed_during_dialog_rechecked (tests.test_audit_remediation.AuditUITests.test_lock_changed_during_dialog_rechecked) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.841s
+
+OK
+EXIT=0
+=== tests.test_audit_remediation.AuditUITests.test_locked_live_profile_cannot_change ===
+test_locked_live_profile_cannot_change (tests.test_audit_remediation.AuditUITests.test_locked_live_profile_cannot_change) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.762s
+
+OK
+EXIT=0
+=== tests.test_audit_remediation.AuditUITests.test_long_tabs_multiple_widths_selected_visible ===
+test_long_tabs_multiple_widths_selected_visible (tests.test_audit_remediation.AuditUITests.test_long_tabs_multiple_widths_selected_visible) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.016s
+
+OK
+EXIT=0
+=== tests.test_desktop.DesktopTests.test_actual_plan_dialog_can_cancel ===
+test_actual_plan_dialog_can_cancel (tests.test_desktop.DesktopTests.test_actual_plan_dialog_can_cancel) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.941s
+
+OK
+EXIT=0
+=== tests.test_desktop.DesktopTests.test_all_tabs_visible_and_timer ===
+test_all_tabs_visible_and_timer (tests.test_desktop.DesktopTests.test_all_tabs_visible_and_timer) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.818s
+
+OK
+EXIT=0
+=== tests.test_desktop.DesktopTests.test_archive_list_is_alternate_view ===
+test_archive_list_is_alternate_view (tests.test_desktop.DesktopTests.test_archive_list_is_alternate_view) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.861s
+
+OK
+EXIT=0
+=== tests.test_desktop.DesktopTests.test_blueprint_cards_and_right_click ===
+test_blueprint_cards_and_right_click (tests.test_desktop.DesktopTests.test_blueprint_cards_and_right_click) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 1.066s
+
+OK
+EXIT=0
+=== tests.test_desktop.DesktopTests.test_busy_drag_archive_is_rejected ===
+test_busy_drag_archive_is_rejected (tests.test_desktop.DesktopTests.test_busy_drag_archive_is_rejected) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.920s
+
+OK
+EXIT=0
+=== tests.test_desktop.DesktopTests.test_crlf_roundtrip_editor ===
+test_crlf_roundtrip_editor (tests.test_desktop.DesktopTests.test_crlf_roundtrip_editor) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.937s
+
+OK
+EXIT=0
+=== tests.test_desktop.DesktopTests.test_custom_chrome_and_maximize_restore ===
+test_custom_chrome_and_maximize_restore (tests.test_desktop.DesktopTests.test_custom_chrome_and_maximize_restore) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.953s
+
+OK
+EXIT=0
+=== tests.test_desktop.DesktopTests.test_drag_cancel_and_invalid_target ===
+test_drag_cancel_and_invalid_target (tests.test_desktop.DesktopTests.test_drag_cancel_and_invalid_target) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.957s
+
+OK
+EXIT=0
+=== tests.test_desktop.DesktopTests.test_explorer_editor_save_close_and_isolation ===
+test_explorer_editor_save_close_and_isolation (tests.test_desktop.DesktopTests.test_explorer_editor_save_close_and_isolation) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.943s
+
+OK
+EXIT=0
+=== tests.test_desktop.DesktopTests.test_four_columns_and_resize_visibility ===
+test_four_columns_and_resize_visibility (tests.test_desktop.DesktopTests.test_four_columns_and_resize_visibility) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.966s
+
+OK
+EXIT=0
+=== tests.test_desktop.DesktopTests.test_launch_and_task_history ===
+test_launch_and_task_history (tests.test_desktop.DesktopTests.test_launch_and_task_history) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.841s
+
+OK
+EXIT=0
+=== tests.test_desktop.DesktopTests.test_manager_plan_approval_and_real_records ===
+test_manager_plan_approval_and_real_records (tests.test_desktop.DesktopTests.test_manager_plan_approval_and_real_records) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 1.049s
+
+OK
+EXIT=0
+=== tests.test_desktop.DesktopTests.test_manager_ui_uses_approved_structured_actions ===
+test_manager_ui_uses_approved_structured_actions (tests.test_desktop.DesktopTests.test_manager_ui_uses_approved_structured_actions) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.960s
+
+OK
+EXIT=0
+
+Completed successful UI cases: 25/56. Remaining unverified due to tool time limit: 31.

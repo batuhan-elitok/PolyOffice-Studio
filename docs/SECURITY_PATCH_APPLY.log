@@ -1,0 +1,9 @@
+error: patch failed: polyoffice/backup_bundle.py:17
+error: polyoffice/backup_bundle.py: patch does not apply
+error: patch failed: polyoffice/codex_probe.py:157
+error: polyoffice/codex_probe.py: patch does not apply
+error: patch failed: polyoffice/plan.py:69
+error: polyoffice/plan.py: patch does not apply
+git apply --check exit: 1
+Filtered check and apply: 0; 3 files manually reconciled below.
+Manually integrated archive bounds, native executable discovery and catalog parsing; preserved secure-dev bindings and atomic restore.

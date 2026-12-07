@@ -1,0 +1,897 @@
+POLYOFFICE 0.9.9.4.1 — birleşik test kanıtı
+470 unique; 462 PASS; 8 environment skips; 0 final failures
+
+=== polyfix_full_final.log ===
+test_competing_refreshes_rotate_once (tests.test_accounts.Accounts.test_competing_refreshes_rotate_once) ... skipped 'Windows DPAPI'
+test_dpapi_and_atomic_abort (tests.test_accounts.Accounts.test_dpapi_and_atomic_abort) ... skipped 'Windows DPAPI'
+test_missing_verifier_does_not_rotate_refresh_token (tests.test_accounts.Accounts.test_missing_verifier_does_not_rotate_refresh_token) ... skipped 'Windows DPAPI'
+test_refresh_subject_change_rejected (tests.test_accounts.Accounts.test_refresh_subject_change_rejected) ... skipped 'Windows DPAPI'
+test_rotated_token_saved_and_reused (tests.test_accounts.Accounts.test_rotated_token_saved_and_reused) ... skipped 'Windows DPAPI'
+test_terminal_reason_persists_without_replaying_refresh (tests.test_accounts.Accounts.test_terminal_reason_persists_without_replaying_refresh) ... skipped 'Windows DPAPI'
+test_terminal_refresh_invalidates_transient_preserves (tests.test_accounts.Accounts.test_terminal_refresh_invalidates_transient_preserves) ... skipped 'Windows DPAPI'
+test_callback_rejections_before_exchange (tests.test_accounts.OAuth.test_callback_rejections_before_exchange) ... ok
+test_pkce_state_and_issued_client (tests.test_accounts.OAuth.test_pkce_state_and_issued_client) ... ok
+test_signed_id_and_binding (tests.test_accounts.Signatures.test_signed_id_and_binding) ... ok
+test_wrong_signature (tests.test_accounts.Signatures.test_wrong_signature) ... ok
+test_actual_process_crash_after_new_file_link (tests.test_agent_tools.AgentToolTests.test_actual_process_crash_after_new_file_link) ... ok
+test_actual_process_crash_after_publish_intent (tests.test_agent_tools.AgentToolTests.test_actual_process_crash_after_publish_intent) ... ok
+test_budget_exhaustion_preserves_candidate (tests.test_agent_tools.AgentToolTests.test_budget_exhaustion_preserves_candidate) ... ok
+test_context_does_not_resend_raw_write_content (tests.test_agent_tools.AgentToolTests.test_context_does_not_resend_raw_write_content) ... ok
+test_create_atomic_on_invalid_policy (tests.test_agent_tools.AgentToolTests.test_create_atomic_on_invalid_policy) ... ok
+test_cross_job_candidates_isolated (tests.test_agent_tools.AgentToolTests.test_cross_job_candidates_isolated) ... ok
+test_exact_budget_finish_allowed (tests.test_agent_tools.AgentToolTests.test_exact_budget_finish_allowed) ... ok
+test_file_limit_no_extra (tests.test_agent_tools.AgentToolTests.test_file_limit_no_extra) ... ok
+test_invalid_candidate_revised_successfully (tests.test_agent_tools.AgentToolTests.test_invalid_candidate_revised_successfully) ... ok
+test_manager_developer_qa_pipeline_with_http_sse_fixture (tests.test_agent_tools.AgentToolTests.test_manager_developer_qa_pipeline_with_http_sse_fixture) ... ok
+test_nested_creation_only_selected_parent (tests.test_agent_tools.AgentToolTests.test_nested_creation_only_selected_parent) ... ok
+test_new_empty_file_allowed (tests.test_agent_tools.AgentToolTests.test_new_empty_file_allowed) ... ok
+test_new_file_collision_no_overwrite (tests.test_agent_tools.AgentToolTests.test_new_file_collision_no_overwrite) ... ok
+test_new_name_requires_null_expected_and_no_case_collision (tests.test_agent_tools.AgentToolTests.test_new_name_requires_null_expected_and_no_case_collision) ... ok
+test_non_json_response_fails_closed (tests.test_agent_tools.AgentToolTests.test_non_json_response_fails_closed) ... ok
+test_observer_and_non_developer_cannot_create_tool_job (tests.test_agent_tools.AgentToolTests.test_observer_and_non_developer_cannot_create_tool_job) ... ok
+test_plan_cannot_skip_developer (tests.test_agent_tools.AgentToolTests.test_plan_cannot_skip_developer) ... ok
+test_plan_duplicate_keys_rejected (tests.test_agent_tools.AgentToolTests.test_plan_duplicate_keys_rejected) ... ok
+test_publish_after_original_removed (tests.test_agent_tools.AgentToolTests.test_publish_after_original_removed) ... ok
+test_publish_conflict_preserves_external_edit (tests.test_agent_tools.AgentToolTests.test_publish_conflict_preserves_external_edit) ... ok
+test_publish_duplicate_safe_and_later_user_revert_preserved (tests.test_agent_tools.AgentToolTests.test_publish_duplicate_safe_and_later_user_revert_preserved) ... ok
+test_publish_existing_and_diff (tests.test_agent_tools.AgentToolTests.test_publish_existing_and_diff) ... ok
+test_publish_failure_no_partial_new_file (tests.test_agent_tools.AgentToolTests.test_publish_failure_no_partial_new_file) ... ok
+test_publish_intent_reconciliation_after_external_effect (tests.test_agent_tools.AgentToolTests.test_publish_intent_reconciliation_after_external_effect) ... ok
+test_publish_pending_job_denied (tests.test_agent_tools.AgentToolTests.test_publish_pending_job_denied) ... ok
+test_publish_wrong_scope_and_stale_preview (tests.test_agent_tools.AgentToolTests.test_publish_wrong_scope_and_stale_preview) ... ok
+test_quota_pause_preserves_stage_and_manual_resume (tests.test_agent_tools.AgentToolTests.test_quota_pause_preserves_stage_and_manual_resume) ... ok
+test_read_outside_scope_and_prompt_injection_data (tests.test_agent_tools.AgentToolTests.test_read_outside_scope_and_prompt_injection_data) ... ok
+test_real_process_exit_after_claim_before_reply (tests.test_agent_tools.AgentToolTests.test_real_process_exit_after_claim_before_reply) ... ok
+test_real_process_exit_after_committed_write (tests.test_agent_tools.AgentToolTests.test_real_process_exit_after_committed_write) ... ok
+test_repeated_actions_stop_early (tests.test_agent_tools.AgentToolTests.test_repeated_actions_stop_early) ... ok
+test_restart_after_receipt_no_replay (tests.test_agent_tools.AgentToolTests.test_restart_after_receipt_no_replay) ... ok
+test_review_role_write_denied_and_receipt_visible (tests.test_agent_tools.AgentToolTests.test_review_role_write_denied_and_receipt_visible) ... ok
+test_single_actual_stage_and_check_and_publish (tests.test_agent_tools.AgentToolTests.test_single_actual_stage_and_check_and_publish) ... ok
+test_snapshot_binary_and_large (tests.test_agent_tools.AgentToolTests.test_snapshot_binary_and_large) ... ok
+test_snapshot_duplicate_and_count (tests.test_agent_tools.AgentToolTests.test_snapshot_duplicate_and_count) ... ok
+test_snapshot_selected_only_and_no_implicit_send (tests.test_agent_tools.AgentToolTests.test_snapshot_selected_only_and_no_implicit_send) ... ok
+test_snapshot_symlink_and_hardlink (tests.test_agent_tools.AgentToolTests.test_snapshot_symlink_and_hardlink) ... ok
+test_stale_digest_rejects_write (tests.test_agent_tools.AgentToolTests.test_stale_digest_rejects_write) ... ok
+test_stream_quota_uncertain_pauses_pool_no_replay (tests.test_agent_tools.AgentToolTests.test_stream_quota_uncertain_pauses_pool_no_replay) ... ok
+test_transaction_rollback_on_failure_after_stage_write (tests.test_agent_tools.AgentToolTests.test_transaction_rollback_on_failure_after_stage_write) ... ok
+test_unchanged_snapshot_not_publishable (tests.test_agent_tools.AgentToolTests.test_unchanged_snapshot_not_publishable) ... ok
+test_unrecognized_action_fails_closed (tests.test_agent_tools.AgentToolTests.test_unrecognized_action_fails_closed) ... ok
+test_unsupported_rtl_not_fake_pass (tests.test_agent_tools.AgentToolTests.test_unsupported_rtl_not_fake_pass) ... ok
+test_write_auto_syntax_receipt_and_invalid_final_gate (tests.test_agent_tools.AgentToolTests.test_write_auto_syntax_receipt_and_invalid_final_gate) ... ok
+test_actual_json_syntax_strict (tests.test_agent_tools.SchemaTests.test_actual_json_syntax_strict) ... ok
+test_actual_python_syntax_not_runtime (tests.test_agent_tools.SchemaTests.test_actual_python_syntax_not_runtime) ... ok
+test_ambiguous_json_keys (tests.test_agent_tools.SchemaTests.test_ambiguous_json_keys) ... ok
+test_hidden_credentials_and_executables (tests.test_agent_tools.SchemaTests.test_hidden_credentials_and_executables) ... ok
+test_invalid_fields_and_types (tests.test_agent_tools.SchemaTests.test_invalid_fields_and_types) ... ok
+test_json_and_fence (tests.test_agent_tools.SchemaTests.test_json_and_fence) ... ok
+test_non_object_and_trailing_data (tests.test_agent_tools.SchemaTests.test_non_object_and_trailing_data) ... ok
+test_path_traversal_and_windows_devices (tests.test_agent_tools.SchemaTests.test_path_traversal_and_windows_devices) ... ok
+test_unicode_size_and_control_bound (tests.test_agent_tools.SchemaTests.test_unicode_size_and_control_bound) ... ok
+test_unknown_shell_and_delete (tests.test_agent_tools.SchemaTests.test_unknown_shell_and_delete) ... ok
+test_verilog_not_reported_as_validated (tests.test_agent_tools.SchemaTests.test_verilog_not_reported_as_validated) ... ok
+test_review_real_modal_approved_publish (tests.test_agent_tools.ToolUITests.test_review_real_modal_approved_publish) ... skipped 'Opt-in: desktop display required'
+test_review_real_modal_shows_diff_and_rejects_publish (tests.test_agent_tools.ToolUITests.test_review_real_modal_shows_diff_and_rejects_publish) ... skipped 'Opt-in: desktop display required'
+test_scope_real_modal_cancel_no_model (tests.test_agent_tools.ToolUITests.test_scope_real_modal_cancel_no_model) ... skipped 'Opt-in: desktop display required'
+test_scope_real_modal_only_explicit_selection (tests.test_agent_tools.ToolUITests.test_scope_real_modal_only_explicit_selection) ... skipped 'Opt-in: desktop display required'
+test_test_mode_tool_submit_cannot_use_provider (tests.test_agent_tools.ToolUITests.test_test_mode_tool_submit_cannot_use_provider) ... skipped 'Opt-in: desktop display required'
+test_tool_controls_fit_at_small_size (tests.test_agent_tools.ToolUITests.test_tool_controls_fit_at_small_size) ... skipped 'Opt-in: desktop display required'
+test_tools_toggle_and_observer_resets (tests.test_agent_tools.ToolUITests.test_tools_toggle_and_observer_resets) ... skipped 'Opt-in: desktop display required'
+test_conversation_after_process_restart (tests.test_app_server.AppServerIntegration.test_conversation_after_process_restart) ... skipped 'Opt-in: installed Codex and loopback sockets required'
+test_lock_changed_during_dialog_rechecked (tests.test_audit_remediation.AuditUITests.test_lock_changed_during_dialog_rechecked) ... skipped 'Opt-in display'
+test_locked_live_profile_cannot_change (tests.test_audit_remediation.AuditUITests.test_locked_live_profile_cannot_change) ... skipped 'Opt-in display'
+test_long_tabs_multiple_widths_selected_visible (tests.test_audit_remediation.AuditUITests.test_long_tabs_multiple_widths_selected_visible) ... skipped 'Opt-in display'
+test_arithmetic_error_and_bounds (tests.test_audit_remediation.FunctionalTests.test_arithmetic_error_and_bounds) ... ok
+test_conditional_allowed (tests.test_audit_remediation.FunctionalTests.test_conditional_allowed) ... ok
+test_invalid_cases (tests.test_audit_remediation.FunctionalTests.test_invalid_cases) ... ok
+test_unsafe_expressions_rejected (tests.test_audit_remediation.FunctionalTests.test_unsafe_expressions_rejected) ... ok
+test_valid_and_wrong_function (tests.test_audit_remediation.FunctionalTests.test_valid_and_wrong_function) ... ok
+test_approval_and_cap_required (tests.test_audit_remediation.PilotTests.test_approval_and_cap_required) ... ok
+test_concurrent_pilot_permit_only_one_transport (tests.test_audit_remediation.PilotTests.test_concurrent_pilot_permit_only_one_transport) ... ok
+test_missing_model_or_scope (tests.test_audit_remediation.PilotTests.test_missing_model_or_scope) ... ok
+test_no_retry_even_after_uncertain (tests.test_audit_remediation.PilotTests.test_no_retry_even_after_uncertain) ... ok
+test_only_fixed_synthetic_input_and_one_call (tests.test_audit_remediation.PilotTests.test_only_fixed_synthetic_input_and_one_call) ... ok
+test_response_mismatch_no_raw_output (tests.test_audit_remediation.PilotTests.test_response_mismatch_no_raw_output) ... ok
+test_dead_worker_reconciled_without_replay_and_other_job_runs (tests.test_audit_remediation.RecoveryAuditTests.test_dead_worker_reconciled_without_replay_and_other_job_runs) ... ok
+test_guard_rejects_literal_credentials_before_persistence (tests.test_audit_remediation.RecoveryAuditTests.test_guard_rejects_literal_credentials_before_persistence) ... ok
+test_guard_transport_context (tests.test_audit_remediation.RecoveryAuditTests.test_guard_transport_context) ... ok
+test_input_ledger_does_not_duplicate_plain_context (tests.test_audit_remediation.RecoveryAuditTests.test_input_ledger_does_not_duplicate_plain_context) ... ok
+test_os_lock_blocks_recovery_and_other_worker (tests.test_audit_remediation.RecoveryAuditTests.test_os_lock_blocks_recovery_and_other_worker) ... ok
+test_recover_idempotent_and_legacy_job_requires_manual (tests.test_audit_remediation.RecoveryAuditTests.test_recover_idempotent_and_legacy_job_requires_manual) ... ok
+test_same_name_agents_separated_and_missing_fields (tests.test_audit_remediation.RecoveryAuditTests.test_same_name_agents_separated_and_missing_fields) ... ok
+test_stage_functional_hash_and_fail (tests.test_audit_remediation.RecoveryAuditTests.test_stage_functional_hash_and_fail) ... ok
+test_account_token_changes_after_catalog (tests.test_audit_remediation.SpendingTests.test_account_token_changes_after_catalog) ... ok
+test_consent_nonfinite (tests.test_audit_remediation.SpendingTests.test_consent_nonfinite) ... ok
+test_credits_enabled_unknown_capacity (tests.test_audit_remediation.SpendingTests.test_credits_enabled_unknown_capacity) ... ok
+test_default_source_no_proof (tests.test_audit_remediation.SpendingTests.test_default_source_no_proof) ... ok
+test_expired_nonfinite_and_wrong_type_proof (tests.test_audit_remediation.SpendingTests.test_expired_nonfinite_and_wrong_type_proof) ... ok
+test_manual_consent_cannot_unlock_normal_rest (tests.test_audit_remediation.SpendingTests.test_manual_consent_cannot_unlock_normal_rest) ... ok
+test_model_removed_at_dispatch (tests.test_audit_remediation.SpendingTests.test_model_removed_at_dispatch) ... ok
+test_policy_revocation_before_dispatch (tests.test_audit_remediation.SpendingTests.test_policy_revocation_before_dispatch) ... ok
+test_wrong_account_or_client_proof (tests.test_audit_remediation.SpendingTests.test_wrong_account_or_client_proof) ... ok
+test_bad_secondary_not_hidden_by_primary (tests.test_audit_v0994.GateTests.test_bad_secondary_not_hidden_by_primary) ... ok
+test_manual_changed_tag_blocks (tests.test_audit_v0994.GateTests.test_manual_changed_tag_blocks) ... ok
+test_manual_missing_ordinary_permission_blocks (tests.test_audit_v0994.GateTests.test_manual_missing_ordinary_permission_blocks) ... ok
+test_manual_missing_policy_blocks_before_dispatch (tests.test_audit_v0994.GateTests.test_manual_missing_policy_blocks_before_dispatch) ... ok
+test_manual_missing_tag_blocks (tests.test_audit_v0994.GateTests.test_manual_missing_tag_blocks) ... ok
+test_manual_unknown_credit_blocks (tests.test_audit_v0994.GateTests.test_manual_unknown_credit_blocks) ... ok
+test_postflight_changed_account_no_answer_no_retry (tests.test_audit_v0994.GateTests.test_postflight_changed_account_no_answer_no_retry) ... ok
+test_postflight_exhaustion_does_not_discard_identity_verified_turn (tests.test_audit_v0994.GateTests.test_postflight_exhaustion_does_not_discard_identity_verified_turn) ... ok
+test_postflight_missing_metadata_no_answer (tests.test_audit_v0994.GateTests.test_postflight_missing_metadata_no_answer) ... ok
+test_auto_recovery_limit_survives_restart (tests.test_audit_v0994.LedgerAuditTests.test_auto_recovery_limit_survives_restart) ... ok
+test_job_tag_cannot_be_changed_with_new_consent (tests.test_audit_v0994.LedgerAuditTests.test_job_tag_cannot_be_changed_with_new_consent) ... ok
+test_postflight_mismatch_persists_uncertain (tests.test_audit_v0994.LedgerAuditTests.test_postflight_mismatch_persists_uncertain) ... ok
+test_additional_manager_is_not_falsely_connected (tests.test_blueprint.BlueprintTests.test_additional_manager_is_not_falsely_connected) ... ok
+test_empty_diagram (tests.test_blueprint.BlueprintTests.test_empty_diagram) ... ok
+test_grid_many_sizes_and_department_counts (tests.test_blueprint.BlueprintTests.test_grid_many_sizes_and_department_counts) ... ok
+test_no_primary_no_fake_connections (tests.test_blueprint.BlueprintTests.test_no_primary_no_fake_connections) ... ok
+test_arm64_not_x64 (tests.test_cli_discovery.DiscoveryTests.test_arm64_not_x64) ... ok
+test_bundled_current_bin (tests.test_cli_discovery.DiscoveryTests.test_bundled_current_bin) ... ok
+test_current_hoisted_platform_package (tests.test_cli_discovery.DiscoveryTests.test_current_hoisted_platform_package) ... ok
+test_current_nested_platform_package (tests.test_cli_discovery.DiscoveryTests.test_current_nested_platform_package) ... ok
+test_current_preferred_to_legacy (tests.test_cli_discovery.DiscoveryTests.test_current_preferred_to_legacy) ... ok
+test_legacy_bundled_package (tests.test_cli_discovery.DiscoveryTests.test_legacy_bundled_package) ... ok
+test_legacy_nested_package (tests.test_cli_discovery.DiscoveryTests.test_legacy_nested_package) ... ok
+test_missing_cli (tests.test_cli_discovery.DiscoveryTests.test_missing_cli) ... ok
+test_missing_or_wrong_architecture (tests.test_cli_discovery.DiscoveryTests.test_missing_or_wrong_architecture) ... ok
+test_native_on_path (tests.test_cli_discovery.DiscoveryTests.test_native_on_path) ... ok
+test_no_arbitrary_shims_or_directories (tests.test_cli_discovery.DiscoveryTests.test_no_arbitrary_shims_or_directories) ... ok
+test_second_prefix_checked (tests.test_cli_discovery.DiscoveryTests.test_second_prefix_checked) ... ok
+test_console_flush (tests.test_cli_progress.ProgressTests.test_console_flush) ... ok
+test_interrupt_from_metadata_releases_claim (tests.test_cli_progress.ProgressTests.test_interrupt_from_metadata_releases_claim) ... ok
+test_interrupted_team_returns_uncertain_no_replay (tests.test_cli_progress.ProgressTests.test_interrupted_team_returns_uncertain_no_replay) ... ok
+test_keyboard_interrupt_safe_and_no_retry (tests.test_cli_progress.ProgressTests.test_keyboard_interrupt_safe_and_no_retry) ... ok
+test_real_local_process_heartbeat_no_raw_data (tests.test_cli_progress.ProgressTests.test_real_local_process_heartbeat_no_raw_data) ... ok
+test_real_local_process_timeout (tests.test_cli_progress.ProgressTests.test_real_local_process_timeout) ... ok
+test_runtime_interrupted_consumes_one_consent (tests.test_cli_progress.ProgressTests.test_runtime_interrupted_consumes_one_consent) ... ok
+test_team_progress_all_six_turns (tests.test_cli_progress.ProgressTests.test_team_progress_all_six_turns) ... ok
+test_blank_answer_rejected (tests.test_cli_runtime.EventTests.test_blank_answer_rejected) ... ok
+test_credential_like_output_rejected (tests.test_cli_runtime.EventTests.test_credential_like_output_rejected) ... ok
+test_duplicate_turn (tests.test_cli_runtime.EventTests.test_duplicate_turn) ... ok
+test_extra_event_after_completion_rejected (tests.test_cli_runtime.EventTests.test_extra_event_after_completion_rejected) ... ok
+test_invalid_usage_not_counted (tests.test_cli_runtime.EventTests.test_invalid_usage_not_counted) ... ok
+test_malformed_json (tests.test_cli_runtime.EventTests.test_malformed_json) ... ok
+test_missing_completion_uncertain (tests.test_cli_runtime.EventTests.test_missing_completion_uncertain) ... ok
+test_missing_thread (tests.test_cli_runtime.EventTests.test_missing_thread) ... ok
+test_nonzero_even_completed_uncertain (tests.test_cli_runtime.EventTests.test_nonzero_even_completed_uncertain) ... ok
+test_output_cap (tests.test_cli_runtime.EventTests.test_output_cap) ... ok
+test_provider_error_rejected_without_raw_text (tests.test_cli_runtime.EventTests.test_provider_error_rejected_without_raw_text) ... ok
+test_resumed_id_match (tests.test_cli_runtime.EventTests.test_resumed_id_match) ... ok
+test_resumed_id_mismatch (tests.test_cli_runtime.EventTests.test_resumed_id_mismatch) ... ok
+test_tool_events_rejected (tests.test_cli_runtime.EventTests.test_tool_events_rejected) ... ok
+test_usage_missing_not_invented (tests.test_cli_runtime.EventTests.test_usage_missing_not_invented) ... ok
+test_user_blue_shape (tests.test_cli_runtime.EventTests.test_user_blue_shape) ... ok
+test_independent_team_and_manager_resume (tests.test_cli_runtime.LedgerTests.test_independent_team_and_manager_resume) ... ok
+test_no_session_cross_job (tests.test_cli_runtime.LedgerTests.test_no_session_cross_job) ... ok
+test_old_rest_job_cannot_dispatch (tests.test_cli_runtime.LedgerTests.test_old_rest_job_cannot_dispatch) ... ok
+test_quota_pause_and_manual_resume (tests.test_cli_runtime.LedgerTests.test_quota_pause_and_manual_resume) ... ok
+test_uncertain_no_replay (tests.test_cli_runtime.LedgerTests.test_uncertain_no_replay) ... ok
+test_metadata_only_no_model (tests.test_cli_runtime.PilotSafetyTests.test_metadata_only_no_model) ... ok
+test_no_credit_confirmation_no_model (tests.test_cli_runtime.PilotSafetyTests.test_no_credit_confirmation_no_model) ... ok
+test_process_diagnostics_propagate (tests.test_cli_runtime.PilotSafetyTests.test_process_diagnostics_propagate) ... ok
+test_stderr_classification_never_contains_raw (tests.test_cli_runtime.PilotSafetyTests.test_stderr_classification_never_contains_raw) ... ok
+test_team_decline_no_model (tests.test_cli_runtime.PilotSafetyTests.test_team_decline_no_model) ... ok
+test_account_change_blocks (tests.test_cli_runtime.PolicyTests.test_account_change_blocks) ... ok
+test_credits_not_confirmed (tests.test_cli_runtime.PolicyTests.test_credits_not_confirmed) ... ok
+test_default_model_not_sent (tests.test_cli_runtime.PolicyTests.test_default_model_not_sent) ... ok
+test_exact_call_budget (tests.test_cli_runtime.PolicyTests.test_exact_call_budget) ... ok
+test_expired_consent_blocks (tests.test_cli_runtime.PolicyTests.test_expired_consent_blocks) ... ok
+test_fingerprint_no_email_in_key (tests.test_cli_runtime.PolicyTests.test_fingerprint_no_email_in_key) ... ok
+test_invalid_model_argument (tests.test_cli_runtime.PolicyTests.test_invalid_model_argument) ... ok
+test_local_process_no_credentials_env (tests.test_cli_runtime.PolicyTests.test_local_process_no_credentials_env) ... ok
+test_missing_account_id_rejected (tests.test_cli_runtime.PolicyTests.test_missing_account_id_rejected) ... ok
+test_missing_quota_is_not_zero (tests.test_cli_runtime.PolicyTests.test_missing_quota_is_not_zero) ... ok
+test_model_effort_config (tests.test_cli_runtime.PolicyTests.test_model_effort_config) ... ok
+test_non_chatgpt_rejected (tests.test_cli_runtime.PolicyTests.test_non_chatgpt_rejected) ... ok
+test_prompt_not_in_args_and_no_shell (tests.test_cli_runtime.PolicyTests.test_prompt_not_in_args_and_no_shell) ... ok
+test_quota_preflight_no_request (tests.test_cli_runtime.PolicyTests.test_quota_preflight_no_request) ... ok
+test_session_id_only (tests.test_cli_runtime.PolicyTests.test_session_id_only) ... ok
+test_uncertain_still_consumes_call (tests.test_cli_runtime.PolicyTests.test_uncertain_still_consumes_call) ... ok
+test_unknown_model_rejected (tests.test_cli_runtime.PolicyTests.test_unknown_model_rejected) ... ok
+test_unsupported_effort_rejected (tests.test_cli_runtime.PolicyTests.test_unsupported_effort_rejected) ... ok
+test_qa_must_read_not_only_claim (tests.test_cli_runtime.TeamPilotTests.test_qa_must_read_not_only_claim) ... ok
+test_six_call_team_independent_functional_evidence (tests.test_cli_runtime.TeamPilotTests.test_six_call_team_independent_functional_evidence) ... ok
+test_wrong_function_not_accepted (tests.test_cli_runtime.TeamPilotTests.test_wrong_function_not_accepted) ... ok
+test_lost_ack_never_resent (tests.test_conversations.Chats.test_lost_ack_never_resent) ... ok
+test_quota_refusal_before_ack_is_retryable (tests.test_conversations.Chats.test_quota_refusal_before_ack_is_retryable) ... ok
+test_reset_and_confirmed_capacity (tests.test_conversations.Chats.test_reset_and_confirmed_capacity) ... ok
+test_restart_fallback_scope_and_dimensions (tests.test_conversations.Chats.test_restart_fallback_scope_and_dimensions) ... ok
+test_switch_does_not_move_previous_session (tests.test_conversations.Chats.test_switch_does_not_move_previous_session) ... ok
+test_expired_mismatched_or_ambiguous_evidence (tests.test_conversations.Spending.test_expired_mismatched_or_ambiguous_evidence) ... ok
+test_no_evidence_no_dispatch_even_with_approval (tests.test_conversations.Spending.test_no_evidence_no_dispatch_even_with_approval) ... ok
+test_scope_and_operation_consent_independent (tests.test_conversations.Spending.test_scope_and_operation_consent_independent) ... ok
+test_acknowledged_quota_error_not_replayed (tests.test_demo.DemoTests.test_acknowledged_quota_error_not_replayed) ... ok
+test_agent_configuration_preserves_old_history (tests.test_demo.DemoTests.test_agent_configuration_preserves_old_history) ... ok
+test_agent_role_scope_and_archive (tests.test_demo.DemoTests.test_agent_role_scope_and_archive) ... ok
+test_backup_restore_and_no_overwrite (tests.test_demo.DemoTests.test_backup_restore_and_no_overwrite) ... ok
+test_before_send_after_ack_not_replayed (tests.test_demo.DemoTests.test_before_send_after_ack_not_replayed) ... ok
+test_bundled_skills_remain_lab (tests.test_demo.DemoTests.test_bundled_skills_remain_lab) ... ok
+test_demo_does_not_adopt_real_database (tests.test_demo.DemoTests.test_demo_does_not_adopt_real_database) ... ok
+test_duplicate_and_invalid_project (tests.test_demo.DemoTests.test_duplicate_and_invalid_project) ... ok
+test_initial_team_and_restart (tests.test_demo.DemoTests.test_initial_team_and_restart) ... ok
+test_mismatched_terminal_ack_not_completed (tests.test_demo.DemoTests.test_mismatched_terminal_ack_not_completed) ... ok
+test_observer_is_not_dispatcher (tests.test_demo.DemoTests.test_observer_is_not_dispatcher) ... ok
+test_project_usage_filter (tests.test_demo.DemoTests.test_project_usage_filter) ... ok
+test_quota_pause_and_restart (tests.test_demo.DemoTests.test_quota_pause_and_restart) ... ok
+test_receipt_before_ack_recovered_without_replay (tests.test_demo.DemoTests.test_receipt_before_ack_recovered_without_replay) ... ok
+test_skill_gate_and_versions (tests.test_demo.DemoTests.test_skill_gate_and_versions) ... ok
+test_skill_lock_and_observer_manager_limit (tests.test_demo.DemoTests.test_skill_lock_and_observer_manager_limit) ... ok
+test_skill_size_and_file_validation (tests.test_demo.DemoTests.test_skill_size_and_file_validation) ... ok
+test_skill_unsafe_and_invalid_rejected (tests.test_demo.DemoTests.test_skill_unsafe_and_invalid_rejected) ... ok
+test_stop_persists_and_cancel (tests.test_demo.DemoTests.test_stop_persists_and_cancel) ... ok
+test_team_after_quota_restart (tests.test_demo.DemoTests.test_team_after_quota_restart) ... ok
+test_team_atomic_when_busy_and_cascade_cancel (tests.test_demo.DemoTests.test_team_atomic_when_busy_and_cascade_cancel) ... ok
+test_team_dependencies_and_scope (tests.test_demo.DemoTests.test_team_dependencies_and_scope) ... ok
+test_usage_not_double_counted (tests.test_demo.DemoTests.test_usage_not_double_counted) ... ok
+test_actual_plan_dialog_can_cancel (tests.test_desktop.DesktopTests.test_actual_plan_dialog_can_cancel) ... skipped 'Opt-in: desktop display required'
+test_all_tabs_visible_and_timer (tests.test_desktop.DesktopTests.test_all_tabs_visible_and_timer) ... skipped 'Opt-in: desktop display required'
+test_archive_list_is_alternate_view (tests.test_desktop.DesktopTests.test_archive_list_is_alternate_view) ... skipped 'Opt-in: desktop display required'
+test_blueprint_cards_and_right_click (tests.test_desktop.DesktopTests.test_blueprint_cards_and_right_click) ... skipped 'Opt-in: desktop display required'
+test_busy_drag_archive_is_rejected (tests.test_desktop.DesktopTests.test_busy_drag_archive_is_rejected) ... skipped 'Opt-in: desktop display required'
+test_crlf_roundtrip_editor (tests.test_desktop.DesktopTests.test_crlf_roundtrip_editor) ... skipped 'Opt-in: desktop display required'
+test_custom_chrome_and_maximize_restore (tests.test_desktop.DesktopTests.test_custom_chrome_and_maximize_restore) ... skipped 'Opt-in: desktop display required'
+test_drag_cancel_and_invalid_target (tests.test_desktop.DesktopTests.test_drag_cancel_and_invalid_target) ... skipped 'Opt-in: desktop display required'
+test_explorer_editor_save_close_and_isolation (tests.test_desktop.DesktopTests.test_explorer_editor_save_close_and_isolation) ... skipped 'Opt-in: desktop display required'
+test_four_columns_and_resize_visibility (tests.test_desktop.DesktopTests.test_four_columns_and_resize_visibility) ... skipped 'Opt-in: desktop display required'
+test_launch_and_task_history (tests.test_desktop.DesktopTests.test_launch_and_task_history) ... skipped 'Opt-in: desktop display required'
+test_manager_plan_approval_and_real_records (tests.test_desktop.DesktopTests.test_manager_plan_approval_and_real_records) ... skipped 'Opt-in: desktop display required'
+test_manager_ui_uses_approved_structured_actions (tests.test_desktop.DesktopTests.test_manager_ui_uses_approved_structured_actions) ... skipped 'Opt-in: desktop display required'
+test_menu_tabs_stay_open_fixed_height_and_close (tests.test_desktop.DesktopTests.test_menu_tabs_stay_open_fixed_height_and_close) ... skipped 'Opt-in: desktop display required'
+test_observer_history_persist_and_no_task (tests.test_desktop.DesktopTests.test_observer_history_persist_and_no_task) ... skipped 'Opt-in: desktop display required'
+test_observer_preview_not_dispatch_and_scope_switch (tests.test_desktop.DesktopTests.test_observer_preview_not_dispatch_and_scope_switch) ... skipped 'Opt-in: desktop display required'
+test_palette_drag_drop_and_archive (tests.test_desktop.DesktopTests.test_palette_drag_drop_and_archive) ... skipped 'Opt-in: desktop display required'
+test_skill_import_and_preview (tests.test_desktop.DesktopTests.test_skill_import_and_preview) ... skipped 'Opt-in: desktop display required'
+test_tab_click_and_close_dirty_editor_guard (tests.test_desktop.DesktopTests.test_tab_click_and_close_dirty_editor_guard) ... skipped 'Opt-in: desktop display required'
+test_themed_popup_click_keyboard_and_outside_dismissal (tests.test_desktop.DesktopTests.test_themed_popup_click_keyboard_and_outside_dismissal) ... skipped 'Opt-in: desktop display required'
+test_minimal_exact_documented_payload (tests.test_inference_diagnostics.MinimalPilot.test_minimal_exact_documented_payload) ... ok
+test_minimal_rejects_effort_override (tests.test_inference_diagnostics.MinimalPilot.test_minimal_rejects_effort_override) ... ok
+test_minimal_requires_consent (tests.test_inference_diagnostics.MinimalPilot.test_minimal_requires_consent) ... ok
+test_minimal_uncertain_never_replays (tests.test_inference_diagnostics.MinimalPilot.test_minimal_uncertain_never_replays) ... ok
+test_429_classified (tests.test_inference_diagnostics.TransportDiagnostics.test_429_classified) ... ok
+test_503_keeps_usage_unavailable_code (tests.test_inference_diagnostics.TransportDiagnostics.test_503_keeps_usage_unavailable_code) ... ok
+test_bad_headers_never_leak (tests.test_inference_diagnostics.TransportDiagnostics.test_bad_headers_never_leak) ... ok
+test_direct_admission_detail (tests.test_inference_diagnostics.TransportDiagnostics.test_direct_admission_detail) ... ok
+test_eof_without_completed (tests.test_inference_diagnostics.TransportDiagnostics.test_eof_without_completed) ... ok
+test_http_incomplete_read (tests.test_inference_diagnostics.TransportDiagnostics.test_http_incomplete_read) ... ok
+test_model_mismatch (tests.test_inference_diagnostics.TransportDiagnostics.test_model_mismatch) ... ok
+test_non_json_body (tests.test_inference_diagnostics.TransportDiagnostics.test_non_json_body) ... ok
+test_sse_failure_code (tests.test_inference_diagnostics.TransportDiagnostics.test_sse_failure_code) ... ok
+test_sse_quota_uncertain (tests.test_inference_diagnostics.TransportDiagnostics.test_sse_quota_uncertain) ... ok
+test_success_http_metadata (tests.test_inference_diagnostics.TransportDiagnostics.test_success_http_metadata) ... ok
+test_transport_timeout_no_retry (tests.test_inference_diagnostics.TransportDiagnostics.test_transport_timeout_no_retry) ... ok
+test_unhashable_error_code (tests.test_inference_diagnostics.TransportDiagnostics.test_unhashable_error_code) ... ok
+test_unrecognized_code_and_param_redacted (tests.test_inference_diagnostics.TransportDiagnostics.test_unrecognized_code_and_param_redacted) ... ok
+test_unsupported_parameter (tests.test_inference_diagnostics.TransportDiagnostics.test_unsupported_parameter) ... ok
+test_wrong_content_type (tests.test_inference_diagnostics.TransportDiagnostics.test_wrong_content_type) ... ok
+test_agent_state_running_priority_over_completed (tests.test_live_bridge.BridgeTests.test_agent_state_running_priority_over_completed) ... ok
+test_cross_project_profile_rejected (tests.test_live_bridge.BridgeTests.test_cross_project_profile_rejected) ... ok
+test_default_profile_no_mock_model (tests.test_live_bridge.BridgeTests.test_default_profile_no_mock_model) ... ok
+test_duplicate_profile_rejected (tests.test_live_bridge.BridgeTests.test_duplicate_profile_rejected) ... ok
+test_invalid_observer_origin (tests.test_live_bridge.BridgeTests.test_invalid_observer_origin) ... ok
+test_mission_origin_persists_and_old_default (tests.test_live_bridge.BridgeTests.test_mission_origin_persists_and_old_default) ... ok
+test_observer_separation_and_project_scope (tests.test_live_bridge.BridgeTests.test_observer_separation_and_project_scope) ... ok
+test_saved_profile_and_catalog (tests.test_live_bridge.BridgeTests.test_saved_profile_and_catalog) ... ok
+test_team_limit_no_silent_omission (tests.test_live_bridge.BridgeTests.test_team_limit_no_silent_omission) ... ok
+test_team_manager_first_observer_excluded (tests.test_live_bridge.BridgeTests.test_team_manager_first_observer_excluded) ... ok
+test_usage_dimensions_and_no_demo_usage (tests.test_live_bridge.BridgeTests.test_usage_dimensions_and_no_demo_usage) ... ok
+test_chat_dispatch_uses_shared_ledger_and_real_render (tests.test_live_bridge.LiveDesktopTests.test_chat_dispatch_uses_shared_ledger_and_real_render) ... skipped 'Opt-in desktop display'
+test_decline_no_job_and_draft_preserved (tests.test_live_bridge.LiveDesktopTests.test_decline_no_job_and_draft_preserved) ... skipped 'Opt-in desktop display'
+test_manual_unknown_provider_fails_closed (tests.test_live_bridge.LiveDesktopTests.test_manual_unknown_provider_fails_closed) ... skipped 'Opt-in desktop display'
+test_missing_account_no_demo_fallback (tests.test_live_bridge.LiveDesktopTests.test_missing_account_no_demo_fallback) ... skipped 'Opt-in desktop display'
+test_mission_routes_to_live_ledger (tests.test_live_bridge.LiveDesktopTests.test_mission_routes_to_live_ledger) ... skipped 'Opt-in desktop display'
+test_observer_only_readonly_and_manual_transfer (tests.test_live_bridge.LiveDesktopTests.test_observer_only_readonly_and_manual_transfer) ... skipped 'Opt-in desktop display'
+test_quota_wait_decline_no_job (tests.test_live_bridge.LiveDesktopTests.test_quota_wait_decline_no_job) ... skipped 'Opt-in desktop display'
+test_quota_wait_opt_in_and_bounded_consent (tests.test_live_bridge.LiveDesktopTests.test_quota_wait_opt_in_and_bounded_consent) ... skipped 'Opt-in desktop display'
+test_quota_wait_unknown_provider_fails_closed (tests.test_live_bridge.LiveDesktopTests.test_quota_wait_unknown_provider_fails_closed) ... skipped 'Opt-in desktop display'
+test_export_new_file_and_no_overwrite (tests.test_live_office.LiveUITests.test_export_new_file_and_no_overwrite) ... skipped 'Opt-in: desktop display required'
+test_invalid_model_effort_catalog_rejected (tests.test_live_office.LiveUITests.test_invalid_model_effort_catalog_rejected) ... skipped 'Opt-in: desktop display required'
+test_ledger_is_separate_from_demo (tests.test_live_office.LiveUITests.test_ledger_is_separate_from_demo) ... skipped 'Opt-in: desktop display required'
+test_live_page_and_test_mode_cannot_dispatch (tests.test_live_office.LiveUITests.test_live_page_and_test_mode_cannot_dispatch) ... skipped 'Opt-in: desktop display required'
+test_live_page_resizes (tests.test_live_office.LiveUITests.test_live_page_resizes) ... skipped 'Opt-in: desktop display required'
+test_observer_bridge_does_not_send (tests.test_live_office.LiveUITests.test_observer_bridge_does_not_send) ... skipped 'Opt-in: desktop display required'
+test_per_agent_model_config_persists_and_project_isolated (tests.test_live_office.LiveUITests.test_per_agent_model_config_persists_and_project_isolated) ... skipped 'Opt-in: desktop display required'
+test_ambiguous_never_replayed (tests.test_live_office.OfficeTests.test_ambiguous_never_replayed) ... ok
+test_bad_team_structure_and_task_limit (tests.test_live_office.OfficeTests.test_bad_team_structure_and_task_limit) ... ok
+test_catalog_failure_leaves_ready (tests.test_live_office.OfficeTests.test_catalog_failure_leaves_ready) ... ok
+test_end_to_end_transport_parser_and_manager (tests.test_live_office.OfficeTests.test_end_to_end_transport_parser_and_manager) ... ok
+test_invalid_plan_stops_no_more_calls (tests.test_live_office.OfficeTests.test_invalid_plan_stops_no_more_calls) ... ok
+test_no_duplicate_after_restart (tests.test_live_office.OfficeTests.test_no_duplicate_after_restart) ... ok
+test_observer_independent (tests.test_live_office.OfficeTests.test_observer_independent) ... ok
+test_project_isolation (tests.test_live_office.OfficeTests.test_project_isolation) ... ok
+test_quota_blocks_other_jobs_and_persists (tests.test_live_office.OfficeTests.test_quota_blocks_other_jobs_and_persists) ... ok
+test_quota_pause_and_manual_resume (tests.test_live_office.OfficeTests.test_quota_pause_and_manual_resume) ... ok
+test_real_model_per_agent (tests.test_live_office.OfficeTests.test_real_model_per_agent) ... ok
+test_rejected_is_terminal (tests.test_live_office.OfficeTests.test_rejected_is_terminal) ... ok
+test_running_job_blocks_other_process_and_abandon (tests.test_live_office.OfficeTests.test_running_job_blocks_other_process_and_abandon) ... ok
+test_single_turn_and_real_ledger (tests.test_live_office.OfficeTests.test_single_turn_and_real_ledger) ... ok
+test_snapshot_skill_reference_and_bound (tests.test_live_office.OfficeTests.test_snapshot_skill_reference_and_bound) ... ok
+test_stop_boundary_and_resume (tests.test_live_office.OfficeTests.test_stop_boundary_and_resume) ... ok
+test_team_manager_selects_and_handoff (tests.test_live_office.OfficeTests.test_team_manager_selects_and_handoff) ... ok
+test_consent_valid_and_mismatch (tests.test_live_office.RuntimeTests.test_consent_valid_and_mismatch) ... ok
+test_delta_without_terminal_not_success (tests.test_live_office.RuntimeTests.test_delta_without_terminal_not_success) ... ok
+test_failed_stream_quota_never_safe_retry (tests.test_live_office.RuntimeTests.test_failed_stream_quota_never_safe_retry) ... ok
+test_http_fixed_endpoint_and_bearer (tests.test_live_office.RuntimeTests.test_http_fixed_endpoint_and_bearer) ... ok
+test_http_quota_and_ambiguous_failures (tests.test_live_office.RuntimeTests.test_http_quota_and_ambiguous_failures) ... ok
+test_id_mismatch (tests.test_live_office.RuntimeTests.test_id_mismatch) ... ok
+test_incomplete_and_error (tests.test_live_office.RuntimeTests.test_incomplete_and_error) ... ok
+test_invalid_metrics_not_counted (tests.test_live_office.RuntimeTests.test_invalid_metrics_not_counted) ... ok
+test_malformed_sse_and_truncation (tests.test_live_office.RuntimeTests.test_malformed_sse_and_truncation) ... ok
+test_manual_policy_not_an_auth_bypass (tests.test_live_office.RuntimeTests.test_manual_policy_not_an_auth_bypass) ... ok
+test_missing_usage_not_zero (tests.test_live_office.RuntimeTests.test_missing_usage_not_zero) ... ok
+test_multiline_sse (tests.test_live_office.RuntimeTests.test_multiline_sse) ... ok
+test_payload_official_fields_only (tests.test_live_office.RuntimeTests.test_payload_official_fields_only) ... ok
+test_payload_rejects_bad_model_effort_or_large_input (tests.test_live_office.RuntimeTests.test_payload_rejects_bad_model_effort_or_large_input) ... ok
+test_plan_runtime_model_visibility_and_scope (tests.test_live_office.RuntimeTests.test_plan_runtime_model_visibility_and_scope) ... ok
+test_terminal_and_usage (tests.test_live_office.RuntimeTests.test_terminal_and_usage) ... ok
+test_terminal_model_mismatch (tests.test_live_office.RuntimeTests.test_terminal_model_mismatch) ... ok
+test_transport_no_retry (tests.test_live_office.RuntimeTests.test_transport_no_retry) ... ok
+test_atomic_invalid_batch_and_stale_plan (tests.test_manager.ManagerTests.test_atomic_invalid_batch_and_stale_plan) ... ok
+test_context_size_and_no_partial_skill (tests.test_manager.ManagerTests.test_context_size_and_no_partial_skill) ... ok
+test_handoff_and_qa_developer_reference_across_restart (tests.test_manager.ManagerTests.test_handoff_and_qa_developer_reference_across_restart) ... ok
+test_lock_observer_wrong_project_and_busy_guards (tests.test_manager.ManagerTests.test_lock_observer_wrong_project_and_busy_guards) ... ok
+test_locked_agent_no_automatic_skill_and_active_version_preferred (tests.test_manager.ManagerTests.test_locked_agent_no_automatic_skill_and_active_version_preferred) ... ok
+test_manager_approved_skill_only_and_remove (tests.test_manager.ManagerTests.test_manager_approved_skill_only_and_remove) ... ok
+test_manager_changes_and_session_history_preserved (tests.test_manager.ManagerTests.test_manager_changes_and_session_history_preserved) ... ok
+test_manager_preview_is_read_only_and_requires_confirmation (tests.test_manager.ManagerTests.test_manager_preview_is_read_only_and_requires_confirmation) ... ok
+test_other_project_not_in_context (tests.test_manager.ManagerTests.test_other_project_not_in_context) ... ok
+test_skill_change_invalidates_plan (tests.test_manager.ManagerTests.test_skill_change_invalidates_plan) ... ok
+test_tampered_skill_blocks_and_failed_dependency_propagates (tests.test_manager.ManagerTests.test_tampered_skill_blocks_and_failed_dependency_propagates) ... ok
+test_team_automatically_activates_approved_pinned_skill (tests.test_manager.ManagerTests.test_team_automatically_activates_approved_pinned_skill) ... ok
+test_mission_tab_create_controls_and_project_isolation (tests.test_missions.MissionPanelTests.test_mission_tab_create_controls_and_project_isolation) ... skipped 'Opt-in desktop display required'
+test_active_time_budget_at_step_boundary (tests.test_missions.MissionTests.test_active_time_budget_at_step_boundary) ... ok
+test_agent_change_requires_new_plan_before_revision (tests.test_missions.MissionTests.test_agent_change_requires_new_plan_before_revision) ... ok
+test_backup_preserves_mission_plan_and_checkpoint (tests.test_missions.MissionTests.test_backup_preserves_mission_plan_and_checkpoint) ... ok
+test_concurrent_workers_admit_once (tests.test_missions.MissionTests.test_concurrent_workers_admit_once) ... ok
+test_cross_project_access_and_paused_does_not_block_other_project (tests.test_missions.MissionTests.test_cross_project_access_and_paused_does_not_block_other_project) ... ok
+test_edited_evidence_cannot_succeed (tests.test_missions.MissionTests.test_edited_evidence_cannot_succeed) ... ok
+test_low_autonomy_prevents_revision_and_is_pinned (tests.test_missions.MissionTests.test_low_autonomy_prevents_revision_and_is_pinned) ... ok
+test_manual_cancel_preserves_completed (tests.test_missions.MissionTests.test_manual_cancel_preserves_completed) ... ok
+test_missing_evidence_cannot_succeed (tests.test_missions.MissionTests.test_missing_evidence_cannot_succeed) ... ok
+test_pause_and_global_stop_survive_restart (tests.test_missions.MissionTests.test_pause_and_global_stop_survive_restart) ... ok
+test_plan_preview_and_approval_is_atomic (tests.test_missions.MissionTests.test_plan_preview_and_approval_is_atomic) ... ok
+test_quota_rejection_after_admission_reuses_reservation (tests.test_missions.MissionTests.test_quota_rejection_after_admission_reuses_reservation) ... ok
+test_quota_resume_after_restart_no_budget_charged_for_wait (tests.test_missions.MissionTests.test_quota_resume_after_restart_no_budget_charged_for_wait) ... ok
+test_real_child_crash_after_receipt_before_ack (tests.test_missions.MissionTests.test_real_child_crash_after_receipt_before_ack) ... ok
+test_revision_feedback_and_checkpoint (tests.test_missions.MissionTests.test_revision_feedback_and_checkpoint) ... ok
+test_revision_limit_zero (tests.test_missions.MissionTests.test_revision_limit_zero) ... ok
+test_stagnation_ends_even_with_more_revision_budget (tests.test_missions.MissionTests.test_stagnation_ends_even_with_more_revision_budget) ... ok
+test_success_requires_review_evidence (tests.test_missions.MissionTests.test_success_requires_review_evidence) ... ok
+test_token_budget_is_admitted_before_receipt (tests.test_missions.MissionTests.test_token_budget_is_admitted_before_receipt) ... ok
+test_turn_budget_is_checked_before_revision (tests.test_missions.MissionTests.test_turn_budget_is_checked_before_revision) ... ok
+test_uncertain_without_receipt_stops_and_does_not_retry (tests.test_missions.MissionTests.test_uncertain_without_receipt_stops_and_does_not_retry) ... ok
+test_network_error_never_includes_transport_detail (tests.test_pilot_diagnostics.PilotDiagnostics.test_network_error_never_includes_transport_detail) ... ok
+test_rejected_catalog_bearer_requires_verification (tests.test_pilot_diagnostics.PilotDiagnostics.test_rejected_catalog_bearer_requires_verification) ... ok
+test_unknown_oauth_error_is_sanitized (tests.test_pilot_diagnostics.PilotDiagnostics.test_unknown_oauth_error_is_sanitized) ... ok
+test_absent_windows_remain_unknown (tests.test_probe.Probe.test_absent_windows_remain_unknown) ... ok
+test_parallel_streams_and_terminal_status (tests.test_probe.Probe.test_parallel_streams_and_terminal_status) ... ok
+test_rpc_allowlist_excludes_inference_login_and_spending (tests.test_probe.Probe.test_rpc_allowlist_excludes_inference_login_and_spending) ... ok
+test_token_snapshots_not_double_counted (tests.test_probe.Probe.test_token_snapshots_not_double_counted) ... ok
+test_unsolicited_request_denied_and_error_sanitized (tests.test_probe.Probe.test_unsolicited_request_denied_and_error_sanitized) ... ok
+test_wrong_model_and_effort_release_server (tests.test_provider_center.AdapterCleanupTests.test_wrong_model_and_effort_release_server) ... ok
+test_account_changes_mid_request (tests.test_provider_center.ProviderCenterTests.test_account_changes_mid_request) ... ok
+test_catalog_allowlisted_and_no_inference (tests.test_provider_center.ProviderCenterTests.test_catalog_allowlisted_and_no_inference) ... ok
+test_commands_cannot_start_turn (tests.test_provider_center.ProviderCenterTests.test_commands_cannot_start_turn) ... ok
+test_connect_and_renew_explicit (tests.test_provider_center.ProviderCenterTests.test_connect_and_renew_explicit) ... ok
+test_error_is_not_success (tests.test_provider_center.ProviderCenterTests.test_error_is_not_success) ... ok
+test_limits_unknown_and_invalid_not_zero (tests.test_provider_center.ProviderCenterTests.test_limits_unknown_and_invalid_not_zero) ... ok
+test_manual_switch_and_inactive_catalog (tests.test_provider_center.ProviderCenterTests.test_manual_switch_and_inactive_catalog) ... ok
+test_snapshot_is_local_and_redacted (tests.test_provider_center.ProviderCenterTests.test_snapshot_is_local_and_redacted) ... ok
+test_unknown_or_invalid_account (tests.test_provider_center.ProviderCenterTests.test_unknown_or_invalid_account) ... ok
+test_tab_and_unknown_quota (tests.test_provider_center.ProviderPanelTests.test_tab_and_unknown_quota) ... skipped 'Opt-in: desktop display required'
+test_account_changes_during_metadata (tests.test_quota_wait.MetadataTests.test_account_changes_during_metadata) ... ok
+test_manual_mode_cannot_ignore_known_credit_conflict (tests.test_quota_wait.MetadataTests.test_manual_mode_cannot_ignore_known_credit_conflict) ... ok
+test_missing_provider_id_not_authoritative (tests.test_quota_wait.MetadataTests.test_missing_provider_id_not_authoritative) ... ok
+test_same_email_different_provider_id_blocks_auto (tests.test_quota_wait.MetadataTests.test_same_email_different_provider_id_blocks_auto) ... ok
+test_sanitized_rpc_snapshot_and_account_recheck (tests.test_quota_wait.MetadataTests.test_sanitized_rpc_snapshot_and_account_recheck) ... ok
+test_unknown_rpc_is_not_permission (tests.test_quota_wait.MetadataTests.test_unknown_rpc_is_not_permission) ... ok
+test_after_dispatch_quota_is_uncertain (tests.test_quota_wait.ProofTests.test_after_dispatch_quota_is_uncertain) ... ok
+test_authority_and_credit_proof (tests.test_quota_wait.ProofTests.test_authority_and_credit_proof) ... ok
+test_auto_consent_expiry_and_cap (tests.test_quota_wait.ProofTests.test_auto_consent_expiry_and_cap) ... ok
+test_multibucket_ambiguous (tests.test_quota_wait.ProofTests.test_multibucket_ambiguous) ... ok
+test_no_permission_not_inferred_from_percent (tests.test_quota_wait.ProofTests.test_no_permission_not_inferred_from_percent) ... ok
+test_other_limit_reason_not_recoverable (tests.test_quota_wait.ProofTests.test_other_limit_reason_not_recoverable) ... ok
+test_positive_unlimited_missing_or_malformed_credit (tests.test_quota_wait.ProofTests.test_positive_unlimited_missing_or_malformed_credit) ... ok
+test_preflight_blocks_without_permission_or_zero_credit (tests.test_quota_wait.ProofTests.test_preflight_blocks_without_permission_or_zero_credit) ... ok
+test_provider_denial_even_below_percent (tests.test_quota_wait.ProofTests.test_provider_denial_even_below_percent) ... ok
+test_reset_hint_latest_full_only (tests.test_quota_wait.ProofTests.test_reset_hint_latest_full_only) ... ok
+test_spend_control_unknown_or_reached (tests.test_quota_wait.ProofTests.test_spend_control_unknown_or_reached) ... ok
+test_unknown_window_and_full_window_block (tests.test_quota_wait.ProofTests.test_unknown_window_and_full_window_block) ... ok
+test_account_change_no_dispatch (tests.test_quota_wait.RecoveryTests.test_account_change_no_dispatch) ... ok
+test_auto_safe_resume_with_fresh_preflight (tests.test_quota_wait.RecoveryTests.test_auto_safe_resume_with_fresh_preflight) ... ok
+test_completed_manager_not_repeated_on_resume (tests.test_quota_wait.RecoveryTests.test_completed_manager_not_repeated_on_resume) ... ok
+test_expiry_while_waiting_preserves_checkpoint (tests.test_quota_wait.RecoveryTests.test_expiry_while_waiting_preserves_checkpoint) ... ok
+test_manual_default_never_polls (tests.test_quota_wait.RecoveryTests.test_manual_default_never_polls) ... ok
+test_metadata_failure_preserves_checkpoint (tests.test_quota_wait.RecoveryTests.test_metadata_failure_preserves_checkpoint) ... ok
+test_old_pool_without_evidence_manual_only (tests.test_quota_wait.RecoveryTests.test_old_pool_without_evidence_manual_only) ... ok
+test_poll_then_resume (tests.test_quota_wait.RecoveryTests.test_poll_then_resume) ... ok
+test_postdispatch_quota_never_replayed (tests.test_quota_wait.RecoveryTests.test_postdispatch_quota_never_replayed) ... ok
+test_recovery_checks_provider_again_before_send (tests.test_quota_wait.RecoveryTests.test_recovery_checks_provider_again_before_send) ... ok
+test_restart_preserves_wait_but_not_authorization (tests.test_quota_wait.RecoveryTests.test_restart_preserves_wait_but_not_authorization) ... ok
+test_stale_generation_cannot_release (tests.test_quota_wait.RecoveryTests.test_stale_generation_cannot_release) ... ok
+test_stop_while_waiting_preserves_checkpoint (tests.test_quota_wait.RecoveryTests.test_stop_while_waiting_preserves_checkpoint) ... ok
+test_unknown_authority_after_reset_no_dispatch (tests.test_quota_wait.RecoveryTests.test_unknown_authority_after_reset_no_dispatch) ... ok
+test_cross_project_step_rejected (tests.test_recovery.Recovery.test_cross_project_step_rejected) ... ok
+test_future_schema_rejected (tests.test_recovery.Recovery.test_future_schema_rejected) ... ok
+test_process_exit_after_provider_commit (tests.test_recovery.Recovery.test_process_exit_after_provider_commit) ... ok
+test_quota_survives_restart_and_checks_access_after_reset (tests.test_recovery.Recovery.test_quota_survives_restart_and_checks_access_after_reset) ... ok
+test_restore_checkpoint_from_online_backup (tests.test_recovery.Recovery.test_restore_checkpoint_from_online_backup) ... ok
+test_two_workers_race_at_reset (tests.test_recovery.Recovery.test_two_workers_race_at_reset) ... ok
+test_unknown_reset_pool_isolation_and_no_fallback (tests.test_recovery.Recovery.test_unknown_reset_pool_isolation_and_no_fallback) ... ok
+test_bounded_plain_text_import (tests.test_skill_lab.GitHubImportTests.test_bounded_plain_text_import) ... ok
+test_mutable_ref_other_host_and_traversal_rejected (tests.test_skill_lab.GitHubImportTests.test_mutable_ref_other_host_and_traversal_rejected) ... ok
+test_pinned_commit_url (tests.test_skill_lab.GitHubImportTests.test_pinned_commit_url) ... ok
+test_redirect_handler_rejects (tests.test_skill_lab.GitHubImportTests.test_redirect_handler_rejects) ... ok
+test_size_and_invalid_encoding (tests.test_skill_lab.GitHubImportTests.test_size_and_invalid_encoding) ... ok
+test_wrong_mime_or_redirect (tests.test_skill_lab.GitHubImportTests.test_wrong_mime_or_redirect) ... ok
+test_approval_rechecks_old_static_report (tests.test_skill_lab.LabTests.test_approval_rechecks_old_static_report) ... ok
+test_archive_does_not_break_queued_version_pin (tests.test_skill_lab.LabTests.test_archive_does_not_break_queued_version_pin) ... ok
+test_archive_excluded_from_team_and_stale_manager_plan (tests.test_skill_lab.LabTests.test_archive_excluded_from_team_and_stale_manager_plan) ... ok
+test_archive_other_project_reference_blocks (tests.test_skill_lab.LabTests.test_archive_other_project_reference_blocks) ... ok
+test_archive_requires_approved_explicit_confirmation (tests.test_skill_lab.LabTests.test_archive_requires_approved_explicit_confirmation) ... ok
+test_archive_usage_and_manual_deactivate_guards (tests.test_skill_lab.LabTests.test_archive_usage_and_manual_deactivate_guards) ... ok
+test_benchmark_bad_skill_excluded_no_approval (tests.test_skill_lab.LabTests.test_benchmark_bad_skill_excluded_no_approval) ... ok
+test_benchmark_exact_bytes_and_no_model_invocation (tests.test_skill_lab.LabTests.test_benchmark_exact_bytes_and_no_model_invocation) ... ok
+test_benchmark_oversize_skill_not_included (tests.test_skill_lab.LabTests.test_benchmark_oversize_skill_not_included) ... ok
+test_benchmark_persists_and_checksum_tamper_blocks (tests.test_skill_lab.LabTests.test_benchmark_persists_and_checksum_tamper_blocks) ... ok
+test_benchmark_rejects_invalid_scenario_and_family (tests.test_skill_lab.LabTests.test_benchmark_rejects_invalid_scenario_and_family) ... ok
+test_benchmark_three_versions_and_deterministic (tests.test_skill_lab.LabTests.test_benchmark_three_versions_and_deterministic) ... ok
+test_catalog_omits_skill_bodies (tests.test_skill_lab.LabTests.test_catalog_omits_skill_bodies) ... ok
+test_concurrent_version_switch_stale_confirmation (tests.test_skill_lab.LabTests.test_concurrent_version_switch_stale_confirmation) ... ok
+test_control_chars_and_unicode_evasion (tests.test_skill_lab.LabTests.test_control_chars_and_unicode_evasion) ... ok
+test_dependencies_reported_not_executed (tests.test_skill_lab.LabTests.test_dependencies_reported_not_executed) ... ok
+test_duplicate_header_key_rejected (tests.test_skill_lab.LabTests.test_duplicate_header_key_rejected) ... ok
+test_frontmatter_name_not_from_body (tests.test_skill_lab.LabTests.test_frontmatter_name_not_from_body) ... ok
+test_revise_creates_immutable_candidate (tests.test_skill_lab.LabTests.test_revise_creates_immutable_candidate) ... ok
+test_revise_name_and_unchanged_guard (tests.test_skill_lab.LabTests.test_revise_name_and_unchanged_guard) ... ok
+test_rollback_preserves_identity_and_audit_after_restart (tests.test_skill_lab.LabTests.test_rollback_preserves_identity_and_audit_after_restart) ... ok
+test_snapshot_survives_legacy_multiple_active_versions_repair (tests.test_skill_lab.LabTests.test_snapshot_survives_legacy_multiple_active_versions_repair) ... ok
+test_switch_active_mission_rejected (tests.test_skill_lab.LabTests.test_switch_active_mission_rejected) ... ok
+test_switch_archived_agent_assignment_preserved (tests.test_skill_lab.LabTests.test_switch_archived_agent_assignment_preserved) ... ok
+test_switch_lock_atomic_for_multiple_agents (tests.test_skill_lab.LabTests.test_switch_lock_atomic_for_multiple_agents) ... ok
+test_switch_moves_only_one_project_and_keeps_old_pins (tests.test_skill_lab.LabTests.test_switch_moves_only_one_project_and_keeps_old_pins) ... ok
+test_switch_rejects_lab_tampered_and_stale_preview (tests.test_skill_lab.LabTests.test_switch_rejects_lab_tampered_and_stale_preview) ... ok
+test_version_switch_requires_approval_and_cannot_activate_parallel_version (tests.test_skill_lab.LabTests.test_version_switch_requires_approval_and_cannot_activate_parallel_version) ... ok
+test_benchmark_visible_report_and_no_ai_quality (tests.test_skill_lab.LabUITests.test_benchmark_visible_report_and_no_ai_quality) ... skipped 'Opt-in: desktop display required'
+test_filters_and_explicit_approval_flow (tests.test_skill_lab.LabUITests.test_filters_and_explicit_approval_flow) ... skipped 'Opt-in: desktop display required'
+test_github_import_uses_ui_confirmation_and_lab_only (tests.test_skill_lab.LabUITests.test_github_import_uses_ui_confirmation_and_lab_only) ... skipped 'Opt-in: desktop display required'
+test_round_send_enabled_on_text_and_cleared (tests.test_skill_lab.LabUITests.test_round_send_enabled_on_text_and_cleared) ... skipped 'Opt-in: desktop display required'
+test_send_pointer_cancel_keyboard_and_disabled (tests.test_skill_lab.LabUITests.test_send_pointer_cancel_keyboard_and_disabled) ... skipped 'Opt-in: desktop display required'
+test_small_layout_skill_and_benchmark_controls (tests.test_skill_lab.LabUITests.test_small_layout_skill_and_benchmark_controls) ... skipped 'Opt-in: desktop display required'
+test_failure_atomic_no_partial_agents_or_jobs (tests.test_team.PlannedTeamTests.test_failure_atomic_no_partial_agents_or_jobs) ... ok
+test_other_project_isolation (tests.test_team.PlannedTeamTests.test_other_project_isolation) ... ok
+test_palette_add_archive_restore_and_unique_names (tests.test_team.PlannedTeamTests.test_palette_add_archive_restore_and_unique_names) ... ok
+test_plan_quota_survives_restart (tests.test_team.PlannedTeamTests.test_plan_quota_survives_restart) ... ok
+test_preview_is_read_only_and_dynamic (tests.test_team.PlannedTeamTests.test_preview_is_read_only_and_dynamic) ... ok
+test_reuse_does_not_remove_extras (tests.test_team.PlannedTeamTests.test_reuse_does_not_remove_extras) ... ok
+test_rules_are_small_and_role_specific (tests.test_team.PlannedTeamTests.test_rules_are_small_and_role_specific) ... ok
+test_stale_preview_blocks (tests.test_team.PlannedTeamTests.test_stale_preview_blocks) ... ok
+test_binary_and_size_limits (tests.test_workspace.WorkspaceTests.test_binary_and_size_limits) ... ok
+test_conflicting_external_edit_preserved (tests.test_workspace.WorkspaceTests.test_conflicting_external_edit_preserved) ... ok
+test_create_nested_read_save_and_reopen (tests.test_workspace.WorkspaceTests.test_create_nested_read_save_and_reopen) ... ok
+test_no_overwrite_create_or_import (tests.test_workspace.WorkspaceTests.test_no_overwrite_create_or_import) ... ok
+test_project_separation_and_missing_project (tests.test_workspace.WorkspaceTests.test_project_separation_and_missing_project) ... ok
+test_save_failure_preserves_original_and_cleans_tmp (tests.test_workspace.WorkspaceTests.test_save_failure_preserves_original_and_cleans_tmp) ... ok
+test_symlink_escape (tests.test_workspace.WorkspaceTests.test_symlink_escape) ... ok
+test_traversal_absolute_windows_names (tests.test_workspace.WorkspaceTests.test_traversal_absolute_windows_names) ... ok
+
+----------------------------------------------------------------------
+Ran 470 tests in 19.651s
+
+OK (skipped=62)
+
+
+=== polyfix_ui_all.log ===
+=== tests.test_agent_tools.ToolUITests.test_review_real_modal_approved_publish EXIT=0 ===
+test_review_real_modal_approved_publish (tests.test_agent_tools.ToolUITests.test_review_real_modal_approved_publish) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.829s
+
+OK
+
+=== tests.test_agent_tools.ToolUITests.test_review_real_modal_shows_diff_and_rejects_publish EXIT=0 ===
+test_review_real_modal_shows_diff_and_rejects_publish (tests.test_agent_tools.ToolUITests.test_review_real_modal_shows_diff_and_rejects_publish) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 4.171s
+
+OK
+
+=== tests.test_agent_tools.ToolUITests.test_scope_real_modal_cancel_no_model EXIT=0 ===
+test_scope_real_modal_cancel_no_model (tests.test_agent_tools.ToolUITests.test_scope_real_modal_cancel_no_model) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 3.392s
+
+OK
+
+=== tests.test_agent_tools.ToolUITests.test_scope_real_modal_only_explicit_selection EXIT=0 ===
+test_scope_real_modal_only_explicit_selection (tests.test_agent_tools.ToolUITests.test_scope_real_modal_only_explicit_selection) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 4.363s
+
+OK
+
+=== tests.test_agent_tools.ToolUITests.test_test_mode_tool_submit_cannot_use_provider EXIT=0 ===
+test_test_mode_tool_submit_cannot_use_provider (tests.test_agent_tools.ToolUITests.test_test_mode_tool_submit_cannot_use_provider) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.308s
+
+OK
+
+=== tests.test_agent_tools.ToolUITests.test_tool_controls_fit_at_small_size EXIT=0 ===
+test_tool_controls_fit_at_small_size (tests.test_agent_tools.ToolUITests.test_tool_controls_fit_at_small_size) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.603s
+
+OK
+
+=== tests.test_agent_tools.ToolUITests.test_tools_toggle_and_observer_resets EXIT=0 ===
+test_tools_toggle_and_observer_resets (tests.test_agent_tools.ToolUITests.test_tools_toggle_and_observer_resets) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 4.435s
+
+OK
+
+=== tests.test_desktop.DesktopTests.test_actual_plan_dialog_can_cancel EXIT=0 ===
+test_actual_plan_dialog_can_cancel (tests.test_desktop.DesktopTests.test_actual_plan_dialog_can_cancel) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 3.245s
+
+OK
+
+=== tests.test_desktop.DesktopTests.test_all_tabs_visible_and_timer EXIT=0 ===
+test_all_tabs_visible_and_timer (tests.test_desktop.DesktopTests.test_all_tabs_visible_and_timer) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.852s
+
+OK
+
+=== tests.test_desktop.DesktopTests.test_archive_list_is_alternate_view EXIT=0 ===
+test_archive_list_is_alternate_view (tests.test_desktop.DesktopTests.test_archive_list_is_alternate_view) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 5.111s
+
+OK
+
+=== tests.test_desktop.DesktopTests.test_blueprint_cards_and_right_click EXIT=0 ===
+test_blueprint_cards_and_right_click (tests.test_desktop.DesktopTests.test_blueprint_cards_and_right_click) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 4.578s
+
+OK
+
+=== tests.test_desktop.DesktopTests.test_busy_drag_archive_is_rejected EXIT=0 ===
+test_busy_drag_archive_is_rejected (tests.test_desktop.DesktopTests.test_busy_drag_archive_is_rejected) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 3.897s
+
+OK
+
+=== tests.test_desktop.DesktopTests.test_crlf_roundtrip_editor EXIT=0 ===
+test_crlf_roundtrip_editor (tests.test_desktop.DesktopTests.test_crlf_roundtrip_editor) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.823s
+
+OK
+
+=== tests.test_desktop.DesktopTests.test_custom_chrome_and_maximize_restore EXIT=0 ===
+test_custom_chrome_and_maximize_restore (tests.test_desktop.DesktopTests.test_custom_chrome_and_maximize_restore) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 4.682s
+
+OK
+
+=== tests.test_desktop.DesktopTests.test_drag_cancel_and_invalid_target EXIT=0 ===
+test_drag_cancel_and_invalid_target (tests.test_desktop.DesktopTests.test_drag_cancel_and_invalid_target) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 3.988s
+
+OK
+
+=== tests.test_desktop.DesktopTests.test_explorer_editor_save_close_and_isolation EXIT=0 ===
+test_explorer_editor_save_close_and_isolation (tests.test_desktop.DesktopTests.test_explorer_editor_save_close_and_isolation) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 4.593s
+
+OK
+
+=== tests.test_desktop.DesktopTests.test_four_columns_and_resize_visibility EXIT=0 ===
+test_four_columns_and_resize_visibility (tests.test_desktop.DesktopTests.test_four_columns_and_resize_visibility) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 3.675s
+
+OK
+
+=== tests.test_desktop.DesktopTests.test_launch_and_task_history EXIT=0 ===
+test_launch_and_task_history (tests.test_desktop.DesktopTests.test_launch_and_task_history) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 3.489s
+
+OK
+
+=== tests.test_desktop.DesktopTests.test_manager_plan_approval_and_real_records EXIT=0 ===
+test_manager_plan_approval_and_real_records (tests.test_desktop.DesktopTests.test_manager_plan_approval_and_real_records) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 4.785s
+
+OK
+
+=== tests.test_desktop.DesktopTests.test_manager_ui_uses_approved_structured_actions EXIT=0 ===
+test_manager_ui_uses_approved_structured_actions (tests.test_desktop.DesktopTests.test_manager_ui_uses_approved_structured_actions) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 3.364s
+
+OK
+
+=== tests.test_desktop.DesktopTests.test_menu_tabs_stay_open_fixed_height_and_close EXIT=0 ===
+test_menu_tabs_stay_open_fixed_height_and_close (tests.test_desktop.DesktopTests.test_menu_tabs_stay_open_fixed_height_and_close) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 7.991s
+
+OK
+
+=== tests.test_desktop.DesktopTests.test_observer_history_persist_and_no_task EXIT=0 ===
+test_observer_history_persist_and_no_task (tests.test_desktop.DesktopTests.test_observer_history_persist_and_no_task) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 3.766s
+
+OK
+
+=== tests.test_desktop.DesktopTests.test_observer_preview_not_dispatch_and_scope_switch EXIT=0 ===
+test_observer_preview_not_dispatch_and_scope_switch (tests.test_desktop.DesktopTests.test_observer_preview_not_dispatch_and_scope_switch) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.287s
+
+OK
+
+=== tests.test_desktop.DesktopTests.test_palette_drag_drop_and_archive EXIT=0 ===
+test_palette_drag_drop_and_archive (tests.test_desktop.DesktopTests.test_palette_drag_drop_and_archive) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 4.460s
+
+OK
+
+=== tests.test_desktop.DesktopTests.test_skill_import_and_preview EXIT=0 ===
+test_skill_import_and_preview (tests.test_desktop.DesktopTests.test_skill_import_and_preview) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 4.308s
+
+OK
+
+
+
+=== polyfinish_ui.log ===
+=== tests.test_desktop.DesktopTests.test_tab_click_and_close_dirty_editor_guard EXIT=0 ===
+test_tab_click_and_close_dirty_editor_guard (tests.test_desktop.DesktopTests.test_tab_click_and_close_dirty_editor_guard) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.962s
+
+OK
+
+=== tests.test_desktop.DesktopTests.test_themed_popup_click_keyboard_and_outside_dismissal EXIT=0 ===
+test_themed_popup_click_keyboard_and_outside_dismissal (tests.test_desktop.DesktopTests.test_themed_popup_click_keyboard_and_outside_dismissal) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.054s
+
+OK
+
+=== tests.test_live_bridge.LiveDesktopTests.test_chat_dispatch_uses_shared_ledger_and_real_render EXIT=0 ===
+test_chat_dispatch_uses_shared_ledger_and_real_render (tests.test_live_bridge.LiveDesktopTests.test_chat_dispatch_uses_shared_ledger_and_real_render) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 1.886s
+
+OK
+
+=== tests.test_live_bridge.LiveDesktopTests.test_decline_no_job_and_draft_preserved EXIT=0 ===
+test_decline_no_job_and_draft_preserved (tests.test_live_bridge.LiveDesktopTests.test_decline_no_job_and_draft_preserved) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.528s
+
+OK
+
+=== tests.test_live_bridge.LiveDesktopTests.test_manual_unknown_provider_fails_closed EXIT=0 ===
+test_manual_unknown_provider_fails_closed (tests.test_live_bridge.LiveDesktopTests.test_manual_unknown_provider_fails_closed) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.206s
+
+OK
+
+=== tests.test_live_bridge.LiveDesktopTests.test_missing_account_no_demo_fallback EXIT=0 ===
+test_missing_account_no_demo_fallback (tests.test_live_bridge.LiveDesktopTests.test_missing_account_no_demo_fallback) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.444s
+
+OK
+
+=== tests.test_live_bridge.LiveDesktopTests.test_mission_routes_to_live_ledger EXIT=0 ===
+test_mission_routes_to_live_ledger (tests.test_live_bridge.LiveDesktopTests.test_mission_routes_to_live_ledger) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.159s
+
+OK
+
+=== tests.test_live_bridge.LiveDesktopTests.test_observer_only_readonly_and_manual_transfer EXIT=0 ===
+test_observer_only_readonly_and_manual_transfer (tests.test_live_bridge.LiveDesktopTests.test_observer_only_readonly_and_manual_transfer) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.442s
+
+OK
+
+=== tests.test_live_bridge.LiveDesktopTests.test_quota_wait_decline_no_job EXIT=0 ===
+test_quota_wait_decline_no_job (tests.test_live_bridge.LiveDesktopTests.test_quota_wait_decline_no_job) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.364s
+
+OK
+
+=== tests.test_live_bridge.LiveDesktopTests.test_quota_wait_opt_in_and_bounded_consent EXIT=0 ===
+test_quota_wait_opt_in_and_bounded_consent (tests.test_live_bridge.LiveDesktopTests.test_quota_wait_opt_in_and_bounded_consent) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.086s
+
+OK
+
+=== tests.test_live_bridge.LiveDesktopTests.test_quota_wait_unknown_provider_fails_closed EXIT=0 ===
+test_quota_wait_unknown_provider_fails_closed (tests.test_live_bridge.LiveDesktopTests.test_quota_wait_unknown_provider_fails_closed) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.135s
+
+OK
+
+=== tests.test_live_office.LiveUITests.test_export_new_file_and_no_overwrite EXIT=0 ===
+test_export_new_file_and_no_overwrite (tests.test_live_office.LiveUITests.test_export_new_file_and_no_overwrite) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.165s
+
+OK
+
+=== tests.test_live_office.LiveUITests.test_invalid_model_effort_catalog_rejected EXIT=0 ===
+test_invalid_model_effort_catalog_rejected (tests.test_live_office.LiveUITests.test_invalid_model_effort_catalog_rejected) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.250s
+
+OK
+
+=== tests.test_live_office.LiveUITests.test_ledger_is_separate_from_demo EXIT=0 ===
+test_ledger_is_separate_from_demo (tests.test_live_office.LiveUITests.test_ledger_is_separate_from_demo) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.391s
+
+OK
+
+=== tests.test_live_office.LiveUITests.test_live_page_and_test_mode_cannot_dispatch EXIT=0 ===
+test_live_page_and_test_mode_cannot_dispatch (tests.test_live_office.LiveUITests.test_live_page_and_test_mode_cannot_dispatch) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.206s
+
+OK
+
+=== tests.test_live_office.LiveUITests.test_live_page_resizes EXIT=0 ===
+test_live_page_resizes (tests.test_live_office.LiveUITests.test_live_page_resizes) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.680s
+
+OK
+
+=== tests.test_live_office.LiveUITests.test_observer_bridge_does_not_send EXIT=0 ===
+test_observer_bridge_does_not_send (tests.test_live_office.LiveUITests.test_observer_bridge_does_not_send) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.264s
+
+OK
+
+=== tests.test_live_office.LiveUITests.test_per_agent_model_config_persists_and_project_isolated EXIT=0 ===
+test_per_agent_model_config_persists_and_project_isolated (tests.test_live_office.LiveUITests.test_per_agent_model_config_persists_and_project_isolated) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.470s
+
+OK
+
+=== tests.test_missions.MissionPanelTests.test_mission_tab_create_controls_and_project_isolation EXIT=0 ===
+test_mission_tab_create_controls_and_project_isolation (tests.test_missions.MissionPanelTests.test_mission_tab_create_controls_and_project_isolation) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.734s
+
+OK
+
+=== tests.test_provider_center.ProviderPanelTests.test_tab_and_unknown_quota EXIT=0 ===
+test_tab_and_unknown_quota (tests.test_provider_center.ProviderPanelTests.test_tab_and_unknown_quota) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.864s
+
+OK
+
+=== tests.test_skill_lab.LabUITests.test_benchmark_visible_report_and_no_ai_quality EXIT=0 ===
+test_benchmark_visible_report_and_no_ai_quality (tests.test_skill_lab.LabUITests.test_benchmark_visible_report_and_no_ai_quality) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.503s
+
+OK
+
+=== tests.test_skill_lab.LabUITests.test_filters_and_explicit_approval_flow EXIT=0 ===
+test_filters_and_explicit_approval_flow (tests.test_skill_lab.LabUITests.test_filters_and_explicit_approval_flow) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.545s
+
+OK
+
+=== tests.test_skill_lab.LabUITests.test_github_import_uses_ui_confirmation_and_lab_only EXIT=0 ===
+test_github_import_uses_ui_confirmation_and_lab_only (tests.test_skill_lab.LabUITests.test_github_import_uses_ui_confirmation_and_lab_only) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.543s
+
+OK
+
+=== tests.test_skill_lab.LabUITests.test_round_send_enabled_on_text_and_cleared EXIT=0 ===
+test_round_send_enabled_on_text_and_cleared (tests.test_skill_lab.LabUITests.test_round_send_enabled_on_text_and_cleared) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.260s
+
+OK
+
+=== tests.test_skill_lab.LabUITests.test_send_pointer_cancel_keyboard_and_disabled EXIT=0 ===
+test_send_pointer_cancel_keyboard_and_disabled (tests.test_skill_lab.LabUITests.test_send_pointer_cancel_keyboard_and_disabled) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.302s
+
+OK
+
+
+
+=== polyfinish_last.log ===
+test_lock_changed_during_dialog_rechecked (tests.test_audit_remediation.AuditUITests.test_lock_changed_during_dialog_rechecked) ... ok
+test_locked_live_profile_cannot_change (tests.test_audit_remediation.AuditUITests.test_locked_live_profile_cannot_change) ... ok
+test_long_tabs_multiple_widths_selected_visible (tests.test_audit_remediation.AuditUITests.test_long_tabs_multiple_widths_selected_visible) ... ok
+test_small_layout_skill_and_benchmark_controls (tests.test_skill_lab.LabUITests.test_small_layout_skill_and_benchmark_controls) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 7.179s
+
+OK
