@@ -26,7 +26,7 @@ REVIEW = 'SELFDEV_REVIEW.json'
 # These modules form the current execution, authorization and data integrity boundary.
 # This is a preview-layer restriction, not a runtime sandbox or proof of safe code.
 TRUST_ROOT = frozenset({
-    '__init__.py', 'account.py', 'agent_tools.py', 'backup_bundle.py',
+    '__init__.py', 'account.py', 'agent_runtime.py', 'agent_tools.py', 'backup_bundle.py',
     'cli_pilot.py', 'cli_runtime.py', 'cli_team_pilot.py', 'codex_probe.py',
     'conversations.py', 'data_guard.py', 'demo.py', 'dispatch_context.py',
     'functional_check.py', 'fs_atomic.py', 'limits.py', 'live_bridge.py', 'live_lock.py',
@@ -37,7 +37,7 @@ TRUST_ROOT = frozenset({
     'bound_transport.py', 'secure_transport.py', 'secure_runtime.py', 'release_bundle.py',
     'isolated_test.py', 'selfdev_sandbox.py',
     'appearance.py', 'auto_planner.py', 'blueprint.py', 'budget_guard.py', 'chat.py', 'desktop.py', 'mission_panel.py',
-    'mock.py', 'memory_store.py', 'model_policy.py', 'multimodel_panel.py', 'orchestrator.py', 'provider_adapter.py', 'ollama_protocol.py', 'migrations.py', 'maintenance_ui.py', 'provider_center.py', 'provider_panel.py', 'second_brain.py', 'skill_panel.py',
+    'mock.py', 'memory_store.py', 'model_policy.py', 'multimodel_panel.py', 'orchestrator.py', 'pc_fs_tool.py', 'provider_adapter.py', 'ollama_protocol.py', 'migrations.py', 'maintenance_ui.py', 'provider_center.py', 'provider_panel.py', 'second_brain.py', 'skill_panel.py',
     'tabs.py', 'team.py', 'test_plan.py', 'test_execution.py', 'ui_refresh.py', 'ui_widgets.py', 'vault_v2.py', 'web_server.py', 'worker.py',
 })
 TOP_FILES = {'AGENTS.md','README.md','POLYOFFICE_MASTER_SPEC.md','START_CODEX.md',

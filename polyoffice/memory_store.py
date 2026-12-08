@@ -123,7 +123,7 @@ def _clean_title(title: str, fallback: str = "Yeni Sohbet") -> str:
 
 def _clean_mode(mode: str) -> str:
     m = str(mode or "team").strip().lower()
-    if m not in ("team", "chat"):
+    if m not in ("team", "chat", "agent"):
         return "team"
     return m
 

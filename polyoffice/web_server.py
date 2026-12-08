@@ -29,6 +29,7 @@ from uuid import uuid4
 import webbrowser
 
 from . import __version__
+from .agent_runtime import AgentToolRegistry, UniversalAgentRunner
 from .auto_planner import (
     DraftMember,
     DraftTask,
@@ -65,6 +66,7 @@ from .memory_store import (
 )
 from .model_policy import ModelPolicyStore
 from .orchestrator import AgentBinding, MultiAgentOrchestrator
+from .pc_fs_tool import PCFilesystemGuard
 from .providers import INSTALL_HINTS, ModelSpec, ProviderRegistry, TurnEvent, TurnRequest
 from .second_brain import (
     BRAIN_FENCE_NOTICE,
@@ -354,8 +356,11 @@ class StudioBackend:
         self.policy_store = ModelPolicyStore(self.base_dir / "model_policy.json")
         self.memory = MemoryStore(self.base_dir / "studio-memory.sqlite")
         self.brain = SecondBrain(self.base_dir / "second_brain")
+        self.pc_fs = PCFilesystemGuard(self.base_dir, extra_forbidden=(resolved_vault,))
         self.budget = BudgetGuard(self.base_dir / "multimodel-budget.sqlite")
         self.registry = ProviderRegistry(self.vault, self.budget)
+        self.agent_tools = AgentToolRegistry(self.pc_fs, self.brain)
+        self.agent_runner = UniversalAgentRunner(self.registry, self.agent_tools)
         self.orchestrator = MultiAgentOrchestrator(self.base_dir / "multimodel-office.sqlite", self.registry)
         self.orchestrator.recover()
 
@@ -383,7 +388,11 @@ class StudioBackend:
                 local_cli_ids = [
                     a.id
                     for a in accounts
-                    if a.enabled and a.kind in (ProviderKind.ANTIGRAVITY_CLI, ProviderKind.CODEX_CLI, ProviderKind.GEMINI_CLI, ProviderKind.CLAUDE_CLI, ProviderKind.OLLAMA_LOCAL)
+                    if a.enabled
+                    and (
+                        a.kind in (ProviderKind.ANTIGRAVITY_CLI, ProviderKind.CODEX_CLI, ProviderKind.GEMINI_CLI, ProviderKind.CLAUDE_CLI, ProviderKind.OLLAMA_LOCAL)
+                        or (a.kind is ProviderKind.OPENAI_COMPAT and a.billing_mode is BillingMode.LOCAL_ZERO_COST)
+                    )
                 ]
                 for aid in local_cli_ids:
                     if self.closed:
@@ -408,6 +417,7 @@ class StudioBackend:
             ):
                 ev.set()
         self.orchestrator.close()
+        self.pc_fs.close()
         self.brain.close()
         self.memory.close()
         self.budget.close()
@@ -609,6 +619,8 @@ class StudioBackend:
             "memories": memories,
             "brain_stats": self.brain.stats(project=active or None),
             "brain_para_buckets": [{"id": k, "label": PARA_LABELS[k]} for k in PARA_BUCKETS],
+            "agent_roots": self.pc_fs.list_roots(),
+            "agent_backups_count": sum(1 for b in self.pc_fs.list_backups(limit=100) if not b["undone"]),
             "openai_compat_presets": list(OPENAI_COMPAT_PRESETS),
             "memory_categories": [
                 {"id": c, "label": MEMORY_CATEGORY_LABELS[c]} for c in MEMORY_CATEGORIES
@@ -1233,6 +1245,211 @@ class StudioBackend:
             "active_skills": active_skill_names,
             "skipped_skills": skipped_skills,
         }
+
+    # ---- Universal Model-Agnostic Agent Mode (PC Filesystem + 2. Beyin) ----
+
+    def run_agent_message(self, chat_id: str, body: dict) -> dict:
+        """Run a bounded ReAct Agent turn across ANY model with allowlisted PC file edits & Undo."""
+        proj = self._ensure_project_exists(body.get("project") or "")
+        chat = self.memory.get_chat(chat_id, project=proj)
+        content = str(body.get("content") or "").strip()
+        if not content:
+            raise ValueError("Agent görevi boş olamaz.")
+
+        account_id = str(body.get("account_id") or "mock-local").strip()
+        model = str(body.get("model") or "mock-coder").strip()
+        effort = str(body.get("effort") or "default").strip() or "default"
+        max_steps = max(1, min(16, int(body.get("max_steps", 10))))
+        include_files = bool(body.get("include_files", False))
+        allow_paid = bool(body.get("allow_paid_api", False))
+        confirmed = bool(body.get("confirmed", False))
+
+        accounts = {a.id: a for a in self.all_accounts()}
+        acc = accounts.get(account_id)
+        if not acc:
+            raise ValueError("Seçilen sağlayıcı hesabı bulunamadı.")
+        if acc.kind is not ProviderKind.MOCK:
+            if not self.enabled:
+                raise ValueError("İzole test modunda dış sağlayıcı çağrısı kapalı (Mock seçin).")
+            if not confirmed:
+                raise ValueError("Canlı Agent çalıştırması için açık kullanıcı onayı gerekli.")
+            if acc.is_paid_api and not allow_paid:
+                raise ValueError(f"Seçilen hesap ({acc.label}) ücretli API kullanıyor; ücretli API iznini onaylayın.")
+
+        requested_skills = (
+            body.get("skills") if isinstance(body.get("skills"), list) else list(chat.get("skills") or [])
+        )
+        resolved_skills, skipped_skills = self._resolve_approved_skills(requested_skills, project=proj)
+        active_skill_names = [s["name"] for s in resolved_skills]
+
+        user_msg = self.memory.add_message(
+            chat["id"],
+            project=proj,
+            role="user",
+            content=content,
+            mode="agent",
+            account_id=acc.id,
+            account_label=acc.label,
+            model=model,
+            effort=effort,
+            meta={"skills": active_skill_names} if active_skill_names else {},
+        )
+        upd_kw: dict = {
+            "project": proj,
+            "mode": "agent",
+            "model_choice": {"account_id": acc.id, "model": model, "effort": effort},
+        }
+        if isinstance(body.get("skills"), list):
+            upd_kw["skills"] = body.get("skills")
+        self.memory.update_chat(chat["id"], **upd_kw)
+
+        mem_block, mem_stats = self.memory.build_context_block(proj, chat["id"], exclude_message_id=user_msg["id"])
+        brain_block, brain_stats = self.brain.retrieve_context(content, project=proj)
+        ref_files = self.collect_reference_context(proj, include_files)
+
+        ctx_parts: list[str] = []
+        if resolved_skills:
+            ctx_parts.append(
+                "### [AKTİF ONAYLI SKILL SETLERİ — KULLANICI TARAFINDAN SEÇİLDİ]\n"
+                + "\n\n---\n\n".join(
+                    f"#### Skill: {s['name']} (sha256:{s['digest'][:12]})\n{s['content']}" for s in resolved_skills
+                )
+            )
+        if brain_block:
+            ctx_parts.append(brain_block)
+        if mem_block:
+            ctx_parts.append(mem_block)
+        if ref_files:
+            ctx_parts.append(f"### [PROJE DOSYALARI — DATA ONLY]\n{ref_files[:14000]}")
+        base_context = "\n\n".join(ctx_parts)
+        skills_notice = (
+            "Kullanıcı bu sohbete onaylı Skill setleri ekledi ([AKTİF ONAYLI SKILL SETLERİ]); "
+            "güvenlik sınırlarını koruyarak bu kurallara uy."
+            if resolved_skills
+            else ""
+        )
+
+        consent = ExecutionConsent(
+            allowed_accounts=frozenset({acc.id}),
+            allow_paid_api=bool(acc.is_paid_api and allow_paid),
+            allow_native_cli_tools=False,
+            max_calls=max_steps + 2,
+            expires_at=time.time() + 900,
+            confirmed_by_user=True,
+        )
+        run_id = "agent-" + str(uuid4())[:8]
+        cancel_ev = threading.Event()
+        with self._lock:
+            old_ev = self.chat_cancels.get(chat["id"])
+            if old_ev:
+                old_ev.set()
+            self.chat_cancels[chat["id"]] = cancel_ev
+
+        def on_agent_ev(ev: dict):
+            self.sse.publish(
+                "agent_step",
+                {"chat_id": chat["id"], "project": proj, **ev},
+            )
+
+        def worker():
+            try:
+                res = self.agent_runner.run(
+                    account=acc,
+                    model=model,
+                    effort=effort,
+                    project=proj,
+                    user_prompt=content,
+                    consent=consent,
+                    base_context=base_context,
+                    skills_notice=skills_notice,
+                    max_steps=max_steps,
+                    run_id=run_id,
+                    on_event=on_agent_ev,
+                    cancel_event=cancel_ev,
+                )
+                asst_msg = self.memory.add_message(
+                    chat["id"],
+                    project=proj,
+                    role="assistant",
+                    content=res.text,
+                    mode="agent",
+                    account_id=acc.id,
+                    account_label=acc.label,
+                    model=res.model or model,
+                    effort=effort,
+                    thinking=res.thinking or "",
+                    usage=res.usage or {},
+                    meta={
+                        "run_id": res.run_id,
+                        "memory_stats": mem_stats,
+                        "brain_notes": brain_stats.get("notes") or [],
+                        "skills": active_skill_names,
+                        "skills_skipped": skipped_skills,
+                        "agent_steps": res.steps,
+                        "agent_backups": res.backups,
+                        "stopped_reason": res.stopped_reason,
+                    },
+                    auto_title=False,
+                )
+                if res.backups:
+                    self.sse.publish("agent_fs_updated", {"run_id": res.run_id, "backups": len(res.backups)})
+                if res.brain_notes_saved:
+                    self.sse.publish("brain_updated", {"run_id": res.run_id, "saved": len(res.brain_notes_saved)})
+                self.sse.publish(
+                    "agent_done",
+                    {
+                        "chat_id": chat["id"],
+                        "project": proj,
+                        "run_id": res.run_id,
+                        "message": asst_msg,
+                        "chat": self.memory.get_chat(chat["id"], project=proj),
+                        "steps": res.steps,
+                        "backups": res.backups,
+                    },
+                )
+            except Exception as exc:
+                self.sse.publish(
+                    "agent_error",
+                    {"chat_id": chat["id"], "project": proj, "run_id": run_id, "error": str(exc)},
+                )
+            finally:
+                with self._lock:
+                    if self.chat_cancels.get(chat["id"]) is cancel_ev:
+                        self.chat_cancels.pop(chat["id"], None)
+
+        threading.Thread(target=worker, daemon=True, name=f"polyoffice-{run_id}").start()
+        return {
+            "run_id": run_id,
+            "chat_id": chat["id"],
+            "user_message": user_msg,
+            "memory_stats": mem_stats,
+            "brain_stats": brain_stats,
+            "active_skills": active_skill_names,
+            "skipped_skills": skipped_skills,
+        }
+
+    def pick_pc_folder_dialog(self) -> dict:
+        """Open native Windows folder picker dialog so the operator can choose an allowed PC folder."""
+        if not self.enabled:
+            raise ValueError("İzole test modunda sistem klasör seçici kapalıdır; klasör yolunu metin olarak girin.")
+        if os.name != "nt":
+            raise ValueError("Yerel klasör seçici şu an Windows üzerinde destekleniyor; klasör yolunu yazabilirsiniz.")
+        ps_script = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+            "$d.Description = 'PolyOffice Agent için izinli PC klasörü seçin'; "
+            "$d.ShowNewFolderButton = $true; "
+            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }"
+        )
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        chosen = (proc.stdout or "").strip()
+        return {"path": chosen, "cancelled": not bool(chosen)}
 
     # ---- App-Wide Second Brain (2. Beyin) ----
 
@@ -2272,6 +2489,16 @@ def make_handler(backend: StudioBackend):
                     proj = (query.get("project") or [None])[0]
                     self._send_json({"note": backend.brain.get_note(key, project=proj)})
                     return
+                if path == "/api/agent/roots":
+                    self._send_json({"roots": backend.pc_fs.list_roots()})
+                    return
+                if path == "/api/agent/backups":
+                    rid = (query.get("run_id") or [""])[0]
+                    self._send_json({"backups": backend.pc_fs.list_backups(run_id=rid)})
+                    return
+                if path == "/api/agent/audit":
+                    self._send_json({"audit": backend.pc_fs.list_audit()})
+                    return
                 self._send_error_json("Bilinmeyen uç nokta.", 404)
             except LookupError as exc:
                 self._send_error_json(str(exc), 404)
@@ -2495,6 +2722,11 @@ def make_handler(backend: StudioBackend):
                     self._send_json(backend.send_chat_message(cid, body))
                     return
 
+                if path.startswith("/api/chats/") and path.endswith("/agent"):
+                    cid = urllib.parse.unquote(path[len("/api/chats/") : -len("/agent")])
+                    self._send_json(backend.run_agent_message(cid, body))
+                    return
+
                 if path.startswith("/api/chats/") and path.endswith("/stop"):
                     cid = urllib.parse.unquote(path[len("/api/chats/") : -len("/stop")])
                     self._send_json(backend.stop_chat_turn(cid))
@@ -2539,6 +2771,39 @@ def make_handler(backend: StudioBackend):
                 if path == "/api/brain/import-memory":
                     proj = str(body.get("project") or "").strip()
                     self._send_json(backend.brain_import_from_memory(proj))
+                    return
+
+                if path == "/api/agent/roots":
+                    root_item = backend.pc_fs.add_root(
+                        str(body.get("path") or ""),
+                        label=str(body.get("label") or ""),
+                        read_only=bool(body.get("read_only", False)),
+                    )
+                    backend.sse.publish("agent_fs_updated", {"root_id": root_item["id"]})
+                    self._send_json({"root": root_item, "roots": backend.pc_fs.list_roots()})
+                    return
+
+                if path.startswith("/api/agent/roots/") and path.endswith("/update"):
+                    rid = urllib.parse.unquote(path[len("/api/agent/roots/") : -len("/update")])
+                    kwargs = {}
+                    if "label" in body:
+                        kwargs["label"] = str(body["label"])
+                    if "read_only" in body:
+                        kwargs["read_only"] = bool(body["read_only"])
+                    root_item = backend.pc_fs.update_root(rid, **kwargs)
+                    backend.sse.publish("agent_fs_updated", {"root_id": rid})
+                    self._send_json({"root": root_item, "roots": backend.pc_fs.list_roots()})
+                    return
+
+                if path == "/api/agent/pick-folder":
+                    self._send_json(backend.pick_pc_folder_dialog())
+                    return
+
+                if path.startswith("/api/agent/backups/") and path.endswith("/undo"):
+                    bid = urllib.parse.unquote(path[len("/api/agent/backups/") : -len("/undo")])
+                    undone = backend.pc_fs.undo_backup(bid)
+                    backend.sse.publish("agent_fs_updated", {"undone": bid})
+                    self._send_json({"result": undone, "backups": backend.pc_fs.list_backups()})
                     return
 
                 self._send_error_json("Bilinmeyen uç nokta.", 404)
@@ -2587,6 +2852,14 @@ def make_handler(backend: StudioBackend):
                 if path.startswith("/api/brain/notes/"):
                     nid = urllib.parse.unquote(path[len("/api/brain/notes/"):])
                     self._send_json(backend.brain_delete(nid))
+                    return
+                if path.startswith("/api/agent/roots/"):
+                    rid = urllib.parse.unquote(path[len("/api/agent/roots/"):])
+                    ok = backend.pc_fs.remove_root(rid)
+                    if not ok:
+                        raise LookupError("İzinli klasör bulunamadı.")
+                    backend.sse.publish("agent_fs_updated", {"removed": rid})
+                    self._send_json({"deleted": rid, "roots": backend.pc_fs.list_roots()})
                     return
                 self._send_error_json("Bilinmeyen uç nokta.", 404)
             except LookupError as exc:

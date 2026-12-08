@@ -24,6 +24,11 @@
     brainPara: '',
     brainScope: '',
     brainGraphMode: false,
+    agentRoots: [],
+    agentBackups: [],
+    agentAudit: [],
+    undoneBackupIds: {},
+    agentStreaming: {}, // { chatId: { runId, steps: [], text: '', thinking: '', model, accountLabel } }
     pickerTarget: null, // 'manager' | 'observer' | null
     draft: null,
     draftStarted: false,
@@ -221,6 +226,7 @@
     }
     if (view === 'skills') loadSkills();
     if (view === 'brain') loadBrain();
+    if (view === 'agent') loadAgentScreen();
     if (view === 'providers') renderProvidersView();
     if (view === 'analytics') loadAnalytics();
   }
@@ -265,16 +271,19 @@
     state.chats = data.chats || [];
     state.memories = data.memories || [];
     state.brainStats = data.brain_stats || null;
+    state.agentRoots = data.agent_roots || [];
 
     updateModelSelectors();
     updateTopbarQuotaAndCounts();
     updateBrainCounters();
+    updateAgentCounters();
     renderPlannerQuickStats();
     renderChatList();
     renderMemoryList();
 
     if (state.view === 'providers') renderProvidersView();
     if (state.view === 'brain') loadBrain();
+    if (state.view === 'agent') loadAgentScreen();
 
     const targetChatId =
       state.activeChatId && state.chats.some((c) => c.id === state.activeChatId)
@@ -988,6 +997,61 @@
       if ($('btnStopDirectChat')) $('btnStopDirectChat').classList.add('hidden');
       toast(`Sohbet hatası: ${d.error}`, 'err', 6000);
       if (d.chat_id === state.activeChatId) renderChatThread();
+    });
+
+    es.addEventListener('agent_step', (e) => {
+      const d = JSON.parse(e.data);
+      if (d.project !== state.project) return;
+      const st = (state.agentStreaming[d.chat_id] ||= { runId: d.run_id, steps: [], text: '', thinking: '' });
+      st.runId = d.run_id;
+      if (d.kind === 'tool_start') {
+        st.steps.push({ step: d.step, tool: d.tool, args_summary: d.args_summary || '', running: true, ok: true, summary: 'Çalıştırılıyor…' });
+      } else if (d.kind === 'tool_done') {
+        const idx = st.steps.findIndex((x) => x.step === d.step && x.tool === d.tool);
+        const rec = { step: d.step, tool: d.tool, args_summary: d.args_summary || '', running: false, ok: d.ok, summary: d.summary || '', backup_id: d.backup_id || '', path: d.path || '' };
+        if (idx >= 0) st.steps[idx] = rec;
+        else st.steps.push(rec);
+        st.text = ''; // clear interim tool-call text before next step
+      } else if (d.kind === 'thinking_delta' && d.text) {
+        st.thinking += d.text;
+      } else if (d.kind === 'text_delta' && d.text) {
+        st.text += d.text;
+      }
+      if (d.chat_id === state.activeChatId) scheduleLiveOutputRender();
+    });
+
+    es.addEventListener('agent_done', async (e) => {
+      const d = JSON.parse(e.data);
+      delete state.agentStreaming[d.chat_id];
+      if ($('btnStopDirectChat')) $('btnStopDirectChat').classList.add('hidden');
+      if (d.project === state.project) {
+        if (d.chat_id === state.activeChatId && d.chat) {
+          state.activeChat = d.chat;
+          renderChatThread();
+          scrollChatToBottom(true);
+        }
+        await loadChats(state.activeChatId);
+      }
+      if ((d.backups || []).length) {
+        toast(`Agent ${d.backups.length} PC dosyasını düzenledi (otomatik Geri Al yedekli).`, 'ok', 4500);
+      }
+    });
+
+    es.addEventListener('agent_error', (e) => {
+      const d = JSON.parse(e.data);
+      delete state.agentStreaming[d.chat_id];
+      if ($('btnStopDirectChat')) $('btnStopDirectChat').classList.add('hidden');
+      toast(`Agent hatası: ${d.error}`, 'err', 6500);
+      if (d.chat_id === state.activeChatId) renderChatThread();
+    });
+
+    es.addEventListener('agent_fs_updated', async () => {
+      try {
+        const res = await api('/api/agent/roots');
+        state.agentRoots = res.roots || [];
+        updateAgentCounters();
+        if (state.view === 'agent') await loadAgentScreen();
+      } catch {}
     });
 
     es.addEventListener('observer_delta', (e) => {
@@ -1799,22 +1863,27 @@
 
   function applyWorkModeUI() {
     const isChat = state.workMode === 'chat';
+    const isAgent = state.workMode === 'agent';
+    const isTeam = state.workMode === 'team';
     document.querySelectorAll('#workModeToggle .seg-btn').forEach((b) => {
       b.classList.toggle('active', b.dataset.wmode === state.workMode);
     });
-    document.querySelectorAll('.team-only-ctrl').forEach((el) => el.classList.toggle('hidden', isChat));
+    document.querySelectorAll('.team-only-ctrl').forEach((el) => el.classList.toggle('hidden', !isTeam));
     document.querySelectorAll('.chat-only-ctrl').forEach((el) => el.classList.toggle('hidden', !isChat));
-    if (isChat && state.officeSubTab === 'team') setOfficeSubTab('chat');
+    document.querySelectorAll('.agent-only-ctrl').forEach((el) => el.classList.toggle('hidden', !isAgent));
+    if (!isTeam && state.officeSubTab === 'team') setOfficeSubTab('chat');
     renderInlinePlanReadyCard();
     if ($('goalInput')) {
-      $('goalInput').placeholder = isChat
-        ? 'Doğrudan sor (Codex CLI · Gemini · Claude · Ollama)… Enter ile gönder, Shift+Enter yeni satır'
+      $('goalInput').placeholder = isAgent
+        ? 'Evrensel Agent görevi yaz (ör. "D:\\Projem\\Player.cs dosyasını oku ve zıplama hatasını düzelt")… Enter ile çalıştır'
+        : isChat
+        ? 'Doğrudan sor (Codex CLI · Gemini · Claude · Ollama · LM Studio)… Enter ile gönder, Shift+Enter yeni satır'
         : 'Ekip görevini yaz… AI Planla / Hızlı Plan ile ekip kur veya Ctrl+Enter ile başlat';
     }
   }
 
   function setWorkMode(mode, { persist = true } = {}) {
-    state.workMode = mode === 'chat' ? 'chat' : 'team';
+    state.workMode = mode === 'chat' ? 'chat' : mode === 'agent' ? 'agent' : 'team';
     applyWorkModeUI();
     if (persist && state.activeChatId && state.project) {
       api(`/api/chats/${encodeURIComponent(state.activeChatId)}/update`, {
@@ -1860,8 +1929,8 @@
     list.innerHTML = state.chats
       .map((c) => {
         const isActive = c.id === state.activeChatId;
-        const modeCls = c.mode === 'chat' ? 'mode-chat' : 'mode-team';
-        const modeTxt = c.mode === 'chat' ? '💬 Sohbet' : '⚡ Ekip';
+        const modeCls = c.mode === 'chat' ? 'mode-chat' : c.mode === 'agent' ? 'mode-agent' : 'mode-team';
+        const modeTxt = c.mode === 'chat' ? '💬 Sohbet' : c.mode === 'agent' ? '🤖 Agent' : '⚡ Ekip';
         return `
           <div class="chat-item ${isActive ? 'active' : ''}" data-cid="${esc(c.id)}">
             <div class="chat-item-top">
@@ -2079,6 +2148,73 @@
     }
   }
 
+  async function sendAgentTurn() {
+    const text = $('goalInput').value.trim();
+    if (!text) return toast('Önce Agent görevini yaz.', 'warn');
+    if (!state.activeChatId) await createNewChat('agent');
+    const mc = selectedManagerChoice();
+    const acc = accountById(mc.account_id);
+    if (!acc) return toast('Seçilen sağlayıcı hesabı bulunamadı.', 'err');
+
+    if (acc.is_paid_api) {
+      const ok = await confirmModal(
+        'Ücretli API Agent Onayı',
+        `<p><strong>${esc(acc.label)}</strong> · <span class="mono">${esc(mc.model)}</span> ücretli API üzerinden çok adımlı Agent görevi çalıştırılacak.</p>`,
+        'Başlat',
+        'btn-emerald'
+      );
+      if (!ok) return;
+    }
+
+    $('goalInput').value = '';
+    const cid = state.activeChatId;
+    if (state.activeChat && state.activeChat.id === cid) {
+      state.activeChat.messages.push({
+        id: `tmp-a-${Date.now()}`,
+        role: 'user',
+        content: text,
+        mode: 'agent',
+        created_at: Math.floor(Date.now() / 1000),
+      });
+    }
+    state.agentStreaming[cid] = {
+      runId: 'pending',
+      steps: [],
+      text: '',
+      thinking: '',
+      model: mc.model,
+      effort: mc.effort,
+      accountLabel: acc.label,
+    };
+    if ($('btnStopDirectChat')) $('btnStopDirectChat').classList.remove('hidden');
+    setOfficeSubTab('chat');
+    renderChatThread();
+    scrollChatToBottom(true);
+
+    try {
+      await api(`/api/chats/${encodeURIComponent(cid)}/agent`, {
+        method: 'POST',
+        body: {
+          project: state.project,
+          content: text,
+          account_id: mc.account_id,
+          model: mc.model,
+          effort: mc.effort,
+          max_steps: Number($('agentStepsSelect')?.value || 10),
+          skills: state.activeChat?.skills || [],
+          include_files: $('chkIncludeFiles').checked,
+          allow_paid_api: Boolean(acc.is_paid_api),
+          confirmed: true,
+        },
+      });
+    } catch (err) {
+      delete state.agentStreaming[cid];
+      if ($('btnStopDirectChat')) $('btnStopDirectChat').classList.add('hidden');
+      toast(err.message, 'err', 6000);
+      renderChatThread();
+    }
+  }
+
   function renderChatThread() {
     const sec = $('chatThreadSection');
     const list = $('chatThreadList');
@@ -2086,13 +2222,14 @@
     if (!sec || !list) return;
     const chat = state.activeChat;
     const stream = chat ? state.directChatStreaming[chat.id] : null;
+    const agentStream = chat ? state.agentStreaming[chat.id] : null;
     const msgs = chat?.messages || [];
 
     if ($('chatThreadMeta')) {
       $('chatThreadMeta').textContent = String(msgs.length);
     }
 
-    if (!msgs.length && !stream) {
+    if (!msgs.length && !stream && !agentStream) {
       sec.classList.add('hidden');
       if (emptyEl) emptyEl.classList.remove('hidden');
       return;
@@ -2105,10 +2242,11 @@
     let html = msgs
       .map((m, idx) => {
         if (m.role === 'user') {
+          const uMode = m.mode === 'team' ? '⚡ Ekip Görevi' : m.mode === 'agent' ? '🤖 Evrensel Agent' : '💬 Doğrudan Sohbet';
           return `
             <div class="chat-turn-user">
               <div class="chat-turn-user-meta">
-                <span>Sen · ${m.mode === 'team' ? '⚡ Ekip Görevi' : '💬 Doğrudan Sohbet'}</span>
+                <span>Sen · ${uMode}</span>
                 <span>${fmtTime(m.created_at)}</span>
               </div>
               <div>${esc(m.content).replace(/\n/g, '<br>')}</div>
@@ -2138,6 +2276,46 @@
         const brainBadgeHtml = brainNotesUsed.length
           ? `<span class="msg-brain-badge" title="${esc('2. Beyin notları: ' + brainNotesUsed.map((b) => b.title).join(', '))}">◈ 2. Beyin (${brainNotesUsed.length})</span>`
           : '';
+        const agentSteps = Array.isArray(m.meta?.agent_steps) ? m.meta.agent_steps : [];
+        const agentBackups = Array.isArray(m.meta?.agent_backups) ? m.meta.agent_backups : [];
+        let agentStepsHtml = '';
+        if (agentSteps.length) {
+          agentStepsHtml = `
+            <details class="agent-steps-box">
+              <summary>🤖 Agent Adımları (${agentSteps.length} adım${agentBackups.length ? ` · ${agentBackups.length} dosya düzenlendi` : ''})</summary>
+              <div class="agent-step-list">
+                ${agentSteps
+                  .map(
+                    (st) => `
+                    <div class="agent-step-row">
+                      <div>
+                        <span class="pill ${st.ok ? 'pill-emerald' : 'pill-red'}">${st.ok ? '✓' : '✕'} ${esc(st.tool)}</span>
+                        <span style="margin-left:6px;color:var(--text-primary);">${esc(st.summary || '')}</span>
+                      </div>
+                      <span class="muted-sm mono">#${st.step}</span>
+                    </div>`
+                  )
+                  .join('')}
+              </div>
+            </details>`;
+        }
+        let agentBackupsHtml = '';
+        if (agentBackups.length) {
+          agentBackupsHtml = `
+            <div class="agent-chat-backups">
+              <span class="muted-sm" style="font-weight:700;color:#6ee7b7;">Değiştirilen PC Dosyaları (Otomatik Yedekli):</span>
+              ${agentBackups
+                .map((b) => {
+                  const isUndone = Boolean(state.undoneBackupIds[b.backup_id]);
+                  return `
+                    <div class="agent-chat-bak-row">
+                      <span class="mono" style="color:var(--text-primary);word-break:break-all;">📄 ${esc(b.path)}</span>
+                      <button type="button" class="btn btn-sm ${isUndone ? 'btn-ghost' : 'btn-secondary'}" data-undo-bak="${esc(b.backup_id)}" ${isUndone ? 'disabled' : ''}>${isUndone ? '✓ Geri Alındı' : '↶ Geri Al (Undo)'}</button>
+                    </div>`;
+                })
+                .join('')}
+            </div>`;
+        }
 
         if (isCurrentJob) {
           const j = state.currentJob;
@@ -2204,7 +2382,7 @@
               <div class="chat-turn-id">
                 <span class="chat-model-badge"><span class="mp-dot fam-${esc(fam)}"></span>${esc(modelTitle)}</span>
                 ${m.account_label ? `<span class="muted-sm">· ${esc(m.account_label)}</span>` : ''}
-                <span class="chat-mode-tag ${m.mode === 'chat' ? 'mode-chat' : 'mode-team'}">${m.mode === 'chat' ? 'Doğrudan Sohbet' : 'Çoklu Ajan Ekibi'}</span>
+                <span class="chat-mode-tag ${m.mode === 'chat' ? 'mode-chat' : m.mode === 'agent' ? 'mode-agent' : 'mode-team'}">${m.mode === 'chat' ? 'Doğrudan Sohbet' : m.mode === 'agent' ? '🤖 Evrensel Agent' : 'Çoklu Ajan Ekibi'}</span>
                 ${msgSkillsHtml}
                 ${brainBadgeHtml}
                 ${billingTag ? `<span class="muted-sm">· ${esc(billingTag)}</span>` : ''}
@@ -2218,9 +2396,11 @@
               </div>
             </div>
             ${stepsHtml}
+            ${agentStepsHtml}
             ${thinkHtml}
             <div class="chat-turn-body output-block-body">${formatRichText(displayContent)}</div>
             ${expandBar}
+            ${agentBackupsHtml}
             ${filesHtml}
           </article>`;
       })
@@ -2244,7 +2424,48 @@
         </article>`;
     }
 
+    if (agentStream) {
+      const fam = inferModelFamily(agentStream.model, 'gemini');
+      const { base } = stripTierSuffix(agentStream.model || '');
+      const liveStepsHtml = agentStream.steps.length
+        ? `<div class="agent-steps-box" style="margin-bottom:4px;">
+             <div style="font-size:12px;font-weight:700;color:#6ee7b7;margin-bottom:6px;">🤖 Canlı Agent Adımları (${agentStream.steps.length})</div>
+             <div class="agent-step-list">
+               ${agentStream.steps
+                 .map(
+                   (st) => `
+                   <div class="agent-step-row">
+                     <div>
+                       <span class="pill ${st.running ? 'pill-sky' : st.ok ? 'pill-emerald' : 'pill-red'}">${st.running ? '⟳' : st.ok ? '✓' : '✕'} ${esc(st.tool)}</span>
+                       <span style="margin-left:6px;color:var(--text-primary);">${esc(st.summary || st.args_summary || '')}</span>
+                     </div>
+                     <span class="muted-sm mono">#${st.step}</span>
+                   </div>`
+                 )
+                 .join('')}
+             </div>
+           </div>`
+        : '';
+      html += `
+        <article class="chat-turn-assistant is-live">
+          <div class="chat-turn-head">
+            <div class="chat-turn-id">
+              <span class="home-answer-dot running"></span>
+              <span class="chat-model-badge"><span class="mp-dot fam-${esc(fam)}"></span>${esc(prettyModelName(base || agentStream.model || 'Agent'))}</span>
+              ${agentStream.accountLabel ? `<span class="muted-sm">· ${esc(agentStream.accountLabel)}</span>` : ''}
+              <span class="chat-mode-tag mode-agent">🤖 Agent Çalışıyor…</span>
+            </div>
+          </div>
+          ${liveStepsHtml}
+          ${agentStream.thinking ? `<details class="thinking-details" style="margin:10px 16px 0;" open><summary>Düşünüyor…</summary><pre>${esc(agentStream.thinking)}</pre></details>` : ''}
+          <div class="chat-turn-body output-block-body">${formatRichText(agentStream.text || 'Agent araçları inceliyor ve yürütüyor…')}</div>
+        </article>`;
+    }
+
     list.innerHTML = html;
+    list.querySelectorAll('[data-undo-bak]').forEach((btn) => {
+      btn.onclick = () => undoAgentBackup(btn.dataset.undoBak);
+    });
     list.querySelectorAll('[data-expand-msg]').forEach((btn) => {
       btn.onclick = () => {
         state.expandedMsgIds[btn.dataset.expandMsg] = true;
@@ -4908,6 +5129,191 @@
   }
 
   // =========================================================================
+  // SCREEN 8: UNIVERSAL AGENT, PC ALLOWLISTED FOLDERS & 1-CLICK UNDO BACKUPS
+  // =========================================================================
+  function updateAgentCounters() {
+    const cnt = (state.agentRoots || []).length;
+    if ($('badgeAgentRoots')) {
+      $('badgeAgentRoots').textContent = String(cnt);
+      $('badgeAgentRoots').classList.toggle('hidden', cnt === 0);
+    }
+    if ($('agentRootsDockLabel')) {
+      $('agentRootsDockLabel').textContent = cnt ? `PC Klasörü (${cnt})` : 'PC Klasörü Ekle';
+    }
+    if ($('btnAgentRootsDock')) {
+      $('btnAgentRootsDock').classList.toggle('needs-root', cnt === 0);
+    }
+    if ($('agentRootsCountPill')) {
+      $('agentRootsCountPill').textContent = `${cnt} Klasör`;
+    }
+  }
+
+  async function undoAgentBackup(backupId) {
+    if (!backupId) return;
+    try {
+      const res = await api(`/api/agent/backups/${encodeURIComponent(backupId)}/undo`, { method: 'POST', body: {} });
+      state.undoneBackupIds[backupId] = true;
+      toast(`Değişiklik geri alındı: ${res.result?.path || backupId}`, 'ok', 4200);
+      renderChatThread();
+      if (state.view === 'agent') await loadAgentScreen();
+    } catch (err) {
+      toast(err.message, 'err', 5500);
+    }
+  }
+
+  async function loadAgentScreen() {
+    try {
+      const [rRes, bRes, aRes] = await Promise.all([
+        api('/api/agent/roots'),
+        api('/api/agent/backups'),
+        api('/api/agent/audit'),
+      ]);
+      state.agentRoots = rRes.roots || [];
+      state.agentBackups = bRes.backups || [];
+      state.agentAudit = aRes.audit || [];
+      for (const b of state.agentBackups) {
+        if (b.undone) state.undoneBackupIds[b.id] = true;
+      }
+      updateAgentCounters();
+      renderAgentRoots();
+      renderAgentBackups();
+      renderAgentAudit();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  function renderAgentRoots() {
+    const grid = $('agentRootsGrid');
+    if (!grid) return;
+    if (!state.agentRoots.length) {
+      grid.innerHTML = `
+        <div class="empty-blueprint" style="grid-column:1/-1;">
+          <div class="empty-icon">📁</div>
+          <div class="empty-title">Henüz İzinli PC Klasörü Eklenmedi</div>
+          <div class="empty-desc">Yukarıdan <strong>📂 Gözat</strong> ile veya tam klasör yolunu yazarak Agent'ın çalışabileceği proje klasörlerini ekle. Sadece buraya eklediğin klasörlere erişebilir.</div>
+        </div>`;
+      return;
+    }
+    grid.innerHTML = state.agentRoots
+      .map(
+        (r) => `
+        <div class="agent-root-card">
+          <div class="agent-root-head">
+            <span class="agent-root-title">📁 ${esc(r.label)}</span>
+            <span class="pill ${r.read_only ? 'pill-amber' : 'pill-emerald'}">${r.read_only ? 'SALT-OKUNUR' : 'OKU + YAZ (Yedekli)'}</span>
+          </div>
+          <div class="agent-root-path mono">${esc(r.path)}</div>
+          <div class="agent-root-foot">
+            <span class="muted-sm">${r.exists ? '✓ Klasör erişilebilir' : '⚠ Klasör bulunamadı'}</span>
+            <div style="display:inline-flex;gap:6px;">
+              <button type="button" class="btn btn-sm btn-ghost" data-ar-toggle="${esc(r.id)}">${r.read_only ? 'Yazmaya Aç' : 'Salt-Okunur Yap'}</button>
+              <button type="button" class="btn btn-sm btn-danger" data-ar-del="${esc(r.id)}">Kaldır</button>
+            </div>
+          </div>
+        </div>`
+      )
+      .join('');
+
+    grid.querySelectorAll('[data-ar-toggle]').forEach((btn) => {
+      btn.onclick = async () => {
+        const r = state.agentRoots.find((x) => x.id === btn.dataset.arToggle);
+        if (!r) return;
+        await api(`/api/agent/roots/${encodeURIComponent(r.id)}/update`, {
+          method: 'POST',
+          body: { read_only: !r.read_only },
+        });
+        await loadAgentScreen();
+        toast(`${r.label}: ${!r.read_only ? 'Salt-Okunur' : 'Oku+Yaz (Yedekli)'} yapıldı.`, 'ok');
+      };
+    });
+    grid.querySelectorAll('[data-ar-del]').forEach((btn) => {
+      btn.onclick = async () => {
+        const r = state.agentRoots.find((x) => x.id === btn.dataset.arDel);
+        if (!r) return;
+        await api(`/api/agent/roots/${encodeURIComponent(r.id)}`, { method: 'DELETE' });
+        await loadAgentScreen();
+        toast(`İzin kaldırıldı: ${r.label}`, 'ok');
+      };
+    });
+  }
+
+  function formatColoredDiff(diffText) {
+    return String(diffText || '(Değişiklik özeti yok)')
+      .split('\n')
+      .map((ln) => {
+        let cls = 'diff-ctx';
+        if (ln.startsWith('@@')) cls = 'diff-hunk';
+        else if (ln.startsWith('+') && !ln.startsWith('+++')) cls = 'diff-add';
+        else if (ln.startsWith('-') && !ln.startsWith('---')) cls = 'diff-del';
+        return `<div class="${cls}">${esc(ln)}</div>`;
+      })
+      .join('');
+  }
+
+  function renderAgentBackups() {
+    const list = $('agentBackupsList');
+    if ($('agentBackupsCountPill')) {
+      const activeCnt = state.agentBackups.filter((b) => !b.undone).length;
+      $('agentBackupsCountPill').textContent = `${activeCnt} Aktif / ${state.agentBackups.length} Toplam`;
+    }
+    if (!list) return;
+    if (!state.agentBackups.length) {
+      list.innerHTML = '<div class="empty-inline">Henüz Agent tarafından düzenlenmiş PC dosyası yok. Her düzenlemede otomatik yedek burada listelenir.</div>';
+      return;
+    }
+    list.innerHTML = state.agentBackups
+      .map(
+        (b) => `
+        <div class="agent-backup-card ${b.undone ? 'is-undone' : ''}">
+          <div class="agent-backup-top">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="pill ${b.undone ? 'pill-muted' : 'pill-emerald'}">${esc(b.op)}</span>
+              <strong class="mono" style="font-size:12px;word-break:break-all;">${esc(b.path)}</strong>
+              <span class="muted-sm">· ${esc(b.model || 'Agent')} · ${fmtTime(b.created_at)}</span>
+            </div>
+            <button type="button" class="btn btn-sm ${b.undone ? 'btn-ghost' : 'btn-secondary'}" data-sbak-undo="${esc(b.id)}" ${b.undone ? 'disabled' : ''}>${b.undone ? '✓ Geri Alındı' : '↶ Geri Al (Undo)'}</button>
+          </div>
+          ${b.diff_text ? `<details><summary class="muted-sm" style="cursor:pointer;font-weight:600;">Diff Görüntüle</summary><div class="agent-diff-pre mono">${formatColoredDiff(b.diff_text)}</div></details>` : ''}
+        </div>`
+      )
+      .join('');
+
+    list.querySelectorAll('[data-sbak-undo]').forEach((btn) => {
+      btn.onclick = () => undoAgentBackup(btn.dataset.sbakUndo);
+    });
+  }
+
+  function renderAgentAudit() {
+    const wrap = $('agentAuditTable');
+    if (!wrap) return;
+    if (!state.agentAudit.length) {
+      wrap.innerHTML = '<div class="empty-inline">Henüz denetim kaydı yok.</div>';
+      return;
+    }
+    wrap.innerHTML = `
+      <table class="data-table">
+        <thead><tr><th>Saat</th><th>Araç</th><th>Durum</th><th>Hedef Yol</th><th>Detay</th><th>Model</th></tr></thead>
+        <tbody>
+          ${state.agentAudit
+            .slice(0, 50)
+            .map(
+              (a) => `
+              <tr>
+                <td class="mono" style="white-space:nowrap;">${fmtTime(a.created_at)}</td>
+                <td class="mono" style="white-space:nowrap;">${esc(a.tool)}</td>
+                <td><span class="pill ${a.status === 'ok' ? 'pill-emerald' : 'pill-red'}">${a.status === 'ok' ? 'OK' : 'ENGELLENDİ'}</span></td>
+                <td class="mono" style="max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(a.target_path)}">${esc(a.target_path)}</td>
+                <td>${esc(a.detail)}</td>
+                <td class="mono">${esc(a.model || '—')}</td>
+              </tr>`
+            )
+            .join('')}
+        </tbody>
+      </table>`;
+  }
+
+  // =========================================================================
   // SCREEN 6: ANALYTICS & HISTORY
   // =========================================================================
   async function loadAnalytics() {
@@ -5218,19 +5624,23 @@
       }
     };
     $('btnStartPlan').onclick = startPlan;
+    if ($('btnSendAgent')) $('btnSendAgent').onclick = sendAgentTurn;
+    if ($('btnAgentRootsDock')) $('btnAgentRootsDock').onclick = () => setView('agent');
     $('btnAddMember').onclick = addDraftMember;
     $('btnAddTask').onclick = addDraftTask;
     $('btnOpenPolicyQuick').onclick = openPolicyDrawer;
     $('btnLoadSamplesQuick').onclick = loadSampleSkills;
     $('goalInput').addEventListener('keydown', (e) => {
-      if (state.workMode === 'chat' && e.key === 'Enter' && !e.shiftKey) {
+      if ((state.workMode === 'chat' || state.workMode === 'agent') && e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
-        sendDirectChat();
+        if (state.workMode === 'agent') sendAgentTurn();
+        else sendDirectChat();
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
-        if (state.workMode === 'chat') sendDirectChat();
+        if (state.workMode === 'agent') sendAgentTurn();
+        else if (state.workMode === 'chat') sendDirectChat();
         else if (state.draft && !state.draftStarted) startPlan();
         else runLocalPlan();
       }
@@ -5453,6 +5863,54 @@
         loadBrain();
       };
     });
+
+    // Agent & PC Folders screen
+    if ($('btnRefreshAgentScreen')) $('btnRefreshAgentScreen').onclick = loadAgentScreen;
+    if ($('btnGoAgentChat')) {
+      $('btnGoAgentChat').onclick = () => {
+        setWorkMode('agent');
+        setView('planner');
+        $('goalInput')?.focus();
+      };
+    }
+    if ($('btnPickPcFolder')) {
+      $('btnPickPcFolder').onclick = async () => {
+        try {
+          const res = await api('/api/agent/pick-folder', { method: 'POST', body: {} });
+          if (res.path) {
+            $('agentRootPathInput').value = res.path;
+            if (!$('agentRootLabelInput').value.trim()) {
+              const parts = res.path.replace(/[/\\]+$/, '').split(/[/\\]/);
+              $('agentRootLabelInput').value = parts[parts.length - 1] || '';
+            }
+          }
+        } catch (err) {
+          toast(err.message, 'warn', 5000);
+        }
+      };
+    }
+    if ($('btnAddPcRoot')) {
+      $('btnAddPcRoot').onclick = async () => {
+        const path = $('agentRootPathInput').value.trim();
+        const label = $('agentRootLabelInput').value.trim();
+        const read_only = Boolean($('agentRootReadOnly')?.checked);
+        if (!path) return toast('Önce klasör yolunu girin veya Gözat ile seçin.', 'warn');
+        try {
+          const res = await api('/api/agent/roots', {
+            method: 'POST',
+            body: { path, label, read_only },
+          });
+          $('agentRootPathInput').value = '';
+          $('agentRootLabelInput').value = '';
+          state.agentRoots = res.roots || [];
+          updateAgentCounters();
+          await loadAgentScreen();
+          toast(`İzinli PC klasörü eklendi: ${res.root.label}`, 'ok');
+        } catch (err) {
+          toast(err.message, 'err', 6000);
+        }
+      };
+    }
 
     // Observer sidebar
     $('btnObserverSend').onclick = sendObserverPrompt;

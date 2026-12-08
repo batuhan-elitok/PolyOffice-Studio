@@ -92,6 +92,11 @@
           <span class="act-label">2. Beyin</span>
           <span id="badgeBrain" class="act-badge badge-emerald hidden">0</span>
         </button>
+        <button class="act-btn" data-view="agent" title="Agent & PC Klasör İzinleri · Geri Al Yedekleri">
+          <svg viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="14" rx="2.5" stroke="currentColor" stroke-width="1.7"/><path d="M8 9l3 2.5L8 14M13 14h3.5M8 21h8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span class="act-label">Agent</span>
+          <span id="badgeAgentRoots" class="act-badge hidden">0</span>
+        </button>
         <button class="act-btn" data-view="providers" title="Sağlayıcılar & Canlı Kota">
           <svg viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="6" rx="2" stroke="currentColor" stroke-width="1.7"/><rect x="3" y="14" width="18" height="6" rx="2" stroke="currentColor" stroke-width="1.7"/><circle cx="7.5" cy="7" r="1" fill="currentColor"/><circle cx="7.5" cy="17" r="1" fill="currentColor"/></svg>
           <span class="act-label">Model</span>
@@ -280,8 +285,9 @@
               <div class="chat-composer-inner">
                 <div class="composer-top-strip">
                   <div class="seg-toggle seg-sm" id="workModeToggle" role="tablist">
-                    <button type="button" class="seg-btn active" data-wmode="chat">💬 Doğrudan Sohbet</button>
-                    <button type="button" class="seg-btn" data-wmode="team">⚡ Çoklu Ajan Ekibi</button>
+                    <button type="button" class="seg-btn active" data-wmode="chat">💬 Sohbet</button>
+                    <button type="button" class="seg-btn" data-wmode="agent" title="PC klasörlerinde okuma/düzenleme + 2. Beyin araçlı Evrensel Agent">🤖 Agent</button>
+                    <button type="button" class="seg-btn" data-wmode="team">⚡ Ekip</button>
                   </div>
 
                   <!-- Modern AI Client Model Picker + Inline Reasoning Effort Pills -->
@@ -306,8 +312,22 @@
                     </button>
                   </div>
 
-                  <!-- Team-only compact settings -->
+                  <!-- Agent & Team compact settings -->
                   <div class="dock-extra-settings">
+                    <button type="button" id="btnAgentRootsDock" class="btn-agent-dock agent-only-ctrl hidden" title="Agent'ın erişebileceği PC klasörlerini ve Geri Al yedeklerini yönet">
+                      <span>📁</span>
+                      <span id="agentRootsDockLabel">PC Klasörü (0)</span>
+                    </button>
+
+                    <label class="dock-mini-lbl agent-only-ctrl hidden" title="Maksimum Agent Araç Adımı">
+                      <span>Adım</span>
+                      <select id="agentStepsSelect" class="select-compact" style="width:52px;">
+                        <option value="5">5</option>
+                        <option value="10" selected>10</option>
+                        <option value="16">16</option>
+                      </select>
+                    </label>
+
                     <div class="seg-toggle seg-sm team-only-ctrl" id="execModeToggle" title="Planlama Davranışı">
                       <button type="button" class="seg-btn active" data-mode="review">Önce Planla</button>
                       <button type="button" class="seg-btn" data-mode="auto">Otomatik Başlat</button>
@@ -358,6 +378,9 @@
                       <span>▶</span> Başlat
                     </button>
                     <button id="btnStopDirectChat" class="btn btn-sm btn-danger hidden">■ Durdur</button>
+                    <button id="btnSendAgent" class="btn btn-sm btn-emerald agent-only-ctrl hidden">
+                      <span>🤖 Çalıştır</span> ↵
+                    </button>
                     <button id="btnSendDirectChat" class="btn btn-sm btn-primary chat-only-ctrl">
                       <span>Gönder</span> ↵
                     </button>
@@ -651,6 +674,73 @@
                 <div id="brainNoteDetail" class="brain-detail-scroll"></div>
                 <div id="brainGraphPane" class="brain-graph-pane hidden"></div>
               </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ========================================================== -->
+        <!-- SCREEN 8: EVRENSEL AGENT & PC KLASÖR İZİNLERİ + GERİ AL    -->
+        <!-- ========================================================== -->
+        <section id="view-agent" class="screen">
+          <div class="screen-scroll">
+            <div class="screen-header">
+              <div>
+                <h1>Evrensel Agent &amp; PC Dosya Erişimi</h1>
+                <p class="hero-sub">Ollama, LM Studio, Codex/GPT, Gemini, Claude veya DeepSeek fark etmeksizin seçtiğin model izinli PC klasörlerinde doğrudan okuma ve düzenleme yapar; her değişiklikte otomatik <strong>Tek Tıkla Geri Al (Undo)</strong> yedeği alınır.</p>
+              </div>
+              <div class="header-actions">
+                <button id="btnRefreshAgentScreen" class="btn btn-ghost">↻ Yenile</button>
+                <button id="btnGoAgentChat" class="btn btn-emerald">🤖 Agent Sohbetine Geç</button>
+              </div>
+            </div>
+
+            <div class="agent-shield-banner">
+              <strong>🛡 Güvenlik Duvarı Aktif:</strong> Sistem klasörleri (<span class="mono">C:\Windows</span>, <span class="mono">Program Files</span>), sürücü kökleri (<span class="mono">C:\</span>), <span class="mono">.ssh / .aws / .env / *.key / *.dpapi</span>, tarayıcı profilleri ve PolyOffice güvenlik kasası <strong>kalıcı olarak yasaklıdır</strong>. Agent yalnızca aşağıda açıkça izin verdiğin klasörlere dokunabilir.
+            </div>
+
+            <!-- Section 1: Allowed PC Folders -->
+            <div class="section-block">
+              <div class="section-head">
+                <div class="section-title-row">
+                  <h2>İzinli PC Klasörleri</h2>
+                  <span id="agentRootsCountPill" class="pill pill-emerald">0 Klasör</span>
+                </div>
+                <span class="hint-text">İzinli klasörde Agent sorulmadan doğrudan düzenler · Her düzenlemede otomatik yedek alınır</span>
+              </div>
+
+              <div class="agent-add-root-bar">
+                <input id="agentRootPathInput" class="input-dark mono" style="flex:2;min-width:260px;" placeholder="Tam klasör yolu (ör. D:\Projeler\UnityOyunum veya C:\Users\...\Masaüstü\Test)" />
+                <input id="agentRootLabelInput" class="input-dark" style="flex:1;min-width:140px;" placeholder="Etiket (isteğe bağlı)" />
+                <label class="chip-toggle chip-compact" title="İşaretlenirse Agent bu klasörde yalnız okur, dosya değiştiremez">
+                  <input type="checkbox" id="agentRootReadOnly" />
+                  <span>Salt-Okunur</span>
+                </label>
+                <button type="button" id="btnPickPcFolder" class="btn btn-sm btn-ghost">📂 Gözat</button>
+                <button type="button" id="btnAddPcRoot" class="btn btn-sm btn-primary">+ Klasör Ekle</button>
+              </div>
+
+              <div id="agentRootsGrid" class="agent-roots-grid"></div>
+            </div>
+
+            <!-- Section 2: Automatic Undo Backups -->
+            <div class="section-block">
+              <div class="section-head">
+                <div class="section-title-row">
+                  <h2>Otomatik Yedekler &amp; Tek Tıkla Geri Al (Undo)</h2>
+                  <span id="agentBackupsCountPill" class="pill pill-sky">0 Yedek</span>
+                </div>
+                <span class="hint-text">Agent'ın PC'de yaptığı her değişiklik diff ve atomik yedekle saklanır</span>
+              </div>
+              <div id="agentBackupsList" class="agent-backups-list"></div>
+            </div>
+
+            <!-- Section 3: Audit Log -->
+            <div class="section-block">
+              <div class="section-head">
+                <h2>Güvenlik &amp; Denetim Günlüğü (Audit Log)</h2>
+                <span class="hint-text">İzinli ve engellenen tüm dosya erişim kayıtları</span>
+              </div>
+              <div id="agentAuditTable" class="table-wrap"></div>
             </div>
           </div>
         </section>

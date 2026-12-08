@@ -421,7 +421,14 @@ class SecondBrain:
                     (note["id"], target_slug),
                 )
 
-    def _serialize_note(self, row: sqlite3.Row, *, include_links: bool = False, conn: sqlite3.Connection | None = None) -> dict:
+    def _serialize_note(
+        self,
+        row: sqlite3.Row,
+        *,
+        include_links: bool = False,
+        conn: sqlite3.Connection | None = None,
+        visible_project: str | None = None,
+    ) -> dict:
         d = dict(row)
         try:
             tags = json.loads(d.get("tags_json") or "[]")
@@ -449,13 +456,23 @@ class SecondBrain:
             "outgoing_links": extract_wikilinks(d["content"]),
         }
         if include_links and conn is not None:
-            back = conn.execute(
-                """SELECT n.id, n.slug, n.title, n.scope, n.project
-                   FROM brain_link l JOIN brain_note n ON n.id = l.source_id
-                   WHERE l.target_slug = ?
-                   ORDER BY n.updated_at DESC""",
-                (d["slug"],),
-            ).fetchall()
+            if visible_project:
+                back = conn.execute(
+                    """SELECT n.id, n.slug, n.title, n.scope, n.project
+                       FROM brain_link l JOIN brain_note n ON n.id = l.source_id
+                       WHERE l.target_slug = ?
+                         AND (n.scope = 'global' OR (n.scope = 'project' AND n.project = ?))
+                       ORDER BY n.updated_at DESC""",
+                    (d["slug"], visible_project),
+                ).fetchall()
+            else:
+                back = conn.execute(
+                    """SELECT n.id, n.slug, n.title, n.scope, n.project
+                       FROM brain_link l JOIN brain_note n ON n.id = l.source_id
+                       WHERE l.target_slug = ? AND n.scope = 'global'
+                       ORDER BY n.updated_at DESC""",
+                    (d["slug"],),
+                ).fetchall()
             out["backlinks"] = [dict(r) for r in back]
         return out
 
@@ -539,7 +556,7 @@ class SecondBrain:
             )
             self._upsert_index(conn, note_obj)
             row = conn.execute("SELECT * FROM brain_note WHERE id=?", (nid,)).fetchone()
-            return self._serialize_note(row, include_links=True, conn=conn)
+            return self._serialize_note(row, include_links=True, conn=conn, visible_project=clean_proj or None)
 
     def get_note(self, note_id_or_slug: str, *, project: str | None = None) -> dict:
         key = str(note_id_or_slug or "").strip()
@@ -554,7 +571,9 @@ class SecondBrain:
                 raise LookupError("Not bulunamadı.")
             if row["scope"] == "project" and project is not None and row["project"] != project:
                 raise LookupError("Not bu proje kapsamında değil.")
-            return self._serialize_note(row, include_links=True, conn=self.db)
+            if row["scope"] == "project" and project is None:
+                raise LookupError("Proje kapsamlı not için proje belirtilmeli.")
+            return self._serialize_note(row, include_links=True, conn=self.db, visible_project=project)
 
     def update_note(
         self,
@@ -641,7 +660,7 @@ class SecondBrain:
             )
             self._upsert_index(conn, note_obj)
             updated = conn.execute("SELECT * FROM brain_note WHERE id=?", (nid,)).fetchone()
-            return self._serialize_note(updated, include_links=True, conn=conn)
+            return self._serialize_note(updated, include_links=True, conn=conn, visible_project=new_proj or None)
 
     def delete_note(self, note_id: str) -> bool:
         nid = str(note_id or "").strip()
@@ -685,7 +704,7 @@ class SecondBrain:
                     clauses.append("(scope = 'project' AND project = ?)")
                     params.append(project)
                 else:
-                    clauses.append("scope = 'project'")
+                    clauses.append("1 = 0")
             else:
                 if project:
                     clauses.append("(scope = 'global' OR (scope = 'project' AND project = ?))")
@@ -718,7 +737,7 @@ class SecondBrain:
                 (*params, max(1, min(500, int(limit)))),
             ).fetchall()
 
-            notes = [self._serialize_note(r, include_links=True, conn=self.db) for r in rows]
+            notes = [self._serialize_note(r, include_links=True, conn=self.db, visible_project=project) for r in rows]
             if tag_filter:
                 notes = [n for n in notes if tag_filter in (n.get("tags") or [])]
             return notes
@@ -906,7 +925,8 @@ class SecondBrain:
         unique = list(dict.fromkeys(toks))[:10]
         if not unique:
             return ""
-        return " OR ".join(f"{t}*" for t in unique)
+        # Double-quote every prefix token so Turkish "not" / "or" / "and" never collides with FTS5 operators!
+        return " OR ".join(f'"{t}"*' for t in unique)
 
     def retrieve_context(
         self,
