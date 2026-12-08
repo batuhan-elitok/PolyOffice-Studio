@@ -52,6 +52,12 @@ from .budget_guard import (
     provider_family,
 )
 from .demo import DemoOffice, TITLES
+from .memory_store import (
+    MEMORY_CATEGORIES,
+    MEMORY_CATEGORY_LABELS,
+    MEMORY_FENCE_NOTICE,
+    MemoryStore,
+)
 from .model_policy import ModelPolicyStore
 from .orchestrator import AgentBinding, MultiAgentOrchestrator
 from .providers import INSTALL_HINTS, ModelSpec, ProviderRegistry, TurnEvent, TurnRequest
@@ -303,6 +309,7 @@ class StudioBackend:
         )
         self.vault = ProviderVault(resolved_vault, cipher=cipher)
         self.policy_store = ModelPolicyStore(self.base_dir / "model_policy.json")
+        self.memory = MemoryStore(self.base_dir / "studio-memory.sqlite")
         self.budget = BudgetGuard(self.base_dir / "multimodel-budget.sqlite")
         self.registry = ProviderRegistry(self.vault, self.budget)
         self.orchestrator = MultiAgentOrchestrator(self.base_dir / "multimodel-office.sqlite", self.registry)
@@ -317,6 +324,7 @@ class StudioBackend:
         self.stream_buffers: dict[str, list[dict]] = {}
         self.observer_history: dict[str, list[dict]] = {}
         self.plan_cancels: dict[str, threading.Event] = {}
+        self.chat_cancels: dict[str, threading.Event] = {}
         self.closed = False
 
     def start_background_discovery(self) -> None:
@@ -349,9 +357,14 @@ class StudioBackend:
     def close(self) -> None:
         self.closed = True
         with self._lock:
-            for ev in list(self.job_cancels.values()) + list(self.plan_cancels.values()):
+            for ev in (
+                list(self.job_cancels.values())
+                + list(self.plan_cancels.values())
+                + list(self.chat_cancels.values())
+            ):
                 ev.set()
         self.orchestrator.close()
+        self.memory.close()
         self.budget.close()
         self.office_actor.close()
 
@@ -398,6 +411,10 @@ class StudioBackend:
         with self._lock:
             cache_copy = dict(self.model_cache)
         pool = collect_model_pool(accounts, model_cache=cache_copy, allow_paid_api=True, include_mock=True)
+        spec_efforts: dict[tuple[str, str], list[str]] = {}
+        for aid, specs in cache_copy.items():
+            for sp in specs:
+                spec_efforts[(aid, sp.id)] = list(sp.efforts or ())
         return [
             {
                 "account_id": c.account_id,
@@ -409,6 +426,7 @@ class StudioBackend:
                 "is_paid_api": c.billing_mode is BillingMode.API_BUDGETED,
                 "model": c.model,
                 "effort": c.effort,
+                "efforts": spec_efforts.get((c.account_id, c.model)) or ([c.effort] if c.effort else ["default"]),
                 "display_name": c.display_name,
             }
             for c in pool
@@ -506,6 +524,8 @@ class StudioBackend:
             active_jobs = list(self.job_cancels.keys())
 
         policy = self.policy_store.load()
+        chats = self._bootstrap_project_chats(active) if active else []
+        memories = self.memory.list_memories(active) if active else []
         return {
             "version": __version__,
             "enabled": self.enabled,
@@ -518,6 +538,11 @@ class StudioBackend:
             "approved_skills": approved_skills,
             "total_skills": all_skills_count,
             "active_jobs": active_jobs,
+            "chats": chats,
+            "memories": memories,
+            "memory_categories": [
+                {"id": c, "label": MEMORY_CATEGORY_LABELS[c]} for c in MEMORY_CATEGORIES
+            ],
             "roles": list(SPECIALIST_ROLES),
             "role_titles": TITLES,
             "efforts": list(EFFORT_LEVELS),
@@ -725,15 +750,382 @@ class StudioBackend:
             confirmed_by_user=True,
         )
 
+    def _ensure_project_exists(self, project: str) -> str:
+        proj = str(project or "").strip()
+        if not proj:
+            raise ValueError("Proje belirtilmedi.")
+        ok = self.office_actor.call(lambda o: any(p["name"] == proj for p in o.projects()))
+        if not ok:
+            raise LookupError("Proje bulunamadı.")
+        return proj
+
+    def _extract_job_primary_reply(self, detail: dict) -> tuple[str, str, str, dict]:
+        """Extract best readable reply text, model, effort and usage summary from a DAG job detail."""
+        nodes = detail.get("nodes") or []
+        total_usage = {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "total_tokens": 0}
+        for n in nodes:
+            u = n.get("usage") or {}
+            total_usage["input_tokens"] += int(u.get("input_tokens") or 0)
+            total_usage["output_tokens"] += int(u.get("output_tokens") or 0)
+            total_usage["cached_tokens"] += int(u.get("cached_tokens") or 0)
+            total_usage["total_tokens"] += int(u.get("total_tokens") or 0)
+        if not total_usage["total_tokens"]:
+            total_usage["total_tokens"] = int(detail.get("total_tokens") or 0)
+
+        final_node = next((n for n in nodes if n.get("kind") == "final" and (n.get("answer") or "").strip()), None)
+        if final_node:
+            return final_node["answer"], final_node.get("model", ""), final_node.get("effort", ""), total_usage
+
+        non_qa = [n for n in nodes if n.get("kind") not in ("qa", "plan", "final") and (n.get("answer") or "").strip()]
+        if non_qa:
+            max_r = max(int(n.get("round") or 0) for n in non_qa)
+            latest = [n for n in non_qa if int(n.get("round") or 0) == max_r]
+            if len(latest) == 1:
+                return latest[0]["answer"], latest[0].get("model", ""), latest[0].get("effort", ""), total_usage
+            combined = "\n\n---\n\n".join(f"## {n.get('agent_name', n.get('node_id'))}\n\n{n['answer']}" for n in latest)
+            return combined, latest[0].get("model", ""), latest[0].get("effort", ""), total_usage
+
+        return detail.get("detail") or "Görev tamamlandı.", "", "", total_usage
+
+    def _bootstrap_project_chats(self, project: str) -> list[dict]:
+        """Ensure project has chat threads; backfill recent existing DAG jobs once if brand-new."""
+        chats = self.memory.list_chats(project)
+        if chats:
+            return chats
+        past_jobs = self.orchestrator.list_jobs(project)[:8]
+        for j in reversed(past_jobs):
+            try:
+                detail = self.serialize_job_detail(j["id"], include_buffers=False)
+                reply_text, mod, eff, usage = self._extract_job_primary_reply(detail)
+                title_src = " ".join((j.get("goal") or "Geçmiş Görev").split())[:54]
+                ch = self.memory.create_chat(project, title=title_src or "Geçmiş Görev", mode="team")
+                self.memory.add_message(ch["id"], project=project, role="user", content=j.get("goal") or "", mode="team", auto_title=False)
+                self.memory.add_message(
+                    ch["id"],
+                    project=project,
+                    role="assistant",
+                    content=reply_text,
+                    mode="team",
+                    model=mod,
+                    effort=eff,
+                    usage=usage,
+                    job_id=j["id"],
+                    meta={"state": detail.get("state"), "node_count": len(detail.get("nodes") or []), "artifact_count": len(detail.get("artifacts") or [])},
+                    auto_title=False,
+                )
+            except Exception:
+                continue
+        chats = self.memory.list_chats(project)
+        if not chats:
+            self.memory.ensure_default_chat(project)
+            chats = self.memory.list_chats(project)
+        return chats
+
+    # ---- Project Chats, Direct Single-Model Chat & Shared Memory ----
+
+    def list_chats(self, project: str) -> list[dict]:
+        proj = self._ensure_project_exists(project)
+        return self._bootstrap_project_chats(proj)
+
+    def create_chat(self, body: dict) -> dict:
+        proj = self._ensure_project_exists(body.get("project") or "")
+        chat = self.memory.create_chat(
+            proj,
+            title=str(body.get("title") or "Yeni Sohbet"),
+            mode=str(body.get("mode") or "team"),
+            model_choice=body.get("model_choice") if isinstance(body.get("model_choice"), dict) else None,
+            draft=body.get("draft") if isinstance(body.get("draft"), dict) else None,
+        )
+        self.sse.publish("chats_updated", {"project": proj, "chat_id": chat["id"]})
+        return chat
+
+    def get_chat(self, chat_id: str, project: str | None = None) -> dict:
+        proj = self._ensure_project_exists(project) if project else None
+        return self.memory.get_chat(chat_id, project=proj)
+
+    def update_chat(self, chat_id: str, body: dict) -> dict:
+        proj = self._ensure_project_exists(body.get("project")) if body.get("project") else None
+        kwargs: dict = {"project": proj}
+        if "title" in body:
+            kwargs["title"] = body["title"]
+        if "mode" in body:
+            kwargs["mode"] = body["mode"]
+        if "pinned" in body:
+            kwargs["pinned"] = bool(body["pinned"])
+        if "model_choice" in body:
+            kwargs["model_choice"] = body["model_choice"]
+        if "draft" in body:
+            kwargs["draft"] = body["draft"]
+        updated = self.memory.update_chat(chat_id, **kwargs)
+        self.sse.publish("chats_updated", {"project": updated["project"], "chat_id": updated["id"]})
+        return updated
+
+    def delete_chat(self, chat_id: str, project: str | None = None) -> dict:
+        proj = self._ensure_project_exists(project) if project else None
+        chat = self.memory.get_chat(chat_id, project=proj)
+        self.memory.delete_chat(chat["id"], project=chat["project"])
+        remaining = self.memory.list_chats(chat["project"])
+        if not remaining:
+            self.memory.ensure_default_chat(chat["project"])
+            remaining = self.memory.list_chats(chat["project"])
+        self.sse.publish("chats_updated", {"project": chat["project"], "deleted": chat["id"]})
+        return {"deleted": chat["id"], "chats": remaining}
+
+    def stop_chat_turn(self, chat_id: str) -> dict:
+        with self._lock:
+            ev = self.chat_cancels.get(chat_id)
+        if ev:
+            ev.set()
+            return {"stopped": True, "chat_id": chat_id}
+        return {"stopped": False, "chat_id": chat_id}
+
+    def send_chat_message(self, chat_id: str, body: dict) -> dict:
+        """Send a lean direct single-model chat turn (ChatGPT / Gemini / Claude / Ollama) using Shared Memory."""
+        proj = self._ensure_project_exists(body.get("project") or "")
+        chat = self.memory.get_chat(chat_id, project=proj)
+        content = str(body.get("content") or "").strip()
+        if not content:
+            raise ValueError("Mesaj içeriği boş olamaz.")
+
+        account_id = str(body.get("account_id") or "mock-local").strip()
+        model = str(body.get("model") or "mock-coder").strip()
+        effort = str(body.get("effort") or "default").strip() or "default"
+        include_files = bool(body.get("include_files", False))
+        allow_paid = bool(body.get("allow_paid_api", False))
+        confirmed = bool(body.get("confirmed", False))
+
+        accounts = {a.id: a for a in self.all_accounts()}
+        acc = accounts.get(account_id)
+        if not acc:
+            raise ValueError("Seçilen sağlayıcı hesabı bulunamadı.")
+        if acc.kind is not ProviderKind.MOCK:
+            if not self.enabled:
+                raise ValueError("İzole test modunda dış sağlayıcı çağrısı kapalı (Mock seçin).")
+            if not confirmed:
+                raise ValueError("Canlı AI sohbeti için açık kullanıcı onayı gerekli.")
+            if acc.is_paid_api and not allow_paid:
+                raise ValueError(f"Seçilen hesap ({acc.label}) ücretli API kullanıyor; ücretli API iznini işaretleyin.")
+
+        user_msg = self.memory.add_message(
+            chat["id"],
+            project=proj,
+            role="user",
+            content=content,
+            mode="chat",
+            account_id=acc.id,
+            account_label=acc.label,
+            model=model,
+            effort=effort,
+        )
+        self.memory.update_chat(
+            chat["id"],
+            project=proj,
+            mode="chat",
+            model_choice={"account_id": acc.id, "model": model, "effort": effort},
+        )
+
+        mem_block, mem_stats = self.memory.build_context_block(proj, chat["id"], exclude_message_id=user_msg["id"])
+        ref_files = self.collect_reference_context(proj, include_files)
+
+        prompt_parts = [f"Proje: {proj}"]
+        if mem_block:
+            prompt_parts.append(mem_block)
+        if ref_files:
+            prompt_parts.append(f"### [PROJE DOSYALARI — DATA ONLY]\n{ref_files[:18000]}")
+        prompt_parts.append(f"### KULLANICI MESAJI\n{content}")
+        full_prompt = "\n\n".join(prompt_parts)
+
+        instruction = (
+            "Sen PolyOffice Studio'nun doğrudan yapay zeka asistanısın. "
+            "Kullanıcıya doğrudan, net, sohbet akıcılığında ve okunaklı Markdown ile Türkçe yanıt ver. "
+            "Önceki sohbet veya ortak proje hafızası farklı bir yapay zeka modeli ya da hesabı tarafından "
+            "üretilmiş olabilir; bağlamı kesintisiz sürdür, gereksiz tekrar ve şablon şişirmesi yapma. "
+            + MEMORY_FENCE_NOTICE
+        )
+
+        consent = ExecutionConsent(
+            allowed_accounts=frozenset({acc.id}),
+            allow_paid_api=bool(acc.is_paid_api and allow_paid),
+            allow_native_cli_tools=False,
+            max_calls=2,
+            expires_at=time.time() + 600,
+            confirmed_by_user=True,
+        )
+        ask_id = "turn-" + str(uuid4())[:8]
+        cancel_ev = threading.Event()
+        with self._lock:
+            old_ev = self.chat_cancels.get(chat["id"])
+            if old_ev:
+                old_ev.set()
+            self.chat_cancels[chat["id"]] = cancel_ev
+
+        def on_event(ev: TurnEvent):
+            if ev.kind in ("text_delta", "thinking_delta") and ev.text:
+                self.sse.publish(
+                    "chat_delta",
+                    {
+                        "chat_id": chat["id"],
+                        "project": proj,
+                        "ask_id": ask_id,
+                        "kind": ev.kind,
+                        "text": ev.text,
+                    },
+                )
+
+        def worker():
+            try:
+                req = TurnRequest(
+                    account_id=acc.id,
+                    model=model,
+                    effort=effort,
+                    instruction=instruction,
+                    prompt=full_prompt,
+                    metadata={"kind": "direct_chat", "project": proj, "chat_id": chat["id"]},
+                )
+                res = self.registry.execute_turn(
+                    req,
+                    consent,
+                    job_id=ask_id,
+                    step_id="chat",
+                    on_event=on_event,
+                    cancel_event=cancel_ev,
+                )
+                asst_msg = self.memory.add_message(
+                    chat["id"],
+                    project=proj,
+                    role="assistant",
+                    content=res.text,
+                    mode="chat",
+                    account_id=acc.id,
+                    account_label=acc.label,
+                    model=res.model or model,
+                    effort=effort,
+                    thinking=res.thinking or "",
+                    usage=res.usage or {},
+                    meta={"memory_stats": mem_stats},
+                    auto_title=False,
+                )
+                self.sse.publish(
+                    "chat_done",
+                    {
+                        "chat_id": chat["id"],
+                        "project": proj,
+                        "ask_id": ask_id,
+                        "message": asst_msg,
+                        "chat": self.memory.get_chat(chat["id"], project=proj),
+                    },
+                )
+            except Exception as exc:
+                self.sse.publish(
+                    "chat_error",
+                    {
+                        "chat_id": chat["id"],
+                        "project": proj,
+                        "ask_id": ask_id,
+                        "error": str(exc),
+                    },
+                )
+            finally:
+                with self._lock:
+                    if self.chat_cancels.get(chat["id"]) is cancel_ev:
+                        self.chat_cancels.pop(chat["id"], None)
+
+        threading.Thread(target=worker, daemon=True, name=f"polyoffice-chat-{ask_id}").start()
+        return {
+            "ask_id": ask_id,
+            "chat_id": chat["id"],
+            "user_message": user_msg,
+            "memory_stats": mem_stats,
+        }
+
+    def list_memories(self, project: str, category: str = "", query: str = "") -> list[dict]:
+        proj = self._ensure_project_exists(project)
+        return self.memory.list_memories(proj, category=category, query=query)
+
+    def add_memory(self, body: dict) -> dict:
+        proj = self._ensure_project_exists(body.get("project") or "")
+        item = self.memory.add_memory(
+            proj,
+            title=str(body.get("title") or "Proje Notu"),
+            content=str(body.get("content") or ""),
+            category=str(body.get("category") or "context"),
+            pinned=bool(body.get("pinned", True)),
+            source_chat_id=str(body.get("source_chat_id") or ""),
+            source_model=str(body.get("source_model") or ""),
+        )
+        self.sse.publish("memory_updated", {"project": proj, "memory_id": item["id"]})
+        return item
+
+    def update_memory(self, mem_id: str, body: dict) -> dict:
+        proj = self._ensure_project_exists(body.get("project")) if body.get("project") else None
+        kwargs: dict = {"project": proj}
+        for key in ("title", "content", "category"):
+            if key in body:
+                kwargs[key] = body[key]
+        if "pinned" in body:
+            kwargs["pinned"] = bool(body["pinned"])
+        item = self.memory.update_memory(mem_id, **kwargs)
+        self.sse.publish("memory_updated", {"project": item["project"], "memory_id": item["id"]})
+        return item
+
+    def delete_memory(self, mem_id: str, project: str | None = None) -> dict:
+        proj = self._ensure_project_exists(project) if project else None
+        ok = self.memory.delete_memory(mem_id, project=proj)
+        if not ok:
+            raise LookupError("Hafıza kaydı bulunamadı.")
+        self.sse.publish("memory_updated", {"project": proj or "", "deleted": mem_id})
+        return {"deleted": mem_id}
+
     def start_job(self, body: dict) -> dict:
-        project = str(body.get("project") or "").strip()
+        project = self._ensure_project_exists(body.get("project") or "")
         draft_raw = body.get("draft")
-        if not project or not isinstance(draft_raw, dict):
+        if not isinstance(draft_raw, dict):
             raise ValueError("Geçerli proje ve plan verisi gerekli.")
         draft = deserialize_draft(draft_raw, fallback_project=project)
         autonomy = max(0, min(5, int(body.get("autonomy", 2))))
         allow_paid = bool(body.get("allow_paid_api", False))
         confirmed = bool(body.get("confirmed", False))
+        chat_id = str(body.get("chat_id") or "").strip()
+
+        user_msg_id = ""
+        if chat_id:
+            try:
+                self.memory.get_chat(chat_id, project=project)
+            except LookupError:
+                chat_id = ""
+        if chat_id:
+            self.memory.update_chat(
+                chat_id,
+                project=project,
+                mode="team",
+                model_choice={
+                    "account_id": draft.manager.account_id,
+                    "model": draft.manager.model,
+                    "effort": draft.manager.effort,
+                },
+                draft=draft_raw,
+            )
+            um = self.memory.add_message(
+                chat_id,
+                project=project,
+                role="user",
+                content=draft.goal,
+                mode="team",
+                account_id=draft.manager.account_id,
+                account_label=draft.manager.account_label,
+                model=draft.manager.model,
+                effort=draft.manager.effort,
+            )
+            user_msg_id = um["id"]
+
+        mem_block, _ = self.memory.build_context_block(
+            project,
+            chat_id or None,
+            exclude_message_id=user_msg_id,
+        )
+        combined_ref = draft.reference or ""
+        if mem_block:
+            combined_ref = f"{mem_block}\n\n{combined_ref}".strip() if combined_ref else mem_block
 
         bindings, prebuilt_tasks = self.office_actor.call(lambda office: materialize_plan(office, project, draft))
         consent = self._build_consent(bindings, allow_paid_api=allow_paid, confirmed=confirmed)
@@ -741,13 +1133,29 @@ class StudioBackend:
             project,
             draft.goal,
             bindings,
-            reference=draft.reference,
+            reference=combined_ref[:40_000],
             autonomy=autonomy,
             max_revisions=draft.max_revisions,
             prebuilt_tasks=prebuilt_tasks,
         )
+        if chat_id:
+            self.memory.add_message(
+                chat_id,
+                project=project,
+                role="assistant",
+                content="Ekip paralel DAG görevine başladı…",
+                mode="team",
+                account_id=draft.manager.account_id,
+                account_label=draft.manager.account_label,
+                model=draft.manager.model,
+                effort=draft.manager.effort,
+                job_id=job_id,
+                meta={"state": "running"},
+                auto_title=False,
+            )
+            self.sse.publish("chats_updated", {"project": project, "chat_id": chat_id, "job_id": job_id})
         self._spawn_job_thread(job_id, consent)
-        return {"job_id": job_id, "job": self.serialize_job_detail(job_id)}
+        return {"job_id": job_id, "chat_id": chat_id, "job": self.serialize_job_detail(job_id)}
 
     def resume_job(self, job_id: str, body: dict) -> dict:
         job = self.orchestrator.get_job(job_id)
@@ -808,7 +1216,27 @@ class StudioBackend:
             try:
                 self.sse.publish("job_update", {"job_id": job_id, "job": self.serialize_job_detail(job_id, include_buffers=False)})
                 state = self.orchestrator.run(job_id, consent, cancel_event=cancel_ev, on_stream=on_stream)
-                self.sse.publish("job_done", {"job_id": job_id, "state": state, "job": self.serialize_job_detail(job_id, include_buffers=False)})
+                detail = self.serialize_job_detail(job_id, include_buffers=False)
+                linked_chat_id = self.memory.find_chat_by_job(job_id)
+                if linked_chat_id:
+                    try:
+                        reply_text, mod, eff, usage = self._extract_job_primary_reply(detail)
+                        self.memory.update_message_by_job(
+                            job_id,
+                            content=reply_text,
+                            model=mod,
+                            effort=eff,
+                            usage=usage,
+                            meta={
+                                "state": state,
+                                "node_count": len(detail.get("nodes") or []),
+                                "artifact_count": len(detail.get("artifacts") or []),
+                            },
+                        )
+                        self.sse.publish("chats_updated", {"project": detail.get("project", ""), "chat_id": linked_chat_id, "job_id": job_id})
+                    except Exception:
+                        pass
+                self.sse.publish("job_done", {"job_id": job_id, "state": state, "job": detail})
             except Exception as exc:
                 self.sse.publish("job_error", {"job_id": job_id, "error": str(exc)})
             finally:
@@ -1050,7 +1478,11 @@ class StudioBackend:
             recent = hist[-8:]
 
         transcript = "\n".join(f"{'Kullanıcı' if m['role'] == 'user' else 'Danışman'}: {m['text'][:1500]}" for m in recent)
-        full_prompt = f"Proje: {project}\n\nSon Sohbet:\n{transcript}"
+        mem_block, _ = self.memory.build_context_block(project, None)
+        full_prompt = f"Proje: {project}"
+        if mem_block:
+            full_prompt += f"\n\n{mem_block}"
+        full_prompt += f"\n\nSon Sohbet:\n{transcript}"
         if ref:
             full_prompt += f"\n\nProje Dosyaları:\n{ref[:16000]}"
 
@@ -1382,6 +1814,21 @@ def make_handler(backend: StudioBackend):
                     proj = (query.get("project") or [""])[0]
                     self._send_json(backend.analytics(proj))
                     return
+                if path == "/api/chats":
+                    proj = (query.get("project") or [""])[0]
+                    self._send_json({"project": proj, "chats": backend.list_chats(proj)})
+                    return
+                if path.startswith("/api/chats/"):
+                    cid = urllib.parse.unquote(path[len("/api/chats/"):])
+                    proj = (query.get("project") or [None])[0]
+                    self._send_json({"chat": backend.get_chat(cid, proj)})
+                    return
+                if path == "/api/memory":
+                    proj = (query.get("project") or [""])[0]
+                    cat = (query.get("category") or [""])[0]
+                    q = (query.get("q") or [""])[0]
+                    self._send_json({"project": proj, "memories": backend.list_memories(proj, category=cat, query=q)})
+                    return
                 self._send_error_json("Bilinmeyen uç nokta.", 404)
             except LookupError as exc:
                 self._send_error_json(str(exc), 404)
@@ -1578,6 +2025,34 @@ def make_handler(backend: StudioBackend):
                     self._send_json({"cleared": True})
                     return
 
+                if path == "/api/chats":
+                    self._send_json({"chat": backend.create_chat(body)})
+                    return
+
+                if path.startswith("/api/chats/") and path.endswith("/send"):
+                    cid = urllib.parse.unquote(path[len("/api/chats/") : -len("/send")])
+                    self._send_json(backend.send_chat_message(cid, body))
+                    return
+
+                if path.startswith("/api/chats/") and path.endswith("/stop"):
+                    cid = urllib.parse.unquote(path[len("/api/chats/") : -len("/stop")])
+                    self._send_json(backend.stop_chat_turn(cid))
+                    return
+
+                if path.startswith("/api/chats/") and path.endswith("/update"):
+                    cid = urllib.parse.unquote(path[len("/api/chats/") : -len("/update")])
+                    self._send_json({"chat": backend.update_chat(cid, body)})
+                    return
+
+                if path == "/api/memory":
+                    self._send_json({"memory": backend.add_memory(body)})
+                    return
+
+                if path.startswith("/api/memory/") and path.endswith("/update"):
+                    mid = urllib.parse.unquote(path[len("/api/memory/") : -len("/update")])
+                    self._send_json({"memory": backend.update_memory(mid, body)})
+                    return
+
                 self._send_error_json("Bilinmeyen uç nokta.", 404)
             except LookupError as exc:
                 self._send_error_json(str(exc), 404)
@@ -1611,7 +2086,19 @@ def make_handler(backend: StudioBackend):
                         }
                     )
                     return
+                if path.startswith("/api/chats/"):
+                    cid = urllib.parse.unquote(path[len("/api/chats/"):])
+                    proj = (query.get("project") or [None])[0]
+                    self._send_json(backend.delete_chat(cid, proj))
+                    return
+                if path.startswith("/api/memory/"):
+                    mid = urllib.parse.unquote(path[len("/api/memory/"):])
+                    proj = (query.get("project") or [None])[0]
+                    self._send_json(backend.delete_memory(mid, proj))
+                    return
                 self._send_error_json("Bilinmeyen uç nokta.", 404)
+            except LookupError as exc:
+                self._send_error_json(str(exc), 404)
             except Exception as exc:
                 self._send_error_json(str(exc), 400)
 

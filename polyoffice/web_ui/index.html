@@ -97,24 +97,57 @@
         </button>
       </nav>
 
-      <!-- COLLAPSIBLE LEFT PROJECT EXPLORER -->
+      <!-- COLLAPSIBLE LEFT WORKSPACE SIDEBAR (SOHBETLER · HAFIZA · DOSYALAR) -->
       <aside id="explorerPane" class="sidebar-left">
-        <div class="pane-header">
-          <span class="pane-title">GEZGİN</span>
-          <div class="pane-actions">
-            <button id="btnExpNewFile" class="icon-btn-sm" title="Yeni Dosya">+</button>
-            <button id="btnExpNewDir" class="icon-btn-sm" title="Yeni Klasör">
-              <svg viewBox="0 0 16 16" fill="none"><path d="M2.5 4.5h4l1.2 1.5h5.8v6.5h-11V4.5z" stroke="currentColor" stroke-width="1.3"/></svg>
-            </button>
-            <button id="btnExpRefresh" class="icon-btn-sm" title="Yenile">↻</button>
-          </div>
+        <div class="sidebar-tabs" id="leftSidebarTabs" role="tablist" aria-label="Sol Panel Sekmeleri">
+          <button type="button" class="sb-tab active" data-lpanel="chats" role="tab" aria-selected="true">Sohbetler</button>
+          <button type="button" class="sb-tab" data-lpanel="memory" role="tab" aria-selected="false">Hafıza <span id="memoryCountBadge" class="sb-tab-count">0</span></button>
+          <button type="button" class="sb-tab" data-lpanel="files" role="tab" aria-selected="false">Dosyalar</button>
         </div>
-        <div class="explorer-body">
-          <div class="explorer-section-label" id="expProjectName">SUBÜ ASIC</div>
-          <div id="explorerTree" class="file-tree"></div>
-          <div id="explorerArtifactsBox" class="explorer-artifacts hidden">
-            <div class="explorer-section-label accent-emerald">AI ADAY DOSYALAR</div>
-            <div id="explorerArtifactsList" class="file-tree"></div>
+
+        <!-- PANEL 1: PROJECT CHAT HISTORY (Multiple Independent Chats & Architectures per Project) -->
+        <div id="leftPanel-chats" class="left-panel active">
+          <div class="left-panel-toolbar">
+            <button type="button" id="btnNewChat" class="btn btn-sm btn-primary" style="flex:1;">+ Yeni Sohbet</button>
+          </div>
+          <div class="left-panel-sub">
+            <span id="chatProjectLabel" class="explorer-section-label" style="padding:0;">SUBÜ ASIC</span>
+            <span id="chatCountLabel" class="muted-sm">0 sohbet</span>
+          </div>
+          <div id="chatList" class="chat-list"></div>
+        </div>
+
+        <!-- PANEL 2: PROVIDER-INDEPENDENT SHARED PROJECT MEMORY -->
+        <div id="leftPanel-memory" class="left-panel hidden">
+          <div class="left-panel-toolbar">
+            <button type="button" id="btnAddMemory" class="btn btn-sm btn-primary" style="flex:1;">+ Hafızaya Ekle</button>
+          </div>
+          <div class="memory-shield-note">🔒 Model veya hesap değişse de silinmez · Sır/anahtar korumalı</div>
+          <div class="memory-filter-row">
+            <input id="memorySearchInput" type="search" class="input-dark input-xs" placeholder="Hafızada ara…" />
+          </div>
+          <div id="memoryList" class="memory-list"></div>
+        </div>
+
+        <!-- PANEL 3: WORKSPACE FILE EXPLORER -->
+        <div id="leftPanel-files" class="left-panel hidden">
+          <div class="pane-header">
+            <span class="pane-title">GEZGİN</span>
+            <div class="pane-actions">
+              <button id="btnExpNewFile" class="icon-btn-sm" title="Yeni Dosya">+</button>
+              <button id="btnExpNewDir" class="icon-btn-sm" title="Yeni Klasör">
+                <svg viewBox="0 0 16 16" fill="none"><path d="M2.5 4.5h4l1.2 1.5h5.8v6.5h-11V4.5z" stroke="currentColor" stroke-width="1.3"/></svg>
+              </button>
+              <button id="btnExpRefresh" class="icon-btn-sm" title="Yenile">↻</button>
+            </div>
+          </div>
+          <div class="explorer-body">
+            <div class="explorer-section-label" id="expProjectName">SUBÜ ASIC</div>
+            <div id="explorerTree" class="file-tree"></div>
+            <div id="explorerArtifactsBox" class="explorer-artifacts hidden">
+              <div class="explorer-section-label accent-emerald">AI ADAY DOSYALAR</div>
+              <div id="explorerArtifactsList" class="file-tree"></div>
+            </div>
           </div>
         </div>
       </aside>
@@ -128,25 +161,47 @@
           <div class="screen-scroll">
             <div class="planner-hero">
               <div class="hero-top">
-                <div>
-                  <h1 class="hero-title">Yönetici Görev Merkezi</h1>
-                  <p class="hero-sub">Görevi yaz — Yönetici AI tüm sağlayıcılar ve onaylı Skill'lerden en güçlü paralel ekibi kursun, ya da her detayı manuel düzenle.</p>
+                <div class="chat-title-block">
+                  <div class="chat-title-row">
+                    <h1 class="hero-title" id="activeChatTitle">Genel Mimari &amp; Sohbet</h1>
+                    <button type="button" id="btnRenameActiveChat" class="icon-btn-sm" title="Sohbeti Yeniden Adlandır" aria-label="Sohbeti Yeniden Adlandır">✎</button>
+                    <button type="button" id="btnQuickNewChat" class="btn btn-sm btn-ghost" title="Bu projede yeni sohbet ve bağımsız mimari aç">+ Yeni Sohbet</button>
+                  </div>
+                  <p class="hero-sub">Her sohbette ayrı mimari veya doğrudan sohbet yürüt; başka modele ya da hesaba geçsen bile ortak proje hafızası korunur.</p>
                 </div>
                 <div class="hero-chips" id="plannerQuickStats"></div>
               </div>
 
+              <!-- WORKSPACE INTERACTION MODE BAR (DOĞRUDAN SOHBET vs ÇOKLU AJAN EKİBİ) -->
+              <div class="work-mode-bar">
+                <div class="seg-toggle" id="workModeToggle" role="tablist">
+                  <button type="button" class="seg-btn active" data-wmode="team">⚡ Çoklu Ajan Ekibi (DAG)</button>
+                  <button type="button" class="seg-btn" data-wmode="chat">💬 Doğrudan Sohbet (Tek Model · Düşük Token)</button>
+                </div>
+                <button type="button" id="btnOpenMemoryQuick" class="memory-pill-btn" title="Sağlayıcıdan bağımsız ortak proje hafızasını aç">
+                  <span>🧠</span>
+                  <span id="memoryPillLabel">Ortak Hafıza (0)</span>
+                </button>
+              </div>
+
               <!-- CHATGPT / ANTIGRAVITY COMPOSER -->
               <div class="mission-composer">
-                <textarea id="goalInput" class="composer-textarea" rows="3" placeholder="Örn: Python ile kalıcı SQLite tabanlı görev/not yöneticisi CLI (todo.py) ve kapsamlı birim testlerini (test_todo.py) tasarla, uygula ve farklı model ailesinden QA ile kenar durumları denetle…"></textarea>
+                <textarea id="goalInput" class="composer-textarea" rows="3" placeholder="Görevi veya sorunu yaz… (Ctrl+Enter ile hemen gönder / başlat)"></textarea>
 
                 <div class="composer-controls">
                   <div class="composer-settings">
-                    <label class="ctrl-group">
-                      <span class="ctrl-lbl">Yönetici Model</span>
-                      <select id="managerSelect" class="select-dark"></select>
-                    </label>
-
                     <div class="ctrl-group">
+                      <span class="ctrl-lbl" id="primaryModelLabel">Yönetici Model</span>
+                      <button type="button" id="managerPickerBtn" class="model-picker-trigger" aria-haspopup="listbox" aria-expanded="false">
+                        <span class="mp-dot fam-gemini"></span>
+                        <span class="mp-name">Model Seç…</span>
+                        <span class="mp-effort-tag">Orta</span>
+                        <span class="mp-caret">▾</span>
+                      </button>
+                      <select id="managerSelect" class="hidden" aria-hidden="true"></select>
+                    </div>
+
+                    <div class="ctrl-group team-only-ctrl">
                       <span class="ctrl-lbl">Mod</span>
                       <div class="seg-toggle" id="execModeToggle">
                         <button type="button" class="seg-btn active" data-mode="review">Önce Planla &amp; Düzenle</button>
@@ -154,7 +209,7 @@
                       </div>
                     </div>
 
-                    <label class="ctrl-group ctrl-sm">
+                    <label class="ctrl-group ctrl-sm team-only-ctrl">
                       <span class="ctrl-lbl">Zorluk / Efor</span>
                       <select id="complexitySelect" class="select-dark">
                         <option value="auto" selected>Otomatik (Zorluğa Göre)</option>
@@ -164,7 +219,7 @@
                       </select>
                     </label>
 
-                    <label class="ctrl-group ctrl-sm">
+                    <label class="ctrl-group ctrl-sm team-only-ctrl">
                       <span class="ctrl-lbl">QA Revizyon</span>
                       <select id="revSelect" class="select-dark select-mini">
                         <option value="0">0</option>
@@ -188,14 +243,22 @@
                   </div>
 
                   <div class="composer-actions">
-                    <button id="btnPlanLocal" class="btn btn-ghost">Hızlı Plan</button>
-                    <button id="btnPlanAI" class="btn btn-secondary">
+                    <button id="btnPlanLocal" class="btn btn-ghost team-only-ctrl">Hızlı Plan</button>
+                    <button id="btnPlanAI" class="btn btn-secondary team-only-ctrl">
                       <span class="spark-icon">✦</span> Yönetici AI ile Planla
                     </button>
-                    <button id="btnStartPlan" class="btn btn-primary">
+                    <button id="btnStartPlan" class="btn btn-primary team-only-ctrl">
                       <span>▶</span> Planı Başlat
                     </button>
+                    <button id="btnStopDirectChat" class="btn btn-danger hidden">■ Durdur</button>
+                    <button id="btnSendDirectChat" class="btn btn-primary chat-only-ctrl hidden">
+                      <span>Gönder</span> ↵
+                    </button>
                   </div>
+                </div>
+
+                <div id="directChatHint" class="direct-chat-hint hidden">
+                  <span>✓ Tek modelle doğrudan sohbet (ChatGPT Abonelik / Antigravity / Ollama) — ek ekip veya QA token maliyeti olmadan ortak proje hafızasıyla devam eder.</span>
                 </div>
 
                 <!-- Starter Prompts -->
@@ -218,41 +281,22 @@
               </div>
             </div>
 
-            <!-- CHATBOT-STYLE DIRECT ANSWER CARD ON HOME SCREEN -->
-            <section id="homeAnswerSection" class="home-answer-section hidden">
-              <div class="home-answer-card">
-                <div class="home-answer-head">
-                  <div class="home-answer-title-wrap">
-                    <span class="home-answer-dot" id="homeAnswerDot"></span>
-                    <span class="home-answer-label">Nihai Yanıt</span>
-                    <span id="homeAnswerStatePill" class="pill pill-muted">—</span>
-                    <span id="homeAnswerMeta" class="muted-sm"></span>
-                  </div>
-                  <div class="home-answer-actions">
-                    <select id="homeJobSelect" class="select-compact" aria-label="Son Görevler" title="Önceki görev yanıtlarına geç"></select>
-                    <button type="button" id="btnHomeCopyAnswer" class="btn btn-sm btn-ghost">Kopyala</button>
-                    <button type="button" id="btnHomeStopJob" class="btn btn-sm btn-danger hidden">■ Durdur</button>
-                    <button type="button" id="btnHomeOpenLive" class="btn btn-sm btn-secondary">Canlı Akış →</button>
-                  </div>
+            <!-- MULTI-TURN PROJECT CHAT THREAD (DIRECT CHAT + MULTI-AGENT ANSWERS) -->
+            <section id="chatThreadSection" class="chat-thread-section hidden">
+              <div class="chat-thread-head">
+                <div class="section-title-row">
+                  <h2>Sohbet Akışı</h2>
+                  <span id="chatThreadMeta" class="pill pill-muted">0 mesaj</span>
                 </div>
-
-                <div id="homeQuestionBubble" class="home-question-bubble"></div>
-
-                <details id="homeStepsDrawer" class="home-steps-drawer">
-                  <summary class="home-steps-summary">
-                    <span class="home-steps-caret" aria-hidden="true">▸</span>
-                    <span id="homeStepsSummaryText">Ekip çalışma aşamaları ve düşünme süreci</span>
-                  </summary>
-                  <div id="homeStepsList" class="home-steps-list"></div>
-                </details>
-
-                <div id="homeAnswerBody" class="home-answer-body output-block-body"></div>
-
-                <div id="homeAnswerFiles" class="home-answer-files hidden"></div>
+                <div class="section-actions">
+                  <button type="button" id="btnPinNoteFromThread" class="btn btn-sm btn-ghost">🧠 Hafızaya Not Ekle</button>
+                </div>
               </div>
+              <div id="chatThreadList" class="chat-thread-list"></div>
             </section>
 
-            <!-- TEAM & MODEL ARCHITECTURE BLUEPRINT -->
+            <!-- TEAM & MODEL ARCHITECTURE BLUEPRINT (Per-Chat Independent Architecture) -->
+            <div id="teamArchitectureWrap">
             <div class="section-block">
               <div class="section-head">
                 <div class="section-title-row">
@@ -297,6 +341,7 @@
                 <div class="empty-inline">Plan oluşturulduğunda paralel yürütme dalgaları burada görsel olarak listelenir.</div>
               </div>
             </div>
+            </div><!-- /#teamArchitectureWrap -->
           </div>
         </section>
 
@@ -548,7 +593,13 @@
         </div>
 
         <div class="obs-model-bar">
-          <select id="observerModelSelect" class="select-dark select-sm" aria-label="Danışman Modeli"></select>
+          <button type="button" id="observerPickerBtn" class="model-picker-trigger mp-compact" aria-haspopup="listbox" aria-expanded="false">
+            <span class="mp-dot fam-gemini"></span>
+            <span class="mp-name">Model Seç…</span>
+            <span class="mp-effort-tag">Orta</span>
+            <span class="mp-caret">▾</span>
+          </button>
+          <select id="observerModelSelect" class="hidden" aria-hidden="true"></select>
           <label class="obs-files-chk" title="Proje dosyalarını bağlam olarak ekle">
             <input type="checkbox" id="chkObserverFiles" checked />
             <span>Dosyalar</span>
@@ -611,6 +662,9 @@
       <div id="modalFooter" class="modal-footer"></div>
     </div>
   </div>
+
+  <!-- MODERN AI CLIENT MODEL PICKER POPOVER (Searchable · Grouped · Effort Pills) -->
+  <div id="modelPickerPopover" class="model-picker-popover hidden" role="listbox" aria-label="Yapay Zeka Modeli Seç"></div>
 
   <!-- NATIVE STUDIO CONTEXT MENU (Replaces Edge browser right-click menu) -->
   <div id="studioContextMenu" class="studio-ctx-menu hidden" role="menu" aria-label="PolyOffice Bağlam Menüsü"></div>
