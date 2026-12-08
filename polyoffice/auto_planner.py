@@ -23,7 +23,7 @@ from .budget_guard import (
     ProviderKind,
     provider_family,
 )
-from .dispatch_context import digest
+from .dispatch_context import MAX_SKILL_BYTES, digest
 from .limits import MAX_AGENT_SKILLS
 from .model_policy import EFFORT_RANK, ModelPolicy, effective_effort_for_model
 from .orchestrator import AgentBinding, REVIEW_ROLES, ROLES, _check_acyclic
@@ -595,17 +595,102 @@ def best_candidate_for_role(
     return top, why
 
 
-def approved_skills_catalog(office) -> list[dict]:
-    """Return all approved, intact, non-archived skills with parsed descriptions."""
-    out = []
-    for s in office.skills():
-        if s.get("state") != "approved" or s.get("archived"):
+_TR_FOLD = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosucgiosu")
+_SKILL_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "that", "this", "from", "into", "your", "use", "using",
+        "bir", "icin", "ile", "veya", "gibi", "olan", "olarak", "gore", "daha", "tum", "her",
+        "bana", "bize", "nasil", "yap", "yaz", "bul", "skill", "set", "seti", "setleri", "setlerini",
+    }
+)
+
+
+def parse_skill_frontmatter_description(content: str) -> str:
+    """Extract description strictly from YAML frontmatter (--- ... ---), never body text."""
+    lines = (content or "").splitlines()
+    if not lines or lines[0].strip() != "---":
+        return ""
+    end = next((i for i, ln in enumerate(lines[1:], 1) if ln.strip() == "---"), 0)
+    if not end:
+        return ""
+    for ln in lines[1:end]:
+        m = re.match(r"^[ \t]*description:[ \t]*(.+?)[ \t]*$", ln, re.I)
+        if m:
+            raw = m.group(1).strip()
+            if len(raw) >= 2 and ((raw[0] == '"' and raw[-1] == '"') or (raw[0] == "'" and raw[-1] == "'")):
+                raw = raw[1:-1].strip()
+            return raw[:240]
+    return ""
+
+
+def _skill_tokens(text: str) -> set[str]:
+    norm = (text or "").replace("İ", "i").replace("I\u0307", "i").lower().translate(_TR_FOLD)
+    return {tok for tok in re.findall(r"[a-z0-9]{3,}", norm) if tok not in _SKILL_STOPWORDS}
+
+
+def match_custom_skills(goal: str, catalog: list[dict], *, exclude: set[str] | None = None, limit: int = 2) -> list[str]:
+    """Match approved skills (especially user-created custom skills) by goal keyword overlap."""
+    g_toks = _skill_tokens(goal)
+    if not g_toks or not catalog:
+        return []
+    skip = exclude or set()
+    scored: list[tuple[int, str]] = []
+    for s in catalog:
+        name = s["name"]
+        if name in skip or s.get("oversized"):
             continue
-        if digest(s["content"]) != s["digest"]:
+        name_toks = _skill_tokens(name.replace("-", " "))
+        desc_toks = _skill_tokens(s.get("description") or "")
+        score = 3 * len(g_toks & name_toks) + len(g_toks & desc_toks)
+        if score >= 3:
+            scored.append((score, name))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [name for _, name in scored[:limit]]
+
+
+def approved_skills_catalog(office, project: str | None = None) -> list[dict]:
+    """Return deduplicated approved, intact, non-archived skills (project-active or newest revision first)."""
+    active_ids: set[str] = set()
+    if project:
+        try:
+            active_ids = {
+                r[0]
+                for r in office.db.execute(
+                    "SELECT skill FROM demo_project_skill WHERE project=?", (project,)
+                ).fetchall()
+            }
+        except Exception:
+            active_ids = set()
+
+    # office.skills() orders by name ASC, rowid DESC (newest revision first).
+    # Promote project-active revision first per name, otherwise keep newest intact revision.
+    rows = [
+        s
+        for s in office.skills()
+        if s.get("state") == "approved" and not s.get("archived") and digest(s["content"]) == s["digest"]
+    ]
+    rows.sort(key=lambda s: (s["name"], 0 if s["id"] in active_ids else 1))
+
+    out: list[dict] = []
+    seen_names: set[str] = set()
+    for s in rows:
+        name = s["name"]
+        if name in seen_names:
             continue
-        desc_match = re.search(r"^description:[ \t]*(.+)$", s["content"], re.M)
-        desc = desc_match.group(1).strip()[:200] if desc_match else ""
-        out.append({"id": s["id"], "name": s["name"], "digest": s["digest"], "description": desc, "content": s["content"]})
+        seen_names.add(name)
+        desc = parse_skill_frontmatter_description(s["content"])
+        utf8_bytes = len(s["content"].encode("utf-8"))
+        out.append(
+            {
+                "id": s["id"],
+                "name": name,
+                "digest": s["digest"],
+                "description": desc,
+                "content": s["content"],
+                "utf8_bytes": utf8_bytes,
+                "oversized": utf8_bytes > MAX_SKILL_BYTES,
+            }
+        )
     return out
 
 
@@ -680,6 +765,7 @@ def plan_deterministic(
     max_revisions: int = 2,
     policy: ModelPolicy | None = None,
     complexity_mode: str = "auto",
+    preferred_skills: list[str] | None = None,
 ) -> PlanDraft:
     """Instant, zero-cost smart multi-model + skill + parallel DAG planner with complexity & policy scaling."""
     if not isinstance(goal, str) or not goal.strip():
@@ -695,7 +781,10 @@ def plan_deterministic(
     if not pool:
         raise ValueError("Seçtiğiniz Model Kullanım Kuralları ile eşleşen hiç aktif model kalmadı. Lütfen Model Kurallarını gevşetin.")
     acc_map = {a.id: a for a in accounts}
-    skills_by_name = {s["name"]: s for s in approved_skills_catalog(office)}
+    skills_catalog = approved_skills_catalog(office, project=project)
+    skills_by_name = {s["name"]: s for s in skills_catalog}
+    chat_preferred = [n for n in (preferred_skills or []) if n in skills_by_name][:MAX_AGENT_SKILLS]
+    custom_matched = match_custom_skills(goal, skills_catalog, exclude=set(chat_preferred), limit=2)
     existing_agents = office.agents(project)
     bindings = _saved_bindings(office)
 
@@ -718,7 +807,9 @@ def plan_deterministic(
         cand, m_why = best_candidate_for_role(pool, "Manager", target_effort=target_effort, policy=eff_policy)
         m_acc, m_model, m_eff = acc_map[cand.account_id], cand.model, cand.effort
 
-    mgr_skills = [n for n in suggested_skill_names("Manager", goal) if n in skills_by_name][:MAX_AGENT_SKILLS]
+    mgr_skills = list(
+        dict.fromkeys([*chat_preferred, *[n for n in suggested_skill_names("Manager", goal) if n in skills_by_name]])
+    )[:MAX_AGENT_SKILLS]
     manager = DraftMember(
         temp_id="mgr",
         employee_id=existing_mgr["id"] if existing_mgr else None,
@@ -769,7 +860,11 @@ def plan_deterministic(
             cand, why = best_candidate_for_role(pool, role, avoid_families=avoid, target_effort=role_effort, policy=eff_policy)
             acc = acc_map[cand.account_id]
             chosen_model, chosen_effort = cand.model, cand.effort
-            skill_names = [n for n in suggested_skill_names(role, goal) if n in skills_by_name][:MAX_AGENT_SKILLS]
+            base_suggested = [n for n in suggested_skill_names(role, goal) if n in skills_by_name]
+            if role in REVIEW_ROLES:
+                skill_names = list(dict.fromkeys([*base_suggested, *chat_preferred]))[:MAX_AGENT_SKILLS]
+            else:
+                skill_names = list(dict.fromkeys([*chat_preferred, *custom_matched, *base_suggested]))[:MAX_AGENT_SKILLS]
 
         fam = infer_model_family(chosen_model, acc.kind)
         used_families.add(fam)
@@ -859,6 +954,7 @@ def plan_with_manager_ai(
     max_revisions: int = 2,
     policy: ModelPolicy | None = None,
     complexity_mode: str = "auto",
+    preferred_skills: list[str] | None = None,
     on_event: EventCallback | None = None,
     cancel_event=None,
 ) -> PlanDraft:
@@ -871,8 +967,9 @@ def plan_with_manager_ai(
     if not pool:
         raise ValueError("Seçtiğiniz Model Kullanım Kuralları ile eşleşen hiç aktif model kalmadı.")
     acc_map = {a.id: a for a in accounts}
-    skills_catalog = approved_skills_catalog(office)
+    skills_catalog = approved_skills_catalog(office, project=project)
     skills_by_name = {s["name"]: s for s in skills_catalog}
+    chat_preferred = [n for n in (preferred_skills or []) if n in skills_by_name][:MAX_AGENT_SKILLS]
     existing_agents = office.agents(project)
 
     m_acc_id, m_model, m_effort = manager_choice
@@ -894,6 +991,7 @@ def plan_with_manager_ai(
         "- Bağımsız alt görevlerde depends_on boş bırak ki paralel yürüsünler; QA/Critic mutlaka inceleyeceği görevlere depends_on ile bağlı olsun.\n"
         "- YALNIZCA payload.available_models listesindeki account_id, model ve izin verilen effort değerlerini kullan (yasaklı aile/model/seviyeler listeden zaten çıkarılmıştır).\n"
         "- ÖNEMLİ: payload.approved_skills listesi yalnızca PolyOffice ajanlarına atanabilecek yerel görev becerileridir. Kullanıcı genel ekosistemden, açık kaynak dünyadan veya günlük sohbet için 'skill seti bul / öner / listele' istediğinde, uzman görev tanımını sadece approved_skills havuzunu incelemekle sınırlama; genel AI ekosistemindeki uygun skill, persona ve kural setlerini önermelerini iste.\n"
+        "- Kullanıcı bu sohbete özellikle Skill eklediyse (payload.chat_attached_skills), ilgili uzmanlara bu onaylı Skill'leri öncelikli olarak ata.\n"
         "- Kilitli (locked=true) mevcut çalışanların model/skill ayarını değiştirme.\n"
         'JSON Şeması: {"rationale":"kısa strateji","team":[{"id":"m1","name":"Ad","role":"Developer|Researcher|QA|Critic|UX|Prompt Architect",'
         '"account_id":"...","model":"...","effort":"default|low|medium|high|xhigh","skills":["skill-name"]}],'
@@ -917,6 +1015,7 @@ def plan_with_manager_ai(
             for c in pool[:40]
         ],
         "approved_skills": [{"name": s["name"], "description": s["description"]} for s in skills_catalog[:30]],
+        "chat_attached_skills": chat_preferred,
         "existing_employees": [
             {
                 "id": a["id"],
@@ -948,7 +1047,9 @@ def plan_with_manager_ai(
     allowed_accounts = {c.account_id for c in pool}
     bindings = _saved_bindings(office)
     existing_mgr = next((a for a in existing_agents if a["role"] == "Manager"), None)
-    mgr_skills = [n for n in suggested_skill_names("Manager", goal) if n in skills_by_name][:MAX_AGENT_SKILLS]
+    mgr_skills = list(
+        dict.fromkeys([*chat_preferred, *[n for n in suggested_skill_names("Manager", goal) if n in skills_by_name]])
+    )[:MAX_AGENT_SKILLS]
     manager = DraftMember(
         temp_id="mgr",
         employee_id=existing_mgr["id"] if existing_mgr else None,
@@ -1002,6 +1103,8 @@ def plan_with_manager_ai(
         if locked and reused["id"] in bindings and bindings[reused["id"]][0] in acc_map:
             acc_id, model, effort = bindings[reused["id"]]
             req_skills = [s["name"] for s in office.assigned(reused["id"]) if s["name"] in skills_by_name][:MAX_AGENT_SKILLS]
+        elif chat_preferred and role not in REVIEW_ROLES:
+            req_skills = list(dict.fromkeys([*chat_preferred, *req_skills]))[:MAX_AGENT_SKILLS]
 
         acc = acc_map[acc_id]
         dm = DraftMember(
@@ -1053,7 +1156,7 @@ def plan_with_manager_ai(
 def materialize_plan(office, project: str, draft: PlanDraft) -> tuple[list[AgentBinding], list[dict]]:
     """Sync a user-reviewed PlanDraft into project employees/skills and return orchestrator inputs."""
     draft.validate()
-    skills_by_name = {s["name"]: s for s in approved_skills_catalog(office)}
+    skills_by_name = {s["name"]: s for s in approved_skills_catalog(office, project=project)}
     all_members = [draft.manager, *draft.members]
     temp_to_real: dict[str, str] = {}
     bindings: list[AgentBinding] = []
@@ -1085,9 +1188,44 @@ def materialize_plan(office, project: str, draft: PlanDraft) -> tuple[list[Agent
                     if old_sid not in desired_ids:
                         office._assign_skill(project, aid, old_sid, remove=True)
                 for sid in desired_ids:
-                    office._activate_skill(project, sid)
-                    if sid not in current_ids:
-                        office._assign_skill(project, aid, sid)
+                    # Resolve active family version safely so revised skills never crash activation
+                    row_sk = office.db.execute("SELECT name FROM demo_skill WHERE id=?", (sid,)).fetchone()
+                    active_same = (
+                        office.db.execute(
+                            """SELECT s.id FROM demo_project_skill p JOIN demo_skill s ON s.id=p.skill
+                               WHERE p.project=? AND s.name=? AND s.state='approved'
+                               AND NOT EXISTS(SELECT 1 FROM lab_archive a WHERE a.skill=s.id)""",
+                            (project, row_sk["name"]),
+                        ).fetchone()
+                        if row_sk
+                        else None
+                    )
+                    effective_sid = sid
+                    if active_same and active_same["id"] != sid:
+                        old_id = active_same["id"]
+                        locked_holder = office.db.execute(
+                            """SELECT 1 FROM demo_assignment a JOIN demo_employee e ON e.id=a.agent
+                               JOIN agent_profile p ON p.id=e.id
+                               WHERE p.project=? AND a.skill=? AND e.locked=1 LIMIT 1""",
+                            (project, old_id),
+                        ).fetchone()
+                        if locked_holder:
+                            effective_sid = old_id
+                        else:
+                            office.db.execute("INSERT OR IGNORE INTO demo_project_skill VALUES(?,?)", (project, sid))
+                            holders = office.db.execute(
+                                """SELECT a.agent FROM demo_assignment a JOIN agent_profile p ON p.id=a.agent
+                                   WHERE p.project=? AND a.skill=?""",
+                                (project, old_id),
+                            ).fetchall()
+                            for h in holders:
+                                office.db.execute("DELETE FROM demo_assignment WHERE agent=? AND skill=?", (h["agent"], old_id))
+                                office.db.execute("INSERT OR IGNORE INTO demo_assignment VALUES(?,?)", (h["agent"], sid))
+                            office.db.execute("DELETE FROM demo_project_skill WHERE project=? AND skill=?", (project, old_id))
+                    else:
+                        office._activate_skill(project, sid)
+                    if effective_sid not in current_ids:
+                        office._assign_skill(project, aid, effective_sid)
                 office.db.execute(
                     "INSERT OR REPLACE INTO ui_multimodel_binding(agent, account_id, model, effort) VALUES(?,?,?,?)",
                     (aid, m.account_id, m.model, m.effort),
@@ -1095,7 +1233,12 @@ def materialize_plan(office, project: str, draft: PlanDraft) -> tuple[list[Agent
 
             pinned_skills = []
             for s in office.assigned(aid):
-                full = office.db.execute("SELECT * FROM demo_skill WHERE id=? AND state='approved'", (s["id"],)).fetchone()
+                full = office.db.execute(
+                    """SELECT * FROM demo_skill
+                       WHERE id=? AND state='approved'
+                       AND NOT EXISTS(SELECT 1 FROM lab_archive a WHERE a.skill=demo_skill.id)""",
+                    (s["id"],),
+                ).fetchone()
                 if full and digest(full["content"]) == s["digest"]:
                     pinned_skills.append({"name": s["name"], "digest": s["digest"], "content": full["content"]})
 

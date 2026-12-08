@@ -38,6 +38,7 @@ MEMORY_CATEGORY_LABELS = {
 }
 
 MAX_TITLE_LEN = 120
+MAX_CHAT_SKILLS = 6
 MAX_MEMORY_CONTENT_LEN = 4000
 MAX_MESSAGE_CONTENT_LEN = 120_000
 MAX_DRAFT_JSON_LEN = 120_000
@@ -60,6 +61,7 @@ SCHEMA = (
         title TEXT NOT NULL,
         mode TEXT NOT NULL DEFAULT 'team',
         model_choice_json TEXT NOT NULL DEFAULT '{}',
+        skills_json TEXT NOT NULL DEFAULT '[]',
         draft_json TEXT NOT NULL DEFAULT '',
         pinned INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
@@ -133,6 +135,25 @@ def _clean_category(category: str) -> str:
     return c
 
 
+def _clean_skill_names(skills) -> list[str]:
+    if not skills or not isinstance(skills, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in skills:
+        name = str(raw or "").strip().lower()
+        if not name or len(name) > 64 or name in seen:
+            continue
+        if any(ord(c) < 32 for c in name) or not all(ch.isalnum() or ch == "-" for ch in name):
+            continue
+        reject_credentials(name)
+        seen.add(name)
+        out.append(name)
+        if len(out) >= MAX_CHAT_SKILLS:
+            break
+    return out
+
+
 def _truncate_utf8(text: str, max_bytes: int) -> str:
     raw = (text or "").encode("utf-8")
     if len(raw) <= max_bytes:
@@ -155,6 +176,10 @@ class MemoryStore:
             self.db.execute("PRAGMA synchronous=NORMAL")
             for stmt in SCHEMA:
                 self.db.execute(stmt)
+            # Safe schema migration for existing studio-memory.sqlite databases
+            cols = {r[1] for r in self.db.execute("PRAGMA table_info(chat_thread)").fetchall()}
+            if "skills_json" not in cols:
+                self.db.execute("ALTER TABLE chat_thread ADD COLUMN skills_json TEXT NOT NULL DEFAULT '[]'")
             self.db.commit()
 
     def close(self) -> None:
@@ -185,12 +210,18 @@ class MemoryStore:
                 model_choice = {}
         except Exception:
             model_choice = {}
+        try:
+            skills_raw = json.loads(d.get("skills_json") or "[]")
+            skills = _clean_skill_names(skills_raw) if isinstance(skills_raw, list) else []
+        except Exception:
+            skills = []
         out = {
             "id": d["id"],
             "project": d["project"],
             "title": d["title"],
             "mode": d["mode"],
             "model_choice": model_choice,
+            "skills": skills,
             "pinned": bool(d["pinned"]),
             "created_at": d["created_at"],
             "updated_at": d["updated_at"],
@@ -223,6 +254,7 @@ class MemoryStore:
         title: str = "Yeni Sohbet",
         mode: str = "team",
         model_choice: dict | None = None,
+        skills: list[str] | None = None,
         draft: dict | None = None,
     ) -> dict:
         proj = _clean_project(project)
@@ -230,6 +262,7 @@ class MemoryStore:
         clean_mode = _clean_mode(mode)
         mc_json = json.dumps(model_choice if isinstance(model_choice, dict) else {}, ensure_ascii=False)
         reject_credentials(mc_json)
+        skills_json = json.dumps(_clean_skill_names(skills), ensure_ascii=False)
         draft_json = ""
         if draft is not None:
             draft_json = json.dumps(draft, ensure_ascii=False)
@@ -240,9 +273,9 @@ class MemoryStore:
         cid = "chat-" + str(uuid4())[:12]
         with self._tx() as conn:
             conn.execute(
-                """INSERT INTO chat_thread(id, project, title, mode, model_choice_json, draft_json, pinned, created_at, updated_at)
-                   VALUES(?,?,?,?,?,?,0,?,?)""",
-                (cid, proj, clean_title, clean_mode, mc_json, draft_json, now, now),
+                """INSERT INTO chat_thread(id, project, title, mode, model_choice_json, skills_json, draft_json, pinned, created_at, updated_at)
+                   VALUES(?,?,?,?,?,?,?,0,?,?)""",
+                (cid, proj, clean_title, clean_mode, mc_json, skills_json, draft_json, now, now),
             )
         return self.get_chat(cid, project=proj)
 
@@ -292,6 +325,7 @@ class MemoryStore:
         mode: str | None = None,
         pinned: bool | None = None,
         model_choice: dict | None = None,
+        skills: list[str] | None = None,
         draft: dict | None = ...,
     ) -> dict:
         existing = self.get_chat(chat_id, project=project)
@@ -307,6 +341,11 @@ class MemoryStore:
             else json.dumps(existing["model_choice"], ensure_ascii=False)
         )
         reject_credentials(new_mc)
+        new_skills_json = (
+            json.dumps(_clean_skill_names(skills), ensure_ascii=False)
+            if skills is not None
+            else json.dumps(existing.get("skills") or [], ensure_ascii=False)
+        )
 
         if draft is ...:
             new_draft_json = None
@@ -323,16 +362,16 @@ class MemoryStore:
             if new_draft_json is None:
                 conn.execute(
                     """UPDATE chat_thread
-                       SET title=?, mode=?, pinned=?, model_choice_json=?, updated_at=?
+                       SET title=?, mode=?, pinned=?, model_choice_json=?, skills_json=?, updated_at=?
                        WHERE id=? AND project=?""",
-                    (new_title, new_mode, new_pinned, new_mc, now, cid, proj),
+                    (new_title, new_mode, new_pinned, new_mc, new_skills_json, now, cid, proj),
                 )
             else:
                 conn.execute(
                     """UPDATE chat_thread
-                       SET title=?, mode=?, pinned=?, model_choice_json=?, draft_json=?, updated_at=?
+                       SET title=?, mode=?, pinned=?, model_choice_json=?, skills_json=?, draft_json=?, updated_at=?
                        WHERE id=? AND project=?""",
-                    (new_title, new_mode, new_pinned, new_mc, new_draft_json, now, cid, proj),
+                    (new_title, new_mode, new_pinned, new_mc, new_skills_json, new_draft_json, now, cid, proj),
                 )
         return self.get_chat(cid, project=proj)
 

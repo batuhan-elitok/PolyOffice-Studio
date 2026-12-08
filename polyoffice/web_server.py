@@ -17,6 +17,7 @@ import mimetypes
 import os
 from pathlib import Path
 import queue
+import re
 import secrets
 import shutil
 import subprocess
@@ -37,6 +38,7 @@ from .auto_planner import (
     ensure_sample_skills_approved,
     infer_model_family,
     materialize_plan,
+    parse_skill_frontmatter_description,
     plan_deterministic,
     plan_with_manager_ai,
 )
@@ -51,8 +53,11 @@ from .budget_guard import (
     default_billing_mode,
     provider_family,
 )
+from .data_guard import reject_credentials
 from .demo import DemoOffice, TITLES
+from .dispatch_context import MAX_SKILL_BYTES, digest as skill_digest
 from .memory_store import (
+    MAX_CHAT_SKILLS,
     MEMORY_CATEGORIES,
     MEMORY_CATEGORY_LABELS,
     MEMORY_FENCE_NOTICE,
@@ -67,6 +72,25 @@ from .workspace import Workspace
 
 WEB_UI_DIR = Path(__file__).resolve().parent / "web_ui"
 MAX_BODY_BYTES = 2 * 1024 * 1024
+MAX_DIRECT_CHAT_SKILLS_BYTES = 14_000
+_SKILL_SLUG_FOLD = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosucgiosu")
+
+
+def _normalize_skill_slug(raw: str) -> str:
+    s = (raw or "").replace("İ", "i").replace("I\u0307", "i").lower().translate(_SKILL_SLUG_FOLD)
+    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+    s = re.sub(r"-{2,}", "-", s)[:64].strip("-")
+    return s
+
+
+def _sanitize_yaml_scalar(raw: str, fallback: str) -> str:
+    clean = " ".join(str(raw or "").split()).strip()
+    if not clean:
+        clean = fallback
+    clean = clean[:1000]
+    if any(ch in clean for ch in (":", "#", '"', "'", "[", "]", "{", "}", "&", "*", "!", "|", ">", "%", "@", "`")):
+        return json.dumps(clean, ensure_ascii=False)
+    return clean
 
 KIND_LABELS = {
     ProviderKind.ANTIGRAVITY_CLI: "Antigravity CLI (Gemini 4 Neon · Carbon · Claude 5.5)",
@@ -524,7 +548,18 @@ class StudioBackend:
         def _read_office(office: DemoOffice):
             projects = office.projects()
             active = requested_project if any(p["name"] == requested_project for p in projects) else (projects[0]["name"] if projects else "")
-            skills = approved_skills_catalog(office)
+            skills_full = approved_skills_catalog(office, project=active or None)
+            skills = [
+                {
+                    "id": s["id"],
+                    "name": s["name"],
+                    "description": s["description"],
+                    "utf8_bytes": s["utf8_bytes"],
+                    "oversized": s["oversized"],
+                    "max_skill_bytes": MAX_SKILL_BYTES,
+                }
+                for s in skills_full
+            ]
             all_skills_count = len(office.skills())
             return projects, active, skills, all_skills_count
 
@@ -595,6 +630,78 @@ class StudioBackend:
             total += len(piece.encode("utf-8"))
         return "\n".join(chunks)
 
+    def _chat_preferred_skills(self, project: str, body: dict) -> list[str]:
+        raw = body.get("skills")
+        if isinstance(raw, list):
+            return [str(x).strip().lower() for x in raw if str(x).strip()][:MAX_CHAT_SKILLS]
+        cid = str(body.get("chat_id") or "").strip()
+        if cid and project:
+            try:
+                ch = self.memory.get_chat(cid, project=project)
+                return list(ch.get("skills") or [])[:MAX_CHAT_SKILLS]
+            except LookupError:
+                pass
+        return []
+
+    def _resolve_approved_skills(
+        self,
+        skill_names: list[str],
+        *,
+        project: str | None = None,
+        max_total_bytes: int = MAX_DIRECT_CHAT_SKILLS_BYTES,
+    ) -> tuple[list[dict], list[dict]]:
+        """Resolve only approved, non-archived, digest-verified, credential-safe Skills within byte budget."""
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in (skill_names or []):
+            n = str(raw or "").strip().lower()
+            if n and n not in seen:
+                seen.add(n)
+                cleaned.append(n)
+            if len(cleaned) >= MAX_CHAT_SKILLS:
+                break
+        if not cleaned:
+            return [], []
+
+        catalog = self.office_actor.call(lambda office: approved_skills_catalog(office, project=project))
+        by_name = {s["name"]: s for s in catalog}
+        resolved: list[dict] = []
+        skipped: list[dict] = []
+        used_bytes = 0
+        for name in cleaned:
+            item = by_name.get(name)
+            if not item:
+                skipped.append({"name": name, "reason": "not_approved_or_archived"})
+                continue
+            content = item["content"]
+            if skill_digest(content) != item["digest"]:
+                skipped.append({"name": name, "reason": "integrity_mismatch"})
+                continue
+            try:
+                reject_credentials(content)
+            except ValueError:
+                skipped.append({"name": name, "reason": "credential_blocked"})
+                continue
+            size = len(content.encode("utf-8"))
+            if size > MAX_SKILL_BYTES:
+                skipped.append({"name": name, "reason": "skill_size"})
+                continue
+            if used_bytes + size > max_total_bytes:
+                skipped.append({"name": name, "reason": "context_budget"})
+                continue
+            used_bytes += size
+            resolved.append(
+                {
+                    "id": item["id"],
+                    "name": item["name"],
+                    "digest": item["digest"],
+                    "description": item["description"],
+                    "content": content,
+                    "utf8_bytes": size,
+                }
+            )
+        return resolved, skipped
+
     # ---- Planning ----
 
     def plan_local(self, body: dict) -> dict:
@@ -617,6 +724,7 @@ class StudioBackend:
         include_files = bool(body.get("include_files", False))
         max_revisions = max(0, min(5, int(body.get("max_revisions", 2))))
         complexity_mode = str(body.get("complexity_mode") or "auto").strip().lower()
+        preferred_skills = self._chat_preferred_skills(project, body)
         policy = self.policy_store.load()
         ref = self.collect_reference_context(project, include_files)
         accounts = self.all_accounts()
@@ -636,6 +744,7 @@ class StudioBackend:
                 max_revisions=max_revisions,
                 policy=policy,
                 complexity_mode=complexity_mode,
+                preferred_skills=preferred_skills,
             )
         )
         return serialize_draft(draft)
@@ -664,6 +773,7 @@ class StudioBackend:
         include_files = bool(body.get("include_files", False))
         max_revisions = max(0, min(5, int(body.get("max_revisions", 2))))
         complexity_mode = str(body.get("complexity_mode") or "auto").strip().lower()
+        preferred_skills = self._chat_preferred_skills(project, body)
         policy = self.policy_store.load()
         ref = self.collect_reference_context(project, include_files)
         plan_id = "plan-" + str(uuid4())[:8]
@@ -705,6 +815,7 @@ class StudioBackend:
                     max_revisions=max_revisions,
                     policy=policy,
                     complexity_mode=complexity_mode,
+                    preferred_skills=preferred_skills,
                     on_event=on_event,
                     cancel_event=cancel_ev,
                 )
@@ -852,6 +963,7 @@ class StudioBackend:
             title=str(body.get("title") or "Yeni Sohbet"),
             mode=str(body.get("mode") or "team"),
             model_choice=body.get("model_choice") if isinstance(body.get("model_choice"), dict) else None,
+            skills=body.get("skills") if isinstance(body.get("skills"), list) else None,
             draft=body.get("draft") if isinstance(body.get("draft"), dict) else None,
         )
         self.sse.publish("chats_updated", {"project": proj, "chat_id": chat["id"]})
@@ -872,6 +984,8 @@ class StudioBackend:
             kwargs["pinned"] = bool(body["pinned"])
         if "model_choice" in body:
             kwargs["model_choice"] = body["model_choice"]
+        if "skills" in body:
+            kwargs["skills"] = body["skills"] if isinstance(body["skills"], list) else []
         if "draft" in body:
             kwargs["draft"] = body["draft"]
         updated = self.memory.update_chat(chat_id, **kwargs)
@@ -924,6 +1038,12 @@ class StudioBackend:
             if acc.is_paid_api and not allow_paid:
                 raise ValueError(f"Seçilen hesap ({acc.label}) ücretli API kullanıyor; ücretli API iznini işaretleyin.")
 
+        requested_skills = (
+            body.get("skills") if isinstance(body.get("skills"), list) else list(chat.get("skills") or [])
+        )
+        resolved_skills, skipped_skills = self._resolve_approved_skills(requested_skills, project=proj)
+        active_skill_names = [s["name"] for s in resolved_skills]
+
         user_msg = self.memory.add_message(
             chat["id"],
             project=proj,
@@ -934,18 +1054,30 @@ class StudioBackend:
             account_label=acc.label,
             model=model,
             effort=effort,
+            meta={"skills": active_skill_names} if active_skill_names else {},
         )
-        self.memory.update_chat(
-            chat["id"],
-            project=proj,
-            mode="chat",
-            model_choice={"account_id": acc.id, "model": model, "effort": effort},
-        )
+        update_kwargs: dict = {
+            "project": proj,
+            "mode": "chat",
+            "model_choice": {"account_id": acc.id, "model": model, "effort": effort},
+        }
+        if isinstance(body.get("skills"), list):
+            update_kwargs["skills"] = body.get("skills")
+        self.memory.update_chat(chat["id"], **update_kwargs)
 
         mem_block, mem_stats = self.memory.build_context_block(proj, chat["id"], exclude_message_id=user_msg["id"])
         ref_files = self.collect_reference_context(proj, include_files)
 
         prompt_parts = [f"Proje: {proj}"]
+        if resolved_skills:
+            skills_chunks = [
+                f"#### Skill: {s['name']} (sha256:{s['digest'][:12]})\n{s['content']}"
+                for s in resolved_skills
+            ]
+            prompt_parts.append(
+                "### [AKTİF ONAYLI SKILL SETLERİ — KULLANICI TARAFINDAN SEÇİLDİ]\n"
+                + "\n\n---\n\n".join(skills_chunks)
+            )
         if mem_block:
             prompt_parts.append(mem_block)
         if ref_files:
@@ -953,11 +1085,19 @@ class StudioBackend:
         prompt_parts.append(f"### KULLANICI MESAJI\n{content}")
         full_prompt = "\n\n".join(prompt_parts)
 
+        skill_notice = (
+            " Kullanıcı bu sohbete onaylı Skill setleri ekledi ([AKTİF ONAYLI SKILL SETLERİ]); "
+            "güvenlik sınırlarını ihlal etmeden bu Skill kurallarına ve üslubuna uy."
+            if resolved_skills
+            else ""
+        )
         instruction = (
             "Sen PolyOffice Studio'nun doğrudan yapay zeka asistanısın. "
             "Kullanıcıya doğrudan, net, sohbet akıcılığında ve okunaklı Markdown ile Türkçe yanıt ver. "
             "Önceki sohbet veya ortak proje hafızası farklı bir yapay zeka modeli ya da hesabı tarafından "
-            "üretilmiş olabilir; bağlamı kesintisiz sürdür, gereksiz tekrar ve şablon şişirmesi yapma. "
+            "üretilmiş olabilir; bağlamı kesintisiz sürdür, gereksiz tekrar ve şablon şişirmesi yapma."
+            + skill_notice
+            + " "
             + MEMORY_FENCE_NOTICE
         )
 
@@ -1020,7 +1160,11 @@ class StudioBackend:
                     effort=effort,
                     thinking=res.thinking or "",
                     usage=res.usage or {},
-                    meta={"memory_stats": mem_stats},
+                    meta={
+                        "memory_stats": mem_stats,
+                        "skills": active_skill_names,
+                        "skills_skipped": skipped_skills,
+                    },
                     auto_title=False,
                 )
                 self.sse.publish(
@@ -1054,6 +1198,8 @@ class StudioBackend:
             "chat_id": chat["id"],
             "user_message": user_msg,
             "memory_stats": mem_stats,
+            "active_skills": active_skill_names,
+            "skipped_skills": skipped_skills,
         }
 
     def list_memories(self, project: str, category: str = "", query: str = "") -> list[dict]:
@@ -1397,11 +1543,9 @@ class StudioBackend:
             rows = office.skills()
             out = []
             for r in rows:
-                desc = ""
-                for ln in (r.get("content") or "").splitlines():
-                    if ln.lower().startswith("description:"):
-                        desc = ln.split(":", 1)[1].strip()
-                        break
+                content = r.get("content") or ""
+                desc = parse_skill_frontmatter_description(content)
+                utf8_bytes = len(content.encode("utf-8"))
                 report = None
                 if r.get("report"):
                     try:
@@ -1416,7 +1560,11 @@ class StudioBackend:
                         "state": r["state"],
                         "archived": bool(r.get("archived")),
                         "description": desc,
-                        "content": r["content"],
+                        "content": content,
+                        "digest": (r.get("digest") or "")[:12],
+                        "utf8_bytes": utf8_bytes,
+                        "max_skill_bytes": MAX_SKILL_BYTES,
+                        "oversized": utf8_bytes > MAX_SKILL_BYTES,
                         "report": report,
                     }
                 )
@@ -1428,32 +1576,131 @@ class StudioBackend:
         added = self.office_actor.call(lambda office: ensure_sample_skills_approved(office, project))
         skills = self.list_skills()
         approved = [s for s in skills if s["state"] == "approved" and not s["archived"]]
+        self.sse.publish("skills_updated", {"added": added})
         return {"added": added, "approved_count": len(approved), "skills": skills}
 
     def create_skill(self, body: dict) -> dict:
-        name = str(body.get("name") or "").strip().lower()
-        description = str(body.get("description") or "").strip()
-        content_body = str(body.get("body") or "").strip()
         raw_md = str(body.get("raw_markdown") or "").strip()
         if raw_md:
             md = raw_md
         else:
+            raw_name = str(body.get("name") or "").strip()
+            name = _normalize_skill_slug(raw_name)
+            description = str(body.get("description") or "").strip()
+            content_body = str(body.get("body") or "").strip()
             if not name or not content_body:
-                raise ValueError("Skill adı (kebab-case) ve içerik gerekli.")
-            md = f"---\nname: {name}\ndescription: {description or name}\n---\n\n{content_body}\n"
+                raise ValueError("Geçerli bir Skill adı (harf/rakam, örn: unity-csharp-gameplay) ve içerik gerekli.")
+            safe_desc = _sanitize_yaml_scalar(description, name)
+            md = f"---\nname: {name}\ndescription: {safe_desc}\n---\n\n{content_body}\n"
 
         auto_approve = bool(body.get("auto_approve", False))
         confirmed = bool(body.get("confirmed", False))
 
         def _create(office: DemoOffice):
             sid = office.import_text(md, "studio-ui")
-            report = office.inspect_skill(sid)
-            if auto_approve and confirmed and report.get("passed"):
-                office.decide_skill(sid, True, confirmed=True)
-            return sid, report
+            row = office.db.execute("SELECT * FROM demo_skill WHERE id=?", (sid,)).fetchone()
+            if row["state"] == "lab":
+                report = office.inspect_skill(sid)
+                if auto_approve and confirmed and report.get("passed"):
+                    office.decide_skill(sid, True, confirmed=True)
+                    row = office.db.execute("SELECT * FROM demo_skill WHERE id=?", (sid,)).fetchone()
+            else:
+                report = json.loads(row["report"]) if row["report"] else {"passed": row["state"] == "approved", "checks": {}, "flags": [], "warnings": []}
+            return sid, row["name"], row["state"], report
 
-        sid, report = self.office_actor.call(_create)
-        return {"id": sid, "report": report, "skills": self.list_skills()}
+        sid, sk_name, sk_state, report = self.office_actor.call(_create)
+        failed_checks = [k for k, ok in (report.get("checks") or {}).items() if not ok]
+        flags = list(report.get("flags") or [])
+        warnings = list(report.get("warnings") or [])
+        self.sse.publish("skills_updated", {"skill_id": sid, "name": sk_name, "state": sk_state})
+        return {
+            "id": sid,
+            "name": sk_name,
+            "state": sk_state,
+            "approved": sk_state == "approved",
+            "report": report,
+            "failed_checks": failed_checks,
+            "flags": flags,
+            "warnings": warnings,
+            "skills": self.list_skills(),
+        }
+
+    def revise_skill(self, sid: str, body: dict) -> dict:
+        raw_md = str(body.get("raw_markdown") or "").strip()
+        description = str(body.get("description") or "").strip()
+        content_body = str(body.get("body") or "").strip()
+        auto_approve = bool(body.get("auto_approve", True))
+        confirmed = bool(body.get("confirmed", False))
+        project = str(body.get("project") or "").strip()
+
+        def _revise(office: DemoOffice):
+            old = office.lab.get(sid)
+            if raw_md:
+                md = raw_md
+            else:
+                if not content_body:
+                    raise ValueError("Yeni Skill içeriği boş olamaz.")
+                safe_desc = _sanitize_yaml_scalar(description, old["name"])
+                md = f"---\nname: {old['name']}\ndescription: {safe_desc}\n---\n\n{content_body}\n"
+            new_sid = office.lab.revise(sid, md)
+            row = office.db.execute("SELECT * FROM demo_skill WHERE id=?", (new_sid,)).fetchone()
+            if row["state"] == "lab":
+                report = office.inspect_skill(new_sid)
+                if auto_approve and confirmed and report.get("passed"):
+                    office.decide_skill(new_sid, True, confirmed=True)
+                    row = office.db.execute("SELECT * FROM demo_skill WHERE id=?", (new_sid,)).fetchone()
+            else:
+                report = json.loads(row["report"]) if row["report"] else {"passed": True, "checks": {}, "flags": [], "warnings": []}
+            switched = False
+            if row["state"] == "approved" and confirmed and project:
+                try:
+                    office.lab.switch(project, new_sid, confirmed=True)
+                    switched = True
+                except Exception:
+                    switched = False
+            return new_sid, row["name"], row["state"], report, switched
+
+        new_sid, sk_name, sk_state, report, switched = self.office_actor.call(_revise)
+        failed_checks = [k for k, ok in (report.get("checks") or {}).items() if not ok]
+        self.sse.publish("skills_updated", {"skill_id": new_sid, "name": sk_name, "state": sk_state})
+        return {
+            "id": new_sid,
+            "name": sk_name,
+            "state": sk_state,
+            "approved": sk_state == "approved",
+            "switched": switched,
+            "report": report,
+            "failed_checks": failed_checks,
+            "flags": list(report.get("flags") or []),
+            "warnings": list(report.get("warnings") or []),
+            "skills": self.list_skills(),
+        }
+
+    def archive_skill(self, sid: str, body: dict) -> dict:
+        restore = bool(body.get("restore", False))
+        confirmed = bool(body.get("confirmed", False))
+
+        def _arch(office: DemoOffice):
+            if not restore and confirmed:
+                active_projects = [
+                    r[0]
+                    for r in office.db.execute(
+                        "SELECT project FROM demo_project_skill WHERE skill=?", (sid,)
+                    ).fetchall()
+                ]
+                for p in active_projects:
+                    assigned_any = office.db.execute(
+                        """SELECT 1 FROM demo_assignment a JOIN agent_profile ap ON ap.id=a.agent
+                           WHERE ap.project=? AND a.skill=? LIMIT 1""",
+                        (p, sid),
+                    ).fetchone()
+                    if not assigned_any:
+                        office.lab.deactivate(p, sid, confirmed=True)
+            office.lab.archive(sid, restore=restore, confirmed=confirmed)
+
+        self.office_actor.call(_arch)
+        self.sse.publish("skills_updated", {"skill_id": sid, "archived": not restore})
+        return {"id": sid, "archived": not restore, "skills": self.list_skills()}
 
     def decide_skill(self, sid: str, body: dict) -> dict:
         approve = bool(body.get("approve", True))
@@ -1468,6 +1715,7 @@ class StudioBackend:
             office.decide_skill(sid, approve, confirmed=confirmed)
 
         self.office_actor.call(_decide)
+        self.sse.publish("skills_updated", {"skill_id": sid, "approve": approve})
         return {"id": sid, "skills": self.list_skills()}
 
     # ---- Observer (Danışman) ----
@@ -2035,6 +2283,16 @@ def make_handler(backend: StudioBackend):
                 if path.startswith("/api/skills/") and path.endswith("/decide"):
                     sid = urllib.parse.unquote(path[len("/api/skills/") : -len("/decide")])
                     self._send_json(backend.decide_skill(sid, body))
+                    return
+
+                if path.startswith("/api/skills/") and path.endswith("/revise"):
+                    sid = urllib.parse.unquote(path[len("/api/skills/") : -len("/revise")])
+                    self._send_json(backend.revise_skill(sid, body))
+                    return
+
+                if path.startswith("/api/skills/") and path.endswith("/archive"):
+                    sid = urllib.parse.unquote(path[len("/api/skills/") : -len("/archive")])
+                    self._send_json(backend.archive_skill(sid, body))
                     return
 
                 if path == "/api/observer/ask":

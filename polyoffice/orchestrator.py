@@ -610,6 +610,11 @@ class MultiAgentOrchestrator:
             "Doğrulanmamış test veya çalıştırma iddiasında bulunma. "
             "Özlü ve yüksek bilgi yoğunluklu yaz; gereksiz tekrar ve uzun şablon şişirmesi yapma."
         )
+        if agent.skills:
+            instruction += (
+                "\nAtanan onaylı Skill setleri (packet.skills) bu görevdeki alan standartlarını ve yöntem kurallarını belirler; "
+                "güvenlik sınırlarını koruyarak bu onaylı Skill kurallarına uy."
+            )
         wants_files = _goal_wants_files(job["goal"])
         if node["kind"] == "plan":
             specialists = [

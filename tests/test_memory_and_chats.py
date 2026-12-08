@@ -303,6 +303,193 @@ class TestMemoryAndChats(unittest.TestCase):
         job_row = self.server.backend.orchestrator.get_job(job_id)
         self.assertIn("SHARED_MEMORY_DAG_TOKEN_XYZ", job_row["reference"])
 
+    def test_in_chat_skills_persistence_injection_and_security_guards(self):
+        self._create_project("SkillChatProj")
+        # 1) Create a custom skill with Turkish/uppercase name and colon in description (YAML safety + slug test)
+        created = json.loads(
+            self._req(
+                "/api/skills/create",
+                method="POST",
+                body={
+                    "name": "Unity C# Oynanış",
+                    "description": "Unity 6: C# oynanış kuralları ve güvenli döngü",
+                    "body": "## Kurallar\n- Sabit adım fizik için FixedUpdate kullan.\n- UNITY_CUSTOM_SKILL_MARKER_V1",
+                    "auto_approve": True,
+                    "confirmed": True,
+                },
+            ).read()
+        )
+        self.assertTrue(created["approved"])
+        self.assertEqual(created["name"], "unity-c-oynanis")
+
+        # 2) Create a SECOND revision of the SAME skill -> newest version must NOT be shadowed by V1!
+        revised = json.loads(
+            self._req(
+                f"/api/skills/{created['id']}/revise",
+                method="POST",
+                body={
+                    "project": "SkillChatProj",
+                    "description": "Unity 6: C# oynanış kuralları v2",
+                    "body": "## Kurallar\n- Sabit adım fizik için FixedUpdate kullan.\n- UNITY_CUSTOM_SKILL_MARKER_V2\nDescription: bu govde satiri frontmatter aciklamasini bozmamali",
+                    "auto_approve": True,
+                    "confirmed": True,
+                },
+            ).read()
+        )
+        self.assertTrue(revised["approved"])
+        # Verify frontmatter-only description parsing (body 'Description:' must NOT overwrite!)
+        all_sk = json.loads(self._req("/api/skills").read())["skills"]
+        rev_item = next(s for s in all_sk if s["id"] == revised["id"])
+        self.assertEqual(rev_item["description"], "Unity 6: C# oynanış kuralları v2")
+
+        # 3) Create an unapproved (lab-only) skill and an oversized (>5.5 KB) approved skill
+        lab_only = json.loads(
+            self._req(
+                "/api/skills/create",
+                method="POST",
+                body={
+                    "name": "draft-unapproved",
+                    "description": "Henüz onaylanmamış taslak",
+                    "body": "LAB_SECRET_SHOULD_NOT_INJECT",
+                    "auto_approve": False,
+                    "confirmed": True,
+                },
+            ).read()
+        )
+        self.assertFalse(lab_only["approved"])
+
+        oversized = json.loads(
+            self._req(
+                "/api/skills/create",
+                method="POST",
+                body={
+                    "name": "huge-skill",
+                    "description": "Çok büyük beceri",
+                    "body": "## Uzun Kural\n" + ("A" * 6200),
+                    "auto_approve": True,
+                    "confirmed": True,
+                },
+            ).read()
+        )
+        self.assertTrue(oversized["approved"])
+
+        # 4) Attach approved + lab + oversized skills to chat and verify direct chat only injects approved+intact+within-limit V2!
+        seen = []
+
+        def responder(profile, req):
+            seen.append((req.instruction, req.prompt))
+            return "Skill kurallarına göre yanıt hazır."
+
+        from polyoffice.budget_guard import ProviderKind
+
+        self.server.backend.registry._adapters[ProviderKind.MOCK] = MockProviderAdapter(responder=responder)
+
+        chat = json.loads(
+            self._req(
+                "/api/chats",
+                method="POST",
+                body={
+                    "project": "SkillChatProj",
+                    "title": "Skill Sohbeti",
+                    "mode": "chat",
+                    "skills": ["unity-c-oynanis", "draft-unapproved", "huge-skill"],
+                },
+            ).read()
+        )["chat"]
+        self.assertEqual(chat["skills"], ["unity-c-oynanis", "draft-unapproved", "huge-skill"])
+
+        resp = json.loads(
+            self._req(
+                f"/api/chats/{chat['id']}/send",
+                method="POST",
+                body={
+                    "project": "SkillChatProj",
+                    "content": "Oyuncu zıplama mekaniğini tasarla.",
+                    "account_id": "mock-local",
+                    "model": "mock-coder",
+                    "confirmed": True,
+                },
+            ).read()
+        )
+        self.assertEqual(resp["active_skills"], ["unity-c-oynanis"])
+        skipped_map = {x["name"]: x["reason"] for x in resp["skipped_skills"]}
+        self.assertEqual(skipped_map.get("draft-unapproved"), "not_approved_or_archived")
+        self.assertEqual(skipped_map.get("huge-skill"), "skill_size")
+
+        for _ in range(40):
+            cur = json.loads(self._req(f"/api/chats/{chat['id']}?project=SkillChatProj").read())["chat"]
+            if len(cur["messages"]) >= 2:
+                break
+            time.sleep(0.05)
+
+        self.assertEqual(len(seen), 1)
+        inst, prm = seen[0]
+        self.assertIn("AKTİF ONAYLI SKILL SETLERİ", inst)
+        self.assertIn("UNITY_CUSTOM_SKILL_MARKER_V2", prm)
+        self.assertNotIn("UNITY_CUSTOM_SKILL_MARKER_V1", prm)
+        self.assertNotIn("LAB_SECRET_SHOULD_NOT_INJECT", prm)
+        self.assertEqual(cur["messages"][1]["meta"]["skills"], ["unity-c-oynanis"])
+
+        # 5) Local planner must auto-match custom skill AND honor chat-attached skills without crashing on revision!
+        draft = json.loads(
+            self._req(
+                "/api/plan/local",
+                method="POST",
+                body={
+                    "project": "SkillChatProj",
+                    "chat_id": chat["id"],
+                    "goal": "Unity oyun mekaniği sınıfı yaz",
+                    "manager_choice": {"account_id": "mock-local", "model": "mock-manager", "effort": "medium"},
+                    "max_revisions": 0,
+                },
+            ).read()
+        )["draft"]
+        self.assertIn("unity-c-oynanis", draft["manager"]["skills"])
+        self.assertTrue(any("unity-c-oynanis" in m["skills"] for m in draft["members"]))
+
+        # 6) Archiving the older unused V1 revision works cleanly and hides it
+        arch = json.loads(
+            self._req(
+                f"/api/skills/{created['id']}/archive",
+                method="POST",
+                body={"restore": False, "confirmed": True},
+            ).read()
+        )
+        self.assertTrue(arch["archived"])
+
+    def test_memory_store_migrates_legacy_chat_thread_without_skills_column(self):
+        import sqlite3
+
+        db_path = self.root / "legacy-memory.sqlite"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            """CREATE TABLE chat_thread(
+                id TEXT PRIMARY KEY,
+                project TEXT NOT NULL,
+                title TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'team',
+                model_choice_json TEXT NOT NULL DEFAULT '{}',
+                draft_json TEXT NOT NULL DEFAULT '',
+                pinned INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO chat_thread VALUES('chat-old','Proj','Eski Sohbet','chat','{}','',0,100,100)"
+        )
+        conn.commit()
+        conn.close()
+
+        store = MemoryStore(db_path)
+        try:
+            got = store.get_chat("chat-old", project="Proj")
+            self.assertEqual(got["skills"], [])
+            upd = store.update_chat("chat-old", project="Proj", skills=["unity-csharp-gameplay"])
+            self.assertEqual(upd["skills"], ["unity-csharp-gameplay"])
+        finally:
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -335,20 +335,11 @@
       .join(' ');
   }
 
-  function isCodexCodingModel(baseSlug) {
-    const low = String(baseSlug || '').toLowerCase();
-    return low.includes('codex') || low.includes('-sol') || low.includes('terra');
-  }
-
   function classifyModelBadge(item) {
-    const low = String(item.base || item.model || '').toLowerCase();
     if (item.kind === 'ollama_local') return { cls: 'mp-tag-local', text: 'Yerel · 0 İnternet' };
     if (item.is_paid_api) return { cls: 'mp-tag-paid', text: 'Ücretli API' };
     if (item.kind === 'codex_cli') {
-      if (isCodexCodingModel(low)) {
-        return { cls: 'mp-tag-codex', text: 'Codex · Kod' };
-      }
-      return { cls: 'mp-tag-chat', text: 'Sohbet · 0 TL API' };
+      return { cls: 'mp-tag-codex', text: 'Codex · 0 TL API' };
     }
     if (item.kind === 'antigravity_cli' || item.kind === 'gemini_cli' || item.kind === 'claude_cli') {
       return { cls: 'mp-tag-chat', text: 'Abonelik · 0 TL API' };
@@ -561,12 +552,8 @@
 
       const groups = [
         {
-          title: '💬 GPT Sohbet Modelleri (ChatGPT Abonelik · API 0 TL)',
-          items: filtered.filter((e) => e.family === 'openai' && e.kind !== 'mock' && !e.is_paid_api && !isCodexCodingModel(e.base)),
-        },
-        {
-          title: '⌨️ Codex Kodlama Modelleri (ChatGPT Abonelik)',
-          items: filtered.filter((e) => e.family === 'openai' && e.kind !== 'mock' && !e.is_paid_api && isCodexCodingModel(e.base)),
+          title: '⌨️ Codex CLI (OpenAI · ChatGPT Abonelik)',
+          items: filtered.filter((e) => e.family === 'openai' && e.kind !== 'mock' && !e.is_paid_api),
         },
         {
           title: '✦ Google Gemini (Antigravity / CLI)',
@@ -646,8 +633,7 @@
         </div>
         <div class="mp-list">${listHtml}</div>
         <div class="mp-pop-footer">
-          <span>Abonelik CLI: API token faturası 0 TL</span>
-          <a class="mp-web-link" href="https://chatgpt.com" target="_blank" rel="noopener noreferrer">Klasik ChatGPT Web ↗</a>
+          <span>Abonelik CLI: ek API token faturası 0 TL</span>
         </div>
       `;
 
@@ -930,6 +916,17 @@
       await loadMemories();
     });
 
+    es.addEventListener('skills_updated', async () => {
+      try {
+        const data = await api(`/api/bootstrap?project=${encodeURIComponent(state.project)}`);
+        state.bootstrap = data;
+        updateModelSelectors();
+        renderPlannerQuickStats();
+        renderActiveChatSkills();
+        if (state.view === 'skills') await loadSkills();
+      } catch {}
+    });
+
     es.addEventListener('chat_delta', (e) => {
       const d = JSON.parse(e.data);
       if (d.project !== state.project) return;
@@ -1034,6 +1031,8 @@
         method: 'POST',
         body: {
           project: state.project,
+          chat_id: state.activeChatId || '',
+          skills: state.activeChat?.skills || [],
           goal,
           manager_choice: selectedManagerChoice(),
           allow_paid_api: $('chkAllowPaid').checked,
@@ -1095,6 +1094,8 @@
         method: 'POST',
         body: {
           project: state.project,
+          chat_id: state.activeChatId || '',
+          skills: state.activeChat?.skills || [],
           goal,
           manager_choice: mgr,
           allow_paid_api: $('chkAllowPaid').checked,
@@ -1283,6 +1284,8 @@
         method: 'POST',
         body: {
           project: state.project,
+          chat_id: state.activeChatId || '',
+          skills: state.activeChat?.skills || [],
           goal,
           manager_choice: selectedManagerChoice(),
           allow_paid_api: $('chkAllowPaid').checked,
@@ -1603,6 +1606,8 @@
           method: 'POST',
           body: {
             project: state.project,
+            chat_id: state.activeChatId || '',
+            skills: state.activeChat?.skills || [],
             goal,
             manager_choice: selectedManagerChoice(),
             allow_paid_api: $('chkAllowPaid').checked,
@@ -1772,7 +1777,7 @@
     renderInlinePlanReadyCard();
     if ($('goalInput')) {
       $('goalInput').placeholder = isChat
-        ? 'Doğrudan sor (GPT Sohbet · Gemini · Claude · Ollama)… Enter ile gönder, Shift+Enter yeni satır'
+        ? 'Doğrudan sor (Codex CLI · Gemini · Claude · Ollama)… Enter ile gönder, Shift+Enter yeni satır'
         : 'Ekip görevini yaz… AI Planla / Hızlı Plan ile ekip kur veya Ctrl+Enter ile başlat';
     }
   }
@@ -1837,7 +1842,7 @@
             </div>
             <div class="chat-item-meta">
               <span class="chat-mode-tag ${modeCls}">${modeTxt}</span>
-              <span>${c.message_count || 0} mesaj${c.has_draft ? ' · Planlı' : ''}</span>
+              <span>${c.message_count || 0} mesaj${c.has_draft ? ' · Planlı' : ''}${(c.skills || []).length ? ` · ✦ ${c.skills.length}` : ''}</span>
             </div>
           </div>`;
       })
@@ -1928,6 +1933,7 @@
 
       renderChatList();
       renderChatThread();
+      renderActiveChatSkills();
       renderInlinePlanReadyCard();
       scrollChatToBottom(true);
       if (!silent) setView('planner');
@@ -2009,7 +2015,7 @@
     scrollChatToBottom(true);
 
     try {
-      await api(`/api/chats/${encodeURIComponent(cid)}/send`, {
+      const res = await api(`/api/chats/${encodeURIComponent(cid)}/send`, {
         method: 'POST',
         body: {
           project: state.project,
@@ -2017,11 +2023,23 @@
           account_id: mc.account_id,
           model: mc.model,
           effort: mc.effort,
+          skills: state.activeChat?.skills || [],
           include_files: $('chkIncludeFiles').checked,
-          allow_paid_api: Boolean(acc.is_paid_api && ($('chkAllowPaid').checked || true)),
+          allow_paid_api: Boolean(acc.is_paid_api),
           confirmed: true,
         },
       });
+      if ((res.skipped_skills || []).length) {
+        const whyMap = {
+          skill_size: '5.5 KB boyut sınırını aşıyor',
+          context_budget: 'toplam Skill bağlam bütçesi doldu',
+          not_approved_or_archived: 'onaylı değil veya arşivli',
+          integrity_mismatch: 'bütünlük doğrulanamadı',
+          credential_blocked: 'hassas anahtar/sır içeriyor',
+        };
+        const msg = res.skipped_skills.map((x) => `${x.name} (${whyMap[x.reason] || x.reason})`).join(', ');
+        toast(`Bazı Skill'ler eklenmedi: ${msg}`, 'warn', 6500);
+      }
     } catch (err) {
       delete state.directChatStreaming[cid];
       if ($('btnStopDirectChat')) $('btnStopDirectChat').classList.add('hidden');
@@ -2073,7 +2091,18 @@
         let liveClass = '';
         let tokText = m.usage?.total_tokens ? `${fmtNum(m.usage.total_tokens)} tok` : '';
         const acc = accountById(m.account_id);
-        const billingTag = acc && !acc.is_paid_api && acc.kind !== 'mock' ? 'Abonelik (0 TL API)' : acc?.is_paid_api ? 'Ücretli API' : '';
+        const billingTag =
+          acc?.kind === 'ollama_local'
+            ? 'Yerel · 0 İnternet'
+            : acc && !acc.is_paid_api && acc.kind !== 'mock'
+            ? 'Abonelik (0 TL API)'
+            : acc?.is_paid_api
+            ? 'Ücretli API'
+            : '';
+        const msgSkills = Array.isArray(m.meta?.skills) ? m.meta.skills : [];
+        const msgSkillsHtml = msgSkills.length
+          ? `<span class="chat-turn-skills-row">${msgSkills.map((sn) => `<span class="msg-skill-badge" title="Bu yanıtta aktif Skill">✦ ${esc(sn)}</span>`).join('')}</span>`
+          : '';
 
         if (isCurrentJob) {
           const j = state.currentJob;
@@ -2141,6 +2170,7 @@
                 <span class="chat-model-badge"><span class="mp-dot fam-${esc(fam)}"></span>${esc(modelTitle)}</span>
                 ${m.account_label ? `<span class="muted-sm">· ${esc(m.account_label)}</span>` : ''}
                 <span class="chat-mode-tag ${m.mode === 'chat' ? 'mode-chat' : 'mode-team'}">${m.mode === 'chat' ? 'Doğrudan Sohbet' : 'Çoklu Ajan Ekibi'}</span>
+                ${msgSkillsHtml}
                 ${billingTag ? `<span class="muted-sm">· ${esc(billingTag)}</span>` : ''}
                 ${tokText ? `<span class="muted-sm">· ${esc(tokText)}</span>` : ''}
               </div>
@@ -2215,6 +2245,206 @@
         setView('files');
       };
     });
+  }
+
+  // ---- In-Chat Skill Set Attachment (Direct Chat + Multi-Agent Team) ----
+  function renderActiveChatSkills() {
+    const skills = state.activeChat?.skills || [];
+    const btn = $('btnChatSkills');
+    const badge = $('chatSkillsCountBadge');
+    const strip = $('chatActiveSkillsStrip');
+    if (badge) {
+      badge.textContent = String(skills.length);
+      badge.classList.toggle('hidden', skills.length === 0);
+    }
+    if (btn) btn.classList.toggle('has-skills', skills.length > 0);
+    if (!strip) return;
+    if (!skills.length) {
+      strip.classList.add('hidden');
+      strip.innerHTML = '';
+      return;
+    }
+    const approvedMap = new Map((state.bootstrap?.approved_skills || []).map((s) => [s.name, s]));
+    strip.classList.remove('hidden');
+    strip.innerHTML = `
+      <span class="chat-skills-label">Aktif Skill'ler:</span>
+      ${skills
+        .map((name) => {
+          const info = approvedMap.get(name);
+          const warn = !info || info.oversized;
+          const title = !info
+            ? 'Bu Skill artık onaylı değil veya arşivli'
+            : info.oversized
+            ? `${info.description || name} (UYARI: ${(info.utf8_bytes / 1024).toFixed(1)} KB > 5.5 KB sınırı)`
+            : info.description || name;
+          return `<span class="chat-skill-pill ${warn ? 'is-warn' : ''}" title="${esc(title)}">
+            <span>✦ ${esc(name)}</span>
+            <button type="button" class="chat-skill-pill-x" data-rm-cskill="${esc(name)}" title="Bu sohbetten çıkar" aria-label="Çıkar">×</button>
+          </span>`;
+        })
+        .join('')}
+      <button type="button" id="btnAddMoreChatSkill" class="btn btn-sm btn-ghost" style="padding:2px 7px;font-size:11px;">+ Düzenle</button>
+    `;
+    strip.querySelectorAll('[data-rm-cskill]').forEach((b) => {
+      b.onclick = () => {
+        const next = skills.filter((x) => x !== b.dataset.rmCskill);
+        setActiveChatSkills(next);
+      };
+    });
+    if ($('btnAddMoreChatSkill')) $('btnAddMoreChatSkill').onclick = openChatSkillsDrawer;
+  }
+
+  async function setActiveChatSkills(nextSkills, { silent = false } = {}) {
+    if (!state.activeChatId || !state.project) return;
+    const clean = [...new Set((nextSkills || []).map((s) => String(s || '').trim().toLowerCase()).filter(Boolean))].slice(0, 6);
+    try {
+      const res = await api(`/api/chats/${encodeURIComponent(state.activeChatId)}/update`, {
+        method: 'POST',
+        body: { project: state.project, skills: clean },
+      });
+      if (state.activeChat && state.activeChat.id === res.chat.id) {
+        state.activeChat.skills = res.chat.skills || clean;
+      }
+      renderActiveChatSkills();
+      await loadChats(state.activeChatId);
+      if (!silent) {
+        toast(
+          clean.length
+            ? `${clean.length} Skill bu sohbete eklendi (model değişse de korunur).`
+            : 'Sohbetteki aktif Skill seçimleri temizlendi.',
+          'ok',
+          3200
+        );
+      }
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  async function toggleActiveChatSkill(skillName) {
+    if (!state.activeChatId) await createNewChat(state.workMode || 'chat');
+    const cur = [...(state.activeChat?.skills || [])];
+    const idx = cur.indexOf(skillName);
+    if (idx >= 0) {
+      cur.splice(idx, 1);
+    } else {
+      if (cur.length >= 6) return toast('Bir sohbete en fazla 6 Skill eklenebilir.', 'warn');
+      cur.push(skillName);
+    }
+    await setActiveChatSkills(cur);
+  }
+
+  async function openChatSkillsDrawer() {
+    if (!state.activeChatId && state.project) await createNewChat(state.workMode || 'chat');
+    const approved = state.bootstrap?.approved_skills || [];
+    const selected = new Set(state.activeChat?.skills || []);
+    let query = '';
+
+    const renderList = () => {
+      const q = query.trim().toLowerCase();
+      const filtered = approved.filter(
+        (s) => !q || s.name.toLowerCase().includes(q) || (s.description || '').toLowerCase().includes(q)
+      );
+      const wrap = $('chatSkillPickList');
+      if (!wrap) return;
+      if (!approved.length) {
+        wrap.innerHTML = `
+          <div class="empty-inline" style="text-align:center;padding:18px;">
+            <p style="margin:0 0 10px;">Henüz onaylı Skill yok.</p>
+            <button type="button" id="_csLoadSamples" class="btn btn-sm btn-secondary">15 Örnek Skill'i Yükle</button>
+          </div>`;
+        if ($('_csLoadSamples')) {
+          $('_csLoadSamples').onclick = async () => {
+            await loadSampleSkills();
+            openChatSkillsDrawer();
+          };
+        }
+        return;
+      }
+      if (!filtered.length) {
+        wrap.innerHTML = '<div class="empty-inline">Aramanla eşleşen onaylı Skill bulunamadı.</div>';
+        return;
+      }
+      wrap.innerHTML = filtered
+        .map((s) => {
+          const isSel = selected.has(s.name);
+          const kb = ((s.utf8_bytes || 0) / 1024).toFixed(1);
+          const warnPill = s.oversized
+            ? '<span class="pill pill-amber" title="5.5 KB bağlam sınırını aştığı için sohbete enjekte edilmez">&gt; 5.5 KB</span>'
+            : `<span class="muted-sm mono">${kb} KB</span>`;
+          return `
+            <label class="skill-pick-row ${isSel ? 'selected' : ''}" data-spk="${esc(s.name)}">
+              <input type="checkbox" class="cs-pick-cb" value="${esc(s.name)}" ${isSel ? 'checked' : ''} />
+              <div class="skill-pick-info">
+                <div class="skill-pick-top">
+                  <span class="skill-pick-name">${esc(s.name)}</span>
+                  ${warnPill}
+                </div>
+                <div class="skill-pick-desc">${esc(s.description || 'Açıklama yok.')}</div>
+              </div>
+            </label>`;
+        })
+        .join('');
+
+      wrap.querySelectorAll('.cs-pick-cb').forEach((cb) => {
+        cb.onchange = () => {
+          const nm = cb.value;
+          if (cb.checked) {
+            if (selected.size >= 6) {
+              cb.checked = false;
+              return toast('Bir sohbete en fazla 6 Skill bağlanabilir.', 'warn');
+            }
+            selected.add(nm);
+          } else {
+            selected.delete(nm);
+          }
+          const row = cb.closest('.skill-pick-row');
+          if (row) row.classList.toggle('selected', cb.checked);
+          if ($('_csCountHint')) $('_csCountHint').textContent = `${selected.size} / 6 seçili`;
+        };
+      });
+    };
+
+    openDrawer(
+      'Sohbet İçin Skill Setleri',
+      'Seçtiğin onaylı Skill’ler Doğrudan Sohbet ve Çoklu Ajan Ekibi modlarında otomatik uygulanır',
+      `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+          <input id="_csSearch" type="search" class="input-dark" style="flex:1;min-width:170px;" placeholder="Skill ara (örn: unity, qa, security, python…)" />
+          <button type="button" id="_csNewSkill" class="btn btn-sm btn-secondary">+ Yeni Skill Oluştur</button>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+          <span class="muted-sm">Yalnızca statik güvenlik analizinden geçmiş onaylı Skill’ler kullanılabilir.</span>
+          <span id="_csCountHint" class="pill pill-violet">${selected.size} / 6 seçili</span>
+        </div>
+        <div id="chatSkillPickList" class="skill-picker-list"></div>
+      `,
+      `
+        <button type="button" class="btn btn-ghost" id="_csClear" style="margin-right:auto;">Temizle</button>
+        <button type="button" class="btn btn-ghost" id="_csCancel">Vazgeç</button>
+        <button type="button" class="btn btn-primary" id="_csSave">Sohbete Uygula</button>
+      `
+    );
+
+    renderList();
+    $('_csSearch').oninput = (ev) => {
+      query = ev.target.value;
+      renderList();
+    };
+    $('_csNewSkill').onclick = () => {
+      closeDrawer();
+      openNewSkillModal({ attachToChat: true });
+    };
+    $('_csClear').onclick = () => {
+      selected.clear();
+      if ($('_csCountHint')) $('_csCountHint').textContent = '0 / 6 seçili';
+      renderList();
+    };
+    $('_csCancel').onclick = closeDrawer;
+    $('_csSave').onclick = async () => {
+      closeDrawer();
+      await setActiveChatSkills([...selected]);
+    };
   }
 
   // ---- Shared Project Memory UI ----
@@ -3206,9 +3436,12 @@
 
   function renderSkillsGrid() {
     const q = ($('skillSearch').value || '').trim().toLowerCase();
+    const activeSet = new Set(state.activeChat?.skills || []);
     const list = state.skills.filter((s) => {
       if (state.skillFilter === 'approved' && (s.state !== 'approved' || s.archived)) return false;
       if (state.skillFilter === 'lab' && s.state !== 'lab') return false;
+      if (state.skillFilter === 'archived' && !s.archived) return false;
+      if (state.skillFilter === 'all' && s.archived) return false;
       if (q && !`${s.name} ${s.description} ${s.content}`.toLowerCase().includes(q)) return false;
       return true;
     });
@@ -3219,26 +3452,32 @@
         <div class="empty-blueprint" style="grid-column:1/-1;">
           <div class="empty-icon">✦</div>
           <div class="empty-title">Gösterilecek Skill bulunamadı</div>
-          <div class="empty-desc"><strong>15 Örnek Skill'i Yükle</strong> düğmesine basarak yazılım, mimari, QA, güvenlik, Verilog, UX ve analiz Skill'lerini anında ekleyebilirsin.</div>
+          <div class="empty-desc"><strong>15 Örnek Skill'i Yükle</strong> veya <strong>+ Yeni Skill</strong> ile yazılım, oyun (Unity), mimari, QA ve sohbet Skill'lerini ekleyebilirsin.</div>
         </div>`;
       return;
     }
 
     grid.innerHTML = list
-      .map(
-        (s) => `
-        <div class="skill-card" data-sid="${esc(s.id)}">
+      .map((s) => {
+        const kb = ((s.utf8_bytes || 0) / 1024).toFixed(1);
+        const inChat = !s.archived && s.state === 'approved' && activeSet.has(s.name);
+        return `
+        <div class="skill-card ${s.archived ? 'is-archived' : ''}" data-sid="${esc(s.id)}">
           <div class="skill-card-head">
             <span class="skill-card-name">${esc(s.name)}</span>
-            <span class="pill ${statePillClass(s.state)}">${esc(stateLabel(s.state))}</span>
+            <span style="display:inline-flex;gap:4px;flex-wrap:wrap;">
+              ${inChat ? '<span class="pill pill-violet">✦ Sohbette</span>' : ''}
+              ${s.archived ? '<span class="pill pill-muted">Arşivli</span>' : `<span class="pill ${statePillClass(s.state)}">${esc(stateLabel(s.state))}</span>`}
+              ${s.oversized ? '<span class="pill pill-amber">&gt;5.5 KB</span>' : ''}
+            </span>
           </div>
           <div class="skill-card-desc">${esc(s.description || 'Açıklama yok.')}</div>
           <div class="skill-card-foot">
-            <span>Kaynak: ${esc(s.source)}</span>
+            <span>${esc(s.source)} · ${kb} KB</span>
             <span style="color:var(--accent-violet);font-weight:600;">İncele →</span>
           </div>
-        </div>`
-      )
+        </div>`;
+      })
       .join('');
 
     grid.querySelectorAll('.skill-card').forEach((c) => {
@@ -3249,18 +3488,104 @@
   function openSkillDrawer(sid) {
     const s = state.skills.find((x) => x.id === sid);
     if (!s) return;
-    const footer = s.state === 'lab'
-      ? `<button class="btn btn-danger" id="btnRejectSk">Reddet</button>
-         <button class="btn btn-emerald" id="btnApproveSk">Onayla ve Aktifleştir</button>`
-      : `<button class="btn btn-ghost" id="btnCloseSk">Kapat</button>`;
+    const rep = s.report || {};
+    const kb = ((s.utf8_bytes || (s.content || '').length) / 1024).toFixed(2);
+    const maxKb = ((s.max_skill_bytes || 5500) / 1024).toFixed(1);
+    const failedChecks = Object.entries(rep.checks || {}).filter(([, ok]) => !ok).map(([k]) => k);
+    const flags = rep.flags || [];
+    const warnings = rep.warnings || [];
+    const inChat = (state.activeChat?.skills || []).includes(s.name);
+
+    const reportHtml = `
+      <div class="skill-report-box">
+        <div class="skill-report-meta">
+          <span class="pill ${s.archived ? 'pill-muted' : statePillClass(s.state)}">${s.archived ? 'Arşivli' : esc(stateLabel(s.state))}</span>
+          <span class="pill ${s.oversized ? 'pill-amber' : 'pill-sky'}">Boyut: ${kb} / ${maxKb} KB</span>
+          ${s.digest ? `<span class="muted-sm mono">sha256:${esc(s.digest)}</span>` : ''}
+        </div>
+        ${failedChecks.length ? `<div class="skill-report-err">✕ Başarısız kontroller: <span class="mono">${esc(failedChecks.join(', '))}</span></div>` : ''}
+        ${flags.length ? `<div class="skill-report-err">🛡 Güvenlik uyarısı (${flags.length} riskli kalıp yakalandı — otomatik onay engellendi)</div>` : ''}
+        ${warnings.map((w) => `<div class="skill-report-warn">⚠ ${esc(w)}</div>`).join('')}
+      </div>
+    `;
+
+    let footer = '<button class="btn btn-ghost" id="btnCloseSk">Kapat</button>';
+    if (s.state === 'lab') {
+      footer = `
+        <button class="btn btn-danger" id="btnRejectSk">Reddet</button>
+        <button class="btn btn-emerald" id="btnApproveSk">Onayla ve Aktifleştir</button>`;
+    } else if (s.state === 'approved' && !s.archived) {
+      footer = `
+        <button class="btn btn-ghost" id="btnArchiveSk" style="margin-right:auto;">Arşivle</button>
+        <button class="btn btn-secondary" id="btnReviseSk">✎ Yeni Sürüm</button>
+        <button class="btn btn-primary" id="btnAttachSk">${inChat ? '✓ Sohbetten Çıkar' : '✦ Aktif Sohbete Ekle'}</button>`;
+    } else if (s.archived) {
+      footer = `
+        <button class="btn btn-ghost" id="btnCloseSk">Kapat</button>
+        <button class="btn btn-emerald" id="btnRestoreSk">Arşivden Çıkar</button>`;
+    }
 
     openDrawer(
       s.name,
-      `Durum: ${stateLabel(s.state)} · Kaynak: ${s.source}`,
-      `<pre class="mono" style="background:var(--bg-void);padding:12px;border-radius:8px;border:1px solid var(--border-subtle);white-space:pre-wrap;font-size:12px;margin:0;">${esc(s.content)}</pre>`,
+      `Durum: ${s.archived ? 'Arşivli' : stateLabel(s.state)} · Kaynak: ${s.source}`,
+      `${reportHtml}<pre class="mono" style="background:var(--bg-void);padding:12px;border-radius:8px;border:1px solid var(--border-subtle);white-space:pre-wrap;font-size:12px;margin:0;">${esc(s.content)}</pre>`,
       footer
     );
     if ($('btnCloseSk')) $('btnCloseSk').onclick = closeDrawer;
+    if ($('btnAttachSk')) {
+      $('btnAttachSk').onclick = async () => {
+        await toggleActiveChatSkill(s.name);
+        closeDrawer();
+        renderSkillsGrid();
+      };
+    }
+    if ($('btnReviseSk')) {
+      $('btnReviseSk').onclick = () => {
+        closeDrawer();
+        openNewSkillModal({ reviseSkill: s });
+      };
+    }
+    if ($('btnArchiveSk')) {
+      $('btnArchiveSk').onclick = async () => {
+        const ok = await confirmModal(
+          'Skill Sürümünü Arşivle',
+          `<p><strong class="mono">${esc(s.name)}</strong> arşivlenecek ve yeni sohbet/plan seçimlerinde gizlenecek. İstediğin zaman "Arşivli" sekmesinden geri alabilirsin.</p>`,
+          'Arşivle',
+          'btn-danger'
+        );
+        if (!ok) return;
+        try {
+          const res = await api(`/api/skills/${encodeURIComponent(sid)}/archive`, {
+            method: 'POST',
+            body: { restore: false, confirmed: true },
+          });
+          state.skills = res.skills;
+          closeDrawer();
+          renderSkillsGrid();
+          await loadBootstrap(state.project);
+          toast(`Skill arşivlendi: ${s.name}`, 'ok');
+        } catch (err) {
+          toast(err.message, 'err', 6000);
+        }
+      };
+    }
+    if ($('btnRestoreSk')) {
+      $('btnRestoreSk').onclick = async () => {
+        try {
+          const res = await api(`/api/skills/${encodeURIComponent(sid)}/archive`, {
+            method: 'POST',
+            body: { restore: true, confirmed: true },
+          });
+          state.skills = res.skills;
+          closeDrawer();
+          renderSkillsGrid();
+          await loadBootstrap(state.project);
+          toast(`Skill arşivden çıkarıldı: ${s.name}`, 'ok');
+        } catch (err) {
+          toast(err.message, 'err', 6000);
+        }
+      };
+    }
     if ($('btnApproveSk')) {
       $('btnApproveSk').onclick = async () => {
         try {
@@ -3274,7 +3599,7 @@
           await loadBootstrap(state.project);
           toast(`Skill onaylandı: ${s.name}`, 'ok');
         } catch (err) {
-          toast(err.message, 'err');
+          toast(err.message, 'err', 6000);
         }
       };
     }
@@ -3304,50 +3629,157 @@
     }
   }
 
-  function openNewSkillModal() {
+  function stripSkillFrontmatterBody(content) {
+    const lines = String(content || '').split(/\r?\n/);
+    if (lines[0]?.trim() === '---') {
+      const end = lines.slice(1).findIndex((l) => l.trim() === '---');
+      if (end >= 0) return lines.slice(end + 2).join('\n').trim();
+    }
+    return String(content || '').trim();
+  }
+
+  function previewSkillSlug(raw) {
+    const tr = { ç: 'c', ğ: 'g', ı: 'i', İ: 'i', ö: 'o', ş: 's', ü: 'u', Ç: 'c', Ğ: 'g', Ö: 'o', Ş: 's', Ü: 'u' };
+    return String(raw || '')
+      .replace(/[çğıİöşüÇĞÖŞÜ]/g, (c) => tr[c] || c)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 64);
+  }
+
+  function openNewSkillModal(opts = {}) {
+    const attachToChat = Boolean(opts.attachToChat);
+    const reviseSkill = opts.reviseSkill || null;
+    let inputMode = 'form';
+
+    const title = reviseSkill
+      ? `Skill Yeni Sürüm · ${reviseSkill.name}`
+      : attachToChat
+      ? 'Yeni Skill Oluştur ve Sohbete Ekle'
+      : 'Yeni Özel Skill Oluştur';
+
+    const initBody = reviseSkill ? stripSkillFrontmatterBody(reviseSkill.content) : '';
+    const initDesc = reviseSkill ? reviseSkill.description || '' : '';
+    const initRaw = reviseSkill ? reviseSkill.content || '' : '';
+
     openModal(
-      'Yeni Özel Skill Oluştur',
+      title,
       `
-        <div class="form-field">
-          <label>Skill Adı (küçük harf, tireli — örn: python-clean-code)</label>
-          <input id="skName" class="input-dark mono" placeholder="python-clean-code" />
+        <div class="seg-toggle seg-sm" id="skModeToggle" style="margin-bottom:10px;">
+          <button type="button" class="seg-btn active" data-skm="form">Form ile Oluştur</button>
+          <button type="button" class="seg-btn" data-skm="raw">SKILL.md Yapıştır</button>
         </div>
-        <div class="form-field">
-          <label>Kısa Açıklama</label>
-          <input id="skDesc" class="input-dark" placeholder="Temiz, test edilebilir Python kodu yazma standartları" />
+        <div id="skFormPane">
+          <div class="form-field">
+            <label>Skill Adı <span id="skSlugHint" class="muted-sm mono" style="margin-left:6px;">${reviseSkill ? esc(reviseSkill.name) : ''}</span></label>
+            <input id="skName" class="input-dark mono" value="${esc(reviseSkill?.name || '')}" ${reviseSkill ? 'disabled' : ''} placeholder="ör. unity-csharp-gameplay veya samimi-sohbet" />
+          </div>
+          <div class="form-field">
+            <label>Kısa Açıklama</label>
+            <input id="skDesc" class="input-dark" value="${esc(initDesc)}" placeholder="Bu Skill ne zaman ve hangi kurallarla kullanılmalı?" />
+          </div>
+          <div class="form-field">
+            <label>Skill Yönergesi (Markdown · önerilen &lt; 5.5 KB)</label>
+            <textarea id="skBody" class="form-textarea mono" rows="7" placeholder="## Kurallar\n- Tüm fonksiyonlarda tip açıklaması kullan\n- Kenar durumları için unittest yaz">${esc(initBody)}</textarea>
+          </div>
         </div>
-        <div class="form-field">
-          <label>Skill Yönergesi (Markdown)</label>
-          <textarea id="skBody" class="form-textarea mono" rows="7" placeholder="## Kurallar\n- Tüm fonksiyonlarda tip açıklaması kullan\n- Kenar durumları için unittest yaz"></textarea>
+        <div id="skRawPane" class="hidden">
+          <div class="form-field">
+            <label>Tam SKILL.md İçeriği (YAML frontmatter: name + description zorunlu)</label>
+            <textarea id="skRawMd" class="form-textarea mono" rows="11" placeholder="---\nname: unity-csharp-gameplay\ndescription: Unity C# oyun mekaniği kuralları\n---\n\n## Kurallar\n- ...">${esc(initRaw)}</textarea>
+          </div>
         </div>
-        <label class="chip-toggle">
-          <input type="checkbox" id="skAutoApprove" checked />
-          <span>Güvenlik analizinden geçerse doğrudan onayla</span>
-        </label>
+        <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+          <label class="chip-toggle">
+            <input type="checkbox" id="skAutoApprove" checked />
+            <span>Statik güvenlik analizinden geçerse doğrudan onayla</span>
+          </label>
+          ${
+            !reviseSkill
+              ? `<label class="chip-toggle">
+                   <input type="checkbox" id="skAttachChat" ${attachToChat ? 'checked' : ''} />
+                   <span>Onaylanırsa aktif sohbete hemen ekle</span>
+                 </label>`
+              : ''
+          }
+        </div>
       `,
       `<button class="btn btn-ghost" id="_skCancel">Vazgeç</button>
-       <button class="btn btn-primary" id="_skSave">Skill Oluştur</button>`
+       <button class="btn btn-primary" id="_skSave">${reviseSkill ? 'Yeni Sürüm Kaydet' : 'Skill Oluştur'}</button>`
     );
+
+    document.querySelectorAll('#skModeToggle .seg-btn').forEach((b) => {
+      b.onclick = () => {
+        inputMode = b.dataset.skm;
+        document.querySelectorAll('#skModeToggle .seg-btn').forEach((x) => x.classList.toggle('active', x === b));
+        $('skFormPane').classList.toggle('hidden', inputMode !== 'form');
+        $('skRawPane').classList.toggle('hidden', inputMode !== 'raw');
+      };
+    });
+    if ($('skName') && !reviseSkill) {
+      $('skName').oninput = () => {
+        const slug = previewSkillSlug($('skName').value);
+        if ($('skSlugHint')) $('skSlugHint').textContent = slug ? `→ ${slug}` : '';
+      };
+    }
+
     $('_skCancel').onclick = closeModal;
     $('_skSave').onclick = async () => {
       try {
-        const res = await api('/api/skills/create', {
-          method: 'POST',
-          body: {
-            name: $('skName').value.trim(),
-            description: $('skDesc').value.trim(),
-            body: $('skBody').value.trim(),
-            auto_approve: $('skAutoApprove').checked,
-            confirmed: true,
-          },
-        });
+        const payload =
+          inputMode === 'raw'
+            ? {
+                raw_markdown: $('skRawMd').value.trim(),
+                auto_approve: $('skAutoApprove').checked,
+                confirmed: true,
+                project: state.project,
+              }
+            : {
+                name: $('skName').value.trim(),
+                description: $('skDesc').value.trim(),
+                body: $('skBody').value.trim(),
+                auto_approve: $('skAutoApprove').checked,
+                confirmed: true,
+                project: state.project,
+              };
+        const endpoint = reviseSkill ? `/api/skills/${encodeURIComponent(reviseSkill.id)}/revise` : '/api/skills/create';
+        const res = await api(endpoint, { method: 'POST', body: payload });
         state.skills = res.skills;
         closeModal();
         renderSkillsGrid();
         await loadBootstrap(state.project);
-        toast('Yeni Skill eklendi!', 'ok');
+
+        const wantsAttach = !reviseSkill && Boolean($('skAttachChat')?.checked || attachToChat);
+        if (res.approved) {
+          if (wantsAttach && res.name) {
+            const next = [...new Set([...(state.activeChat?.skills || []), res.name])];
+            await setActiveChatSkills(next, { silent: true });
+            toast(`Skill onaylandı ve aktif sohbete eklendi: ${res.name}`, 'ok', 4200);
+          } else {
+            toast(
+              reviseSkill
+                ? `Yeni Skill sürümü onaylandı: ${res.name}`
+                : `Skill statik denetimden geçti ve onaylandı: ${res.name}`,
+              'ok',
+              4200
+            );
+          }
+          if ((res.warnings || []).length) {
+            toast(`Uyarı: ${res.warnings[0]}`, 'warn', 5500);
+          }
+        } else {
+          const reasons = [];
+          if ((res.failed_checks || []).length) reasons.push(`Kontrol: ${res.failed_checks.join(', ')}`);
+          if ((res.flags || []).length) reasons.push('Güvenlik kalıbı yakalandı');
+          toast(
+            `Skill Lab taslağı olarak kaydedildi ancak onaylanamadı${reasons.length ? ` (${reasons.join(' · ')})` : ''}. Skill Merkezi'nden inceleyin.`,
+            'warn',
+            7000
+          );
+        }
       } catch (err) {
-        toast(err.message, 'err', 5000);
+        toast(err.message, 'err', 5500);
       }
     };
   }
@@ -4400,9 +4832,10 @@
       }
     });
 
-    // Skills view
+    // Skills view & in-chat Skill Picker
+    if ($('btnChatSkills')) $('btnChatSkills').onclick = openChatSkillsDrawer;
     $('btnLoadSamples').onclick = loadSampleSkills;
-    $('btnNewSkill').onclick = openNewSkillModal;
+    $('btnNewSkill').onclick = () => openNewSkillModal();
     $('skillSearch').oninput = renderSkillsGrid;
     document.querySelectorAll('#skillFilterToggle .seg-btn').forEach((b) => {
       b.onclick = () => {

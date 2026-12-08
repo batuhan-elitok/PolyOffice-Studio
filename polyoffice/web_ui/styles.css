@@ -3825,3 +3825,187 @@ select option {
   display: flex;
   justify-content: center;
 }
+
+/* ===================================================================== */
+/* IN-CHAT SKILL ATTACHMENTS & ENHANCED SKILL CENTER                     */
+/* ===================================================================== */
+.btn-skill-dock {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(167, 139, 250, 0.34);
+  background: rgba(167, 139, 250, 0.08);
+  color: #ddd6fe;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all var(--ease);
+}
+.btn-skill-dock:hover {
+  border-color: rgba(167, 139, 250, 0.6);
+  background: rgba(167, 139, 250, 0.16);
+  color: #fff;
+}
+.btn-skill-dock.has-skills {
+  border-color: rgba(167, 139, 250, 0.65);
+  background: rgba(167, 139, 250, 0.18);
+  color: #f5f3ff;
+}
+.chat-skills-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  background: rgba(167, 139, 250, 0.06);
+  border: 1px solid rgba(167, 139, 250, 0.22);
+}
+.chat-skills-strip.hidden {
+  display: none;
+}
+.chat-skills-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: #c4b5fd;
+  margin-right: 2px;
+}
+.chat-skill-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px 2px 8px;
+  border-radius: 99px;
+  background: rgba(167, 139, 250, 0.16);
+  border: 1px solid rgba(167, 139, 250, 0.38);
+  color: #ede9fe;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+.chat-skill-pill.is-warn {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.42);
+  color: #fde68a;
+}
+.chat-skill-pill-x {
+  border: none;
+  background: transparent;
+  color: inherit;
+  opacity: 0.72;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 12px;
+  line-height: 1;
+}
+.chat-skill-pill-x:hover {
+  opacity: 1;
+}
+.chat-turn-skills-row {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.msg-skill-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: rgba(167, 139, 250, 0.13);
+  border: 1px solid rgba(167, 139, 250, 0.3);
+  color: #ddd6fe;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+.skill-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 54vh;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.skill-pick-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-void);
+  cursor: pointer;
+  transition: border-color var(--ease), background var(--ease);
+}
+.skill-pick-row:hover {
+  border-color: rgba(167, 139, 250, 0.45);
+}
+.skill-pick-row.selected {
+  border-color: rgba(167, 139, 250, 0.65);
+  background: rgba(167, 139, 250, 0.10);
+}
+.skill-pick-row input[type="checkbox"] {
+  margin-top: 3px;
+  accent-color: #a78bfa;
+}
+.skill-pick-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.skill-pick-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.skill-pick-name {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.skill-pick-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+.skill-report-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-void);
+  border: 1px solid var(--border-default);
+  margin-bottom: 12px;
+  font-size: 12px;
+}
+.skill-report-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.skill-report-warn {
+  color: #fde68a;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.skill-report-err {
+  color: #fca5a5;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.skill-card.is-archived {
+  opacity: 0.68;
+  border-style: dashed;
+}

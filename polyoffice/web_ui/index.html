@@ -185,7 +185,7 @@
                 <div id="chatEmptyWelcome" class="chat-empty-welcome">
                   <div class="chat-welcome-badge">PolyOffice Studio</div>
                   <h2>Nasıl yardımcı olayım?</h2>
-                  <p>İster <strong>Doğrudan Sohbet</strong> ile tek modelde (GPT-5.4, Gemini 4, Claude 5.5, Ollama) hızlı konuş, ister <strong>Çoklu Ajan Ekibi</strong> ile paralel ekip kur. Başka modele veya hesaba geçsen bile ortak proje hafızası korunur.</p>
+                  <p>İster <strong>Doğrudan Sohbet</strong> ile tek modelde (Codex CLI, Gemini 4, Claude 5.5, Ollama) hızlı konuş, ister <strong>Çoklu Ajan Ekibi</strong> ile paralel ekip kur. İhtiyaç halinde <strong>✦ Skill'ler</strong> ile sohbete özel kurallar ekleyebilirsin; başka modele veya hesaba geçsen bile ortak proje hafızası korunur.</p>
                   <div class="starter-row" id="starterPrompts" style="justify-content:center;margin-top:14px;">
                     <button type="button" class="starter-chip" data-prompt="Python ile görev/not yöneticisi CLI modülü (todo.py) ve unittest testlerini (test_todo.py) tasarla, uygula ve QA ile kenar durumları doğrula.">Python CLI + Test</button>
                     <button type="button" class="starter-chip" data-prompt="Mevcut proje için REST API mimarisi, veri şeması ve güvenlik tehdit modeli dokümanı (docs/architecture.md) hazırla ve Eleştirmen ile açıkları tara.">Mimari &amp; Güvenlik</button>
@@ -290,6 +290,11 @@
                       <button type="button" class="eff-chip" data-ieff="high">Yüksek</button>
                       <button type="button" class="eff-chip" data-ieff="xhigh">Maks</button>
                     </div>
+                    <button type="button" id="btnChatSkills" class="btn-skill-dock" title="Bu sohbete onaylı Skill Seti ekle veya düzenle">
+                      <span class="spark-icon">✦</span>
+                      <span>Skill'ler</span>
+                      <span id="chatSkillsCountBadge" class="inline-count hidden">0</span>
+                    </button>
                   </div>
 
                   <!-- Team-only compact settings -->
@@ -329,6 +334,9 @@
                     </label>
                   </div>
                 </div>
+
+                <!-- Active In-Chat Skills Strip (visible whenever 1+ skills are attached to this chat) -->
+                <div id="chatActiveSkillsStrip" class="chat-skills-strip hidden" aria-label="Aktif sohbet Skill'leri"></div>
 
                 <div class="composer-input-row">
                   <textarea id="goalInput" class="composer-textarea dock-textarea" rows="2" placeholder="Mesajını veya görevini yaz… (Enter / Ctrl+Enter gönder)"></textarea>
@@ -474,6 +482,7 @@
                 <button type="button" class="seg-btn active" data-sfilter="all">Tümü</button>
                 <button type="button" class="seg-btn" data-sfilter="approved">Onaylı</button>
                 <button type="button" class="seg-btn" data-sfilter="lab">Lab / Taslak</button>
+                <button type="button" class="seg-btn" data-sfilter="archived">Arşivli</button>
               </div>
             </div>
 
