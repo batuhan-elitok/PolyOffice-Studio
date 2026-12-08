@@ -155,73 +155,160 @@
       <!-- MAIN CONTENT STAGE (6 CUSTOM SCREENS) -->
       <main class="main-stage">
         <!-- ========================================================== -->
-        <!-- SCREEN 1: OFİS & OTOMATİK/MANUEL EKİP PLANLAYICI            -->
+        <!-- SCREEN 1: CHATGPT / ANTIGRAVITY CHAT + TEAM WORKSPACE      -->
         <!-- ========================================================== -->
         <section id="view-planner" class="screen active">
-          <div class="screen-scroll">
-            <div class="planner-hero">
-              <div class="hero-top">
-                <div class="chat-title-block">
-                  <div class="chat-title-row">
-                    <h1 class="hero-title" id="activeChatTitle">Genel Mimari &amp; Sohbet</h1>
-                    <button type="button" id="btnRenameActiveChat" class="icon-btn-sm" title="Sohbeti Yeniden Adlandır" aria-label="Sohbeti Yeniden Adlandır">✎</button>
-                    <button type="button" id="btnQuickNewChat" class="btn btn-sm btn-ghost" title="Bu projede yeni sohbet ve bağımsız mimari aç">+ Yeni Sohbet</button>
-                  </div>
-                  <p class="hero-sub">Her sohbette ayrı mimari veya doğrudan sohbet yürüt; başka modele ya da hesaba geçsen bile ortak proje hafızası korunur.</p>
+          <div class="chat-ws-shell">
+            <!-- FIXED TOP WORKSPACE HEADER -->
+            <div class="chat-ws-header">
+              <div class="chat-ws-head-left">
+                <h1 class="chat-ws-title" id="activeChatTitle">Genel Mimari &amp; Sohbet</h1>
+                <button type="button" id="btnRenameActiveChat" class="icon-btn-sm" title="Sohbeti Yeniden Adlandır" aria-label="Sohbeti Yeniden Adlandır">✎</button>
+                <div class="seg-toggle seg-sm" id="officeSubTabs" role="tablist">
+                  <button type="button" class="seg-btn active" data-osub="chat">💬 Sohbet <span id="chatThreadMeta" class="inline-count">0</span></button>
+                  <button type="button" class="seg-btn" data-osub="team">🧩 Ekip &amp; Mimari <span id="teamTabBadge" class="inline-count hidden">0</span></button>
                 </div>
-                <div class="hero-chips" id="plannerQuickStats"></div>
               </div>
-
-              <!-- WORKSPACE INTERACTION MODE BAR (DOĞRUDAN SOHBET vs ÇOKLU AJAN EKİBİ) -->
-              <div class="work-mode-bar">
-                <div class="seg-toggle" id="workModeToggle" role="tablist">
-                  <button type="button" class="seg-btn active" data-wmode="team">⚡ Çoklu Ajan Ekibi (DAG)</button>
-                  <button type="button" class="seg-btn" data-wmode="chat">💬 Doğrudan Sohbet (Tek Model · Düşük Token)</button>
-                </div>
+              <div class="chat-ws-head-right">
                 <button type="button" id="btnOpenMemoryQuick" class="memory-pill-btn" title="Sağlayıcıdan bağımsız ortak proje hafızasını aç">
                   <span>🧠</span>
-                  <span id="memoryPillLabel">Ortak Hafıza (0)</span>
+                  <span id="memoryPillLabel">Hafıza (0)</span>
                 </button>
+                <div class="hero-chips" id="plannerQuickStats"></div>
               </div>
+            </div>
 
-              <!-- CHATGPT / ANTIGRAVITY COMPOSER -->
-              <div class="mission-composer">
-                <textarea id="goalInput" class="composer-textarea" rows="3" placeholder="Görevi veya sorunu yaz… (Ctrl+Enter ile hemen gönder / başlat)"></textarea>
+            <!-- MIDDLE SCROLLABLE STAGE (AUTO-SCROLLING CHAT STREAM OR TEAM ARCHITECT) -->
+            <div id="officeSub-chat" class="chat-ws-scroll">
+              <div class="chat-ws-inner">
+                <!-- Clean Welcome Empty State (only when chat has 0 messages) -->
+                <div id="chatEmptyWelcome" class="chat-empty-welcome">
+                  <div class="chat-welcome-badge">PolyOffice Studio</div>
+                  <h2>Nasıl yardımcı olayım?</h2>
+                  <p>İster <strong>Doğrudan Sohbet</strong> ile tek modelde (GPT-5.4, Gemini 4, Claude 5.5, Ollama) hızlı konuş, ister <strong>Çoklu Ajan Ekibi</strong> ile paralel ekip kur. Başka modele veya hesaba geçsen bile ortak proje hafızası korunur.</p>
+                  <div class="starter-row" id="starterPrompts" style="justify-content:center;margin-top:14px;">
+                    <button type="button" class="starter-chip" data-prompt="Python ile görev/not yöneticisi CLI modülü (todo.py) ve unittest testlerini (test_todo.py) tasarla, uygula ve QA ile kenar durumları doğrula.">Python CLI + Test</button>
+                    <button type="button" class="starter-chip" data-prompt="Mevcut proje için REST API mimarisi, veri şeması ve güvenlik tehdit modeli dokümanı (docs/architecture.md) hazırla ve Eleştirmen ile açıkları tara.">Mimari &amp; Güvenlik</button>
+                    <button type="button" class="starter-chip" data-prompt="Modern karanlık temalı tek sayfa ürün tanıtım arayüzü (index.html, styles.css) tasarla, erişilebilirlik ve UX açısından denetle.">UX &amp; Arayüz Üret</button>
+                  </div>
+                </div>
 
-                <div class="composer-controls">
-                  <div class="composer-settings">
-                    <div class="ctrl-group">
-                      <span class="ctrl-lbl" id="primaryModelLabel">Yönetici Model</span>
-                      <button type="button" id="managerPickerBtn" class="model-picker-trigger" aria-haspopup="listbox" aria-expanded="false">
-                        <span class="mp-dot fam-gemini"></span>
-                        <span class="mp-name">Model Seç…</span>
-                        <span class="mp-effort-tag">Orta</span>
-                        <span class="mp-caret">▾</span>
-                      </button>
-                      <select id="managerSelect" class="hidden" aria-hidden="true"></select>
-                    </div>
+                <!-- Multi-turn Conversation Thread (always scrolls to newest message at bottom!) -->
+                <div id="chatThreadSection" class="chat-thread-section hidden">
+                  <div id="chatThreadList" class="chat-thread-list"></div>
+                </div>
 
-                    <div class="ctrl-group team-only-ctrl">
-                      <span class="ctrl-lbl">Mod</span>
-                      <div class="seg-toggle" id="execModeToggle">
-                        <button type="button" class="seg-btn active" data-mode="review">Önce Planla &amp; Düzenle</button>
-                        <button type="button" class="seg-btn" data-mode="auto">Otomatik Başlat</button>
+                <!-- Unmistakable Live AI Planning Progress Bar right at bottom of chat -->
+                <div id="aiPlanningBanner" class="planning-banner hidden" style="margin-top:12px;">
+                  <div class="planning-pulse"></div>
+                  <div class="planning-info">
+                    <strong>Yönetici AI ekip ve paralel DAG planı üretiyor…</strong>
+                    <div id="aiPlanningStream" class="planning-preview mono"></div>
+                  </div>
+                  <button id="btnCancelAIPlan" type="button" class="btn btn-sm btn-danger">■ İptal</button>
+                </div>
+
+                <!-- Unmistakable Inline Ready-Plan Action Card right at bottom of chat -->
+                <div id="inlinePlanReadyCard" class="inline-plan-card hidden"></div>
+              </div>
+            </div>
+
+            <!-- SUB-VIEW 2: DEDICATED PER-CHAT TEAM & DAG ARCHITECTURE EDITOR -->
+            <div id="officeSub-team" class="chat-ws-scroll hidden">
+              <div class="chat-ws-inner">
+                <div id="teamArchitectureWrap">
+                  <div class="section-block">
+                    <div class="section-head">
+                      <div class="section-title-row">
+                        <h2>Ekip, Model &amp; Skill Mimarisi</h2>
+                        <span id="planSourceBadge" class="pill pill-muted">Plan bekleniyor</span>
+                        <span id="planComplexityBadge" class="pill pill-sky hidden"></span>
+                      </div>
+                      <div class="section-actions">
+                        <button id="btnBackToChatFromTeam" type="button" class="btn btn-sm btn-ghost">← Sohbete Dön</button>
+                        <button id="btnOpenPolicyQuick" class="btn btn-sm btn-ghost">⚙ Model Kuralları</button>
+                        <button id="btnLoadSamplesQuick" class="btn btn-sm btn-ghost">Örnek Skill'leri Yükle</button>
+                        <button id="btnAddMember" class="btn btn-sm btn-secondary">+ Uzman Ekle</button>
                       </div>
                     </div>
 
-                    <label class="ctrl-group ctrl-sm team-only-ctrl">
-                      <span class="ctrl-lbl">Zorluk / Efor</span>
-                      <select id="complexitySelect" class="select-dark">
-                        <option value="auto" selected>Otomatik (Zorluğa Göre)</option>
-                        <option value="economy">Hafif · Ekonomik</option>
-                        <option value="balanced">Orta · Dengeli</option>
-                        <option value="deep">Derin · Maksimum</option>
-                      </select>
-                    </label>
+                    <div id="planRationale" class="rationale-box hidden"></div>
 
-                    <label class="ctrl-group ctrl-sm team-only-ctrl">
-                      <span class="ctrl-lbl">QA Revizyon</span>
-                      <select id="revSelect" class="select-dark select-mini">
+                    <div id="teamEmptyState" class="empty-blueprint">
+                      <div class="empty-icon">◈</div>
+                      <div class="empty-title">Bu sohbet için henüz ekip planı oluşturulmadı</div>
+                      <div class="empty-desc">Aşağıya görevini yazıp <strong>✦ AI Planla</strong> veya <strong>Hızlı Plan</strong> seç. Yönetici tüm kurulu modeller ve onaylı Skill'ler arasından bu sohbete özel paralel ekibi kurar; sonrasında her kartı tek tıkla manuel düzenleyebilirsin.</div>
+                    </div>
+
+                    <div id="teamBlueprint" class="team-blueprint hidden">
+                      <div id="managerCardSlot" class="manager-tier"></div>
+                      <div class="blueprint-connector" aria-hidden="true"><span></span></div>
+                      <div id="specialistGrid" class="specialist-grid"></div>
+                    </div>
+                  </div>
+
+                  <!-- PARALLEL DAG WAVE BOARD -->
+                  <div class="section-block">
+                    <div class="section-head">
+                      <div class="section-title-row">
+                        <h2>Paralel Görev Akışı (DAG)</h2>
+                        <span class="hint-text">Aynı dalgadaki görevler eşzamanlı yürür · Düzenlemek için karta tıkla</span>
+                      </div>
+                      <div class="section-actions">
+                        <button id="btnAddTask" class="btn btn-sm btn-secondary">+ Görev Ekle</button>
+                      </div>
+                    </div>
+                    <div id="dagWaveBoard" class="dag-wave-board">
+                      <div class="empty-inline">Plan oluşturulduğunda paralel yürütme dalgaları burada görsel olarak listelenir.</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- FIXED BOTTOM CHATGPT / ANTIGRAVITY COMPOSER DOCK -->
+            <div class="chat-composer-dock">
+              <div class="chat-composer-inner">
+                <div class="composer-top-strip">
+                  <div class="seg-toggle seg-sm" id="workModeToggle" role="tablist">
+                    <button type="button" class="seg-btn active" data-wmode="chat">💬 Doğrudan Sohbet</button>
+                    <button type="button" class="seg-btn" data-wmode="team">⚡ Çoklu Ajan Ekibi</button>
+                  </div>
+
+                  <!-- Modern AI Client Model Picker + Inline Reasoning Effort Pills -->
+                  <div class="model-and-effort-wrap">
+                    <button type="button" id="managerPickerBtn" class="model-picker-trigger mp-dock" aria-haspopup="listbox" aria-expanded="false">
+                      <span class="mp-dot fam-gemini"></span>
+                      <span class="mp-name">Model Seç…</span>
+                      <span class="mp-effort-tag">Orta</span>
+                      <span class="mp-caret">▾</span>
+                    </button>
+                    <select id="managerSelect" class="hidden" aria-hidden="true"></select>
+                    <div id="inlineEffortBar" class="inline-effort-bar" role="group" aria-label="Düşünme Seviyesi">
+                      <button type="button" class="eff-chip" data-ieff="low">Düşük</button>
+                      <button type="button" class="eff-chip active" data-ieff="medium">Orta</button>
+                      <button type="button" class="eff-chip" data-ieff="high">Yüksek</button>
+                      <button type="button" class="eff-chip" data-ieff="xhigh">Maks</button>
+                    </div>
+                  </div>
+
+                  <!-- Team-only compact settings -->
+                  <div class="dock-extra-settings">
+                    <div class="seg-toggle seg-sm team-only-ctrl" id="execModeToggle" title="Planlama Davranışı">
+                      <button type="button" class="seg-btn active" data-mode="review">Önce Planla</button>
+                      <button type="button" class="seg-btn" data-mode="auto">Otomatik Başlat</button>
+                    </div>
+
+                    <select id="complexitySelect" class="select-compact team-only-ctrl" title="Görev Zorluğu / Efor Profili">
+                      <option value="auto" selected>Efor: Otomatik</option>
+                      <option value="economy">Hafif · Ekonomik</option>
+                      <option value="balanced">Orta · Dengeli</option>
+                      <option value="deep">Derin · Maksimum</option>
+                    </select>
+
+                    <label class="dock-mini-lbl team-only-ctrl" title="QA Revizyon Turu">
+                      <span>QA</span>
+                      <select id="revSelect" class="select-compact" style="width:48px;">
                         <option value="0">0</option>
                         <option value="1" selected>1</option>
                         <option value="2">2</option>
@@ -231,117 +318,36 @@
                       </select>
                     </label>
 
-                    <label class="chip-toggle">
+                    <label class="chip-toggle chip-compact">
                       <input type="checkbox" id="chkIncludeFiles" />
-                      <span>Proje dosyalarını ekle</span>
+                      <span>Dosyalar</span>
                     </label>
 
-                    <label class="chip-toggle chip-warn">
+                    <label class="chip-toggle chip-warn chip-compact">
                       <input type="checkbox" id="chkAllowPaid" />
-                      <span>Ücretli API izni</span>
+                      <span>API İzni</span>
                     </label>
                   </div>
+                </div>
 
-                  <div class="composer-actions">
-                    <button id="btnPlanLocal" class="btn btn-ghost team-only-ctrl">Hızlı Plan</button>
-                    <button id="btnPlanAI" class="btn btn-secondary team-only-ctrl">
-                      <span class="spark-icon">✦</span> Yönetici AI ile Planla
+                <div class="composer-input-row">
+                  <textarea id="goalInput" class="composer-textarea dock-textarea" rows="2" placeholder="Mesajını veya görevini yaz… (Enter / Ctrl+Enter gönder)"></textarea>
+                  <div class="composer-actions dock-actions">
+                    <button id="btnPlanLocal" class="btn btn-sm btn-ghost team-only-ctrl">Hızlı Plan</button>
+                    <button id="btnPlanAI" class="btn btn-sm btn-secondary team-only-ctrl">
+                      <span class="spark-icon">✦</span> AI Planla
                     </button>
-                    <button id="btnStartPlan" class="btn btn-primary team-only-ctrl">
-                      <span>▶</span> Planı Başlat
+                    <button id="btnStartPlan" class="btn btn-sm btn-primary team-only-ctrl">
+                      <span>▶</span> Başlat
                     </button>
-                    <button id="btnStopDirectChat" class="btn btn-danger hidden">■ Durdur</button>
-                    <button id="btnSendDirectChat" class="btn btn-primary chat-only-ctrl hidden">
+                    <button id="btnStopDirectChat" class="btn btn-sm btn-danger hidden">■ Durdur</button>
+                    <button id="btnSendDirectChat" class="btn btn-sm btn-primary chat-only-ctrl">
                       <span>Gönder</span> ↵
                     </button>
                   </div>
                 </div>
-
-                <div id="directChatHint" class="direct-chat-hint hidden">
-                  <span>✓ Tek modelle doğrudan sohbet (ChatGPT Abonelik / Antigravity / Ollama) — ek ekip veya QA token maliyeti olmadan ortak proje hafızasıyla devam eder.</span>
-                </div>
-
-                <!-- Starter Prompts -->
-                <div class="starter-row" id="starterPrompts">
-                  <span class="starter-lbl">Hızlı başla:</span>
-                  <button type="button" class="starter-chip" data-prompt="Python ile görev/not yöneticisi CLI modülü (todo.py) ve unittest testlerini (test_todo.py) tasarla, uygula ve QA ile kenar durumları doğrula.">Python CLI + Test</button>
-                  <button type="button" class="starter-chip" data-prompt="Mevcut proje için REST API mimarisi, veri şeması ve güvenlik tehdit modeli dokümanı (docs/architecture.md) hazırla ve Eleştirmen ile açıkları tara.">Mimari &amp; Güvenlik</button>
-                  <button type="button" class="starter-chip" data-prompt="Modern karanlık temalı tek sayfa ürün tanıtım arayüzü (index.html, styles.css) tasarla, erişilebilirlik ve UX açısından denetle.">UX &amp; Arayüz Üret</button>
-                </div>
-
-                <!-- Live AI Planning Progress Bar -->
-                <div id="aiPlanningBanner" class="planning-banner hidden">
-                  <div class="planning-pulse"></div>
-                  <div class="planning-info">
-                    <strong>Yönetici AI ekip ve paralel DAG planı üretiyor…</strong>
-                    <div id="aiPlanningStream" class="planning-preview mono"></div>
-                  </div>
-                  <button id="btnCancelAIPlan" type="button" class="btn btn-sm btn-danger">■ İptal</button>
-                </div>
               </div>
             </div>
-
-            <!-- MULTI-TURN PROJECT CHAT THREAD (DIRECT CHAT + MULTI-AGENT ANSWERS) -->
-            <section id="chatThreadSection" class="chat-thread-section hidden">
-              <div class="chat-thread-head">
-                <div class="section-title-row">
-                  <h2>Sohbet Akışı</h2>
-                  <span id="chatThreadMeta" class="pill pill-muted">0 mesaj</span>
-                </div>
-                <div class="section-actions">
-                  <button type="button" id="btnPinNoteFromThread" class="btn btn-sm btn-ghost">🧠 Hafızaya Not Ekle</button>
-                </div>
-              </div>
-              <div id="chatThreadList" class="chat-thread-list"></div>
-            </section>
-
-            <!-- TEAM & MODEL ARCHITECTURE BLUEPRINT (Per-Chat Independent Architecture) -->
-            <div id="teamArchitectureWrap">
-            <div class="section-block">
-              <div class="section-head">
-                <div class="section-title-row">
-                  <h2>Ekip, Model &amp; Skill Mimarisi</h2>
-                  <span id="planSourceBadge" class="pill pill-muted">Plan bekleniyor</span>
-                  <span id="planComplexityBadge" class="pill pill-sky hidden"></span>
-                </div>
-                <div class="section-actions">
-                  <button id="btnOpenPolicyQuick" class="btn btn-sm btn-ghost">⚙ Model Kuralları</button>
-                  <button id="btnLoadSamplesQuick" class="btn btn-sm btn-ghost">Örnek Skill'leri Yükle</button>
-                  <button id="btnAddMember" class="btn btn-sm btn-secondary">+ Uzman Ekle</button>
-                </div>
-              </div>
-
-              <div id="planRationale" class="rationale-box hidden"></div>
-
-              <div id="teamEmptyState" class="empty-blueprint">
-                <div class="empty-icon">◈</div>
-                <div class="empty-title">Henüz ekip planı oluşturulmadı</div>
-                <div class="empty-desc">Yukarıya görevini yazıp <strong>Yönetici AI ile Planla</strong> veya <strong>Hızlı Plan</strong> seç. Yönetici tüm kurulu modeller (Gemini 4 Neon, Claude 5.5, GPT-5.4…) ve onaylı Skill'ler arasından optimal karma ekibi kurar; sonrasında her kartı tek tıkla manuel düzenleyebilirsin.</div>
-              </div>
-
-              <div id="teamBlueprint" class="team-blueprint hidden">
-                <div id="managerCardSlot" class="manager-tier"></div>
-                <div class="blueprint-connector" aria-hidden="true"><span></span></div>
-                <div id="specialistGrid" class="specialist-grid"></div>
-              </div>
-            </div>
-
-            <!-- PARALLEL DAG WAVE BOARD -->
-            <div class="section-block">
-              <div class="section-head">
-                <div class="section-title-row">
-                  <h2>Paralel Görev Akışı (DAG)</h2>
-                  <span class="hint-text">Aynı dalgadaki görevler eşzamanlı yürür · Düzenlemek için karta tıkla</span>
-                </div>
-                <div class="section-actions">
-                  <button id="btnAddTask" class="btn btn-sm btn-secondary">+ Görev Ekle</button>
-                </div>
-              </div>
-              <div id="dagWaveBoard" class="dag-wave-board">
-                <div class="empty-inline">Plan oluşturulduğunda paralel yürütme dalgaları burada görsel olarak listelenir.</div>
-              </div>
-            </div>
-            </div><!-- /#teamArchitectureWrap -->
           </div>
         </section>
 

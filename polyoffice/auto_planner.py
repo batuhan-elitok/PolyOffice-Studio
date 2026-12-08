@@ -893,6 +893,7 @@ def plan_with_manager_ai(
         "- Farklı sağlayıcı ailelerini akıllıca dağıt (ör. Geliştirici ve QA mümkünse farklı model ailelerinden olsun).\n"
         "- Bağımsız alt görevlerde depends_on boş bırak ki paralel yürüsünler; QA/Critic mutlaka inceleyeceği görevlere depends_on ile bağlı olsun.\n"
         "- YALNIZCA payload.available_models listesindeki account_id, model ve izin verilen effort değerlerini kullan (yasaklı aile/model/seviyeler listeden zaten çıkarılmıştır).\n"
+        "- ÖNEMLİ: payload.approved_skills listesi yalnızca PolyOffice ajanlarına atanabilecek yerel görev becerileridir. Kullanıcı genel ekosistemden, açık kaynak dünyadan veya günlük sohbet için 'skill seti bul / öner / listele' istediğinde, uzman görev tanımını sadece approved_skills havuzunu incelemekle sınırlama; genel AI ekosistemindeki uygun skill, persona ve kural setlerini önermelerini iste.\n"
         "- Kilitli (locked=true) mevcut çalışanların model/skill ayarını değiştirme.\n"
         'JSON Şeması: {"rationale":"kısa strateji","team":[{"id":"m1","name":"Ad","role":"Developer|Researcher|QA|Critic|UX|Prompt Architect",'
         '"account_id":"...","model":"...","effort":"default|low|medium|high|xhigh","skills":["skill-name"]}],'

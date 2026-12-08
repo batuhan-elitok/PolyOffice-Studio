@@ -415,6 +415,17 @@ class StudioBackend:
         for aid, specs in cache_copy.items():
             for sp in specs:
                 spec_efforts[(aid, sp.id)] = list(sp.efforts or ())
+
+        def _efforts_for(c) -> list[str]:
+            cached = [e for e in spec_efforts.get((c.account_id, c.model), []) if e]
+            if len(cached) > 1:
+                return cached
+            if c.kind in (ProviderKind.CODEX_CLI, ProviderKind.OPENAI_API, ProviderKind.ANTHROPIC_API, ProviderKind.CLAUDE_CLI, ProviderKind.GEMINI_CLI):
+                return ["low", "medium", "high", "xhigh"]
+            if c.kind is ProviderKind.ANTIGRAVITY_CLI:
+                return cached or ([c.effort] if c.effort else ["medium"])
+            return cached or ([c.effort] if c.effort else ["default"])
+
         return [
             {
                 "account_id": c.account_id,
@@ -426,7 +437,7 @@ class StudioBackend:
                 "is_paid_api": c.billing_mode is BillingMode.API_BUDGETED,
                 "model": c.model,
                 "effort": c.effort,
-                "efforts": spec_efforts.get((c.account_id, c.model)) or ([c.effort] if c.effort else ["default"]),
+                "efforts": _efforts_for(c),
                 "display_name": c.display_name,
             }
             for c in pool
@@ -759,9 +770,10 @@ class StudioBackend:
             raise LookupError("Proje bulunamadı.")
         return proj
 
-    def _extract_job_primary_reply(self, detail: dict) -> tuple[str, str, str, dict]:
-        """Extract best readable reply text, model, effort and usage summary from a DAG job detail."""
+    def _extract_job_primary_reply(self, detail: dict) -> tuple[str, str, str, str, str, dict]:
+        """Extract best readable reply text, model, effort, account_id, account_label and usage summary."""
         nodes = detail.get("nodes") or []
+        acc_labels = {a.id: a.label for a in self.all_accounts()}
         total_usage = {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "total_tokens": 0}
         for n in nodes:
             u = n.get("usage") or {}
@@ -772,20 +784,24 @@ class StudioBackend:
         if not total_usage["total_tokens"]:
             total_usage["total_tokens"] = int(detail.get("total_tokens") or 0)
 
+        def _pack(node: dict, text: str):
+            aid = node.get("account_id", "")
+            return text, node.get("model", ""), node.get("effort", ""), aid, acc_labels.get(aid, ""), total_usage
+
         final_node = next((n for n in nodes if n.get("kind") == "final" and (n.get("answer") or "").strip()), None)
         if final_node:
-            return final_node["answer"], final_node.get("model", ""), final_node.get("effort", ""), total_usage
+            return _pack(final_node, final_node["answer"])
 
         non_qa = [n for n in nodes if n.get("kind") not in ("qa", "plan", "final") and (n.get("answer") or "").strip()]
         if non_qa:
             max_r = max(int(n.get("round") or 0) for n in non_qa)
             latest = [n for n in non_qa if int(n.get("round") or 0) == max_r]
             if len(latest) == 1:
-                return latest[0]["answer"], latest[0].get("model", ""), latest[0].get("effort", ""), total_usage
+                return _pack(latest[0], latest[0]["answer"])
             combined = "\n\n---\n\n".join(f"## {n.get('agent_name', n.get('node_id'))}\n\n{n['answer']}" for n in latest)
-            return combined, latest[0].get("model", ""), latest[0].get("effort", ""), total_usage
+            return _pack(latest[0], combined)
 
-        return detail.get("detail") or "Görev tamamlandı.", "", "", total_usage
+        return detail.get("detail") or "Görev tamamlandı.", "", "", "", "", total_usage
 
     def _bootstrap_project_chats(self, project: str) -> list[dict]:
         """Ensure project has chat threads; backfill recent existing DAG jobs once if brand-new."""
@@ -796,7 +812,7 @@ class StudioBackend:
         for j in reversed(past_jobs):
             try:
                 detail = self.serialize_job_detail(j["id"], include_buffers=False)
-                reply_text, mod, eff, usage = self._extract_job_primary_reply(detail)
+                reply_text, mod, eff, acc_id, acc_label, usage = self._extract_job_primary_reply(detail)
                 title_src = " ".join((j.get("goal") or "Geçmiş Görev").split())[:54]
                 ch = self.memory.create_chat(project, title=title_src or "Geçmiş Görev", mode="team")
                 self.memory.add_message(ch["id"], project=project, role="user", content=j.get("goal") or "", mode="team", auto_title=False)
@@ -806,6 +822,8 @@ class StudioBackend:
                     role="assistant",
                     content=reply_text,
                     mode="team",
+                    account_id=acc_id,
+                    account_label=acc_label,
                     model=mod,
                     effort=eff,
                     usage=usage,
@@ -1077,6 +1095,9 @@ class StudioBackend:
         return {"deleted": mem_id}
 
     def start_job(self, body: dict) -> dict:
+        with self._lock:
+            if self.job_cancels:
+                raise ValueError("Başka bir ekip görevi şu an çalışıyor; tamamlanmasını bekleyin veya durdurun.")
         project = self._ensure_project_exists(body.get("project") or "")
         draft_raw = body.get("draft")
         if not isinstance(draft_raw, dict):
@@ -1220,10 +1241,12 @@ class StudioBackend:
                 linked_chat_id = self.memory.find_chat_by_job(job_id)
                 if linked_chat_id:
                     try:
-                        reply_text, mod, eff, usage = self._extract_job_primary_reply(detail)
+                        reply_text, mod, eff, acc_id, acc_label, usage = self._extract_job_primary_reply(detail)
                         self.memory.update_message_by_job(
                             job_id,
                             content=reply_text,
+                            account_id=acc_id,
+                            account_label=acc_label,
                             model=mod,
                             effort=eff,
                             usage=usage,

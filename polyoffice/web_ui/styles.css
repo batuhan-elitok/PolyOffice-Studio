@@ -3539,3 +3539,289 @@ select option {
   font-size: 13.6px;
   line-height: 1.68;
 }
+
+/* ===================================================================== */
+/* CHATGPT / ANTIGRAVITY 3-ZONE CHAT WORKSPACE (BOTTOM-FIXED COMPOSER)   */
+/* ===================================================================== */
+.chat-ws-shell {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.chat-ws-header {
+  flex-shrink: 0;
+  padding: 9px 18px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.chat-ws-head-left, .chat-ws-head-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.chat-ws-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-ws-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 20px 24px;
+  scroll-behavior: smooth;
+}
+.chat-ws-scroll.hidden {
+  display: none;
+}
+.chat-ws-inner {
+  max-width: 980px;
+  width: 100%;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.chat-ws-inner > * {
+  flex-shrink: 0;
+}
+.chat-empty-welcome {
+  margin: 44px auto 20px;
+  max-width: 640px;
+  text-align: center;
+  padding: 28px 24px;
+  border-radius: var(--radius-lg);
+  border: 1px dashed var(--border-default);
+  background: rgba(255, 255, 255, 0.015);
+}
+.chat-welcome-badge {
+  display: inline-block;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--accent-emerald);
+  background: rgba(52, 211, 153, 0.12);
+  border: 1px solid rgba(52, 211, 153, 0.28);
+  padding: 3px 10px;
+  border-radius: 99px;
+  margin-bottom: 10px;
+}
+.chat-empty-welcome h2 {
+  margin: 0 0 8px;
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.chat-empty-welcome p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+/* Inline Ready-Plan Card shown right at the bottom of the chat stream */
+.inline-plan-card {
+  padding: 13px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(52, 211, 153, 0.36);
+  background: linear-gradient(135deg, rgba(52, 211, 153, 0.09), rgba(96, 165, 250, 0.04) 65%, var(--bg-panel));
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.inline-plan-card.hidden {
+  display: none;
+}
+.inline-plan-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.inline-plan-agents {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.inline-agent-pill {
+  font-size: 11.5px;
+  padding: 3px 9px;
+  border-radius: 99px;
+  background: var(--bg-void);
+  border: 1px solid var(--border-default);
+  color: var(--text-secondary);
+}
+.inline-agent-pill strong {
+  color: var(--text-primary);
+}
+
+/* Fixed Bottom ChatGPT / Antigravity Composer Dock */
+.chat-composer-dock {
+  flex-shrink: 0;
+  padding: 10px 18px 13px;
+  background: linear-gradient(180deg, rgba(10, 13, 22, 0.88), var(--bg-void) 26%);
+  border-top: 1px solid var(--border-default);
+}
+.chat-composer-inner {
+  max-width: 980px;
+  width: 100%;
+  margin: 0 auto;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-shadow: 0 -4px 24px rgba(0, 0, 0, 0.32);
+}
+.composer-top-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.model-and-effort-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.model-picker-trigger.mp-dock {
+  min-width: 170px;
+  max-width: 240px;
+  padding: 5px 10px;
+  font-size: 12px;
+}
+.inline-effort-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-void);
+  border: 1px solid var(--border-default);
+}
+.inline-effort-bar.hidden {
+  display: none;
+}
+.eff-chip {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all var(--ease);
+}
+.eff-chip:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.06);
+}
+.eff-chip.active {
+  background: #f1f5f9;
+  color: #06080d;
+}
+.dock-extra-settings {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+}
+.dock-mini-lbl {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.chip-toggle.chip-compact {
+  padding: 3px 7px;
+  font-size: 11.5px;
+}
+.composer-input-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+.dock-textarea {
+  flex: 1;
+  min-height: 44px;
+  max-height: 150px;
+  padding: 8px 10px;
+  font-size: 13px;
+}
+.dock-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Model picker footer for official ChatGPT Web link */
+.mp-pop-footer {
+  padding: 7px 12px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-void);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.mp-web-link {
+  color: #7dd3fc;
+  text-decoration: none;
+  font-weight: 600;
+}
+.mp-web-link:hover {
+  text-decoration: underline;
+}
+
+/* Fold very long older turns neatly so latest reply is always immediate */
+.chat-turn-assistant.is-older-collapsed .chat-turn-body {
+  max-height: 190px;
+  overflow: hidden;
+  position: relative;
+}
+.chat-turn-assistant.is-older-collapsed .chat-turn-body::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 54px;
+  background: linear-gradient(180deg, transparent, var(--bg-panel));
+  pointer-events: none;
+}
+.chat-expand-bar {
+  padding: 6px 16px 10px;
+  background: var(--bg-panel);
+  border-top: 1px dashed var(--border-subtle);
+  display: flex;
+  justify-content: center;
+}

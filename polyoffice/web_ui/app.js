@@ -5,7 +5,8 @@
   const state = {
     view: 'planner',
     leftPanel: 'chats', // 'chats' | 'memory' | 'files'
-    workMode: 'team', // 'team' | 'chat'
+    officeSubTab: 'chat', // 'chat' | 'team'
+    workMode: 'chat', // 'chat' | 'team'
     filesMode: 'workspace',
     diffView: 'preview',
     execMode: 'review', // 'review' | 'auto'
@@ -19,6 +20,9 @@
     memories: [],
     pickerTarget: null, // 'manager' | 'observer' | null
     draft: null,
+    draftStarted: false,
+    startingPlan: false,
+    expandedMsgIds: {},
     jobs: [],
     currentJobId: null,
     currentJob: null,
@@ -331,18 +335,23 @@
       .join(' ');
   }
 
+  function isCodexCodingModel(baseSlug) {
+    const low = String(baseSlug || '').toLowerCase();
+    return low.includes('codex') || low.includes('-sol') || low.includes('terra');
+  }
+
   function classifyModelBadge(item) {
     const low = String(item.base || item.model || '').toLowerCase();
     if (item.kind === 'ollama_local') return { cls: 'mp-tag-local', text: 'Yerel · 0 İnternet' };
     if (item.is_paid_api) return { cls: 'mp-tag-paid', text: 'Ücretli API' };
     if (item.kind === 'codex_cli') {
-      if (low.includes('codex') || low.includes('sol') || low.includes('terra')) {
+      if (isCodexCodingModel(low)) {
         return { cls: 'mp-tag-codex', text: 'Codex · Kod' };
       }
-      return { cls: 'mp-tag-chat', text: 'GPT Sohbet · Abonelik' };
+      return { cls: 'mp-tag-chat', text: 'Sohbet · 0 TL API' };
     }
     if (item.kind === 'antigravity_cli' || item.kind === 'gemini_cli' || item.kind === 'claude_cli') {
-      return { cls: 'mp-tag-chat', text: 'Abonelik' };
+      return { cls: 'mp-tag-chat', text: 'Abonelik · 0 TL API' };
     }
     return null;
   }
@@ -374,14 +383,19 @@
 
       const supported = Array.isArray(c.efforts) && c.efforts.length ? c.efforts : [c.effort || 'default'];
       if (tier) {
-        // Slug itself carries tier (e.g. gemini-4-neon-high -> effort 'high')
         entry.variants[tier] = {
           model: c.model,
           effort: tier,
           value: `${c.account_id}::${c.model}::${tier}`,
         };
       } else {
-        for (const eff of supported) {
+        const effsToAdd =
+          supported.length > 1
+            ? supported
+            : c.kind !== 'mock' && c.kind !== 'ollama_local'
+            ? ['low', 'medium', 'high', 'xhigh']
+            : supported;
+        for (const eff of effsToAdd) {
           const e = String(eff || 'default').toLowerCase();
           if (!entry.variants[e]) {
             entry.variants[e] = {
@@ -454,6 +468,41 @@
       <span class="mp-caret">▾</span>
     `;
     btn.title = `${entry.account_label} · ${entry.title} (${effLabel})`;
+    if (target === 'manager') syncInlineEffortBar(entry, effort);
+  }
+
+  function syncInlineEffortBar(entry, activeEffort) {
+    const bar = $('inlineEffortBar');
+    if (!bar) return;
+    if (!entry || entry.kind === 'mock' || entry.kind === 'ollama_local') {
+      bar.classList.add('hidden');
+      return;
+    }
+    const avail = entry.efforts.filter((e) => e !== 'default');
+    const pills = avail.length >= 2 ? avail : ['low', 'medium', 'high', 'xhigh'];
+    bar.classList.remove('hidden');
+    bar.innerHTML = pills
+      .map((ef) => {
+        const supported = Boolean(entry.variants[ef]) || !stripTierSuffix(entry.variants[entry.defaultEffort]?.model || '').tier;
+        const isAct = ef === activeEffort;
+        return `<button type="button" class="eff-chip ${isAct ? 'active' : ''}" data-ieff="${esc(ef)}" ${supported ? '' : 'disabled title="Bu model sürümünde bu seviye yok"'}>${esc(EFFORT_LABELS_TR[ef] || ef)}</button>`;
+      })
+      .join('');
+    bar.querySelectorAll('.eff-chip').forEach((b) => {
+      b.onclick = () => {
+        const ef = b.dataset.ieff;
+        const sel = $('managerSelect');
+        const targetVal = entry.variants[ef]?.value || `${entry.account_id}::${entry.base}::${ef}`;
+        setHiddenSelectValue(sel, targetVal);
+        syncModelPickerTrigger('manager');
+        if (state.activeChatId && state.project) {
+          api(`/api/chats/${encodeURIComponent(state.activeChatId)}/update`, {
+            method: 'POST',
+            body: { project: state.project, model_choice: selectedManagerChoice() },
+          }).catch(() => {});
+        }
+      };
+    });
   }
 
   function closeModelPicker() {
@@ -512,37 +561,47 @@
 
       const groups = [
         {
-          title: 'OpenAI · ChatGPT Abonelik (GPT Sohbet & Codex)',
-          items: filtered.filter((e) => e.family === 'openai' && e.kind !== 'mock' && !e.is_paid_api),
+          title: '💬 GPT Sohbet Modelleri (ChatGPT Abonelik · API 0 TL)',
+          items: filtered.filter((e) => e.family === 'openai' && e.kind !== 'mock' && !e.is_paid_api && !isCodexCodingModel(e.base)),
         },
         {
-          title: 'Google Gemini',
+          title: '⌨️ Codex Kodlama Modelleri (ChatGPT Abonelik)',
+          items: filtered.filter((e) => e.family === 'openai' && e.kind !== 'mock' && !e.is_paid_api && isCodexCodingModel(e.base)),
+        },
+        {
+          title: '✦ Google Gemini (Antigravity / CLI)',
           items: filtered.filter((e) => e.family === 'gemini' && e.kind !== 'mock' && !e.is_paid_api),
         },
         {
-          title: 'Anthropic Claude',
+          title: '✦ Anthropic Claude (Antigravity / CLI)',
           items: filtered.filter((e) => e.family === 'anthropic' && e.kind !== 'mock' && !e.is_paid_api),
         },
         {
-          title: 'Yerel (Ollama) & Resmi API',
+          title: '⬡ Yerel (Ollama · 0 İnternet) & Resmi API',
           items: filtered.filter((e) => e.kind === 'ollama_local' || e.is_paid_api),
         },
         {
-          title: 'Çevrimdışı Simülasyon (Mock)',
+          title: '◇ Çevrimdışı Simülasyon (Mock)',
           items: filtered.filter((e) => e.kind === 'mock'),
         },
       ].filter((g) => g.items.length > 0);
 
+      const displayEffs =
+        curEntry && curEntry.kind !== 'mock' && curEntry.kind !== 'ollama_local'
+          ? curEffs.length >= 2
+            ? curEffs
+            : ['low', 'medium', 'high', 'xhigh']
+          : [];
       const effortHtml =
-        curEffs.length > 1
+        displayEffs.length > 0
           ? `<div class="mp-effort-row">
                <span>Düşünme Seviyesi</span>
                <div class="mp-effort-pills">
-                 ${curEffs
-                   .map(
-                     (ef) =>
-                       `<button type="button" class="mp-eff-pill ${ef === activeEffort ? 'active' : ''}" data-mpeff="${esc(ef)}">${esc(EFFORT_LABELS_TR[ef] || ef)}</button>`
-                   )
+                 ${displayEffs
+                   .map((ef) => {
+                     const ok = Boolean(curEntry?.variants[ef]) || !stripTierSuffix(curEntry?.variants[curEntry.defaultEffort]?.model || '').tier;
+                     return `<button type="button" class="mp-eff-pill ${ef === activeEffort ? 'active' : ''}" data-mpeff="${esc(ef)}" ${ok ? '' : 'disabled'}>${esc(EFFORT_LABELS_TR[ef] || ef)}</button>`;
+                   })
                    .join('')}
                </div>
              </div>`
@@ -586,6 +645,10 @@
           ${effortHtml}
         </div>
         <div class="mp-list">${listHtml}</div>
+        <div class="mp-pop-footer">
+          <span>Abonelik CLI: API token faturası 0 TL</span>
+          <a class="mp-web-link" href="https://chatgpt.com" target="_blank" rel="noopener noreferrer">Klasik ChatGPT Web ↗</a>
+        </div>
       `;
 
       const inp = $('mpSearchInput');
@@ -782,8 +845,11 @@
       $('aiPlanningBanner').classList.add('hidden');
       $('btnPlanAI').disabled = false;
       state.draft = d.draft;
+      state.draftStarted = false;
       renderDraft();
+      renderInlinePlanReadyCard();
       saveActiveChatDraft();
+      scrollChatToBottom(true);
       const autoLaunching = Boolean(state.pendingAutoLaunchPlanId && state.pendingAutoLaunchPlanId === d.plan_id);
       toast(
         autoLaunching
@@ -882,6 +948,7 @@
         if (d.chat_id === state.activeChatId && d.chat) {
           state.activeChat = d.chat;
           renderChatThread();
+          scrollChatToBottom(true);
         }
         await loadChats(state.activeChatId);
       }
@@ -939,7 +1006,10 @@
     requestAnimationFrame(() => {
       state.rafPending = false;
       if (state.view === 'live') renderTheaterOutput();
-      if (state.view === 'planner') renderChatThread();
+      if (state.view === 'planner') {
+        renderChatThread();
+        scrollChatToBottom(false);
+      }
     });
   }
 
@@ -973,8 +1043,12 @@
         },
       });
       state.draft = res.draft;
+      state.draftStarted = false;
       renderDraft();
+      renderInlinePlanReadyCard();
       saveActiveChatDraft();
+      setOfficeSubTab('chat');
+      scrollChatToBottom(true);
       toast(
         state.execMode === 'auto'
           ? 'Hızlı plan hazır, görev başlatılıyor…'
@@ -1014,6 +1088,8 @@
       $('btnPlanAI').disabled = true;
       $('aiPlanningStream').textContent = '';
       $('aiPlanningBanner').classList.remove('hidden');
+      setOfficeSubTab('chat');
+      scrollChatToBottom(true);
       setGlobalStatus(`Yönetici AI (${mgr.model}) planlıyor…`, 'running');
       const res = await api('/api/plan/ai', {
         method: 'POST',
@@ -1516,6 +1592,9 @@
   }
 
   async function startPlan() {
+    if (state.startingPlan) return;
+    state.startingPlan = true;
+    if ($('btnStartPlan')) $('btnStartPlan').disabled = true;
     try {
       if (!state.draft) {
         const goal = $('goalInput').value.trim();
@@ -1578,18 +1657,89 @@
       });
       state.currentJobId = res.job_id;
       state.currentJob = res.job;
+      state.draftStarted = true;
       state.selectedNodeTab = '__final__';
       state.homeStepsUserToggledJobId = null;
       state.liveStreamByNode[res.job_id] = {};
+      $('goalInput').value = '';
+      renderInlinePlanReadyCard();
+      setOfficeSubTab('chat');
       if (state.activeChatId) await selectChat(state.activeChatId, { silent: true, keepDraft: true });
       renderLiveJob();
-      if (state.view === 'planner' && $('chatThreadSection')) {
-        $('chatThreadSection').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      }
-      toast(`Ekip göreve başladı (${res.job_id.slice(0, 8)}) — yanıt doğrudan sohbet akışında görünecek.`, 'ok');
+      scrollChatToBottom(true);
+      toast(`Ekip göreve başladı (${res.job_id.slice(0, 8)}) — yanıt canlı olarak aşağıda akacak.`, 'ok');
     } catch (err) {
       toast(err.message, 'err', 6000);
+    } finally {
+      state.startingPlan = false;
+      if ($('btnStartPlan')) $('btnStartPlan').disabled = false;
     }
+  }
+
+  function setOfficeSubTab(tab) {
+    state.officeSubTab = tab === 'team' ? 'team' : 'chat';
+    document.querySelectorAll('#officeSubTabs .seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.osub === state.officeSubTab);
+    });
+    if ($('officeSub-chat')) $('officeSub-chat').classList.toggle('hidden', state.officeSubTab !== 'chat');
+    if ($('officeSub-team')) $('officeSub-team').classList.toggle('hidden', state.officeSubTab !== 'team');
+    if (state.officeSubTab === 'chat') scrollChatToBottom(true);
+  }
+
+  function scrollChatToBottom(force = false) {
+    const box = $('officeSub-chat');
+    if (!box || box.classList.contains('hidden')) return;
+    const distFromBottom = box.scrollHeight - box.scrollTop - box.clientHeight;
+    if (force || distFromBottom < 240) {
+      requestAnimationFrame(() => {
+        box.scrollTop = box.scrollHeight;
+      });
+    }
+  }
+
+  function renderInlinePlanReadyCard() {
+    const card = $('inlinePlanReadyCard');
+    const badge = $('teamTabBadge');
+    const d = state.draft;
+    if (badge) {
+      if (d && d.members?.length) {
+        badge.textContent = String(d.members.length + 1);
+        badge.classList.remove('hidden');
+      } else {
+        badge.classList.add('hidden');
+      }
+    }
+    if (!card) return;
+    if (!d || state.draftStarted || state.workMode !== 'team') {
+      card.classList.add('hidden');
+      card.innerHTML = '';
+      return;
+    }
+    const members = [d.manager, ...(d.members || [])];
+    card.classList.remove('hidden');
+    card.innerHTML = `
+      <div class="inline-plan-top">
+        <div>
+          <strong style="color:#6ee7b7;font-size:13px;">✓ Ekip Planı Hazır</strong>
+          <span class="muted-sm" style="margin-left:8px;">${members.length} Ajan · ${(d.tasks || []).length} Görev · Onayını bekliyor</span>
+        </div>
+        <div style="display:inline-flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" id="btnInlineEditTeam" class="btn btn-sm btn-ghost">🧩 Mimariyi Düzenle</button>
+          <button type="button" id="btnInlineRunPlan" class="btn btn-sm btn-primary">▶ Onayla ve Çalıştır</button>
+        </div>
+      </div>
+      ${d.rationale ? `<div class="muted-sm" style="line-height:1.5;">${esc(d.rationale)}</div>` : ''}
+      <div class="inline-plan-agents">
+        ${members
+          .map(
+            (m) =>
+              `<span class="inline-agent-pill"><strong>${esc(m.name)}</strong> · ${esc(prettyModelName(stripTierSuffix(m.model).base))} (${esc(EFFORT_LABELS_TR[m.effort] || m.effort)})</span>`
+          )
+          .join('')}
+      </div>
+    `;
+    if ($('btnInlineEditTeam')) $('btnInlineEditTeam').onclick = () => setOfficeSubTab('team');
+    if ($('btnInlineRunPlan')) $('btnInlineRunPlan').onclick = startPlan;
   }
 
   // =========================================================================
@@ -1618,13 +1768,12 @@
     });
     document.querySelectorAll('.team-only-ctrl').forEach((el) => el.classList.toggle('hidden', isChat));
     document.querySelectorAll('.chat-only-ctrl').forEach((el) => el.classList.toggle('hidden', !isChat));
-    if ($('directChatHint')) $('directChatHint').classList.toggle('hidden', !isChat);
-    if ($('teamArchitectureWrap')) $('teamArchitectureWrap').classList.toggle('hidden', isChat);
-    if ($('primaryModelLabel')) $('primaryModelLabel').textContent = isChat ? 'Sohbet Modeli' : 'Yönetici Model';
+    if (isChat && state.officeSubTab === 'team') setOfficeSubTab('chat');
+    renderInlinePlanReadyCard();
     if ($('goalInput')) {
       $('goalInput').placeholder = isChat
-        ? 'Doğrudan sor (GPT / Gemini / Claude / Ollama)… Ortak proje hafızasıyla devam eder (Ctrl+Enter gönder)'
-        : 'Görevi yaz — Yönetici AI ekibi kursun veya manuel düzenle (Ctrl+Enter başlat)';
+        ? 'Doğrudan sor (GPT Sohbet · Gemini · Claude · Ollama)… Enter ile gönder, Shift+Enter yeni satır'
+        : 'Ekip görevini yaz… AI Planla / Hızlı Plan ile ekip kur veya Ctrl+Enter ile başlat';
     }
   }
 
@@ -1764,22 +1913,23 @@
       // Restore this chat's own independent Team & DAG architecture
       if (!keepDraft) {
         state.draft = chat.draft || null;
+        state.draftStarted = Boolean(chat.messages?.some((m) => m.mode === 'team'));
         renderDraft();
       }
-      setWorkMode(chat.mode || 'team', { persist: false });
+      setWorkMode(chat.mode || 'chat', { persist: false });
 
       // Restore this chat's last model choice if available
       const mc = chat.model_choice || {};
       if (mc.account_id && mc.model) {
         const val = `${mc.account_id}::${mc.model}::${mc.effort || 'default'}`;
-        if ([...$('managerSelect').options].some((o) => o.value === val)) {
-          $('managerSelect').value = val;
-          syncModelPickerTrigger('manager');
-        }
+        setHiddenSelectValue($('managerSelect'), val);
+        syncModelPickerTrigger('manager');
       }
 
       renderChatList();
       renderChatThread();
+      renderInlinePlanReadyCard();
+      scrollChatToBottom(true);
       if (!silent) setView('planner');
     } catch (err) {
       if (!silent) toast(err.message, 'err');
@@ -1854,7 +2004,9 @@
       accountLabel: acc.label,
     };
     if ($('btnStopDirectChat')) $('btnStopDirectChat').classList.remove('hidden');
+    setOfficeSubTab('chat');
     renderChatThread();
+    scrollChatToBottom(true);
 
     try {
       await api(`/api/chats/${encodeURIComponent(cid)}/send`, {
@@ -1881,23 +2033,28 @@
   function renderChatThread() {
     const sec = $('chatThreadSection');
     const list = $('chatThreadList');
+    const emptyEl = $('chatEmptyWelcome');
     if (!sec || !list) return;
     const chat = state.activeChat;
     const stream = chat ? state.directChatStreaming[chat.id] : null;
     const msgs = chat?.messages || [];
 
-    if (!msgs.length && !stream) {
-      sec.classList.add('hidden');
-      return;
-    }
-    sec.classList.remove('hidden');
     if ($('chatThreadMeta')) {
-      $('chatThreadMeta').textContent = `${msgs.length} mesaj`;
+      $('chatThreadMeta').textContent = String(msgs.length);
     }
 
+    if (!msgs.length && !stream) {
+      sec.classList.add('hidden');
+      if (emptyEl) emptyEl.classList.remove('hidden');
+      return;
+    }
+    if (emptyEl) emptyEl.classList.add('hidden');
+    sec.classList.remove('hidden');
+
     const rawByMsg = {};
+    const lastIdx = msgs.length - 1;
     let html = msgs
-      .map((m) => {
+      .map((m, idx) => {
         if (m.role === 'user') {
           return `
             <div class="chat-turn-user">
@@ -1909,13 +2066,14 @@
             </div>`;
         }
 
-        // Assistant turn (may be linked to live or completed DAG job!)
         const isCurrentJob = Boolean(m.job_id && state.currentJob && state.currentJob.id === m.job_id);
         let displayContent = m.content;
         let stepsHtml = '';
         let filesHtml = '';
         let liveClass = '';
         let tokText = m.usage?.total_tokens ? `${fmtNum(m.usage.total_tokens)} tok` : '';
+        const acc = accountById(m.account_id);
+        const billingTag = acc && !acc.is_paid_api && acc.kind !== 'mock' ? 'Abonelik (0 TL API)' : acc?.is_paid_api ? 'Ücretli API' : '';
 
         if (isCurrentJob) {
           const j = state.currentJob;
@@ -1931,7 +2089,7 @@
             <details class="home-steps-drawer" ${j.is_active ? 'open' : ''}>
               <summary class="home-steps-summary">
                 <span class="home-steps-caret" aria-hidden="true">▸</span>
-                <span>${j.is_active ? `Ekip çalışıyor (${doneN}/${nodes.length})` : `Ekip çalışma aşamaları (${doneN}/${nodes.length} adım · ${fmtNum(tb.total)} tok)`}</span>
+                <span>${j.is_active ? `⚡ Ekip çalışıyor (${doneN}/${nodes.length})` : `Ekip çalışma aşamaları (${doneN}/${nodes.length} adım · ${fmtNum(tb.total)} tok)`}</span>
               </summary>
               <div class="home-steps-list">
                 ${nodes
@@ -1970,13 +2128,20 @@
           ? `<details class="thinking-details" style="margin:10px 16px 0;"><summary>Düşünce Süreci (Thinking)</summary><pre>${esc(m.thinking)}</pre></details>`
           : '';
 
+        // Fold very long OLDER messages neatly so the latest reply is always immediately clear
+        const isOlderLong = idx < lastIdx && !stream && displayContent.length > 1400 && !state.expandedMsgIds[m.id];
+        const expandBar = isOlderLong
+          ? `<div class="chat-expand-bar"><button type="button" class="btn btn-sm btn-ghost" data-expand-msg="${esc(m.id)}">Önceki uzun yanıtı genişlet (${(displayContent.length / 1024).toFixed(1)} KB)</button></div>`
+          : '';
+
         return `
-          <article class="chat-turn-assistant ${liveClass}" data-msgid="${esc(m.id)}">
+          <article class="chat-turn-assistant ${liveClass} ${isOlderLong ? 'is-older-collapsed' : ''}" data-msgid="${esc(m.id)}">
             <div class="chat-turn-head">
               <div class="chat-turn-id">
                 <span class="chat-model-badge"><span class="mp-dot fam-${esc(fam)}"></span>${esc(modelTitle)}</span>
                 ${m.account_label ? `<span class="muted-sm">· ${esc(m.account_label)}</span>` : ''}
                 <span class="chat-mode-tag ${m.mode === 'chat' ? 'mode-chat' : 'mode-team'}">${m.mode === 'chat' ? 'Doğrudan Sohbet' : 'Çoklu Ajan Ekibi'}</span>
+                ${billingTag ? `<span class="muted-sm">· ${esc(billingTag)}</span>` : ''}
                 ${tokText ? `<span class="muted-sm">· ${esc(tokText)}</span>` : ''}
               </div>
               <div class="chat-turn-actions">
@@ -1988,6 +2153,7 @@
             ${stepsHtml}
             ${thinkHtml}
             <div class="chat-turn-body output-block-body">${formatRichText(displayContent)}</div>
+            ${expandBar}
             ${filesHtml}
           </article>`;
       })
@@ -2012,6 +2178,12 @@
     }
 
     list.innerHTML = html;
+    list.querySelectorAll('[data-expand-msg]').forEach((btn) => {
+      btn.onclick = () => {
+        state.expandedMsgIds[btn.dataset.expandMsg] = true;
+        renderChatThread();
+      };
+    });
     list.querySelectorAll('[data-copy-msg]').forEach((btn) => {
       btn.onclick = () => copyPlainText(rawByMsg[btn.dataset.copyMsg] || '', btn);
     });
@@ -4039,6 +4211,12 @@
     }
     if ($('memorySearchInput')) $('memorySearchInput').oninput = () => loadMemories();
 
+    // Office sub-tabs (💬 Sohbet | 🧩 Ekip & Mimari)
+    document.querySelectorAll('#officeSubTabs .seg-btn').forEach((b) => {
+      b.onclick = () => setOfficeSubTab(b.dataset.osub);
+    });
+    if ($('btnBackToChatFromTeam')) $('btnBackToChatFromTeam').onclick = () => setOfficeSubTab('chat');
+
     // Work Mode toggle (Çoklu Ajan Ekibi vs Doğrudan Sohbet)
     document.querySelectorAll('#workModeToggle .seg-btn').forEach((b) => {
       b.onclick = () => setWorkMode(b.dataset.wmode, { persist: true });
@@ -4102,10 +4280,15 @@
     $('btnOpenPolicyQuick').onclick = openPolicyDrawer;
     $('btnLoadSamplesQuick').onclick = loadSampleSkills;
     $('goalInput').addEventListener('keydown', (e) => {
+      if (state.workMode === 'chat' && e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendDirectChat();
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
         if (state.workMode === 'chat') sendDirectChat();
-        else if (state.draft) startPlan();
+        else if (state.draft && !state.draftStarted) startPlan();
         else runLocalPlan();
       }
     });
