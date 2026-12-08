@@ -357,16 +357,26 @@ class PolyOfficeStudioServerTests(unittest.TestCase):
             lambda o: plan_deterministic(o, "SUBÜ ASIC", q, accounts=[mock_acc], max_revisions=0)
         )
         self.assertEqual([m.role for m in d_zero.members], ["Researcher"])
-        d_one = self.server.backend.office_actor.call(
+        self.assertEqual(d_zero.max_revisions, 0)
+        # Even with default max_revisions=1, pure Q&A/research stays lean (1 Researcher, 0 QA loop)
+        d_auto = self.server.backend.office_actor.call(
             lambda o: plan_deterministic(o, "SUBÜ ASIC", q, accounts=[mock_acc], max_revisions=1)
         )
-        self.assertEqual([m.role for m in d_one.members], ["Researcher", "QA"])
+        self.assertEqual([m.role for m in d_auto.members], ["Researcher"])
+        self.assertEqual(d_auto.max_revisions, 0)
+        # Explicit deep mode opts into cross-model QA review (capped cleanly)
+        d_deep = self.server.backend.office_actor.call(
+            lambda o: plan_deterministic(o, "SUBÜ ASIC", q, accounts=[mock_acc], max_revisions=2, complexity_mode="deep")
+        )
+        self.assertEqual([m.role for m in d_deep.members], ["Researcher", "QA"])
+        self.assertEqual(d_deep.max_revisions, 1)
 
-        # 2. Single-task prebuilt job skips redundant Manager final synthesis node
+        # 2. Single-worker prebuilt job (even with a QA node!) skips redundant Manager final synthesis node
         orch = self.server.backend.orchestrator
         team = [
             AgentBinding("mgr", "Yönetici", "Manager", "Yönetim", "mock-local", "mock-manager", "medium"),
             AgentBinding("res", "Araştırmacı", "Researcher", "Araştırma", "mock-local", "mock-coder", "low"),
+            AgentBinding("qa", "Test Uzmanı", "QA", "Kalite", "mock-local", "mock-qa", "medium"),
         ]
         jid_single = orch.create_job(
             "SUBÜ ASIC",
@@ -376,6 +386,18 @@ class PolyOfficeStudioServerTests(unittest.TestCase):
             prebuilt_tasks=[{"id": "t1", "agent": "res", "task": q, "depends_on": []}],
         )
         self.assertEqual([n["node_id"] for n in orch.nodes(jid_single)], ["t1"])
+
+        jid_single_qa = orch.create_job(
+            "SUBÜ ASIC",
+            q,
+            team,
+            max_revisions=1,
+            prebuilt_tasks=[
+                {"id": "t1", "agent": "res", "task": q, "depends_on": []},
+                {"id": "t2", "agent": "qa", "task": "İncele", "depends_on": ["t1"]},
+            ],
+        )
+        self.assertEqual([n["node_id"] for n in orch.nodes(jid_single_qa)], ["t1", "t2"])
 
         # 3. Final synthesis node ONLY includes latest completed round per branch (no duplicate Round-0 bloat)
         jid_multi = orch.create_job(
@@ -402,6 +424,155 @@ class PolyOfficeStudioServerTests(unittest.TestCase):
         _, prompt_json = orch._build_context(job_row, final_node, team, all_nodes)
         self.assertIn("FRESH_ROUND_1_MARKER", prompt_json)
         self.assertNotIn("OLD_ROUND_0_MARKER", prompt_json)
+
+    def test_observer_project_visibility_and_strict_isolation(self):
+        import tempfile
+        from pathlib import Path
+        from polyoffice.providers.mock_adapter import MockProviderAdapter
+        from polyoffice.budget_guard import ProviderKind
+
+        backend = self.server.backend
+        # Create a second project to verify strict project isolation
+        backend.office_actor.call(lambda o: o.create_project("Gizli Proje", 2))
+
+        # Seed project chats in both projects
+        ch_a = backend.create_chat({"project": "SUBÜ ASIC", "title": "Unity Skill Sohbeti", "mode": "chat"})
+        backend.memory.add_message(ch_a["id"], project="SUBÜ ASIC", role="user", content="Unity oyun gelistirme skill setlerini bul")
+        backend.memory.add_message(ch_a["id"], project="SUBÜ ASIC", role="assistant", content="12 moduler Unity skill seti onerildi.", model="gemini-4-neon-medium")
+
+        ch_b = backend.create_chat({"project": "Gizli Proje", "title": "Gizli Sohbet", "mode": "chat"})
+        backend.memory.add_message(ch_b["id"], project="Gizli Proje", role="user", content="SECRET_OTHER_PROJECT_QUESTION_999")
+
+        # Seed 2. Beyin notes: Global, Project-A, Project-B
+        backend.brain_create({"title": "Global Mimari Kural", "content": "Her zaman sade ve guvenli kod yaz.", "scope": "global", "para": "areas"})
+        backend.brain_create({"title": "SUBU ASIC Veri Yolu", "content": "AXI-Lite bus mimarisi secildi.", "scope": "project", "project": "SUBÜ ASIC", "para": "projects"})
+        backend.brain_create({"title": "Gizli Proje Notu", "content": "SECRET_OTHER_BRAIN_NOTE_888", "scope": "project", "project": "Gizli Proje", "para": "projects"})
+
+        # Seed workspace file & allowed PC folder
+        backend.workspace.create("SUBÜ ASIC", "docs", directory=True)
+        backend.workspace.create("SUBÜ ASIC", "docs/asic_plan.md", directory=False)
+        _, sha_a = backend.workspace.read("SUBÜ ASIC", "docs/asic_plan.md")
+        backend.workspace.save("SUBÜ ASIC", "docs/asic_plan.md", "# ASIC Plan\nPipeline tasarimi", sha_a)
+        backend.workspace.create("Gizli Proje", "secret_other.txt", directory=False)
+        _, sha_b = backend.workspace.read("Gizli Proje", "secret_other.txt")
+        backend.workspace.save("Gizli Proje", "secret_other.txt", "SECRET_OTHER_FILE_777", sha_b)
+
+        with tempfile.TemporaryDirectory(prefix="po-obs-pc-") as pc_dir:
+            (Path(pc_dir) / "notes_pc_visible.txt").write_text("hello", encoding="utf-8")
+            backend.pc_fs.add_root(pc_dir, label="Oyun Klasoru", read_only=True)
+
+            captured: list[str] = []
+            orig_adapter = backend.registry._adapters[ProviderKind.MOCK]
+            backend.registry._adapters[ProviderKind.MOCK] = MockProviderAdapter(
+                responder=lambda prof, req: (captured.append(req.prompt), "Danisman ozeti hazir.")[1]
+            )
+            try:
+                resp = backend.ask_observer(
+                    {
+                        "project": "SUBÜ ASIC",
+                        "prompt": "şu ana kadar bu uygulama içerisinde neler yaptık neler sorduk",
+                        "account_id": "mock-local",
+                        "model": "mock-coder",
+                        "effort": "medium",
+                        "include_files": True,
+                    }
+                )
+                self.assertIn("ask_id", resp)
+                for _ in range(80):
+                    if captured:
+                        break
+                    time.sleep(0.05)
+            finally:
+                backend.registry._adapters[ProviderKind.MOCK] = orig_adapter
+
+            self.assertEqual(len(captured), 1)
+            obs_prompt = captured[0]
+            # Must see SUBÜ ASIC chats, brain notes (Global + project), workspace file, and PC folder listing
+            self.assertIn("Unity oyun gelistirme skill setlerini bul", obs_prompt)
+            self.assertIn("Global Mimari Kural", obs_prompt)
+            self.assertIn("SUBU ASIC Veri Yolu", obs_prompt)
+            self.assertIn("docs/asic_plan.md", obs_prompt)
+            self.assertIn("notes_pc_visible.txt", obs_prompt)
+            # Must NEVER leak Gizli Proje content into SUBÜ ASIC Observer
+            self.assertNotIn("SECRET_OTHER_PROJECT_QUESTION_999", obs_prompt)
+            self.assertNotIn("SECRET_OTHER_BRAIN_NOTE_888", obs_prompt)
+            self.assertNotIn("SECRET_OTHER_FILE_777", obs_prompt)
+
+    def test_qa_rejection_cap_skips_final_and_delivers_worker_answer_with_findings(self):
+        from polyoffice.budget_guard import ExecutionConsent, ProviderKind
+        from polyoffice.orchestrator import AgentBinding
+        from polyoffice.providers.mock_adapter import MockProviderAdapter
+        from polyoffice.providers.codex_cli import CodexCliAdapter
+        from polyoffice.providers.base import TurnRequest
+
+        # 1. Codex CLI stateless argv passes --ephemeral and --ignore-rules; resume omits --ephemeral
+        codex = CodexCliAdapter()
+        stateless_argv = codex.build_argv(["codex"], TurnRequest("a1", "gpt-5.4", "medium", "sys", "hi"), "C:\\tmp")
+        self.assertIn("--ephemeral", stateless_argv)
+        self.assertIn("--ignore-rules", stateless_argv)
+        resumed_argv = codex.build_argv(
+            ["codex"],
+            TurnRequest("a1", "gpt-5.4", "medium", "sys", "hi", session_id="11111111-2222-3333-4444-555555555555"),
+            "C:\\tmp",
+        )
+        self.assertNotIn("--ephemeral", resumed_argv)
+        self.assertIn("--ignore-rules", resumed_argv)
+
+        # 2. Multi-worker DAG where QA rejects up to max_revisions NEVER leaves `final` stuck in `ready`
+        backend = self.server.backend
+        orch = backend.orchestrator
+        team = [
+            AgentBinding("mgr", "Yönetici", "Manager", "Yönetim", "mock-local", "mock-manager", "medium"),
+            AgentBinding("w1", "Araştırmacı", "Researcher", "Araştırma", "mock-local", "mock-coder", "low"),
+            AgentBinding("w2", "Geliştirici", "Developer", "Mühendislik", "mock-local", "mock-coder", "medium"),
+            AgentBinding("qa1", "Test Uzmanı", "QA", "Kalite", "mock-local", "mock-qa", "medium"),
+        ]
+        jid = orch.create_job(
+            "SUBÜ ASIC",
+            "Çoklu uzman modül geliştir ve doğrula",
+            team,
+            max_revisions=0,
+            prebuilt_tasks=[
+                {"id": "t1", "agent": "w1", "task": "Araştır", "depends_on": []},
+                {"id": "t2", "agent": "w2", "task": "Uygula", "depends_on": []},
+                {"id": "t3", "agent": "qa1", "task": "İncele", "depends_on": ["t1", "t2"]},
+            ],
+        )
+        self.assertIn("final", [n["node_id"] for n in orch.nodes(jid)])
+
+        orig_adapter = backend.registry._adapters[ProviderKind.MOCK]
+        backend.registry._adapters[ProviderKind.MOCK] = MockProviderAdapter(
+            responder=lambda prof, req: (
+                json.dumps({"decision": "reject", "summary": "Eksik test", "findings": ["Birim test dosyası eklenmeli"]})
+                if str(req.metadata.get("node_id", "")).startswith("t3")
+                else f"Tam uzman çıktısı ({req.metadata.get('node_id')})"
+            )
+        )
+        try:
+            consent = ExecutionConsent(
+                allowed_accounts=frozenset({"mock-local"}),
+                allow_paid_api=False,
+                allow_native_cli_tools=False,
+                max_calls=12,
+                expires_at=time.time() + 120,
+                confirmed_by_user=True,
+            )
+            st = orch.run(jid, consent)
+        finally:
+            backend.registry._adapters[ProviderKind.MOCK] = orig_adapter
+
+        self.assertEqual(st, "needs_review")
+        nodes_map = {n["node_id"]: n for n in orch.nodes(jid)}
+        self.assertEqual(nodes_map["final"]["state"], "skipped")
+        self.assertEqual(nodes_map["final"]["answer"] or "", "")
+
+        # Primary reply extracts the workers' full answers + QA findings banner (no blank/stuck final)
+        detail = backend.serialize_job_detail(jid, include_buffers=False)
+        reply_text, *_ = backend._extract_job_primary_reply(detail)
+        self.assertIn("Tam uzman çıktısı (t1)", reply_text)
+        self.assertIn("Tam uzman çıktısı (t2)", reply_text)
+        self.assertIn("QA İnceleme Notları", reply_text)
+        self.assertIn("Birim test dosyası eklenmeli", reply_text)
 
 
 if __name__ == "__main__":

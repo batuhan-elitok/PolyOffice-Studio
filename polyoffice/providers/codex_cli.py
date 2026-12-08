@@ -180,8 +180,11 @@ class CodexCliAdapter:
             "read-only",
             "--skip-git-repo-check",
             "--ignore-user-config",
+            "--ignore-rules",
             "--strict-config",
         ]
+        if not request.session_id:
+            argv.append("--ephemeral")
         for entry in CODEX_SAFE_CONFIG:
             if request.allow_native_tools and entry == "features.shell_tool=false":
                 continue

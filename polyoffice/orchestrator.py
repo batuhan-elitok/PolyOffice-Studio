@@ -43,8 +43,8 @@ from .providers.registry import ProviderRegistry
 MAX_TEAM_AGENTS = 12
 MAX_DAG_TASKS = 16
 MAX_CONTEXT_BYTES = 72_000
-MAX_HANDOFF_BYTES = 12_000
-MAX_QA_HANDOFF_BYTES = 3_000
+MAX_HANDOFF_BYTES = 7_500
+MAX_QA_HANDOFF_BYTES = 1_800
 MAX_ARTIFACT_BYTES = 256 * 1024
 _FILE_BLOCK_RE = re.compile(r"<<<FILE:\s*([^\r\n>]+?)\s*>>>\r?\n(.*?)\r?\n<<<END_FILE>>>", re.S)
 _TR_FOLD = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosucgiosu")
@@ -468,7 +468,8 @@ class MultiAgentOrchestrator:
                             "ready",
                         ),
                     )
-                if len(prebuilt_tasks) > 1:
+                worker_task_count = sum(1 for item in prebuilt_tasks if by_id[item["agent"]].role not in REVIEW_ROLES)
+                if worker_task_count >= 2:
                     depended = {d for item in prebuilt_tasks for d in (item.get("depends_on") or [])}
                     leaves = [str(item["id"]) for item in prebuilt_tasks if str(item["id"]) not in depended] or [str(prebuilt_tasks[-1]["id"])]
                     self.db.execute(
@@ -491,7 +492,7 @@ class MultiAgentOrchestrator:
                     )
                     self._event(job_id, "created", f"Onaylı DAG planı: {len(prebuilt_tasks)} paralel/bağımlı görev + Yönetici sentez")
                 else:
-                    self._event(job_id, "created", "Tekil yalın görev (token tasarrufu için ek sentez turu atlandı).")
+                    self._event(job_id, "created", f"Yalın DAG planı: {len(prebuilt_tasks)} adım (tek uzman hattı için gereksiz Yönetici sentez turu atlandı).")
             else:
                 self.db.execute(
                     """INSERT INTO dag_node(job_id, node_id, round, ordinal, agent_id, account_id, model, effort,
@@ -628,15 +629,21 @@ class MultiAgentOrchestrator:
             )
             extra = specialists
         elif node["kind"] == "qa":
+            rev_note = (
+                " Bu bir revizyon doğrulama turudur (round >= 1): kritik bloklayıcı hatalar giderildiyse üslup/detay için tekrar 'reject' verme, 'approve' dön."
+                if int(node.get("round") or 0) >= 1
+                else ""
+            )
             instruction += (
                 '\nBağımsız kalite incelemesi yap. Yanıtının başında veya tamamında kısa ve geçerli JSON karar ver: '
-                '{"decision":"approve","summary":"...","findings":[]} veya gerçek bir eksiklik/hata varsa '
+                '{"decision":"approve","summary":"...","findings":[]} veya gerçek bir bloklayıcı hata varsa '
                 '{"decision":"reject","summary":"...","findings":["somut hata 1","somut hata 2"]}.\n'
-                "ÖNEMLİ KURAL: Uzman ajanlar canlı internet/tarayıcı/kabuk erişimi olmadan (çevrimdışı salt-okunur modda) çalışabilir. "
-                "Yalnızca canlı URL doğrulaması, güncel yıldız/tarih kontrolü veya harici komut çalıştırılamaması gibi ortam kısıtlarını "
-                "gerekçe göstererek 'reject' verme — içerik kullanıcının hedefini nitelikli biçimde karşılıyorsa bu doğrulama notlarını "
-                "'findings' listesine uyarı olarak ekleyip 'approve' kararı ver. 'reject' kararını yalnızca somut kapsam eksikliği, "
-                "mantık/kod hatası veya talimat ihlali olduğunda kullan. Yanıtını kısa ve öz tut."
+                "ÖNEMLİ KURAL: Varsayılan karar 'approve' olmalıdır. Uzman ajanlar canlı internet/tarayıcı/kabuk erişimi olmadan "
+                "(çevrimdışı salt-okunur modda) çalışabilir. Yalnızca canlı URL doğrulaması, güncel yıldız/tarih kontrolü, "
+                "üslup/biçim tercihi veya isteğe bağlı ek örnek önerileri için ASLA 'reject' verme — içerik kullanıcının "
+                "hedefini nitelikli biçimde karşılıyorsa bu notları 'findings' listesine uyarı olarak ekleyip 'approve' kararı ver. "
+                "'reject' kararını YALNIZCA bozuk/çalışmayan kod, güvenlik açığı, somut mantık çelişkisi veya temel bir gereksinimin "
+                "tamamen atlanması halinde kullan." + rev_note + " Yanıtını kısa ve öz tut."
             )
             extra = None
         elif node["kind"] == "final":
@@ -692,7 +699,7 @@ class MultiAgentOrchestrator:
 
             ans = n["answer"] or ""
             enc = ans.encode("utf-8")
-            cap = MAX_QA_HANDOFF_BYTES if n["kind"] == "qa" else (6_000 if n["node_id"] == own_prev_id else MAX_HANDOFF_BYTES)
+            cap = MAX_QA_HANDOFF_BYTES if n["kind"] == "qa" else (4_500 if n["node_id"] == own_prev_id else MAX_HANDOFF_BYTES)
             upstream.append(
                 {
                     "node_id": n["node_id"],
@@ -786,27 +793,29 @@ class MultiAgentOrchestrator:
                     ),
                 )
                 now_ord += 1
-            # Final synthesis depends on all leaf nodes (nodes that nothing else depends on)
-            depended = {d for item in planned for d in item["depends_on"]}
-            leaves = [item["id"] for item in planned if item["id"] not in depended] or [planned[-1]["id"]]
-            self.db.execute(
-                """INSERT INTO dag_node(job_id, node_id, round, ordinal, agent_id, account_id, model, effort,
-                   kind, task, depends_on, state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    job_id,
-                    "final",
-                    0,
-                    now_ord,
-                    lead.id,
-                    lead.account_id,
-                    lead.model,
-                    lead.effort,
-                    "final",
-                    "Uzman ve QA çıktılarını birleştir; nihai teslim özeti ve açık noktaları raporla.",
-                    json.dumps(leaves, ensure_ascii=False),
-                    "ready",
-                ),
-            )
+            worker_planned = sum(1 for item in planned if by_id[item["agent"]].role not in REVIEW_ROLES)
+            if worker_planned >= 2:
+                # Final synthesis depends on all leaf nodes (nodes that nothing else depends on)
+                depended = {d for item in planned for d in item["depends_on"]}
+                leaves = [item["id"] for item in planned if item["id"] not in depended] or [planned[-1]["id"]]
+                self.db.execute(
+                    """INSERT INTO dag_node(job_id, node_id, round, ordinal, agent_id, account_id, model, effort,
+                       kind, task, depends_on, state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        job_id,
+                        "final",
+                        0,
+                        now_ord,
+                        lead.id,
+                        lead.account_id,
+                        lead.model,
+                        lead.effort,
+                        "final",
+                        "Uzman ve QA çıktılarını birleştir; nihai teslim özeti ve açık noktaları raporla.",
+                        json.dumps(leaves, ensure_ascii=False),
+                        "ready",
+                    ),
+                )
             self._event(job_id, "dag_planned", f"{len(planned)} düğüm planlandı (paralel çalıştırmaya hazır).")
         return True, ""
 
@@ -1111,12 +1120,25 @@ class MultiAgentOrchestrator:
                 job_state, job_detail = "failed", "Bir veya daha fazla adım başarısız oldu."
             elif "quota_paused" in states:
                 job_state, job_detail = "quota_paused", "Bazı sağlayıcı hesapları kota beklemesinde; diğer bağımsız adımlar tamamlandı."
-            elif all(n["state"] == "completed" for n in final_nodes):
+            elif all(n["state"] in ("completed", "skipped") for n in final_nodes):
                 job_state, job_detail = "completed", "Tüm DAG adımları tamamlandı."
             else:
                 job_state, job_detail = "needs_review", "Bazı bağımlı adımlar tamamlanamadı."
 
             with self.tx():
+                # Never leave downstream unexecuted nodes (especially `final`) stuck in `ready` ('Hazır')
+                # once the job reaches a terminal state like needs_review / cancelled / failed.
+                if job_state in ("needs_review", "cancelled", "failed"):
+                    cur_skip = self.db.execute(
+                        "UPDATE dag_node SET state='skipped', finished_at=? WHERE job_id=? AND state='ready'",
+                        (int(time.time()), job_id),
+                    )
+                    if cur_skip.rowcount > 0:
+                        self._event(
+                            job_id,
+                            "nodes_skipped",
+                            f"{cur_skip.rowcount} bekleyen düğüm atlandı (en güncel uzman çıktıları doğrudan sunuldu).",
+                        )
                 self.db.execute(
                     "UPDATE dag_job SET state=?, detail=?, updated_at=? WHERE id=?",
                     (job_state, job_detail, int(time.time()), job_id),

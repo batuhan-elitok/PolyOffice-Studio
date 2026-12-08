@@ -118,6 +118,7 @@
       ready: 'Hazır',
       running: 'Çalışıyor',
       completed: 'Tamamlandı',
+      skipped: 'Atlandı',
       quota_paused: 'Kota Bekliyor',
       needs_review: 'İnceleme Gerekli',
       uncertain: 'Belirsiz',
@@ -735,15 +736,35 @@
       return html;
     };
 
+    const pickBalancedDefault = (items) => {
+      if (!items.length) return '';
+      const score = (c) => {
+        const eff = String(c.effort || 'default').toLowerCase();
+        const mod = String(c.model || '').toLowerCase();
+        if (eff === 'medium' || mod.endsWith('-medium')) return 100;
+        if (eff === 'default') return 85;
+        if (eff === 'low' || mod.endsWith('-low')) return 75;
+        if (eff === 'high' || mod.endsWith('-high')) return 55;
+        return 10; // avoid xhigh/max as silent first default to save tokens & latency
+      };
+      const best = [...items].sort((a, b) => score(b) - score(a))[0];
+      return best ? `${best.account_id}::${best.model}::${best.effort}` : '';
+    };
+
     const optsHtml = buildGrouped();
+    const defaultVal = pickBalancedDefault(liveItems.length ? liveItems : mockItems);
     $('managerSelect').innerHTML = optsHtml;
     if (prevMgr && [...$('managerSelect').options].some((o) => o.value === prevMgr)) {
       $('managerSelect').value = prevMgr;
+    } else if (defaultVal && [...$('managerSelect').options].some((o) => o.value === defaultVal)) {
+      $('managerSelect').value = defaultVal;
     }
 
     $('observerModelSelect').innerHTML = optsHtml;
     if (prevObs && [...$('observerModelSelect').options].some((o) => o.value === prevObs)) {
       $('observerModelSelect').value = prevObs;
+    } else if (defaultVal && [...$('observerModelSelect').options].some((o) => o.value === defaultVal)) {
+      $('observerModelSelect').value = defaultVal;
     }
 
     syncModelPickerTrigger('manager');
@@ -2325,20 +2346,27 @@
           const tb = tokenBreakdownForJob(j);
           tokText = tb.label;
           const nodes = j.nodes || [];
-          const doneN = nodes.filter((n) => n.state === 'completed').length;
+          const activeNodes = nodes.filter((n) => n.state !== 'skipped');
+          const doneN = activeNodes.filter((n) => n.state === 'completed').length;
           const liveMap = state.liveStreamByNode[j.id] || {};
-          stepsHtml = `
+          const qaRejectBanner =
+            !j.is_active && j.state === 'needs_review'
+              ? `<div class="output-note-banner" style="margin:8px 16px 0;"><strong>⚠ QA İnceleme Uyarısıyla Tamamlandı:</strong> ${esc(j.detail || 'QA revizyon limiti doldu; en güncel uzman yanıtı aşağıda sunuldu.')}</div>`
+              : '';
+          stepsHtml =
+            qaRejectBanner +
+            `
             <details class="home-steps-drawer" ${j.is_active ? 'open' : ''}>
               <summary class="home-steps-summary">
                 <span class="home-steps-caret" aria-hidden="true">▸</span>
-                <span>${j.is_active ? `⚡ Ekip çalışıyor (${doneN}/${nodes.length})` : `Ekip çalışma aşamaları (${doneN}/${nodes.length} adım · ${fmtNum(tb.total)} tok)`}</span>
+                <span>${j.is_active ? `⚡ Ekip çalışıyor (${doneN}/${activeNodes.length})` : `Ekip çalışma aşamaları (${doneN}/${activeNodes.length} adım · ${fmtNum(tb.total)} tok)`}</span>
               </summary>
               <div class="home-steps-list">
                 ${nodes
                   .map((n) => {
                     const nTok = n.usage?.total_tokens ? `${fmtNum(n.usage.total_tokens)} tok` : '';
                     const qa = n.verdict ? `<span class="pill ${n.verdict === 'approve' ? 'pill-emerald' : 'pill-red'}">${esc(n.verdict.toUpperCase())}</span>` : '';
-                    const nText = n.answer || liveMap[n.node_id] || (n.state === 'running' ? 'Yanıt üretiliyor…' : 'Henüz çıktı yok.');
+                    const nText = n.answer || liveMap[n.node_id] || (n.state === 'running' ? 'Yanıt üretiliyor…' : n.state === 'skipped' ? 'Tek uzman veya QA sınırı nedeniyle ek sentez atlandı.' : 'Henüz çıktı yok.');
                     return `
                       <details class="home-step-item">
                         <summary>
@@ -3011,12 +3039,13 @@
       return;
     }
 
-    const doneNodes = (j.nodes || []).filter((n) => n.state === 'completed').length;
+    const activeNodes = (j.nodes || []).filter((n) => n.state !== 'skipped');
+    const doneNodes = activeNodes.filter((n) => n.state === 'completed').length;
     $('liveJobStatePill').className = `pill ${statePillClass(j.state)}`;
     $('liveJobStatePill').textContent = stateLabel(j.state);
     $('lkState').textContent = stateLabel(j.state);
     $('lkRound').textContent = `${j.round} / ${j.max_revisions}`;
-    $('lkNodes').textContent = `${doneNodes} / ${(j.nodes || []).length}`;
+    $('lkNodes').textContent = `${doneNodes} / ${activeNodes.length}`;
     const tokBreak = tokenBreakdownForJob(j);
     $('lkTokens').textContent = fmtNum(tokBreak.total);
     $('lkTokens').title = tokBreak.label;
@@ -3350,6 +3379,8 @@
         const fallback =
           n.state === 'running'
             ? 'Model yanıt üretiyor…'
+            : n.state === 'skipped'
+            ? 'Ek sentez turu atlandı; en güncel uzman çıktıları doğrudan sunuldu.'
             : n.kind === 'final' && j.state === 'needs_review'
             ? 'QA onaylamadığı için Yönetici nihai özeti beklemede; uzman ajanların çıktıları yukarıdaki / Son Tur kartlarında eksiksiz olarak yer alıyor.'
             : 'Henüz çıktı yok.';

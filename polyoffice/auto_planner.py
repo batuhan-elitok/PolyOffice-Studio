@@ -303,6 +303,16 @@ def assess_task_complexity(goal: str, reference: str = "", *, override: str = "a
     n_words = len(words)
     ref_bytes = len((reference or "").encode("utf-8"))
 
+    # Detect pure Q&A / research / recommendation intent before manual overrides
+    # so even "deep" mode assigns Researcher (+ QA) instead of mistakenly forcing Developer.
+    build_intent = bool(
+        re.search(
+            r"([a-z0-9_/-]+\.(py|ts|tsx|js|jsx|html|css|sql|md|v|sv|cs|rs|go|json)\b|\b(kod|code|python|script|modul|uygula|implement|tasarla|gelistir|olustur|uret|cli|api|arayuz|ui|test|verilog|rtl|fpga|asic|veritabani|sqlite|refactor|duzelt|fix|mimari|guvenlik|audit|denet)\b)",
+            low,
+        )
+    )
+    is_qa_research = (not build_intent) and ref_bytes <= 4_000 and n_words <= 45
+
     # Manual profile override if operator explicitly picks Economy / Balanced / Deep
     ov = (override or "auto").strip().lower()
     if ov == "economy":
@@ -312,6 +322,7 @@ def assess_task_complexity(goal: str, reference: str = "", *, override: str = "a
             "target_effort": "low",
             "label": "Hafif · Ekonomik (Manuel)",
             "reason": "Kullanıcı hafif/hızlı efor profilini seçti; düşük eforlu ve hızlı modeller önceliklendirildi.",
+            "is_qa_research": is_qa_research,
         }
     if ov == "balanced":
         return {
@@ -320,6 +331,7 @@ def assess_task_complexity(goal: str, reference: str = "", *, override: str = "a
             "target_effort": "medium",
             "label": "Orta · Dengeli (Manuel)",
             "reason": "Kullanıcı dengeli profili seçti; orta/yüksek dengeli modeller seçildi.",
+            "is_qa_research": is_qa_research,
         }
     if ov == "deep":
         return {
@@ -328,6 +340,7 @@ def assess_task_complexity(goal: str, reference: str = "", *, override: str = "a
             "target_effort": "xhigh",
             "label": "Derin · Maksimum (Manuel)",
             "reason": "Kullanıcı derin/maksimum düşünme profilini seçti; en güçlü amiral gemisi modeller ve yüksek efor atandı.",
+            "is_qa_research": is_qa_research,
         }
 
     # Automatic complexity rubric
@@ -341,20 +354,13 @@ def assess_task_complexity(goal: str, reference: str = "", *, override: str = "a
             "reason": "Kısa sohbet/hızlı soru algılandı; tek hafif uzman ve düşük düşünme eforu (low) seçildi.",
         }
 
-    # Pure Q&A / research / recommendation questions without build/code/file deliverables
-    build_intent = bool(
-        re.search(
-            r"([a-z0-9_/-]+\.(py|ts|tsx|js|jsx|html|css|sql|md|v|sv|cs|rs|go|json)\b|\b(kod|code|python|script|modul|uygula|implement|tasarla|gelistir|olustur|uret|cli|api|arayuz|ui|test|verilog|rtl|fpga|asic|veritabani|sqlite|refactor|duzelt|fix|mimari|guvenlik|audit|denet)\b)",
-            low,
-        )
-    )
-    if not build_intent and ref_bytes == 0 and n_words <= 28:
+    if is_qa_research:
         return {
             "level": "simple",
-            "score": 26,
-            "target_effort": "medium" if n_words >= 10 else "low",
+            "score": 24,
+            "target_effort": "medium" if n_words >= 14 else "low",
             "label": "Hafif · Sor/Araştır",
-            "reason": "Doğrudan araştırma/öneri sorusu algılandı; token tasarrufu için yalın ekip ve dengeli-hafif efor seçildi.",
+            "reason": "Doğrudan araştırma/öneri sorusu algılandı; token ve süre tasarrufu için tek uzman ve dengeli-hafif efor seçildi.",
             "is_qa_research": True,
         }
 
@@ -765,7 +771,7 @@ def plan_deterministic(
     manager_choice: tuple[str, str, str] | None = None,
     allow_paid_api: bool = False,
     reference: str = "",
-    max_revisions: int = 2,
+    max_revisions: int = 1,
     policy: ModelPolicy | None = None,
     complexity_mode: str = "auto",
     preferred_skills: list[str] | None = None,
@@ -829,12 +835,25 @@ def plan_deterministic(
     )
 
     # 2) Specialists with cross-model diversity, difficulty scaling & skill matching
+    effective_max_revisions = max(0, min(5, int(max_revisions)))
     if complexity["level"] == "trivial":
         needed_roles = ["Prompt Architect"]
+        effective_max_revisions = 0
     elif complexity.get("is_qa_research"):
-        needed_roles = ["Researcher"] if max_revisions == 0 else ["Researcher", "QA"]
+        # Pure Q&A / research / recommendation prompts should NOT burn 6x tokens on cross-model QA loops
+        # unless the user explicitly requested "deep" mode.
+        if complexity_mode == "deep" and effective_max_revisions > 0:
+            needed_roles = ["Researcher", "QA"]
+            effective_max_revisions = min(effective_max_revisions, 1)
+        else:
+            needed_roles = ["Researcher"]
+            effective_max_revisions = 0
     else:
         needed_roles = _roles_for_goal(goal)
+        if effective_max_revisions == 0 and complexity["level"] in ("trivial", "simple"):
+            needed_roles = [r for r in needed_roles if r != "QA"] or ["Developer"]
+    if not any(r in REVIEW_ROLES for r in needed_roles):
+        effective_max_revisions = 0
     members: list[DraftMember] = []
     dev_families: set[str] = set()
     review_families: set[str] = set()
@@ -858,6 +877,8 @@ def plan_deterministic(
             role_effort = target_effort
             if role == "Prompt Architect" and complexity["level"] in ("trivial", "simple", "medium"):
                 role_effort = "low" if complexity["level"] == "trivial" else "medium"
+            elif role in REVIEW_ROLES and complexity["level"] in ("simple", "medium") and role_effort in ("high", "xhigh"):
+                role_effort = "medium"
             if eff_policy is not None:
                 role_effort = eff_policy.clamp_effort(role_effort)
             cand, why = best_candidate_for_role(pool, role, avoid_families=avoid, target_effort=role_effort, policy=eff_policy)
@@ -935,7 +956,7 @@ def plan_deterministic(
         rationale=rationale,
         source="deterministic",
         reference=reference,
-        max_revisions=max_revisions,
+        max_revisions=effective_max_revisions,
         complexity=complexity,
     )
     draft.validate()
@@ -954,7 +975,7 @@ def plan_with_manager_ai(
     model_cache: dict[str, list] | None = None,
     allow_paid_api: bool = False,
     reference: str = "",
-    max_revisions: int = 2,
+    max_revisions: int = 1,
     policy: ModelPolicy | None = None,
     complexity_mode: str = "auto",
     preferred_skills: list[str] | None = None,
@@ -986,8 +1007,8 @@ def plan_with_manager_ai(
         "Kurallar:\n"
         "- YALNIZCA geçerli tek bir JSON nesnesi döndür.\n"
         "- GÖREV ZORLUĞUNA GÖRE MODEL & DÜŞÜNME EFORU KALİBRASYONU YAP:\n"
-        "  * Basit/sohbet/küçük görevlerde: tek uzman, hızlı-ekonomik model (low) kullan; QA/Critic ekleme.\n"
-        "  * Saf soru/araştırma/öneri istemlerinde (kod veya dosya üretimi istenmiyorsa): TOKEN TASARRUFU için 1-2 uzmanla (ör. 1 Araştırmacı + isteğe bağlı hafif QA) ve low/medium eforla yetin; gereksiz 3-4 ağır uzman veya xhigh yığma.\n"
+        "  * Basit/sohbet/küçük görevlerde: tek uzman, hızlı-ekonomik model (low) kullan; QA/Critic KESİNLİKLE ekleme.\n"
+        "  * Saf soru/araştırma/liste/öneri istemlerinde (kod veya dosya üretimi istenmiyorsa): TOKEN ve SÜRE TASARRUFU için YALNIZCA 1 uzman (Araştırmacı) ve low/medium efor kullan; QA/Critic EKLEME (gereksiz revizyon döngüsü token israfı yapar).\n"
         "  * Orta geliştirme görevlerinde: dengeli (medium/high) modeller + farklı aileden QA kullan.\n"
         "  * Zor/mimari/güvenlik/donanım görevlerinde: amiral gemisi (high/xhigh) modeller + paralel uzmanlar + farklı ailelerden Critic ve QA kullan.\n"
         "- Farklı sağlayıcı ailelerini akıllıca dağıt (ör. Geliştirici ve QA mümkünse farklı model ailelerinden olsun).\n"
@@ -1140,6 +1161,12 @@ def plan_with_manager_ai(
         m = member_by_id[member_ref]
         tasks.append(DraftTask(tid, m.temp_id, m.name, m.role, task_text, deps))
 
+    eff_max_rev = max(0, min(5, int(max_revisions)))
+    if not any(m.role in REVIEW_ROLES for m in members):
+        eff_max_rev = 0
+    elif complexity.get("is_qa_research") and complexity_mode != "deep":
+        eff_max_rev = min(eff_max_rev, 1)
+
     draft = PlanDraft(
         project=project,
         goal=goal.strip(),
@@ -1149,7 +1176,7 @@ def plan_with_manager_ai(
         rationale=str(data.get("rationale") or "Yönetici AI tarafından oluşturulan paralel çok-modelli plan.").strip()[:800],
         source="manager_ai",
         reference=reference,
-        max_revisions=max_revisions,
+        max_revisions=eff_max_rev,
         complexity=complexity,
     )
     draft.validate()
