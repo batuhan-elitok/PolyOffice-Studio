@@ -87,6 +87,11 @@
           <svg viewBox="0 0 24 24" fill="none"><path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4L12 2z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
           <span class="act-label">Skill</span>
         </button>
+        <button class="act-btn" data-view="brain" title="2. Beyin — Uygulama Geneli Bilgi Kasası">
+          <svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="6" r="2.3" stroke="currentColor" stroke-width="1.6"/><circle cx="5.5" cy="16.5" r="2.3" stroke="currentColor" stroke-width="1.6"/><circle cx="18.5" cy="16.5" r="2.3" stroke="currentColor" stroke-width="1.6"/><path d="M10.8 8L6.8 14.5M13.2 8l4 6.5M7.8 16.5h8.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          <span class="act-label">2. Beyin</span>
+          <span id="badgeBrain" class="act-badge badge-emerald hidden">0</span>
+        </button>
         <button class="act-btn" data-view="providers" title="Sağlayıcılar & Canlı Kota">
           <svg viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="6" rx="2" stroke="currentColor" stroke-width="1.7"/><rect x="3" y="14" width="18" height="6" rx="2" stroke="currentColor" stroke-width="1.7"/><circle cx="7.5" cy="7" r="1" fill="currentColor"/><circle cx="7.5" cy="17" r="1" fill="currentColor"/></svg>
           <span class="act-label">Model</span>
@@ -170,7 +175,11 @@
                 </div>
               </div>
               <div class="chat-ws-head-right">
-                <button type="button" id="btnOpenMemoryQuick" class="memory-pill-btn" title="Sağlayıcıdan bağımsız ortak proje hafızasını aç">
+                <button type="button" id="btnOpenBrainQuick" class="brain-pill-btn" title="Uygulama geneli 2. Beyin (Obsidian MD + FTS5 + Graf) kasasını aç">
+                  <span>◈</span>
+                  <span id="brainPillLabel">2. Beyin (0)</span>
+                </button>
+                <button type="button" id="btnOpenMemoryQuick" class="memory-pill-btn" title="Proje ortak hafızasını aç">
                   <span>🧠</span>
                   <span id="memoryPillLabel">Hafıza (0)</span>
                 </button>
@@ -588,6 +597,60 @@
                 <span class="hint-text">Detayı görmek için satıra tıkla</span>
               </div>
               <div id="analyticsJobsTable" class="table-wrap"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ========================================================== -->
+        <!-- SCREEN 7: 2. BEYİN (UYGULAMA GENELİ BİLGİ KASASI + GRAF)   -->
+        <!-- ========================================================== -->
+        <section id="view-brain" class="screen">
+          <div class="brain-layout">
+            <div class="brain-topbar">
+              <div class="brain-topbar-left">
+                <div>
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <h1 style="margin:0;font-size:18px;">2. Beyin — Bilgi Kasası</h1>
+                    <span id="brainStatsPill" class="pill pill-emerald">0 Aktif Not</span>
+                    <span class="pill pill-sky">Obsidian .md · FTS5 · 0 İnternet</span>
+                  </div>
+                  <p class="hero-sub" style="margin:3px 0 0;font-size:12px;">Tüm modellerde (Ollama, LM Studio, Codex, Gemini, Claude, DeepSeek) ortak çalışır; her soruda yalnız en alakalı 4–5 notu çeker.</p>
+                </div>
+              </div>
+              <div class="header-actions">
+                <button id="btnBrainToggleGraph" class="btn btn-sm btn-ghost">◈ Bilgi Grafiği</button>
+                <button id="btnBrainSyncVault" class="btn btn-sm btn-ghost" title="Obsidian/VS Code ile kasa klasöründe yapılan .md değişikliklerini tara">↻ Kasayı Eşitle</button>
+                <button id="btnBrainImportMem" class="btn btn-sm btn-ghost" title="Aktif proje hafızasındaki notları 2. Beyin'e kopyala">Hafızadan Aktar</button>
+                <button id="btnBrainNewNote" class="btn btn-sm btn-primary">+ Yeni Not</button>
+              </div>
+            </div>
+
+            <div class="brain-filter-bar">
+              <input id="brainSearchInput" type="search" class="input-dark brain-search" placeholder="2. Beyin'de ara (FTS5 · başlık, #etiket, [[bağlantı]], Türkçe uyumlu…)" />
+              <div class="seg-toggle seg-sm" id="brainScopeToggle">
+                <button type="button" class="seg-btn active" data-bscope="">Tümü</button>
+                <button type="button" class="seg-btn" data-bscope="global">🌐 Global</button>
+                <button type="button" class="seg-btn" data-bscope="project">📁 Bu Proje</button>
+              </div>
+              <div class="seg-toggle seg-sm" id="brainParaToggle">
+                <button type="button" class="seg-btn active" data-bpara="">Hepsi</button>
+                <button type="button" class="seg-btn" data-bpara="inbox">Inbox</button>
+                <button type="button" class="seg-btn" data-bpara="projects">Projeler</button>
+                <button type="button" class="seg-btn" data-bpara="areas">Alanlar</button>
+                <button type="button" class="seg-btn" data-bpara="resources">Kaynaklar</button>
+                <button type="button" class="seg-btn" data-bpara="archives">Arşiv</button>
+              </div>
+            </div>
+
+            <div class="brain-workbench">
+              <div class="brain-list-pane">
+                <div id="brainVaultPathRow" class="brain-vault-row mono" title="Obsidian ile doğrudan açılabilir klasör">second_brain/</div>
+                <div id="brainNoteList" class="brain-note-list"></div>
+              </div>
+              <div class="brain-detail-pane">
+                <div id="brainNoteDetail" class="brain-detail-scroll"></div>
+                <div id="brainGraphPane" class="brain-graph-pane hidden"></div>
+              </div>
             </div>
           </div>
         </section>

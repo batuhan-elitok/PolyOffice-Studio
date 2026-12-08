@@ -66,6 +66,13 @@ from .memory_store import (
 from .model_policy import ModelPolicyStore
 from .orchestrator import AgentBinding, MultiAgentOrchestrator
 from .providers import INSTALL_HINTS, ModelSpec, ProviderRegistry, TurnEvent, TurnRequest
+from .second_brain import (
+    BRAIN_FENCE_NOTICE,
+    PARA_BUCKETS,
+    PARA_LABELS,
+    SecondBrain,
+    distill_candidate_from_text,
+)
 from .team import ROLE_DEPARTMENTS
 from .vault_v2 import ProviderVault
 from .workspace import Workspace
@@ -101,6 +108,7 @@ KIND_LABELS = {
     ProviderKind.GEMINI_API: "Gemini API (Google AI Studio)",
     ProviderKind.ANTHROPIC_API: "Anthropic Claude API",
     ProviderKind.OPENAI_API: "OpenAI GPT API",
+    ProviderKind.OPENAI_COMPAT: "OpenAI-Uyumlu Model (LM Studio · DeepSeek · OpenRouter · Groq · vLLM)",
     ProviderKind.MOCK: "Yerel Simülasyon (Mock)",
 }
 
@@ -113,8 +121,19 @@ KIND_SHORT = {
     ProviderKind.GEMINI_API: "Gemini API",
     ProviderKind.ANTHROPIC_API: "Claude API",
     ProviderKind.OPENAI_API: "OpenAI API",
+    ProviderKind.OPENAI_COMPAT: "OpenAI-Uyumlu",
     ProviderKind.MOCK: "Mock",
 }
+
+OPENAI_COMPAT_PRESETS = (
+    {"id": "lmstudio", "label": "LM Studio (Yerel · 0 İnternet)", "base_url": "http://127.0.0.1:1234/v1", "billing": "local_zero_cost", "default_model": "local-model", "needs_key": False},
+    {"id": "vllm", "label": "vLLM / llama.cpp (Yerel · 0 İnternet)", "base_url": "http://127.0.0.1:8080/v1", "billing": "local_zero_cost", "default_model": "default", "needs_key": False},
+    {"id": "deepseek", "label": "DeepSeek API (R1 / V3)", "base_url": "https://api.deepseek.com/v1", "billing": "api_budgeted", "default_model": "deepseek-chat", "needs_key": True},
+    {"id": "openrouter", "label": "OpenRouter (100+ Model)", "base_url": "https://openrouter.ai/api/v1", "billing": "api_budgeted", "default_model": "deepseek/deepseek-r1:free", "needs_key": True},
+    {"id": "groq", "label": "Groq (Ultra Hızlı Llama/Qwen)", "base_url": "https://api.groq.com/openai/v1", "billing": "free_tier", "default_model": "llama-3.3-70b-versatile", "needs_key": True},
+    {"id": "mistral", "label": "Mistral AI", "base_url": "https://api.mistral.ai/v1", "billing": "api_budgeted", "default_model": "mistral-large-latest", "needs_key": True},
+    {"id": "custom", "label": "Özel OpenAI-Uyumlu Uç Nokta", "base_url": "https://", "billing": "api_budgeted", "default_model": "default", "needs_key": True},
+)
 
 BILLING_LABELS = {
     BillingMode.SUBSCRIPTION_CLI: "Abonelik CLI",
@@ -334,6 +353,7 @@ class StudioBackend:
         self.vault = ProviderVault(resolved_vault, cipher=cipher)
         self.policy_store = ModelPolicyStore(self.base_dir / "model_policy.json")
         self.memory = MemoryStore(self.base_dir / "studio-memory.sqlite")
+        self.brain = SecondBrain(self.base_dir / "second_brain")
         self.budget = BudgetGuard(self.base_dir / "multimodel-budget.sqlite")
         self.registry = ProviderRegistry(self.vault, self.budget)
         self.orchestrator = MultiAgentOrchestrator(self.base_dir / "multimodel-office.sqlite", self.registry)
@@ -388,6 +408,7 @@ class StudioBackend:
             ):
                 ev.set()
         self.orchestrator.close()
+        self.brain.close()
         self.memory.close()
         self.budget.close()
         self.office_actor.close()
@@ -586,6 +607,9 @@ class StudioBackend:
             "active_jobs": active_jobs,
             "chats": chats,
             "memories": memories,
+            "brain_stats": self.brain.stats(project=active or None),
+            "brain_para_buckets": [{"id": k, "label": PARA_LABELS[k]} for k in PARA_BUCKETS],
+            "openai_compat_presets": list(OPENAI_COMPAT_PRESETS),
             "memory_categories": [
                 {"id": c, "label": MEMORY_CATEGORY_LABELS[c]} for c in MEMORY_CATEGORIES
             ],
@@ -599,7 +623,8 @@ class StudioBackend:
                     "short": KIND_SHORT[k],
                     "default_billing": default_billing_mode(k).value,
                     "install_hint": INSTALL_HINTS.get(k, ""),
-                    "is_api": k in (ProviderKind.OPENAI_API, ProviderKind.GEMINI_API, ProviderKind.ANTHROPIC_API),
+                    "is_api": k in (ProviderKind.OPENAI_API, ProviderKind.GEMINI_API, ProviderKind.ANTHROPIC_API, ProviderKind.OPENAI_COMPAT),
+                    "is_compat": k is ProviderKind.OPENAI_COMPAT,
                 }
                 for k in ProviderKind
                 if k is not ProviderKind.MOCK
@@ -1066,6 +1091,7 @@ class StudioBackend:
         self.memory.update_chat(chat["id"], **update_kwargs)
 
         mem_block, mem_stats = self.memory.build_context_block(proj, chat["id"], exclude_message_id=user_msg["id"])
+        brain_block, brain_stats = self.brain.retrieve_context(content, project=proj)
         ref_files = self.collect_reference_context(proj, include_files)
 
         prompt_parts = [f"Proje: {proj}"]
@@ -1078,6 +1104,8 @@ class StudioBackend:
                 "### [AKTİF ONAYLI SKILL SETLERİ — KULLANICI TARAFINDAN SEÇİLDİ]\n"
                 + "\n\n---\n\n".join(skills_chunks)
             )
+        if brain_block:
+            prompt_parts.append(brain_block)
         if mem_block:
             prompt_parts.append(mem_block)
         if ref_files:
@@ -1091,14 +1119,16 @@ class StudioBackend:
             if resolved_skills
             else ""
         )
+        brain_notice = (" " + BRAIN_FENCE_NOTICE) if brain_block else ""
         instruction = (
             "Sen PolyOffice Studio'nun doğrudan yapay zeka asistanısın. "
             "Kullanıcıya doğrudan, net, sohbet akıcılığında ve okunaklı Markdown ile Türkçe yanıt ver. "
-            "Önceki sohbet veya ortak proje hafızası farklı bir yapay zeka modeli ya da hesabı tarafından "
+            "Önceki sohbet, 2. Beyin veya ortak proje hafızası farklı bir yapay zeka modeli ya da hesabı tarafından "
             "üretilmiş olabilir; bağlamı kesintisiz sürdür, gereksiz tekrar ve şablon şişirmesi yapma."
             + skill_notice
             + " "
             + MEMORY_FENCE_NOTICE
+            + brain_notice
         )
 
         consent = ExecutionConsent(
@@ -1162,6 +1192,7 @@ class StudioBackend:
                     usage=res.usage or {},
                     meta={
                         "memory_stats": mem_stats,
+                        "brain_notes": brain_stats.get("notes") or [],
                         "skills": active_skill_names,
                         "skills_skipped": skipped_skills,
                     },
@@ -1198,9 +1229,120 @@ class StudioBackend:
             "chat_id": chat["id"],
             "user_message": user_msg,
             "memory_stats": mem_stats,
+            "brain_stats": brain_stats,
             "active_skills": active_skill_names,
             "skipped_skills": skipped_skills,
         }
+
+    # ---- App-Wide Second Brain (2. Beyin) ----
+
+    def brain_list(
+        self,
+        *,
+        project: str = "",
+        para: str = "",
+        scope: str = "",
+        tag: str = "",
+        query: str = "",
+        include_archives: bool = False,
+    ) -> dict:
+        proj = self._ensure_project_exists(project) if project else None
+        notes = self.brain.list_notes(
+            project=proj,
+            para=para,
+            scope=scope,
+            tag=tag,
+            query=query,
+            include_archives=include_archives,
+        )
+        return {"notes": notes, "stats": self.brain.stats(project=proj)}
+
+    def brain_graph(self, *, project: str = "") -> dict:
+        proj = self._ensure_project_exists(project) if project else None
+        g = self.brain.graph_data(project=proj)
+        g["stats"] = self.brain.stats(project=proj)
+        return g
+
+    def brain_create(self, body: dict) -> dict:
+        scope = str(body.get("scope") or "global").strip().lower()
+        proj = self._ensure_project_exists(body.get("project") or "") if scope == "project" else ""
+        note = self.brain.create_note(
+            title=str(body.get("title") or "").strip(),
+            content=str(body.get("content") or ""),
+            para=str(body.get("para") or "inbox"),
+            scope=scope,
+            project=proj,
+            tags=body.get("tags"),
+            pinned=bool(body.get("pinned", False)),
+            slug=body.get("slug"),
+            source_model=str(body.get("source_model") or ""),
+            source_chat_id=str(body.get("source_chat_id") or ""),
+        )
+        self.sse.publish("brain_updated", {"note_id": note["id"], "scope": note["scope"], "project": note["project"]})
+        return {"note": note, "stats": self.brain.stats(project=proj or None)}
+
+    def brain_update(self, note_id: str, body: dict) -> dict:
+        kwargs: dict = {}
+        for k in ("title", "content", "para", "tags"):
+            if k in body:
+                kwargs[k] = body[k]
+        if "pinned" in body:
+            kwargs["pinned"] = bool(body["pinned"])
+        if "scope" in body or "project" in body:
+            sc = str(body.get("scope") or "global").strip().lower()
+            kwargs["scope"] = sc
+            kwargs["project"] = self._ensure_project_exists(body.get("project") or "") if sc == "project" else ""
+        note = self.brain.update_note(note_id, **kwargs)
+        self.sse.publish("brain_updated", {"note_id": note["id"], "scope": note["scope"], "project": note["project"]})
+        return {"note": note, "stats": self.brain.stats(project=note["project"] or None)}
+
+    def brain_delete(self, note_id: str) -> dict:
+        ok = self.brain.delete_note(note_id)
+        if not ok:
+            raise LookupError("2. Beyin notu bulunamadı.")
+        self.sse.publish("brain_updated", {"deleted": note_id})
+        return {"deleted": note_id, "stats": self.brain.stats()}
+
+    def brain_sync(self, project: str = "") -> dict:
+        proj = self._ensure_project_exists(project) if project else None
+        res = self.brain.sync_from_vault()
+        self.sse.publish("brain_updated", {"synced": True, **res})
+        return {**res, "stats": self.brain.stats(project=proj)}
+
+    def brain_import_from_memory(self, project: str) -> dict:
+        proj = self._ensure_project_exists(project)
+        mems = self.memory.list_memories(proj)
+        existing_titles = {n["title"].lower() for n in self.brain.list_notes(project=proj, include_archives=True)}
+        cat_to_para = {
+            "architecture": "projects",
+            "decision": "projects",
+            "constraint": "areas",
+            "preference": "areas",
+            "context": "resources",
+            "summary": "inbox",
+        }
+        added = 0
+        for m in mems:
+            if m["title"].lower() in existing_titles:
+                continue
+            try:
+                self.brain.create_note(
+                    title=m["title"],
+                    content=m["content"],
+                    para=cat_to_para.get(m["category"], "projects"),
+                    scope="project",
+                    project=proj,
+                    tags=[m["category"]],
+                    pinned=bool(m["pinned"]),
+                    source_model=m.get("source_model") or "",
+                    source_chat_id=m.get("source_chat_id") or "",
+                )
+                existing_titles.add(m["title"].lower())
+                added += 1
+            except Exception:
+                continue
+        self.sse.publish("brain_updated", {"imported_memory": added, "project": proj})
+        return {"added": added, "stats": self.brain.stats(project=proj)}
 
     def list_memories(self, project: str, category: str = "", query: str = "") -> list[dict]:
         proj = self._ensure_project_exists(project)
@@ -1290,9 +1432,9 @@ class StudioBackend:
             chat_id or None,
             exclude_message_id=user_msg_id,
         )
-        combined_ref = draft.reference or ""
-        if mem_block:
-            combined_ref = f"{mem_block}\n\n{combined_ref}".strip() if combined_ref else mem_block
+        brain_block, _ = self.brain.retrieve_context(draft.goal, project=project)
+        ref_pieces = [p for p in (brain_block, mem_block, draft.reference or "") if p]
+        combined_ref = "\n\n".join(ref_pieces)
 
         bindings, prebuilt_tasks = self.office_actor.call(lambda office: materialize_plan(office, project, draft))
         consent = self._build_consent(bindings, allow_paid_api=allow_paid, confirmed=confirmed)
@@ -1750,7 +1892,10 @@ class StudioBackend:
 
         transcript = "\n".join(f"{'Kullanıcı' if m['role'] == 'user' else 'Danışman'}: {m['text'][:1500]}" for m in recent)
         mem_block, _ = self.memory.build_context_block(project, None)
+        brain_block, _ = self.brain.retrieve_context(prompt, project=project)
         full_prompt = f"Proje: {project}"
+        if brain_block:
+            full_prompt += f"\n\n{brain_block}"
         if mem_block:
             full_prompt += f"\n\n{mem_block}"
         full_prompt += f"\n\nSon Sohbet:\n{transcript}"
@@ -2100,6 +2245,33 @@ def make_handler(backend: StudioBackend):
                     q = (query.get("q") or [""])[0]
                     self._send_json({"project": proj, "memories": backend.list_memories(proj, category=cat, query=q)})
                     return
+                if path == "/api/brain/notes":
+                    proj = (query.get("project") or [""])[0]
+                    para = (query.get("para") or [""])[0]
+                    scope = (query.get("scope") or [""])[0]
+                    tag = (query.get("tag") or [""])[0]
+                    q = (query.get("q") or [""])[0]
+                    inc_arch = (query.get("archives") or ["0"])[0] in ("1", "true", "yes")
+                    self._send_json(
+                        backend.brain_list(
+                            project=proj,
+                            para=para,
+                            scope=scope,
+                            tag=tag,
+                            query=q,
+                            include_archives=inc_arch,
+                        )
+                    )
+                    return
+                if path == "/api/brain/graph":
+                    proj = (query.get("project") or [""])[0]
+                    self._send_json(backend.brain_graph(project=proj))
+                    return
+                if path.startswith("/api/brain/note/"):
+                    key = urllib.parse.unquote(path[len("/api/brain/note/"):])
+                    proj = (query.get("project") or [None])[0]
+                    self._send_json({"note": backend.brain.get_note(key, project=proj)})
+                    return
                 self._send_error_json("Bilinmeyen uç nokta.", 404)
             except LookupError as exc:
                 self._send_error_json(str(exc), 404)
@@ -2145,16 +2317,24 @@ def make_handler(backend: StudioBackend):
                     kind = ProviderKind(str(body.get("kind") or ""))
                     if kind is ProviderKind.MOCK:
                         raise ValueError("Mock hesabı zaten yerleşik olarak mevcut.")
-                    bm = BillingMode(str(body.get("billing_mode") or default_billing_mode(kind).value))
-                    is_api = kind in (ProviderKind.OPENAI_API, ProviderKind.GEMINI_API, ProviderKind.ANTHROPIC_API)
-                    secret = str(body.get("secret") or "").strip() if is_api else None
+                    raw_bm = str(body.get("billing_mode") or "").strip()
+                    bm = BillingMode(raw_bm) if raw_bm else (None if kind is ProviderKind.OPENAI_COMPAT else default_billing_mode(kind))
+                    accepts_secret = kind in (
+                        ProviderKind.OPENAI_API,
+                        ProviderKind.GEMINI_API,
+                        ProviderKind.ANTHROPIC_API,
+                        ProviderKind.OPENAI_COMPAT,
+                    )
+                    raw_sec = str(body.get("secret") or "").strip()
+                    secret = (raw_sec or None) if accepts_secret else None
+                    accepts_url = kind in (ProviderKind.OLLAMA_LOCAL, ProviderKind.OPENAI_COMPAT)
                     acc = backend.vault.add_account(
                         label=str(body.get("label") or KIND_SHORT[kind]).strip(),
                         kind=kind,
                         billing_mode=bm,
                         secret=secret,
                         cli_path=str(body.get("cli_path") or "").strip() if kind.value.endswith("_cli") else "",
-                        base_url=str(body.get("base_url") or "").strip() if kind is ProviderKind.OLLAMA_LOCAL else "",
+                        base_url=str(body.get("base_url") or "").strip() if accepts_url else "",
                         default_model=str(body.get("default_model") or "").strip(),
                         max_concurrency=int(body.get("max_concurrency", 2)),
                         max_daily_calls=int(body.get("max_daily_calls", 200)),
@@ -2334,6 +2514,33 @@ def make_handler(backend: StudioBackend):
                     self._send_json({"memory": backend.update_memory(mid, body)})
                     return
 
+                if path == "/api/brain/notes":
+                    self._send_json(backend.brain_create(body))
+                    return
+
+                if path.startswith("/api/brain/notes/") and path.endswith("/update"):
+                    nid = urllib.parse.unquote(path[len("/api/brain/notes/") : -len("/update")])
+                    self._send_json(backend.brain_update(nid, body))
+                    return
+
+                if path == "/api/brain/sync":
+                    proj = str(body.get("project") or "").strip()
+                    self._send_json(backend.brain_sync(proj))
+                    return
+
+                if path == "/api/brain/distill":
+                    cand = distill_candidate_from_text(
+                        str(body.get("text") or ""),
+                        fallback_title=str(body.get("fallback_title") or "Sohbet Özeti"),
+                    )
+                    self._send_json({"candidate": cand})
+                    return
+
+                if path == "/api/brain/import-memory":
+                    proj = str(body.get("project") or "").strip()
+                    self._send_json(backend.brain_import_from_memory(proj))
+                    return
+
                 self._send_error_json("Bilinmeyen uç nokta.", 404)
             except LookupError as exc:
                 self._send_error_json(str(exc), 404)
@@ -2376,6 +2583,10 @@ def make_handler(backend: StudioBackend):
                     mid = urllib.parse.unquote(path[len("/api/memory/"):])
                     proj = (query.get("project") or [None])[0]
                     self._send_json(backend.delete_memory(mid, proj))
+                    return
+                if path.startswith("/api/brain/notes/"):
+                    nid = urllib.parse.unquote(path[len("/api/brain/notes/"):])
+                    self._send_json(backend.brain_delete(nid))
                     return
                 self._send_error_json("Bilinmeyen uç nokta.", 404)
             except LookupError as exc:

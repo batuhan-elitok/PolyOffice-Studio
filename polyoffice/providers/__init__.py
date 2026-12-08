@@ -1,6 +1,6 @@
 """Unified multi-provider package (Codex CLI, Gemini CLI, Claude CLI, Ollama, APIs, Mock)."""
 from .antigravity_cli import AntigravityCliAdapter
-from .api_adapters import AnthropicApiAdapter, GeminiApiAdapter, OpenAiApiAdapter
+from .api_adapters import AnthropicApiAdapter, GeminiApiAdapter, OpenAiApiAdapter, OpenAiCompatAdapter
 from .base import (
     EventCallback,
     HealthStatus,
@@ -39,6 +39,7 @@ __all__ = [
     "ModelSpec",
     "OllamaLocalAdapter",
     "OpenAiApiAdapter",
+    "OpenAiCompatAdapter",
     "ProcessTreeGuard",
     "ProviderAdapter",
     "ProviderAuthError",

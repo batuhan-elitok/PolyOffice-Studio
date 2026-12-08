@@ -49,6 +49,46 @@ def validate_loopback_url(url: str) -> str:
     return f"http://127.0.0.1:{port}"
 
 
+def validate_openai_compat_url(url: str) -> tuple[str, bool]:
+    """Validate an OpenAI-compatible base URL (LM Studio/vLLM loopback OR remote HTTPS).
+
+    Returns `(normalized_url_without_trailing_slash, is_loopback)`.
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        raise ValueError("OpenAI-uyumlu sağlayıcı için Base URL gerekli (ör. http://127.0.0.1:1234/v1 veya https://api.deepseek.com/v1).")
+    if any(ord(c) <= 32 for c in raw) or len(raw) > 512:
+        raise ValueError("Geçersiz Base URL biçimi.")
+    parsed = urlsplit(raw)
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("Base URL içinde kimlik bilgisi, sorgu (?) veya # bölümü olamaz.")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError("Geçerli bir sunucu adresi gerekli.")
+    # Block link-local cloud metadata and unspecified addresses
+    if host.startswith("169.254.") or host in ("0.0.0.0", "::", "[::]"):
+        raise ValueError("Bu sunucu adresi güvenlik politikası gereği engellendi.")
+    is_loopback = host in ("127.0.0.1", "localhost", "::1")
+    if is_loopback:
+        if parsed.scheme not in ("http", "https"):
+            raise ValueError("Yerel sunucu adresi http:// veya https:// ile başlamalı.")
+        port = parsed.port
+        if port is not None and not 1 <= port <= 65535:
+            raise ValueError("Geçersiz yerel port.")
+        clean_host = "127.0.0.1" if host in ("127.0.0.1", "localhost") else "[::1]"
+        netloc = f"{clean_host}:{port}" if port else clean_host
+    else:
+        if parsed.scheme != "https":
+            raise ValueError("Uzak OpenAI-uyumlu uç noktalar güvenlik gereği yalnızca https:// olabilir.")
+        if parsed.port is not None and not 1 <= parsed.port <= 65535:
+            raise ValueError("Geçersiz port.")
+        netloc = f"{host}:{parsed.port}" if parsed.port else host
+    path = (parsed.path or "").rstrip("/")
+    if not path:
+        path = "/v1"
+    return f"{parsed.scheme}://{netloc}{path}", is_loopback
+
+
 class _DPAPICipher:
     def seal(self, raw: bytes) -> bytes:
         return protect(raw, decrypt=False)
@@ -194,18 +234,32 @@ class ProviderVault:
         notes: str = "",
     ) -> AccountProfile:
         kind = ProviderKind(kind)
-        mode = default_billing_mode(kind) if billing_mode is None else BillingMode(billing_mode)
         clean_secret = None
-        if kind in (ProviderKind.OPENAI_API, ProviderKind.GEMINI_API, ProviderKind.ANTHROPIC_API):
-            if not secret:
-                raise ValueError("API sağlayıcısı için geçerli API anahtarı gerekli.")
-            clean_secret = validate_secret(secret)
-        elif secret is not None and secret != "":
-            raise ValueError("CLI/yerel/mock hesapta ham API anahtarı saklanmaz.")
+        clean_base_url = ""
+        if kind is ProviderKind.OPENAI_COMPAT:
+            clean_base_url, is_loopback = validate_openai_compat_url(base_url)
+            if billing_mode is None:
+                mode = BillingMode.LOCAL_ZERO_COST if is_loopback else BillingMode.API_BUDGETED
+            else:
+                mode = BillingMode(billing_mode)
+            if not is_loopback and mode is BillingMode.LOCAL_ZERO_COST:
+                raise ValueError("Uzak HTTPS uç nokta yerel ücretsiz (local_zero_cost) modunda kaydedilemez.")
+            if secret:
+                clean_secret = validate_secret(secret)
+            elif not is_loopback:
+                raise ValueError("Uzak OpenAI-uyumlu sağlayıcı için API anahtarı gerekli (yerel 127.0.0.1 için isteğe bağlı).")
+        else:
+            mode = default_billing_mode(kind) if billing_mode is None else BillingMode(billing_mode)
+            if kind in (ProviderKind.OPENAI_API, ProviderKind.GEMINI_API, ProviderKind.ANTHROPIC_API):
+                if not secret:
+                    raise ValueError("API sağlayıcısı için geçerli API anahtarı gerekli.")
+                clean_secret = validate_secret(secret)
+            elif secret is not None and secret != "":
+                raise ValueError("CLI/yerel/mock hesapta ham API anahtarı saklanmaz.")
 
-        clean_base_url = validate_loopback_url(base_url) if kind is ProviderKind.OLLAMA_LOCAL else ""
-        if kind is not ProviderKind.OLLAMA_LOCAL and base_url:
-            raise ValueError("Özel base_url yalnızca yerel Ollama için kullanılabilir.")
+            clean_base_url = validate_loopback_url(base_url) if kind is ProviderKind.OLLAMA_LOCAL else ""
+            if kind is not ProviderKind.OLLAMA_LOCAL and base_url:
+                raise ValueError("Özel base_url yalnızca yerel Ollama veya OpenAI-uyumlu uç noktalar için kullanılabilir.")
 
         account_id = str(uuid4())
         now = int(time.time())

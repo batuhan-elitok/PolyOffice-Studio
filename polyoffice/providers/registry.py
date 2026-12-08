@@ -8,7 +8,7 @@ from ..budget_guard import (
 )
 from ..vault_v2 import ProviderVault
 from .antigravity_cli import AntigravityCliAdapter
-from .api_adapters import AnthropicApiAdapter, GeminiApiAdapter, OpenAiApiAdapter
+from .api_adapters import AnthropicApiAdapter, GeminiApiAdapter, OpenAiApiAdapter, OpenAiCompatAdapter
 from .base import (
     EventCallback,
     HealthStatus,
@@ -50,6 +50,7 @@ class ProviderRegistry:
             ProviderKind.OPENAI_API: OpenAiApiAdapter(),
             ProviderKind.GEMINI_API: GeminiApiAdapter(),
             ProviderKind.ANTHROPIC_API: AnthropicApiAdapter(),
+            ProviderKind.OPENAI_COMPAT: OpenAiCompatAdapter(),
             ProviderKind.MOCK: MockProviderAdapter(),
         }
         if adapters:

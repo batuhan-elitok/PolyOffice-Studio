@@ -286,6 +286,7 @@ _DEFAULT_MODELS_BY_KIND: dict[ProviderKind, tuple[tuple[str, str, str], ...]] = 
         ("gpt-5.4", "high", "GPT-5.4 (API)"),
         ("gpt-5.3-codex", "high", "GPT-5.3 Codex (API)"),
     ),
+    ProviderKind.OPENAI_COMPAT: (),
     ProviderKind.MOCK: (
         ("mock-manager", "medium", "Mock Yönetici"),
         ("mock-coder", "medium", "Mock Geliştirici"),
@@ -474,6 +475,8 @@ def collect_model_pool(
             defaults = list(_DEFAULT_MODELS_BY_KIND.get(acc.kind, (("default", "default", acc.label),)))
             if acc.default_model and all(m[0] != acc.default_model for m in defaults):
                 defaults.insert(0, (acc.default_model, acc.default_effort, f"{acc.default_model} ({acc.label})"))
+            if not defaults:
+                defaults = [("default", "default", acc.label)]
             for mid, eff, title in defaults:
                 fam = infer_model_family(mid, acc.kind)
                 if policy is not None and acc.kind is not ProviderKind.MOCK:

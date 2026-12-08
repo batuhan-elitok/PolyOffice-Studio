@@ -18,7 +18,7 @@ import tempfile
 import threading
 
 VALID_MODES = ("all_except_blocked", "only_allowed")
-VALID_FAMILIES = ("gemini", "anthropic", "openai", "ollama")
+VALID_FAMILIES = ("gemini", "anthropic", "openai", "ollama", "custom")
 VALID_EFFORTS = ("low", "medium", "high", "xhigh")
 EFFORT_RANK = {"default": 1, "low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 4}
 _TIER_SUFFIXES = ("-low", "-medium", "-high", "-xhigh")

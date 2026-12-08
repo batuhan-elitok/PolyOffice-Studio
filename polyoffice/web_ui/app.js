@@ -18,6 +18,12 @@
     activeChat: null,
     directChatStreaming: {}, // { chatId: { askId, text, thinking, model, accountLabel } }
     memories: [],
+    brainNotes: [],
+    brainStats: null,
+    brainSelectedId: null,
+    brainPara: '',
+    brainScope: '',
+    brainGraphMode: false,
     pickerTarget: null, // 'manager' | 'observer' | null
     draft: null,
     draftStarted: false,
@@ -214,6 +220,7 @@
       if (state.filesMode === 'artifacts') renderArtifactsWorkbench();
     }
     if (view === 'skills') loadSkills();
+    if (view === 'brain') loadBrain();
     if (view === 'providers') renderProvidersView();
     if (view === 'analytics') loadAnalytics();
   }
@@ -257,14 +264,17 @@
 
     state.chats = data.chats || [];
     state.memories = data.memories || [];
+    state.brainStats = data.brain_stats || null;
 
     updateModelSelectors();
     updateTopbarQuotaAndCounts();
+    updateBrainCounters();
     renderPlannerQuickStats();
     renderChatList();
     renderMemoryList();
 
     if (state.view === 'providers') renderProvidersView();
+    if (state.view === 'brain') loadBrain();
 
     const targetChatId =
       state.activeChatId && state.chats.some((c) => c.id === state.activeChatId)
@@ -336,8 +346,13 @@
   }
 
   function classifyModelBadge(item) {
-    if (item.kind === 'ollama_local') return { cls: 'mp-tag-local', text: 'Yerel · 0 İnternet' };
-    if (item.is_paid_api) return { cls: 'mp-tag-paid', text: 'Ücretli API' };
+    if (item.kind === 'ollama_local' || (item.kind === 'openai_compat' && item.billing_mode === 'local_zero_cost')) {
+      return { cls: 'mp-tag-local', text: 'Yerel · 0 İnternet' };
+    }
+    if (item.kind === 'openai_compat' && item.billing_mode === 'free_tier') {
+      return { cls: 'mp-tag-chat', text: 'Özel · Ücretsiz Katman' };
+    }
+    if (item.is_paid_api) return { cls: 'mp-tag-paid', text: item.kind === 'openai_compat' ? 'OpenAI-Uyumlu · API' : 'Ücretli API' };
     if (item.kind === 'codex_cli') {
       return { cls: 'mp-tag-codex', text: 'Codex · 0 TL API' };
     }
@@ -363,6 +378,7 @@
           kind: c.kind,
           kind_short: c.kind_short || c.kind,
           family: inferModelFamily(c.model, c.family),
+          billing_mode: c.billing_mode || '',
           is_paid_api: Boolean(c.is_paid_api),
           base,
           title: prettyModelName(base),
@@ -383,7 +399,7 @@
         const effsToAdd =
           supported.length > 1
             ? supported
-            : c.kind !== 'mock' && c.kind !== 'ollama_local'
+            : c.kind !== 'mock' && c.kind !== 'ollama_local' && c.kind !== 'openai_compat'
             ? ['low', 'medium', 'high', 'xhigh']
             : supported;
         for (const eff of effsToAdd) {
@@ -448,7 +464,7 @@
     const famCls =
       entry.kind === 'mock'
         ? 'fam-mock'
-        : entry.kind === 'ollama_local'
+        : entry.kind === 'ollama_local' || (entry.kind === 'openai_compat' && entry.billing_mode === 'local_zero_cost')
         ? 'fam-local'
         : `fam-${entry.family}`;
     const effLabel = EFFORT_LABELS_TR[effort] || effort;
@@ -465,11 +481,11 @@
   function syncInlineEffortBar(entry, activeEffort) {
     const bar = $('inlineEffortBar');
     if (!bar) return;
-    if (!entry || entry.kind === 'mock' || entry.kind === 'ollama_local') {
+    const avail = entry.efforts.filter((e) => e !== 'default');
+    if (!entry || entry.kind === 'mock' || entry.kind === 'ollama_local' || (entry.kind === 'openai_compat' && avail.length < 2)) {
       bar.classList.add('hidden');
       return;
     }
-    const avail = entry.efforts.filter((e) => e !== 'default');
     const pills = avail.length >= 2 ? avail : ['low', 'medium', 'high', 'xhigh'];
     bar.classList.remove('hidden');
     bar.innerHTML = pills
@@ -550,22 +566,28 @@
           e.family.toLowerCase().includes(q)
       );
 
+      const isLocalEntry = (e) => e.kind === 'ollama_local' || (e.kind === 'openai_compat' && e.billing_mode === 'local_zero_cost');
+      const isRemoteCustomOrApi = (e) => !isLocalEntry(e) && (e.kind === 'openai_compat' || e.is_paid_api);
       const groups = [
         {
           title: '⌨️ Codex CLI (OpenAI · ChatGPT Abonelik)',
-          items: filtered.filter((e) => e.family === 'openai' && e.kind !== 'mock' && !e.is_paid_api),
+          items: filtered.filter((e) => e.family === 'openai' && e.kind !== 'mock' && !isLocalEntry(e) && !isRemoteCustomOrApi(e)),
         },
         {
           title: '✦ Google Gemini (Antigravity / CLI)',
-          items: filtered.filter((e) => e.family === 'gemini' && e.kind !== 'mock' && !e.is_paid_api),
+          items: filtered.filter((e) => e.family === 'gemini' && e.kind !== 'mock' && !isLocalEntry(e) && !isRemoteCustomOrApi(e)),
         },
         {
           title: '✦ Anthropic Claude (Antigravity / CLI)',
-          items: filtered.filter((e) => e.family === 'anthropic' && e.kind !== 'mock' && !e.is_paid_api),
+          items: filtered.filter((e) => e.family === 'anthropic' && e.kind !== 'mock' && !isLocalEntry(e) && !isRemoteCustomOrApi(e)),
         },
         {
-          title: '⬡ Yerel (Ollama · 0 İnternet) & Resmi API',
-          items: filtered.filter((e) => e.kind === 'ollama_local' || e.is_paid_api),
+          title: '⬡ Yerel Modeller (Ollama · LM Studio · 0 İnternet)',
+          items: filtered.filter(isLocalEntry),
+        },
+        {
+          title: '🌐 Harici & Özel Modeller (OpenAI-Uyumlu · Resmi API)',
+          items: filtered.filter(isRemoteCustomOrApi),
         },
         {
           title: '◇ Çevrimdışı Simülasyon (Mock)',
@@ -914,6 +936,15 @@
       const d = JSON.parse(e.data);
       if (d.project && d.project !== state.project) return;
       await loadMemories();
+    });
+
+    es.addEventListener('brain_updated', async () => {
+      try {
+        const res = await api(`/api/brain/notes?project=${encodeURIComponent(state.project || '')}`);
+        state.brainStats = res.stats || null;
+        updateBrainCounters();
+        if (state.view === 'brain') await loadBrain();
+      } catch {}
     });
 
     es.addEventListener('skills_updated', async () => {
@@ -2103,6 +2134,10 @@
         const msgSkillsHtml = msgSkills.length
           ? `<span class="chat-turn-skills-row">${msgSkills.map((sn) => `<span class="msg-skill-badge" title="Bu yanıtta aktif Skill">✦ ${esc(sn)}</span>`).join('')}</span>`
           : '';
+        const brainNotesUsed = Array.isArray(m.meta?.brain_notes) ? m.meta.brain_notes : [];
+        const brainBadgeHtml = brainNotesUsed.length
+          ? `<span class="msg-brain-badge" title="${esc('2. Beyin notları: ' + brainNotesUsed.map((b) => b.title).join(', '))}">◈ 2. Beyin (${brainNotesUsed.length})</span>`
+          : '';
 
         if (isCurrentJob) {
           const j = state.currentJob;
@@ -2171,10 +2206,12 @@
                 ${m.account_label ? `<span class="muted-sm">· ${esc(m.account_label)}</span>` : ''}
                 <span class="chat-mode-tag ${m.mode === 'chat' ? 'mode-chat' : 'mode-team'}">${m.mode === 'chat' ? 'Doğrudan Sohbet' : 'Çoklu Ajan Ekibi'}</span>
                 ${msgSkillsHtml}
+                ${brainBadgeHtml}
                 ${billingTag ? `<span class="muted-sm">· ${esc(billingTag)}</span>` : ''}
                 ${tokText ? `<span class="muted-sm">· ${esc(tokText)}</span>` : ''}
               </div>
               <div class="chat-turn-actions">
+                <button type="button" class="copy-out-btn" data-brain-msg="${esc(m.id)}" title="Bu yanıtı 2. Beyin (Obsidian .md + Graf) kasasına damıt">◈ 2. Beyin'e Damıt</button>
                 <button type="button" class="copy-out-btn" data-pin-msg="${esc(m.id)}" title="Bu yanıttan proje hafızasına kalıcı not sabitle">📌 Hafızaya Sabitle</button>
                 <button type="button" class="copy-out-btn" data-copy-msg="${esc(m.id)}">Kopyala</button>
                 ${m.job_id ? `<button type="button" class="copy-out-btn" data-open-job="${esc(m.job_id)}">Canlı Akış →</button>` : ''}
@@ -2216,6 +2253,17 @@
     });
     list.querySelectorAll('[data-copy-msg]').forEach((btn) => {
       btn.onclick = () => copyPlainText(rawByMsg[btn.dataset.copyMsg] || '', btn);
+    });
+    list.querySelectorAll('[data-brain-msg]').forEach((btn) => {
+      btn.onclick = () => {
+        const msg = msgs.find((x) => x.id === btn.dataset.brainMsg);
+        const body = rawByMsg[btn.dataset.brainMsg] || msg?.content || '';
+        distillMessageToBrain(body, {
+          fallbackTitle: (chat?.title || 'Sohbet Damıtması').slice(0, 80),
+          source_chat_id: chat?.id || '',
+          source_model: msg?.model || '',
+        });
+      };
     });
     list.querySelectorAll('[data-pin-msg]').forEach((btn) => {
       btn.onclick = () => {
@@ -3792,6 +3840,7 @@
     { id: 'anthropic', label: 'Claude (Anthropic · Opus / Sonnet)' },
     { id: 'openai', label: 'GPT / Codex (OpenAI)' },
     { id: 'ollama', label: 'Ollama (Yerel)' },
+    { id: 'custom', label: 'Özel / OpenAI-Uyumlu (LM Studio · DeepSeek · OpenRouter)' },
   ];
 
   function modelBaseId(mid) {
@@ -4286,14 +4335,21 @@
   function openAddAccountModal() {
     const kinds = state.bootstrap?.provider_kinds || [];
     const billings = state.bootstrap?.billing_modes || [];
+    const presets = state.bootstrap?.openai_compat_presets || [];
     openModal(
-      'Yeni Sağlayıcı Hesabı / API Anahtarı Ekle',
+      'Yeni Sağlayıcı Hesabı / Model Bağla',
       `
         <div class="form-field">
           <label>Sağlayıcı Türü</label>
           <select id="naKind" class="select-dark">
             ${kinds.map((k) => `<option value="${esc(k.kind)}">${esc(k.label)}</option>`).join('')}
           </select>
+        </div>
+        <div class="form-field hidden" id="naPresetsWrap">
+          <label>Hızlı Şablon Seç (tek tıkla doldur)</label>
+          <div class="compat-preset-row" id="naPresetsRow">
+            ${presets.map((p) => `<button type="button" class="compat-preset-btn" data-cpre="${esc(p.id)}">${esc(p.label)}</button>`).join('')}
+          </div>
         </div>
         <div class="form-row-2">
           <div class="form-field">
@@ -4308,7 +4364,7 @@
           </div>
         </div>
         <div class="form-field" id="naSecretWrap">
-          <label>API Anahtarı (Yalnızca Windows DPAPI ile şifrelenir)</label>
+          <label id="naSecretLbl">API Anahtarı (Yalnızca Windows DPAPI ile şifrelenir)</label>
           <input id="naSecret" type="password" class="input-dark mono" placeholder="sk-... / AIza..." />
         </div>
         <div class="form-row-2">
@@ -4317,7 +4373,7 @@
             <input id="naModel" class="input-dark mono" value="gemini-4-neon-high" />
           </div>
           <div class="form-field">
-            <label>CLI Yolu veya Ollama URL (isteğe bağlı)</label>
+            <label id="naPathLbl">CLI Yolu veya Sunucu URL (isteğe bağlı)</label>
             <input id="naPath" class="input-dark mono" placeholder="Otomatik tespit" />
           </div>
         </div>
@@ -4332,7 +4388,7 @@
           </div>
         </div>
         <div class="form-field">
-          <label>Günlük USD Bütçe Tavanı ($) — Abonelik CLI için 0 bırak</label>
+          <label>Günlük USD Bütçe Tavanı ($) — Abonelik CLI ve Yerel için 0 bırak</label>
           <input id="naUsd" type="number" step="0.5" min="0" class="input-dark" value="0" placeholder="0.00 USD" />
         </div>
       `,
@@ -4341,25 +4397,56 @@
     );
 
     const defaults = {
-      antigravity_cli: ['Antigravity', 'gemini-4-neon-high', '0'],
-      codex_cli: ['Codex CLI', 'gpt-5.4', '0'],
-      gemini_cli: ['Gemini CLI', 'gemini-2.5-pro', '0'],
-      claude_cli: ['Claude CLI', 'sonnet', '0'],
-      ollama_local: ['Ollama Yerel', 'qwen2.5-coder:14b', '0'],
-      gemini_api: ['Gemini API', 'gemini-2.5-pro', '5'],
-      anthropic_api: ['Anthropic API', 'claude-sonnet-4-6', '5'],
-      openai_api: ['OpenAI API', 'gpt-5.4', '5'],
+      antigravity_cli: ['Antigravity', 'gemini-4-neon-high', '0', 'Otomatik tespit'],
+      codex_cli: ['Codex CLI', 'gpt-5.4', '0', 'Otomatik tespit'],
+      gemini_cli: ['Gemini CLI', 'gemini-2.5-pro', '0', 'Otomatik tespit'],
+      claude_cli: ['Claude CLI', 'sonnet', '0', 'Otomatik tespit'],
+      ollama_local: ['Ollama Yerel', 'qwen2.5-coder:14b', '0', 'http://127.0.0.1:11434'],
+      gemini_api: ['Gemini API', 'gemini-2.5-pro', '5', '—'],
+      anthropic_api: ['Anthropic API', 'claude-sonnet-4-6', '5', '—'],
+      openai_api: ['OpenAI API', 'gpt-5.4', '5', '—'],
+      openai_compat: ['LM Studio (Yerel)', 'local-model', '0', 'http://127.0.0.1:1234/v1'],
     };
+
+    const applyCompatPreset = (preset) => {
+      if (!preset) return;
+      $('naLabel').value = preset.label.split(' (')[0];
+      $('naPath').value = preset.base_url;
+      $('naBilling').value = preset.billing;
+      $('naModel').value = preset.default_model;
+      $('naUsd').value = preset.billing === 'api_budgeted' ? '5' : '0';
+      $('naSecretLbl').textContent = preset.needs_key
+        ? 'API Anahtarı (Zorunlu · Windows DPAPI şifreli)'
+        : 'API Anahtarı (Yerel 127.0.0.1 için boş bırakılabilir)';
+      document.querySelectorAll('#naPresetsRow .compat-preset-btn').forEach((b) => {
+        b.classList.toggle('active', b.dataset.cpre === preset.id);
+      });
+    };
+
+    document.querySelectorAll('#naPresetsRow .compat-preset-btn').forEach((b) => {
+      b.onclick = () => applyCompatPreset(presets.find((p) => p.id === b.dataset.cpre));
+    });
 
     const syncKind = () => {
       const k = $('naKind').value;
       const meta = kinds.find((x) => x.kind === k);
+      const isCompat = k === 'openai_compat';
       if (meta) $('naBilling').value = meta.default_billing;
-      const [lbl, mod, usd] = defaults[k] || [k, 'default', '0'];
+      const [lbl, mod, usd, pathHint] = defaults[k] || [k, 'default', '0', ''];
       $('naLabel').value = lbl;
       $('naModel').value = mod;
       $('naUsd').value = usd;
+      $('naPath').placeholder = pathHint;
+      $('naPath').value = isCompat ? 'http://127.0.0.1:1234/v1' : '';
+      $('naPathLbl').textContent = isCompat
+        ? 'Base URL (127.0.0.1 yerel veya https:// uzak)'
+        : k === 'ollama_local'
+        ? 'Yerel Ollama URL'
+        : 'CLI Yolu (isteğe bağlı)';
       $('naSecretWrap').classList.toggle('hidden', !meta?.is_api);
+      $('naPresetsWrap').classList.toggle('hidden', !isCompat);
+      if (isCompat && presets[0]) applyCompatPreset(presets[0]);
+      else $('naSecretLbl').textContent = 'API Anahtarı (Yalnızca Windows DPAPI ile şifrelenir)';
     };
     $('naKind').onchange = syncKind;
     syncKind();
@@ -4377,7 +4464,7 @@
             secret: $('naSecret').value.trim(),
             default_model: $('naModel').value.trim(),
             cli_path: k.endsWith('_cli') ? $('naPath').value.trim() : '',
-            base_url: k === 'ollama_local' ? $('naPath').value.trim() : '',
+            base_url: k === 'ollama_local' || k === 'openai_compat' ? $('naPath').value.trim() : '',
             max_concurrency: Number($('naConc').value),
             max_daily_calls: Number($('naCalls').value),
             max_daily_usd: Number($('naUsd').value),
@@ -4389,9 +4476,433 @@
         updateModelSelectors();
         updateTopbarQuotaAndCounts();
         renderProvidersView();
-        toast(`Hesap kaydedildi: ${res.account.label}`, 'ok');
+        toast(`Hesap kaydedildi: ${res.account.label} — modeller için "Sağlık" tıklayabilirsin.`, 'ok', 4200);
       } catch (err) {
-        toast(err.message, 'err', 5000);
+        toast(err.message, 'err', 5500);
+      }
+    };
+  }
+
+  // =========================================================================
+  // SCREEN 7: APP-WIDE SECOND BRAIN (2. BEYİN — OBSIDIAN MD + FTS5 + GRAF)
+  // =========================================================================
+  function updateBrainCounters() {
+    const st = state.brainStats || { active: 0, total: 0, global_count: 0, project_count: 0, links_count: 0 };
+    const active = Number(st.active || 0);
+    if ($('brainPillLabel')) $('brainPillLabel').textContent = `2. Beyin (${active})`;
+    if ($('badgeBrain')) {
+      $('badgeBrain').textContent = String(active);
+      $('badgeBrain').classList.toggle('hidden', active === 0);
+    }
+    if ($('brainStatsPill')) {
+      $('brainStatsPill').textContent = `${active} Aktif Not · ${st.global_count || 0} Global · ${st.links_count || 0} Bağlantı`;
+    }
+    if ($('brainVaultPathRow') && st.vault_path) {
+      $('brainVaultPathRow').textContent = `Kasa: ${st.vault_path}`;
+      $('brainVaultPathRow').title = `Obsidian / VS Code ile açılabilir: ${st.vault_path}`;
+    }
+  }
+
+  async function loadBrain(selectId = null) {
+    const q = ($('brainSearchInput')?.value || '').trim();
+    const params = new URLSearchParams();
+    if (state.project) params.set('project', state.project);
+    if (state.brainPara) params.set('para', state.brainPara);
+    if (state.brainScope) params.set('scope', state.brainScope);
+    if (q) params.set('q', q);
+    if (state.brainPara === 'archives') params.set('archives', '1');
+    try {
+      const res = await api(`/api/brain/notes?${params.toString()}`);
+      state.brainNotes = res.notes || [];
+      state.brainStats = res.stats || state.brainStats;
+      updateBrainCounters();
+      if (selectId && state.brainNotes.some((n) => n.id === selectId)) {
+        state.brainSelectedId = selectId;
+      } else if (!state.brainSelectedId || !state.brainNotes.some((n) => n.id === state.brainSelectedId)) {
+        state.brainSelectedId = state.brainNotes[0]?.id || null;
+      }
+      renderBrainNoteList();
+      if (state.brainGraphMode) await renderBrainGraph();
+      else renderBrainNoteDetail();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  function renderBrainNoteList() {
+    const list = $('brainNoteList');
+    if (!list) return;
+    if (!state.brainNotes.length) {
+      list.innerHTML = `
+        <div class="empty-inline" style="text-align:center;padding:24px 14px;line-height:1.6;">
+          <div style="font-size:22px;margin-bottom:6px;opacity:0.65;">◈</div>
+          <strong>Henüz 2. Beyin notu yok</strong><br>
+          <span class="muted-sm">"+ Yeni Not" ile Global veya Proje bazlı bilgi kartı oluştur ya da sohbet yanıtlarından <strong>◈ 2. Beyin'e Damıt</strong> ile tek tıkla aktar.</span>
+        </div>`;
+      return;
+    }
+    list.innerHTML = state.brainNotes
+      .map((n) => {
+        const isSel = n.id === state.brainSelectedId;
+        const scopeTag = n.scope === 'global'
+          ? '<span class="pill pill-emerald">🌐 Global</span>'
+          : `<span class="pill pill-violet">📁 ${esc(n.project)}</span>`;
+        const linkTotal = (n.outgoing_links?.length || 0) + (n.backlinks?.length || 0);
+        const tagsHtml = (n.tags || []).slice(0, 3).map((t) => `<span class="brain-tag-chip">#${esc(t)}</span>`).join('');
+        return `
+          <div class="brain-note-card ${isSel ? 'active' : ''}" data-bnid="${esc(n.id)}">
+            <div class="brain-note-card-top">
+              <span class="brain-note-title">${n.pinned ? '📌 ' : ''}${esc(n.title)}</span>
+              <span class="pill pill-muted">${esc(n.para_label)}</span>
+            </div>
+            <div class="brain-note-snippet">${esc(n.content.replace(/\s+/g, ' ').slice(0, 140))}</div>
+            <div class="brain-note-foot">
+              ${scopeTag}
+              ${tagsHtml}
+              ${linkTotal ? `<span style="margin-left:auto;">🔗 ${linkTotal}</span>` : ''}
+            </div>
+          </div>`;
+      })
+      .join('');
+
+    list.querySelectorAll('.brain-note-card').forEach((card) => {
+      card.onclick = () => {
+        state.brainSelectedId = card.dataset.bnid;
+        state.brainGraphMode = false;
+        if ($('brainGraphPane')) $('brainGraphPane').classList.add('hidden');
+        if ($('brainNoteDetail')) $('brainNoteDetail').classList.remove('hidden');
+        renderBrainNoteList();
+        renderBrainNoteDetail();
+      };
+    });
+  }
+
+  function renderBrainNoteDetail() {
+    const pane = $('brainNoteDetail');
+    if (!pane) return;
+    const note = state.brainNotes.find((n) => n.id === state.brainSelectedId);
+    if (!note) {
+      pane.innerHTML = `
+        <div class="empty-blueprint" style="margin-top:40px;">
+          <div class="empty-icon">◈</div>
+          <div class="empty-title">Uygulama Geneli 2. Beyin Hazır</div>
+          <div class="empty-desc">Buraya kaydettiğin notlar <strong>Obsidian uyumlu .md</strong> dosyaları olarak saklanır, SQLite FTS5 + <code>[[wikilink]]</code> grafiğiyle dizinlenir ve <strong>Ollama, LM Studio, Codex, Gemini, Claude</strong> dahil tüm modellerde yalnız ilgili 4–5 not seçilerek otomatik kullanılır.</div>
+          <button type="button" id="_bCreateFirst" class="btn btn-primary" style="margin-top:12px;">+ İlk 2. Beyin Notunu Oluştur</button>
+        </div>`;
+      if ($('_bCreateFirst')) $('_bCreateFirst').onclick = () => openBrainNoteModal();
+      return;
+    }
+
+    const scopePill = note.scope === 'global'
+      ? '<span class="pill pill-emerald">🌐 Global (Tüm Uygulama &amp; Modeller)</span>'
+      : `<span class="pill pill-violet">📁 Proje Özel: ${esc(note.project)}</span>`;
+    const tagsHtml = (note.tags || []).map((t) => `<span class="brain-tag-chip">#${esc(t)}</span>`).join('');
+    const outLinks = note.outgoing_links || [];
+    const backLinks = note.backlinks || [];
+
+    // Highlight clickable [[wikilinks]] inside rendered markdown
+    let bodyHtml = formatRichText(note.content);
+    bodyHtml = bodyHtml.replace(/\[\[([^\]<]+?)\]\]/g, (_, rawTarget) => {
+      const clean = rawTarget.split('|')[0].trim();
+      return `<button type="button" class="wikilink-btn" data-wlink="${esc(clean)}">[[${esc(rawTarget)}]]</button>`;
+    });
+
+    pane.innerHTML = `
+      <div class="brain-detail-header">
+        <div>
+          <h2 class="brain-detail-title">${note.pinned ? '📌 ' : ''}${esc(note.title)}</h2>
+          <div class="brain-detail-meta">
+            ${scopePill}
+            <span class="pill pill-sky">${esc(note.para_label)}</span>
+            <span class="mono">[[${esc(note.slug)}]]</span>
+            <span>·</span>
+            <span class="mono">${esc(note.file_rel)}</span>
+            ${note.source_model ? `<span>· Kaynak: ${esc(note.source_model)}</span>` : ''}
+            <span>· ${fmtTime(note.updated_at)}</span>
+          </div>
+          ${tagsHtml ? `<div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:8px;">${tagsHtml}</div>` : ''}
+        </div>
+        <div style="display:inline-flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" id="btnBrainPinNote" class="btn btn-sm btn-ghost">${note.pinned ? '★ Sabitli' : '☆ Sabitle'}</button>
+          <button type="button" id="btnBrainEditNote" class="btn btn-sm btn-secondary">✎ Düzenle</button>
+          <button type="button" id="btnBrainDelNote" class="btn btn-sm btn-danger">Sil</button>
+        </div>
+      </div>
+
+      <div class="brain-detail-body output-block-body">${bodyHtml}</div>
+
+      <div class="brain-links-box">
+        <div class="brain-link-row">
+          <span class="muted-sm" style="font-weight:700;">Giden [[Bağlantılar]] (${outLinks.length}):</span>
+          ${
+            outLinks.length
+              ? outLinks.map((sl) => `<button type="button" class="wikilink-btn" data-wlink="${esc(sl)}">[[${esc(sl)}]]</button>`).join('')
+              : '<span class="muted-sm">Not içine [[not-adi]] yazarak bilgi grafiğinde bağlantı kurabilirsin.</span>'
+          }
+        </div>
+        <div class="brain-link-row">
+          <span class="muted-sm" style="font-weight:700;">Gelen Backlink'ler (${backLinks.length}):</span>
+          ${
+            backLinks.length
+              ? backLinks.map((bl) => `<button type="button" class="wikilink-btn" data-wlink-id="${esc(bl.id)}">← ${esc(bl.title)}</button>`).join('')
+              : '<span class="muted-sm">Bu nota henüz başka nottan bağlantı verilmedi.</span>'
+          }
+        </div>
+      </div>
+    `;
+
+    $('btnBrainPinNote').onclick = async () => {
+      await api(`/api/brain/notes/${encodeURIComponent(note.id)}/update`, {
+        method: 'POST',
+        body: { pinned: !note.pinned },
+      });
+      await loadBrain(note.id);
+      toast(note.pinned ? 'Sabitleme kaldırıldı.' : 'Not sabitlendi — ilgili modellerde her zaman öncelikli çekilecek.', 'ok');
+    };
+    $('btnBrainEditNote').onclick = () => openBrainNoteModal(note, true);
+    $('btnBrainDelNote').onclick = async () => {
+      const ok = await confirmModal(
+        '2. Beyin Notunu Sil',
+        `<p><strong>${esc(note.title)}</strong> notu ve <span class="mono">${esc(note.file_rel)}</span> dosyası kalıcı olarak silinsin mi?</p>`,
+        'Sil',
+        'btn-danger'
+      );
+      if (!ok) return;
+      await api(`/api/brain/notes/${encodeURIComponent(note.id)}`, { method: 'DELETE' });
+      state.brainSelectedId = null;
+      await loadBrain();
+      toast('2. Beyin notu silindi.', 'ok');
+    };
+
+    const jumpToLink = async (key) => {
+      try {
+        const res = await api(`/api/brain/note/${encodeURIComponent(key)}?project=${encodeURIComponent(state.project || '')}`);
+        if (res.note) {
+          state.brainPara = '';
+          state.brainScope = '';
+          await loadBrain(res.note.id);
+        }
+      } catch {
+        const ok = await confirmModal(
+          'Bağlı Not Henüz Yok',
+          `<p><span class="mono">[[${esc(key)}]]</span> adında bir not bulunamadı. Şimdi oluşturmak ister misin?</p>`,
+          'Oluştur',
+          'btn-primary'
+        );
+        if (ok) openBrainNoteModal({ title: key.replace(/-/g, ' '), slug: key, scope: note.scope, para: 'resources' });
+      }
+    };
+    pane.querySelectorAll('[data-wlink]').forEach((b) => {
+      b.onclick = () => jumpToLink(b.dataset.wlink);
+    });
+    pane.querySelectorAll('[data-wlink-id]').forEach((b) => {
+      b.onclick = () => jumpToLink(b.dataset.wlinkId);
+    });
+  }
+
+  async function renderBrainGraph() {
+    const pane = $('brainGraphPane');
+    if (!pane) return;
+    const res = await api(`/api/brain/graph?project=${encodeURIComponent(state.project || '')}`);
+    const nodes = res.nodes || [];
+    const edges = res.edges || [];
+    if (!nodes.length) {
+      pane.innerHTML = '<div class="empty-inline">Grafiği görmek için en az 1 not oluşturun.</div>';
+      return;
+    }
+
+    const W = 780;
+    const H = 460;
+    const cx = W / 2;
+    const cy = H / 2;
+    const radius = Math.min(W, H) * 0.36;
+    const pos = new Map();
+    nodes.forEach((n, idx) => {
+      const ang = (2 * Math.PI * idx) / Math.max(1, nodes.length) - Math.PI / 2;
+      const r = nodes.length === 1 ? 0 : radius * (idx % 2 === 0 ? 1 : 0.72);
+      pos.set(n.id, { x: cx + Math.cos(ang) * r, y: cy + Math.sin(ang) * r });
+    });
+
+    const colorOf = (n) => (n.scope === 'global' ? '#34d399' : '#a78bfa');
+    const edgesSvg = edges
+      .map((e) => {
+        const a = pos.get(e.source);
+        const b = pos.get(e.target);
+        if (!a || !b) return '';
+        return `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="rgba(167,139,250,0.45)" stroke-width="1.6" />`;
+      })
+      .join('');
+    const nodesSvg = nodes
+      .map((n) => {
+        const p = pos.get(n.id);
+        const col = colorOf(n);
+        const r = n.pinned ? 13 : 10;
+        const lbl = n.title.length > 26 ? n.title.slice(0, 24) + '…' : n.title;
+        return `
+          <g class="bg-node" data-gnode="${esc(n.id)}" style="cursor:pointer;">
+            <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r}" fill="${col}" fill-opacity="0.9" stroke="#0b0f19" stroke-width="2.2" />
+            <text x="${p.x.toFixed(1)}" y="${(p.y + r + 16).toFixed(1)}" text-anchor="middle" fill="#f1f5f9" font-size="13" font-weight="600" font-family="sans-serif">${esc(lbl)}</text>
+          </g>`;
+      })
+      .join('');
+
+    pane.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
+        <div class="muted-sm"><strong>Bilgi Grafiği:</strong> ${nodes.length} Not · ${edges.length} <code>[[wikilink]]</code> Bağlantısı (<span style="color:#34d399;">● Global</span> · <span style="color:#a78bfa;">● Proje</span>) — açmak için düğüme tıkla</div>
+        <button type="button" id="_bgBack" class="btn btn-sm btn-ghost">← Not Görünümüne Dön</button>
+      </div>
+      <svg class="brain-graph-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="2. Beyin Bilgi Grafiği">
+        ${edgesSvg}
+        ${nodesSvg}
+      </svg>`;
+
+    $('_bgBack').onclick = () => {
+      state.brainGraphMode = false;
+      pane.classList.add('hidden');
+      $('brainNoteDetail').classList.remove('hidden');
+      renderBrainNoteDetail();
+    };
+    pane.querySelectorAll('[data-gnode]').forEach((g) => {
+      g.onclick = () => {
+        state.brainSelectedId = g.dataset.gnode;
+        state.brainGraphMode = false;
+        pane.classList.add('hidden');
+        $('brainNoteDetail').classList.remove('hidden');
+        renderBrainNoteList();
+        renderBrainNoteDetail();
+      };
+    });
+  }
+
+  async function distillMessageToBrain(rawText, { fallbackTitle = 'Sohbet Özeti', source_chat_id = '', source_model = '' } = {}) {
+    try {
+      const res = await api('/api/brain/distill', {
+        method: 'POST',
+        body: { text: rawText, fallback_title: fallbackTitle },
+      });
+      const c = res.candidate || { title: fallbackTitle, content: rawText.slice(0, 1200), tags: [] };
+      openBrainNoteModal({
+        title: c.title,
+        content: c.content,
+        tags: c.tags,
+        para: 'areas',
+        scope: 'global',
+        project: state.project,
+        source_chat_id,
+        source_model,
+      });
+    } catch {
+      openBrainNoteModal({
+        title: fallbackTitle,
+        content: String(rawText || '').slice(0, 1200),
+        para: 'inbox',
+        scope: 'global',
+        project: state.project,
+        source_chat_id,
+        source_model,
+      });
+    }
+  }
+
+  function openBrainNoteModal(prefill = {}, isEdit = false) {
+    const buckets = state.bootstrap?.brain_para_buckets || [
+      { id: 'inbox', label: 'Gelen Kutusu' },
+      { id: 'projects', label: 'Projeler' },
+      { id: 'areas', label: 'Alanlar' },
+      { id: 'resources', label: 'Kaynaklar' },
+      { id: 'archives', label: 'Arşiv' },
+    ];
+    const curPara = prefill.para || 'inbox';
+    const curScope = prefill.scope || 'global';
+    const curTags = Array.isArray(prefill.tags) ? prefill.tags.join(', ') : String(prefill.tags || '');
+
+    openModal(
+      isEdit ? '2. Beyin Notunu Düzenle' : '2. Beyin\'e Kalıcı Bilgi Ekle',
+      `
+        <p class="muted-sm" style="margin:0;">Notun <strong>Obsidian uyumlu .md</strong> olarak kaydedilir; <strong>Global</strong> seçersen tüm projelerde ve tüm modellerde (Ollama, Codex, Gemini, Claude, DeepSeek) ilgili sorularda otomatik hatırlanır.</p>
+        <div class="form-field">
+          <label>Başlık</label>
+          <input id="bnTitle" class="input-dark" value="${esc(prefill.title || '')}" placeholder="Örn: Unity 6 URP & Input System Standartları" maxlength="140" />
+        </div>
+        <div class="form-row-2">
+          <div class="form-field">
+            <label>Kapsam</label>
+            <select id="bnScope" class="select-dark">
+              <option value="global" ${curScope === 'global' ? 'selected' : ''}>🌐 Global (Tüm Uygulama &amp; Tüm Modeller)</option>
+              <option value="project" ${curScope === 'project' ? 'selected' : ''}>📁 Yalnız Bu Proje (${esc(state.project || 'Aktif Proje')})</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label>PARA Klasörü</label>
+            <select id="bnPara" class="select-dark">
+              ${buckets.map((b) => `<option value="${esc(b.id)}" ${b.id === curPara ? 'selected' : ''}>${esc(b.label)}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <div class="form-field">
+          <label>Etiketler (virgülle ayır — örn: unity, mimari, csharp)</label>
+          <input id="bnTags" class="input-dark mono" value="${esc(curTags)}" placeholder="unity, mimari, performans" />
+        </div>
+        <div class="form-field">
+          <label>İçerik (Markdown · başka notlara [[not-slug]] ile bağlanabilirsin)</label>
+          <textarea id="bnBody" class="form-textarea" rows="8" placeholder="Kalıcı kural, mimari karar, öğrenilen ders veya referans özeti…">${esc(prefill.content || '')}</textarea>
+        </div>
+        <label class="chip-toggle">
+          <input type="checkbox" id="bnPinned" ${prefill.pinned ? 'checked' : ''} />
+          <span>📌 Çekirdek Bilgi olarak sabitle (her soruda öncelikli enjekte edilir)</span>
+        </label>
+      `,
+      `<button class="btn btn-ghost" id="_bnCancel">Vazgeç</button>
+       <button class="btn btn-primary" id="_bnSave">${isEdit ? 'Güncelle' : '2. Beyin\'e Kaydet'}</button>`
+    );
+
+    $('bnTitle').focus();
+    $('_bnCancel').onclick = closeModal;
+    $('_bnSave').onclick = async () => {
+      const title = $('bnTitle').value.trim();
+      const content = $('bnBody').value.trim();
+      const scope = $('bnScope').value;
+      const para = $('bnPara').value;
+      const tags = $('bnTags').value.trim();
+      const pinned = $('bnPinned').checked;
+      if (!title || !content) return toast('Başlık ve içerik gerekli.', 'warn');
+      try {
+        let res;
+        if (isEdit && prefill.id) {
+          res = await api(`/api/brain/notes/${encodeURIComponent(prefill.id)}/update`, {
+            method: 'POST',
+            body: { title, content, scope, project: scope === 'project' ? state.project : '', para, tags, pinned },
+          });
+        } else {
+          res = await api('/api/brain/notes', {
+            method: 'POST',
+            body: {
+              title,
+              content,
+              scope,
+              project: scope === 'project' ? state.project : '',
+              para,
+              tags,
+              pinned,
+              slug: prefill.slug || undefined,
+              source_chat_id: prefill.source_chat_id || state.activeChatId || '',
+              source_model: prefill.source_model || '',
+            },
+          });
+        }
+        state.brainStats = res.stats || state.brainStats;
+        updateBrainCounters();
+        closeModal();
+        if (state.view === 'brain') await loadBrain(res.note?.id);
+        toast(
+          scope === 'global'
+            ? `2. Beyin (Global) kaydedildi: ${res.note?.title || title}`
+            : `2. Beyin (${state.project}) kaydedildi: ${res.note?.title || title}`,
+          'ok',
+          3600
+        );
+      } catch (err) {
+        toast(err.message, 'err', 6000);
       }
     };
   }
@@ -4886,8 +5397,62 @@
     $('btnAddAccount').onclick = openAddAccountModal;
     $('btnConfigurePolicy').onclick = openPolicyDrawer;
 
-    // Analytics view
+    // Analytics & Second Brain views
     $('btnRefreshAnalytics').onclick = loadAnalytics;
+    if ($('btnOpenBrainQuick')) $('btnOpenBrainQuick').onclick = () => setView('brain');
+    if ($('btnBrainNewNote')) $('btnBrainNewNote').onclick = () => openBrainNoteModal();
+    if ($('btnBrainToggleGraph')) {
+      $('btnBrainToggleGraph').onclick = async () => {
+        state.brainGraphMode = !state.brainGraphMode;
+        $('brainGraphPane').classList.toggle('hidden', !state.brainGraphMode);
+        $('brainNoteDetail').classList.toggle('hidden', state.brainGraphMode);
+        if (state.brainGraphMode) await renderBrainGraph();
+        else renderBrainNoteDetail();
+      };
+    }
+    if ($('btnBrainSyncVault')) {
+      $('btnBrainSyncVault').onclick = async () => {
+        try {
+          const res = await api('/api/brain/sync', { method: 'POST', body: { project: state.project } });
+          await loadBrain();
+          toast(`Kasa eşitlendi: ${res.imported} yeni, ${res.updated} güncel${res.skipped ? `, ${res.skipped} atlandı` : ''}.`, 'ok');
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      };
+    }
+    if ($('btnBrainImportMem')) {
+      $('btnBrainImportMem').onclick = async () => {
+        try {
+          const res = await api('/api/brain/import-memory', { method: 'POST', body: { project: state.project } });
+          await loadBrain();
+          toast(res.added ? `${res.added} proje hafızası notu 2. Beyin'e aktarıldı.` : 'Aktarılacak yeni hafıza notu yok.', 'ok');
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      };
+    }
+    if ($('brainSearchInput')) {
+      let brainTimer = null;
+      $('brainSearchInput').oninput = () => {
+        clearTimeout(brainTimer);
+        brainTimer = setTimeout(() => loadBrain(), 180);
+      };
+    }
+    document.querySelectorAll('#brainScopeToggle .seg-btn').forEach((b) => {
+      b.onclick = () => {
+        state.brainScope = b.dataset.bscope;
+        document.querySelectorAll('#brainScopeToggle .seg-btn').forEach((x) => x.classList.toggle('active', x === b));
+        loadBrain();
+      };
+    });
+    document.querySelectorAll('#brainParaToggle .seg-btn').forEach((b) => {
+      b.onclick = () => {
+        state.brainPara = b.dataset.bpara;
+        document.querySelectorAll('#brainParaToggle .seg-btn').forEach((x) => x.classList.toggle('active', x === b));
+        loadBrain();
+      };
+    });
 
     // Observer sidebar
     $('btnObserverSend').onclick = sendObserverPrompt;
@@ -4982,6 +5547,14 @@
       } else {
         if (selectedText) {
           addItem('Seçimi Kopyala', 'Ctrl+C', () => copyPlainText(selectedText));
+          addItem('◈ 2. Beyin\'e Kaydet', '', () => {
+            openBrainNoteModal({
+              title: (state.activeChat?.title || 'Bilgi Notu').slice(0, 80),
+              content: selectedText.slice(0, 3000),
+              para: 'areas',
+              scope: 'global',
+            });
+          });
           addItem('🧠 Ortak Hafızaya Kaydet', '', () => {
             openMemoryModal({
               title: (state.activeChat?.title || 'Önemli Not').slice(0, 80),

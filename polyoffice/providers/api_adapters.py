@@ -609,3 +609,231 @@ class OpenAiApiAdapter:
             estimated_usd=_estimate_usd("openai", actual_model, usage),
             diagnostics={"engine": "openai_api"},
         )
+
+
+class OpenAiCompatAdapter:
+    """Universal OpenAI-compatible Chat Completions adapter.
+
+    Connects ANY local (LM Studio, vLLM, llama.cpp, LocalAI) or cloud (DeepSeek,
+    OpenRouter, Groq, Mistral, Qwen, Together) model server using standard
+    `/models` and `/chat/completions` SSE streaming with zero external libraries.
+    """
+
+    kind = ProviderKind.OPENAI_COMPAT
+
+    def __init__(self, *, opener=None):
+        self._opener = opener
+
+    @staticmethod
+    def _headers(secret: str | None, *, stream: bool = False) -> dict[str, str]:
+        hdrs = {
+            "Accept": "text/event-stream" if stream else "application/json",
+            "User-Agent": "PolyOffice-Studio/1.1",
+        }
+        if stream:
+            hdrs["Content-Type"] = "application/json"
+        if secret:
+            hdrs["Authorization"] = "Bearer " + secret
+        return hdrs
+
+    def _base_url(self, profile: AccountProfile) -> str:
+        base = (profile.base_url or "").strip().rstrip("/")
+        if not base:
+            raise ProviderBlockedError("OpenAI-uyumlu sağlayıcı için Base URL tanımlı değil.", reason="base_url_missing")
+        return base
+
+    def health_check(self, profile: AccountProfile, secret: str | None = None) -> HealthStatus:
+        try:
+            base = self._base_url(profile)
+            models = self.list_models(profile, secret)
+            return HealthStatus(
+                True,
+                self.kind,
+                f"OpenAI-uyumlu uç nokta hazır ({base}) · {len(models)} model",
+                authenticated=True,
+                binary_path=base,
+                models_count=len(models),
+            )
+        except Exception as exc:
+            return HealthStatus(False, self.kind, str(exc), authenticated=False, binary_path=profile.base_url or "")
+
+    def list_models(self, profile: AccountProfile, secret: str | None = None) -> list[ModelSpec]:
+        base = self._base_url(profile)
+        models: list[ModelSpec] = []
+        try:
+            data = _http_json(f"{base}/models", self._headers(secret, stream=False), opener=self._opener)
+            items = data.get("data") if isinstance(data.get("data"), list) else []
+            for item in items[:250]:
+                if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                    continue
+                mid = item["id"].strip()
+                if not mid:
+                    continue
+                low = mid.lower()
+                thinking = any(k in low for k in ("r1", "reasoner", "qwq", "thinking", "o1", "o3", "o4"))
+                models.append(
+                    ModelSpec(
+                        id=mid,
+                        provider=self.kind,
+                        display_name=str(item.get("name") or mid),
+                        efforts=("default", "low", "medium", "high") if thinking else ("default",),
+                        supports_streaming=True,
+                        supports_thinking=thinking,
+                        supports_tools=True,
+                        source="openai_compat",
+                    )
+                )
+        except ProviderNetworkError:
+            raise
+        except ProviderAuthError:
+            raise
+        except Exception:
+            models = []
+
+        if not models and profile.default_model:
+            models.append(
+                ModelSpec(
+                    id=profile.default_model,
+                    provider=self.kind,
+                    display_name=profile.default_model,
+                    efforts=("default",),
+                    supports_streaming=True,
+                    supports_thinking=False,
+                    supports_tools=True,
+                    source="openai_compat_default",
+                )
+            )
+        models.sort(key=lambda m: m.id)
+        return models
+
+    def run_turn(
+        self,
+        profile: AccountProfile,
+        request: TurnRequest,
+        *,
+        secret: str | None = None,
+        on_event: EventCallback | None = None,
+        cancel_event=None,
+    ) -> TurnResult:
+        validate_turn_request(request)
+        base = self._base_url(profile)
+        model = request.model if request.model != "default" else (profile.default_model or "default")
+        messages: list[dict] = []
+        if request.instruction.strip():
+            messages.append({"role": "system", "content": request.instruction})
+        messages.append({"role": "user", "content": request.prompt})
+
+        body: dict = {
+            "model": model,
+            "messages": messages,
+            "stream": True,
+            "max_tokens": request.max_output_tokens,
+        }
+        if request.effort in ("low", "medium", "high"):
+            body["reasoning_effort"] = request.effort
+
+        req = Request(
+            f"{base}/chat/completions",
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers=self._headers(secret, stream=True),
+            method="POST",
+        )
+        deadline = time.monotonic() + request.timeout_seconds
+        parts: list[str] = []
+        thinking_parts: list[str] = []
+        usage: dict = {}
+        actual_model = model
+        finish_reason = "completed"
+        comp_id = request.session_id or ("compat-" + str(uuid4())[:12])
+
+        try:
+            with (self._opener or _opener()).open(req, timeout=request.timeout_seconds) as stream:
+                ctype = str(getattr(stream, "headers", {}).get("Content-Type", "")).lower()
+                if "application/json" in ctype and "text/event-stream" not in ctype:
+                    # Non-streaming JSON fallback for local servers that ignore stream=true
+                    raw = stream.read(MAX_API_CATALOG_BYTES + 1)
+                    if len(raw) > MAX_API_CATALOG_BYTES:
+                        raise ProviderUncertainError("Model yanıtı çok büyük.", reason="response_too_large")
+                    data = json.loads(raw.decode("utf-8"))
+                    if isinstance(data.get("id"), str) and data["id"]:
+                        comp_id = data["id"]
+                    if isinstance(data.get("model"), str) and data["model"]:
+                        actual_model = data["model"]
+                    for ch in data.get("choices") or []:
+                        msg = ch.get("message") if isinstance(ch, dict) else {}
+                        if isinstance(msg, dict):
+                            rc = msg.get("reasoning_content") or msg.get("reasoning") or ""
+                            if isinstance(rc, str) and rc:
+                                thinking_parts.append(rc)
+                                safe_emit(on_event, TurnEvent("thinking_delta", text=rc))
+                            txt = msg.get("content") or ""
+                            if isinstance(txt, str) and txt:
+                                parts.append(txt)
+                                safe_emit(on_event, TurnEvent("text_delta", text=txt))
+                        if isinstance(ch, dict) and ch.get("finish_reason"):
+                            finish_reason = str(ch["finish_reason"]).lower()
+                    u = data.get("usage")
+                    if isinstance(u, dict):
+                        usage = normalize_usage(
+                            {
+                                "input_tokens": u.get("prompt_tokens"),
+                                "output_tokens": u.get("completion_tokens"),
+                                "total_tokens": u.get("total_tokens"),
+                            }
+                        )
+                else:
+                    for _, ev in _iter_sse(stream, deadline=deadline, cancel_event=cancel_event):
+                        if isinstance(ev.get("id"), str) and ev["id"]:
+                            comp_id = ev["id"]
+                        if isinstance(ev.get("model"), str) and ev["model"]:
+                            actual_model = ev["model"]
+                        for ch in ev.get("choices") or []:
+                            if not isinstance(ch, dict):
+                                continue
+                            delta = ch.get("delta") if isinstance(ch.get("delta"), dict) else {}
+                            rc = delta.get("reasoning_content") or delta.get("reasoning")
+                            if isinstance(rc, str) and rc:
+                                thinking_parts.append(rc)
+                                safe_emit(on_event, TurnEvent("thinking_delta", text=rc))
+                            txt = delta.get("content")
+                            if isinstance(txt, str) and txt:
+                                parts.append(txt)
+                                safe_emit(on_event, TurnEvent("text_delta", text=txt))
+                            if ch.get("finish_reason"):
+                                finish_reason = str(ch["finish_reason"]).lower()
+                        u = ev.get("usage")
+                        if isinstance(u, dict):
+                            usage = normalize_usage(
+                                {
+                                    "input_tokens": u.get("prompt_tokens"),
+                                    "output_tokens": u.get("completion_tokens"),
+                                    "total_tokens": u.get("total_tokens"),
+                                }
+                            )
+        except HTTPError as exc:
+            code = exc.code
+            exc.close()
+            if code in (401, 403):
+                raise ProviderAuthError(f"Sağlayıcı yetki hatası (HTTP {code}).", reason=f"http_{code}") from None
+            if code == 429:
+                raise ProviderQuotaError("Sağlayıcı hız/kota sınırı aşıldı (HTTP 429).", reason="http_429", retryable=True) from None
+            raise ProviderUncertainError(f"Sağlayıcı HTTP {code} hatası.", reason=f"http_{code}") from None
+        except (URLError, OSError, TimeoutError, http.client.HTTPException):
+            raise ProviderNetworkError("OpenAI-uyumlu uç noktaya ulaşılamadı.", reason="network_error") from None
+
+        final_text = check_output_safety("".join(parts))
+        if usage:
+            safe_emit(on_event, TurnEvent("usage", usage=usage))
+        safe_emit(on_event, TurnEvent("completed", text=final_text, session_id=comp_id, usage=usage, model=actual_model))
+        est_usd = None if not profile.is_paid_api else _estimate_usd("openai", actual_model, usage)
+        return TurnResult(
+            text=final_text,
+            usage=usage,
+            session_id=comp_id,
+            model=actual_model,
+            provider_kind=self.kind,
+            thinking="".join(thinking_parts),
+            stop_reason=finish_reason,
+            estimated_usd=est_usd,
+            diagnostics={"engine": "openai_compat", "base_url": base},
+        )

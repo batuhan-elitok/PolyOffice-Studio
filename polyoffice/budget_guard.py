@@ -23,10 +23,11 @@ class ProviderKind(str, Enum):
     GEMINI_CLI = "gemini_cli"
     CLAUDE_CLI = "claude_cli"
     OLLAMA_LOCAL = "ollama_local"
-    # Priority 2: Official API key routes with explicit budget caps
+    # Priority 2: Official API key routes & Universal OpenAI-Compatible endpoints (LM Studio, vLLM, DeepSeek, OpenRouter, Groq...)
     OPENAI_API = "openai_api"
     GEMINI_API = "gemini_api"
     ANTHROPIC_API = "anthropic_api"
+    OPENAI_COMPAT = "openai_compat"
     # Deterministic offline test/simulation adapter
     MOCK = "mock"
 
@@ -47,6 +48,7 @@ PROVIDER_FAMILIES = {
     ProviderKind.GEMINI_API: "google",
     ProviderKind.CLAUDE_CLI: "anthropic",
     ProviderKind.ANTHROPIC_API: "anthropic",
+    ProviderKind.OPENAI_COMPAT: "custom",
     ProviderKind.OLLAMA_LOCAL: "local",
     ProviderKind.MOCK: "mock",
 }
@@ -60,6 +62,7 @@ DEFAULT_BILLING = {
     ProviderKind.GEMINI_API: BillingMode.FREE_TIER,
     ProviderKind.OPENAI_API: BillingMode.API_BUDGETED,
     ProviderKind.ANTHROPIC_API: BillingMode.API_BUDGETED,
+    ProviderKind.OPENAI_COMPAT: BillingMode.API_BUDGETED,
     ProviderKind.MOCK: BillingMode.MOCK,
 }
 
@@ -72,6 +75,7 @@ ALLOWED_BILLING_BY_KIND = {
     ProviderKind.GEMINI_API: frozenset({BillingMode.FREE_TIER, BillingMode.API_BUDGETED}),
     ProviderKind.OPENAI_API: frozenset({BillingMode.API_BUDGETED}),
     ProviderKind.ANTHROPIC_API: frozenset({BillingMode.API_BUDGETED}),
+    ProviderKind.OPENAI_COMPAT: frozenset({BillingMode.LOCAL_ZERO_COST, BillingMode.FREE_TIER, BillingMode.API_BUDGETED}),
     ProviderKind.MOCK: frozenset({BillingMode.MOCK}),
 }
 
