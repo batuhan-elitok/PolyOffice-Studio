@@ -23,6 +23,7 @@ from .base import (
 )
 from .process_guard import (
     probe_cli_version,
+    profile_env_for_account,
     resolve_cli_command,
     run_streaming_cli,
     sanitized_cli_env,
@@ -296,7 +297,7 @@ class CodexCliAdapter:
         with tempfile.TemporaryDirectory(prefix="polyoffice-codex-") as tmpdir:
             cwd = request.workdir or tmpdir
             argv = self.build_argv(cmd_prefix, request, cwd)
-            env = sanitized_cli_env(strip_api_keys=True)
+            env = sanitized_cli_env(extra=profile_env_for_account(profile), strip_api_keys=True)
             returncode, stderr_text, _ = self._runner(
                 argv,
                 combined,

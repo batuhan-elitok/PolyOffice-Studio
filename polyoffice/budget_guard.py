@@ -129,6 +129,7 @@ class AccountProfile:
     created_at: int = 0
     has_secret: bool = False
     notes: str = ""
+    profile_dir: str = ""
 
     def __post_init__(self):
         if not isinstance(self.id, str) or not self.id.strip() or len(self.id) > 80:
@@ -190,6 +191,7 @@ class AccountProfile:
             "created_at": self.created_at,
             "has_secret": self.has_secret,
             "notes": self.notes,
+            "profile_dir": self.profile_dir,
         }
 
 

@@ -148,6 +148,47 @@ class TestV150FailoverSkillsAndDepth(unittest.TestCase):
         )
         self.assertTrue(res["run_id"])
 
+    def test_oauth_multi_account_profile_isolation(self):
+        from polyoffice.providers.process_guard import profile_env_for_account
+        import polyoffice.web_server as ws_mod
+
+        pdir = Path(self._td.name) / "p1"
+        acc_c = AccountProfile(id="c1", label="GPT #2", kind=ProviderKind.CODEX_CLI, billing_mode=BillingMode.SUBSCRIPTION_CLI, profile_dir=str(pdir))
+        acc_g = AccountProfile(id="g1", label="Gemini #2", kind=ProviderKind.GEMINI_CLI, billing_mode=BillingMode.SUBSCRIPTION_CLI, profile_dir=str(pdir))
+        acc_cl = AccountProfile(id="cl1", label="Claude #2", kind=ProviderKind.CLAUDE_CLI, billing_mode=BillingMode.SUBSCRIPTION_CLI, profile_dir=str(pdir))
+
+        self.assertEqual(profile_env_for_account(acc_c), {"CODEX_HOME": str(pdir.resolve())})
+        self.assertEqual(profile_env_for_account(acc_g), {"GEMINI_CLI_HOME": str(pdir.resolve())})
+        self.assertEqual(profile_env_for_account(acc_cl), {"CLAUDE_CONFIG_DIR": str(pdir.resolve())})
+
+        orig_login_cmd = ws_mod.cli_login_command
+        try:
+            # 1) When CLI is present -> creates zero-API-key isolated account with profile_dir
+            ws_mod.cli_login_command = lambda kind, override_path="": ["codex", "login"]
+            res = self._json(
+                "/api/providers/oauth-connect",
+                method="POST",
+                body={"kind": "codex_cli", "label": "GPT Hesap #2", "isolated": True},
+            )
+            self.assertTrue(res["installed"])
+            acc = res["account"]
+            self.assertEqual(acc["label"], "GPT Hesap #2")
+            self.assertEqual(acc["billing_mode"], "subscription_cli")
+            self.assertFalse(acc["has_secret"])
+            self.assertTrue(Path(acc["profile_dir"]).is_dir())
+
+            # 2) When CLI is missing -> cleanly reports can_auto_install=True
+            ws_mod.cli_login_command = lambda kind, override_path="": None
+            res_miss = self._json(
+                "/api/providers/oauth-connect",
+                method="POST",
+                body={"kind": "gemini_cli", "label": "Gemini #2", "isolated": True},
+            )
+            self.assertFalse(res_miss["installed"])
+            self.assertTrue(res_miss["can_auto_install"])
+        finally:
+            ws_mod.cli_login_command = orig_login_cmd
+
 
 if __name__ == "__main__":
     unittest.main()

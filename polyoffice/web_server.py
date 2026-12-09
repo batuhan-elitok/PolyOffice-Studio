@@ -68,6 +68,7 @@ from .model_policy import ModelPolicyStore
 from .orchestrator import AgentBinding, MultiAgentOrchestrator
 from .pc_fs_tool import PCFilesystemGuard
 from .providers import INSTALL_HINTS, ModelSpec, ProviderRegistry, TurnEvent, TurnRequest
+from .providers.process_guard import cli_login_command, profile_env_for_account, sanitized_cli_env
 from .second_brain import (
     BRAIN_FENCE_NOTICE,
     PARA_BUCKETS,
@@ -504,6 +505,8 @@ class StudioBackend:
             "max_daily_calls": acc.max_daily_calls,
             "max_daily_usd": acc.max_daily_usd,
             "has_secret": acc.has_secret,
+            "profile_dir": acc.profile_dir,
+            "isolated": bool(acc.profile_dir),
             "health": health,
             "models_cached": len(models) if models is not None else 0,
         }
@@ -791,6 +794,154 @@ class StudioBackend:
                 }
             )
         return resolved, skipped
+
+    def oauth_connect_account(self, body: dict) -> dict:
+        """Create an isolated CLI subscription account (NO API key!) and launch official browser OAuth login."""
+        kind = ProviderKind(str(body.get("kind") or ""))
+        if kind not in (
+            ProviderKind.CODEX_CLI,
+            ProviderKind.GEMINI_CLI,
+            ProviderKind.CLAUDE_CLI,
+            ProviderKind.ANTIGRAVITY_CLI,
+        ):
+            raise ValueError("Tarayıcıyla OAuth hesap girişi yalnızca CLI abonelik sağlayıcıları içindir.")
+
+        login_cmd = cli_login_command(kind)
+        if not login_cmd:
+            return {
+                "installed": False,
+                "launched": False,
+                "kind": kind.value,
+                "install_hint": INSTALL_HINTS.get(kind, ""),
+                "can_auto_install": kind in (ProviderKind.CODEX_CLI, ProviderKind.GEMINI_CLI, ProviderKind.CLAUDE_CLI),
+            }
+
+        existing = [a for a in self.vault.list_accounts() if a.kind is kind]
+        nth = len(existing) + 1
+        default_models = {
+            ProviderKind.CODEX_CLI: "gpt-5.4",
+            ProviderKind.GEMINI_CLI: "gemini-2.5-pro",
+            ProviderKind.CLAUDE_CLI: "sonnet",
+            ProviderKind.ANTIGRAVITY_CLI: "gemini-4-neon-medium",
+        }
+        default_labels = {
+            ProviderKind.CODEX_CLI: "GPT / ChatGPT",
+            ProviderKind.GEMINI_CLI: "Gemini (Google)",
+            ProviderKind.CLAUDE_CLI: "Claude",
+            ProviderKind.ANTIGRAVITY_CLI: "Antigravity (Gemini + Claude)",
+        }
+        raw_label = str(body.get("label") or "").strip()
+        label = raw_label or (f"{default_labels[kind]} #{nth}" if nth > 1 else default_labels[kind])
+        # Avoid duplicate label collisions
+        used_labels = {a.label.casefold() for a in self.vault.list_accounts()}
+        if label.casefold() in used_labels:
+            label = f"{label} ({str(uuid4())[:4]})"
+
+        isolated = bool(body.get("isolated", True))
+        profile_dir = ""
+        if isolated:
+            prof_root = (self.base_dir / "cli_profiles").resolve()
+            prof_root.mkdir(parents=True, exist_ok=True)
+            safe_slug = re.sub(r"[^a-z0-9_-]+", "_", f"{kind.value}_{nth}_{str(uuid4())[:6]}".lower())
+            pdir = (prof_root / safe_slug).resolve()
+            pdir.mkdir(parents=True, exist_ok=True)
+            profile_dir = str(pdir)
+
+        acc = self.vault.add_account(
+            label=label,
+            kind=kind,
+            billing_mode=default_billing_mode(kind),
+            default_model=str(body.get("default_model") or default_models[kind]).strip(),
+            max_concurrency=2,
+            max_daily_calls=300,
+            max_daily_usd=0.0,
+            profile_dir=profile_dir,
+            notes="Tarayıcı OAuth abonelik hesabı (API key yok)",
+        )
+        launched = self._spawn_cli_login(acc, login_cmd)
+        self.sse.publish("providers_updated", {"account_id": acc.id})
+        return {
+            "installed": True,
+            "launched": launched,
+            "account": self.serialize_account(acc),
+            "accounts": [self.serialize_account(a) for a in self.all_accounts()],
+            "model_pool": self.serialize_model_pool(),
+        }
+
+    def relogin_cli_account(self, account_id: str) -> dict:
+        """Launch official browser OAuth login for an existing CLI account in its isolated profile."""
+        acc = self.vault.get_account(account_id)
+        login_cmd = cli_login_command(acc.kind, acc.cli_path)
+        if not login_cmd:
+            return {
+                "installed": False,
+                "launched": False,
+                "kind": acc.kind.value,
+                "install_hint": INSTALL_HINTS.get(acc.kind, ""),
+            }
+        launched = self._spawn_cli_login(acc, login_cmd)
+        return {"installed": True, "launched": launched, "account": self.serialize_account(acc)}
+
+    def _spawn_cli_login(self, acc: AccountProfile, login_cmd: list[str]) -> bool:
+        if not self.enabled:
+            return False
+        env = sanitized_cli_env(extra=profile_env_for_account(acc), strip_api_keys=True)
+        creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) if os.name == "nt" else 0
+        proc = subprocess.Popen(
+            login_cmd,
+            env=env,
+            creationflags=creationflags,
+        )
+
+        def _watch():
+            try:
+                rc = proc.wait(timeout=300)
+            except Exception:
+                rc = -1
+            try:
+                if rc == 0:
+                    self.check_account_health(acc.id, publish=False)
+            except Exception:
+                pass
+            self.sse.publish("oauth_login_done", {"account_id": acc.id, "label": acc.label, "ok": rc == 0})
+            self.sse.publish("providers_updated", {"account_id": acc.id})
+
+        threading.Thread(target=_watch, daemon=True, name=f"polyoffice-oauth-{acc.id[:8]}").start()
+        return True
+
+    def install_official_cli(self, body: dict) -> dict:
+        """Install an allowlisted official provider CLI via npm (no shell=True, strictly hardcoded packages)."""
+        if not self.enabled:
+            raise ValueError("İzole test modunda CLI kurulumu kapalıdır.")
+        kind = ProviderKind(str(body.get("kind") or ""))
+        pkg_map = {
+            ProviderKind.GEMINI_CLI: "@google/gemini-cli",
+            ProviderKind.CLAUDE_CLI: "@anthropic-ai/claude-code",
+            ProviderKind.CODEX_CLI: "@openai/codex",
+        }
+        pkg = pkg_map.get(kind)
+        if not pkg:
+            raise ValueError("Bu sağlayıcı için otomatik npm kurulumu desteklenmiyor.")
+        import shutil
+        npm_bin = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+        if not npm_bin:
+            raise ValueError("Node.js / npm bulunamadı. Önce https://nodejs.org üzerinden Node.js kurun.")
+        proc = subprocess.run(
+            [npm_bin, "install", "-g", pkg],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+            timeout=240,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+            raise ValueError(f"{pkg} kurulumu tamamlanamadı: {err_tail}")
+        detected = self.scan_local()
+        self.sse.publish("providers_updated", {"installed_cli": kind.value})
+        return {"installed": True, "package": pkg, "kind": kind.value, "detected": detected}
 
     # ---- Planning ----
 
@@ -3175,6 +3326,19 @@ def make_handler(backend: StudioBackend):
 
                 if path == "/api/providers/add-detected":
                     self._send_json(backend.add_detected_accounts())
+                    return
+
+                if path == "/api/providers/oauth-connect":
+                    self._send_json(backend.oauth_connect_account(body))
+                    return
+
+                if path == "/api/providers/install-cli":
+                    self._send_json(backend.install_official_cli(body))
+                    return
+
+                if path.startswith("/api/providers/accounts/") and path.endswith("/login"):
+                    acc_id = urllib.parse.unquote(path[len("/api/providers/accounts/") : -len("/login")])
+                    self._send_json(backend.relogin_cli_account(acc_id))
                     return
 
                 if path == "/api/providers/accounts":

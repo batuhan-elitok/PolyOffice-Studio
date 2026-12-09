@@ -193,6 +193,7 @@ class ProviderVault:
             created_at=int(record.get("created_at", 0)),
             has_secret=bool(record.get("secret")),
             notes=str(record.get("notes", "")),
+            profile_dir=str(record.get("profile_dir", "")),
         )
 
     def list_accounts(self) -> list[AccountProfile]:
@@ -232,6 +233,7 @@ class ProviderVault:
         max_concurrency: int = 2,
         enabled: bool = True,
         notes: str = "",
+        profile_dir: str = "",
     ) -> AccountProfile:
         kind = ProviderKind(kind)
         clean_secret = None
@@ -280,6 +282,7 @@ class ProviderVault:
             created_at=now,
             has_secret=bool(clean_secret),
             notes=notes.strip()[:500],
+            profile_dir=profile_dir.strip()[:500],
         )
         with self._locked_state() as state:
             if len(state["accounts"]) >= MAX_ACCOUNTS:
@@ -308,6 +311,7 @@ class ProviderVault:
             "default_model",
             "default_effort",
             "notes",
+            "profile_dir",
             "secret",
         }
         unknown = set(changes) - allowed

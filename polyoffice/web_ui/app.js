@@ -944,6 +944,19 @@
       } catch {}
     });
 
+    es.addEventListener('oauth_login_done', (e) => {
+      try {
+        const d = JSON.parse(e.data);
+        toast(
+          d.ok
+            ? (curLang() === 'en' ? `✓ Signed in via browser: ${d.label}` : `✓ Tarayıcı girişi tamamlandı: ${d.label}`)
+            : (curLang() === 'en' ? `Browser login closed for ${d.label}.` : `${d.label} için tarayıcı giriş penceresi kapandı.`),
+          d.ok ? 'ok' : 'info',
+          4800
+        );
+      } catch {}
+    });
+
     es.addEventListener('files_updated', async () => {
       await loadFiles();
       if (state.openFile && !state.openFile.dirty && state.project) {
@@ -5147,7 +5160,8 @@
             <div class="model-chips-cloud">${chips || '<span class="muted-sm">Model listesi için sağlık kontrolü yapın.</span>'}</div>
             <div class="account-actions">
               <button class="btn btn-sm btn-emerald acc-use-btn" data-aid="${esc(a.id)}">${esc(t('models.use_account'))}</button>
-              <button class="btn btn-sm btn-secondary acc-health-btn" data-aid="${esc(a.id)}">Sağlık &amp; Modelleri Oku</button>
+              ${a.kind.endsWith('_cli') ? `<button class="btn btn-sm btn-secondary acc-login-btn" data-aid="${esc(a.id)}">🔑 ${curLang() === 'en' ? 'Browser Sign-In' : 'Tarayıcıdan Giriş'}</button>` : ''}
+              <button class="btn btn-sm btn-ghost acc-health-btn" data-aid="${esc(a.id)}">Sağlık &amp; Modelleri Oku</button>
               ${a.id !== 'mock-local' ? `<button class="btn btn-sm btn-ghost acc-del-btn" data-aid="${esc(a.id)}">Sil</button>` : ''}
             </div>
           </div>`;
@@ -5156,6 +5170,22 @@
 
     document.querySelectorAll('.acc-use-btn').forEach((b) => {
       b.onclick = () => useAccountInComposer(b.dataset.aid);
+    });
+    document.querySelectorAll('.acc-login-btn').forEach((b) => {
+      b.onclick = async () => {
+        try {
+          const res = await api(`/api/providers/accounts/${encodeURIComponent(b.dataset.aid)}/login`, { method: 'POST', body: {} });
+          toast(
+            res.launched
+              ? (curLang() === 'en' ? 'Browser sign-in window opened — complete login to sync.' : 'Tarayıcı giriş ekranı açıldı — girişi tamamlayınca hesap otomatik güncellenecek.')
+              : (curLang() === 'en' ? 'CLI not installed or test mode active.' : 'CLI kurulu değil veya test modu aktif.'),
+            res.launched ? 'ok' : 'warn',
+            5000
+          );
+        } catch (err) {
+          toast(err.message, 'err', 5000);
+        }
+      };
     });
 
     document.querySelectorAll('.acc-health-btn').forEach((b) => {
@@ -5196,6 +5226,138 @@
         }
       };
     });
+  }
+
+  async function openBrowserLoginModal(providerFamilyKey = 'gemini') {
+    // Refresh CLI detection quietly if not yet scanned
+    if (!state.bootstrap?.detected || !Object.keys(state.bootstrap.detected).length) {
+      try {
+        const sc = await api('/api/providers/scan', { method: 'POST', body: {} });
+        if (state.bootstrap) state.bootstrap.detected = sc.detected || {};
+      } catch {}
+    }
+
+    const specs = {
+      gemini: {
+        kind: 'gemini_cli',
+        altApi: 'gemini_api',
+        titleTr: 'Google / Gemini Hesabı Bağla (API Key’siz)',
+        titleEn: 'Connect Google / Gemini Account (No API Key)',
+        baseLabel: 'Gemini (Google)',
+        descTr: 'Google hesabınla doğrudan tarayıcıdan OAuth girişi yaparsın (API key gerekmez, 0 TL ek fatura). Her yeni hesap ayrı bir profil klasöründe tutulur; 1. hesabından çıkış yapmadan 2. Gemini hesabını bağlayabilirsin.',
+        descEn: 'Sign in directly with your Google account in the browser (no API key required). Each account uses an isolated profile directory so you can stay signed in to multiple Gemini accounts at once.',
+        pkg: '@google/gemini-cli',
+      },
+      gpt: {
+        kind: 'codex_cli',
+        altApi: 'openai_api',
+        titleTr: 'ChatGPT / GPT Hesabı Bağla (API Key’siz)',
+        titleEn: 'Connect ChatGPT / GPT Account (No API Key)',
+        baseLabel: 'GPT / ChatGPT',
+        descTr: 'ChatGPT Plus/Pro hesabınla doğrudan tarayıcıdan OpenAI OAuth girişi açılır (API key gerekmez). İzole CODEX_HOME profili sayesinde 2+ ChatGPT hesabını yan yana bağlayıp kota bitince otomatik geçiş yapabilirsin.',
+        descEn: 'Opens official OpenAI ChatGPT browser OAuth sign-in (no API key required). Uses an isolated CODEX_HOME profile so multiple ChatGPT accounts run side-by-side with automatic quota failover.',
+        pkg: '@openai/codex',
+      },
+      claude: {
+        kind: 'claude_cli',
+        altApi: 'anthropic_api',
+        titleTr: 'Claude Hesabı Bağla (API Key’siz)',
+        titleEn: 'Connect Claude Account (No API Key)',
+        baseLabel: 'Claude',
+        descTr: 'Claude aboneliğinle doğrudan tarayıcıdan Anthropic OAuth girişi açılır (API key gerekmez). İzole CLAUDE_CONFIG_DIR profili sayesinde 1. hesabını bozmadan 2. Claude hesabını bağlayabilirsin.',
+        descEn: 'Opens official Anthropic Claude browser OAuth sign-in (no API key required). Uses an isolated CLAUDE_CONFIG_DIR profile so multiple Claude accounts coexist seamlessly.',
+        pkg: '@anthropic-ai/claude-code',
+      },
+    };
+    const sp = specs[providerFamilyKey] || specs.gemini;
+    const isEn = curLang() === 'en';
+    const existing = (state.bootstrap?.accounts || []).filter((a) => a.kind === sp.kind).length;
+    const suggestedLabel = existing > 0 ? `${sp.baseLabel} #${existing + 1}` : sp.baseLabel;
+    const det = state.bootstrap?.detected?.[sp.kind];
+    const installed = Boolean(det?.installed);
+
+    const statusBadge = installed
+      ? `<span class="pill pill-emerald">✓ ${isEn ? 'Official CLI Ready' : 'Resmî CLI Hazır'} ${det.version ? `(${esc(det.version)})` : ''}</span>`
+      : `<span class="pill pill-amber">⬇ ${isEn ? `Official CLI (${sp.pkg}) not installed yet` : `Resmî CLI (${sp.pkg}) henüz kurulu değil`}</span>`;
+
+    openModal(
+      isEn ? sp.titleEn : sp.titleTr,
+      `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+          ${statusBadge}
+          <span class="pill pill-sky">0 TL API · OAuth</span>
+        </div>
+        <p class="muted-sm" style="margin:0 0 12px;line-height:1.55;">${esc(isEn ? sp.descEn : sp.descTr)}</p>
+        <div class="form-field">
+          <label>${isEn ? 'Account Name (e.g. Work Gemini, Personal #2)' : 'Hesap Adı (ör. Kişisel Gemini, Okul Hesabı #2)'}</label>
+          <input id="oaLabel" class="input-dark" value="${esc(suggestedLabel)}" />
+        </div>
+        <label class="chip-toggle" style="margin-top:4px;">
+          <input type="checkbox" id="oaIsolated" checked />
+          <span>${isEn ? 'Isolated profile folder (keep existing accounts signed in)' : 'Ayrı izole profil oluştur (mevcut hesabından çıkış yapmadan yeni hesap ekle)'}</span>
+        </label>
+        <div id="oaProgressBox" class="muted-sm hidden" style="margin-top:10px;padding:8px 10px;border-radius:8px;background:rgba(52,211,153,0.08);border:1px solid rgba(52,211,153,0.28);color:#6ee7b7;"></div>
+      `,
+      `
+        <button type="button" class="btn btn-ghost" id="_oaApiFallback" style="margin-right:auto;font-size:11.5px;">${isEn ? 'Use API Key instead →' : 'İstersen API Key ile bağla →'}</button>
+        <button type="button" class="btn btn-ghost" id="_oaCancel">${esc(t('turn.cancel_btn'))}</button>
+        <button type="button" class="btn btn-emerald" id="_oaConnect">
+          ${installed ? (isEn ? '🌐 Sign In in Browser' : '🌐 Tarayıcıda Giriş Yap & Bağla') : (isEn ? '⬇ Install CLI & Sign In' : '⬇ Otomatik Kur & Tarayıcıda Giriş Aç')}
+        </button>
+      `
+    );
+
+    $('oaLabel')?.focus();
+    $('_oaCancel').onclick = closeModal;
+    $('_oaApiFallback').onclick = () => {
+      closeModal();
+      openAddAccountModal(sp.altApi);
+    };
+    $('_oaConnect').onclick = async () => {
+      const btn = $('_oaConnect');
+      const prog = $('oaProgressBox');
+      const label = ($('oaLabel')?.value || '').trim() || suggestedLabel;
+      const isolated = Boolean($('oaIsolated')?.checked);
+      btn.disabled = true;
+      prog.classList.remove('hidden');
+      try {
+        if (!installed) {
+          prog.textContent = isEn
+            ? `Installing official ${sp.pkg} via npm (10–30 sec)…`
+            : `Resmî ${sp.pkg} kuruluyor (10–30 sn sürebilir)…`;
+          const ins = await api('/api/providers/install-cli', { method: 'POST', body: { kind: sp.kind } });
+          if (state.bootstrap && ins.detected) state.bootstrap.detected = ins.detected;
+        }
+        prog.textContent = isEn
+          ? 'Opening official browser sign-in window…'
+          : 'Resmî tarayıcı giriş penceresi açılıyor…';
+        const res = await api('/api/providers/oauth-connect', {
+          method: 'POST',
+          body: { kind: sp.kind, label, isolated },
+        });
+        if (!res.installed) {
+          throw new Error(`CLI bulunamadı. Manuel kurulum: ${res.install_hint}`);
+        }
+        state.bootstrap.accounts = res.accounts;
+        state.bootstrap.model_pool = res.model_pool;
+        updateModelSelectors();
+        updateTopbarQuotaAndCounts();
+        renderProvidersView();
+        closeModal();
+        toast(
+          isEn
+            ? `🌐 ${label} created — complete sign-in in the opened browser window!`
+            : `🌐 ${label} eklendi — açılan pencerede/tarayıcıda hesabına giriş yap!`,
+          'ok',
+          6000
+        );
+      } catch (err) {
+        btn.disabled = false;
+        prog.style.color = '#fda4af';
+        prog.textContent = err.message;
+        toast(err.message, 'err', 6500);
+      }
+    };
   }
 
   function openAddAccountModal(presetKind = null) {
@@ -6576,9 +6738,9 @@
     if ($('chkAutoFailover')) {
       $('chkAutoFailover').onchange = (e) => toggleAutoFailover(e.target.checked);
     }
-    if ($('btnQuickAddGemini')) $('btnQuickAddGemini').onclick = () => openAddAccountModal('gemini_api');
-    if ($('btnQuickAddGpt')) $('btnQuickAddGpt').onclick = () => openAddAccountModal('openai_api');
-    if ($('btnQuickAddClaude')) $('btnQuickAddClaude').onclick = () => openAddAccountModal('anthropic_api');
+    if ($('btnQuickAddGemini')) $('btnQuickAddGemini').onclick = () => openBrowserLoginModal('gemini');
+    if ($('btnQuickAddGpt')) $('btnQuickAddGpt').onclick = () => openBrowserLoginModal('gpt');
+    if ($('btnQuickAddClaude')) $('btnQuickAddClaude').onclick = () => openBrowserLoginModal('claude');
     $('btnConfigurePolicy').onclick = openPolicyDrawer;
 
     // Analytics & Second Brain views

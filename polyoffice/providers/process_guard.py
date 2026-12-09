@@ -364,6 +364,41 @@ def detect_local_providers() -> dict[ProviderKind, dict]:
     return found
 
 
+def profile_env_for_account(profile) -> dict[str, str]:
+    """Return isolated CLI config-dir environment overrides for multi-account OAuth sessions."""
+    pdir = str(getattr(profile, "profile_dir", "") or "").strip()
+    if not pdir:
+        return {}
+    p = Path(pdir).expanduser().resolve()
+    p.mkdir(parents=True, exist_ok=True)
+    kind = getattr(profile, "kind", None)
+    if kind is ProviderKind.CODEX_CLI:
+        return {"CODEX_HOME": str(p)}
+    if kind is ProviderKind.GEMINI_CLI:
+        return {"GEMINI_CLI_HOME": str(p)}
+    if kind is ProviderKind.CLAUDE_CLI:
+        return {"CLAUDE_CONFIG_DIR": str(p)}
+    if kind is ProviderKind.ANTIGRAVITY_CLI:
+        return {"XDG_CONFIG_HOME": str(p)}
+    return {}
+
+
+def cli_login_command(kind: ProviderKind, override_path: str = "") -> list[str] | None:
+    """Return official interactive browser-OAuth login command for a CLI provider."""
+    cmd = resolve_cli_command(kind, override_path)
+    if not cmd:
+        return None
+    if kind is ProviderKind.CODEX_CLI:
+        return [*cmd, "login"]
+    if kind is ProviderKind.CLAUDE_CLI:
+        return [*cmd, "auth", "login"]
+    if kind is ProviderKind.GEMINI_CLI:
+        return [*cmd]
+    if kind is ProviderKind.ANTIGRAVITY_CLI:
+        return [*cmd]
+    return None
+
+
 def sanitized_cli_env(extra: dict[str, str] | None = None, *, strip_api_keys: bool = True) -> dict[str, str]:
     """Build child environment keeping OS & CLI auth locations while blocking accidental paid API keys."""
     env = dict(os.environ)
