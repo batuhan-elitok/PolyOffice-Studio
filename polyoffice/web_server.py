@@ -1399,6 +1399,15 @@ class StudioBackend:
         else:
             mem_block, mem_stats = "", {"memories_used": 0, "messages_used": 0, "bypassed": True}
             brain_block, brain_stats = "", {"notes_used": 0, "notes": [], "branches": [], "bytes": 0, "bypassed": True}
+        # Capture user's own facts/preferences immediately (zero tokens) so a provider error never loses them
+        pre_auto_cap = self._maybe_auto_capture_brain(
+            content,
+            "",
+            project=proj,
+            model=model,
+            chat_id=chat["id"],
+            use_brain=use_brain,
+        )
         ref_files = self.collect_reference_context(proj, include_files)
 
         prompt_parts = [f"Proje: {proj}"]
@@ -1510,14 +1519,7 @@ class StudioBackend:
                     on_event=on_event,
                     cancel_event=cancel_ev,
                 )
-                auto_cap = self._maybe_auto_capture_brain(
-                    content,
-                    res.text,
-                    project=proj,
-                    model=res.model or model,
-                    chat_id=chat["id"],
-                    use_brain=use_brain,
-                )
+                auto_cap = pre_auto_cap
                 failover_to = str((res.diagnostics or {}).get("failover_to") or "")
                 failover_from = str((res.diagnostics or {}).get("failover_from") or "")
                 if failover_to:
@@ -1650,6 +1652,15 @@ class StudioBackend:
         else:
             mem_block, mem_stats = "", {"memories_used": 0, "messages_used": 0, "bypassed": True}
             brain_block, brain_stats = "", {"notes_used": 0, "notes": [], "branches": [], "bytes": 0, "bypassed": True}
+        # Capture user's own facts/preferences immediately (zero tokens) so a provider error never loses them
+        pre_auto_cap = self._maybe_auto_capture_brain(
+            content,
+            "",
+            project=proj,
+            model=model,
+            chat_id=chat["id"],
+            use_brain=use_brain,
+        )
         ref_files = self.collect_reference_context(proj, include_files)
 
         ctx_parts: list[str] = []
@@ -2189,6 +2200,7 @@ class StudioBackend:
                 chat_id=chat_id,
             )
             if res.get("captured") or res.get("updated"):
+                fresh_stats = self.brain.stats(project=project or None)
                 self.sse.publish(
                     "brain_updated",
                     {
@@ -2196,6 +2208,7 @@ class StudioBackend:
                         "captured": res["captured"],
                         "updated": res["updated"],
                         "notes": res["notes"],
+                        "stats": fresh_stats,
                     },
                 )
             return res

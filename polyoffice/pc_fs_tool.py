@@ -656,6 +656,18 @@ class PCFilesystemGuard:
             raise ValueError(f"Yazılacak içerik {MAX_WRITE_BYTES // 1000} KB sınırını aşıyor.")
         reject_credentials(new_text)
 
+        # Self-Development Syntax Shield: if an AI edits PolyOffice's own Python modules (`polyoffice/*.py`),
+        # refuse writes with Python SyntaxErrors so AI self-development can NEVER brick the running app!
+        if target.suffix.lower() == ".py" and "polyoffice" in [p.lower() for p in target.parts]:
+            try:
+                compile(new_text, str(target), "exec")
+            except SyntaxError as syn_exc:
+                raise ValueError(
+                    f"PolyOffice Öz-Koruma: '{target.name}' dosyasında Python sözdizimi hatası var "
+                    f"(satır {syn_exc.lineno}: {syn_exc.msg}). Uygulamanın bozulmaması için yazma engellendi; "
+                    "kodu düzeltip tekrar deneyin."
+                ) from None
+
         with self._path_lock(target):
             existed = target.exists() and target.is_file()
             old_bytes = b""

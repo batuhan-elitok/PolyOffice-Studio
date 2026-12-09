@@ -75,6 +75,19 @@
     const on = isBrainEnabled();
     if ($('useBrainToggleWrap')) $('useBrainToggleWrap').classList.toggle('is-on', on);
     if ($('useBrainLabel')) $('useBrainLabel').textContent = on ? t('composer.brain_on') : t('composer.brain_off');
+    syncComposerOptionsSummary();
+  }
+  function syncComposerOptionsSummary() {
+    const badge = $('composerOptsBadge');
+    if (!badge) return;
+    const parts = [];
+    if (isBrainEnabled()) parts.push('◈');
+    const skCount = (state.activeChat?.skills || []).length;
+    if (skCount > 0) parts.push(`✦${skCount}`);
+    if ($('chkIncludeFiles')?.checked) parts.push('📄');
+    if ($('chkAllowPaid')?.checked) parts.push('$');
+    badge.textContent = parts.length ? parts.join(' ') : '0';
+    badge.classList.toggle('hidden', parts.length === 0);
   }
   const SKILL_CAT_ORDER = ['coding', 'research', 'management', 'qa_security', 'design_ux', 'custom'];
   function skillCategoryLabel(catId) {
@@ -1117,8 +1130,12 @@
     es.addEventListener('brain_updated', async (e) => {
       try {
         const d = e.data ? JSON.parse(e.data) : {};
+        if (d.stats) {
+          state.brainStats = d.stats;
+          updateBrainCounters();
+        }
         const res = await api(`/api/brain/notes?project=${encodeURIComponent(state.project || '')}`);
-        state.brainStats = res.stats || null;
+        state.brainStats = res.stats || state.brainStats || null;
         updateBrainCounters();
         if (state.view === 'brain') await loadBrain();
         if (d.auto_learned && (d.captured || d.updated)) {
@@ -6924,6 +6941,28 @@
         }
       });
     }
+
+    // Collapsible Header Meta & Composer Settings Trays (Decluttered Desktop + Mobile)
+    if ($('btnToggleHeaderMeta') && $('chatHeaderMetaTray')) {
+      $('btnToggleHeaderMeta').onclick = () => {
+        const tray = $('chatHeaderMetaTray');
+        const opening = tray.classList.contains('hidden');
+        tray.classList.toggle('hidden', !opening);
+        $('btnToggleHeaderMeta').classList.toggle('is-open', opening);
+        $('btnToggleHeaderMeta').setAttribute('aria-expanded', opening ? 'true' : 'false');
+      };
+    }
+    if ($('btnToggleComposerOptions') && $('composerOptionsTray')) {
+      $('btnToggleComposerOptions').onclick = () => {
+        const tray = $('composerOptionsTray');
+        const opening = tray.classList.contains('hidden');
+        tray.classList.toggle('hidden', !opening);
+        $('btnToggleComposerOptions').classList.toggle('is-open', opening);
+        $('btnToggleComposerOptions').setAttribute('aria-expanded', opening ? 'true' : 'false');
+      };
+    }
+    if ($('chkIncludeFiles')) $('chkIncludeFiles').onchange = syncComposerOptionsSummary;
+    if ($('chkAllowPaid')) $('chkAllowPaid').onchange = syncComposerOptionsSummary;
 
     // 2. Beyin per-turn bypass toggle
     if ($('chkUseBrain')) {

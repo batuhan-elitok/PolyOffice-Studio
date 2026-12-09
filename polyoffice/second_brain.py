@@ -75,6 +75,25 @@ _BYPASS_BRAIN_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SKIP_SAVE_BRAIN_RE = re.compile(
+    r"(?:"
+    r"(?:kaydetme\w*|not\s+alma\w*|haf[ıi]zaya\s+alma\w*|bunu\s+tutma\w*|bunu\s+unut\w*|2\.?\s*beyin\w*\s*(?:yazma\w*|ekleme\w*|kaydetme\w*))"
+    r"|(?:don'?t|do\s+not|never)\s+(?:save|remember|store|record)\b"
+    r"|\boff\s+the\s+record\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_BARE_QUESTION_RE = re.compile(
+    r"^(?:ne\b|neden\b|niye\b|nas[ıi]l\b|kim\b|nerede\b|nereye\b|hangi\b|ka[çc]\b|bu\s+chatte\b|what\b|why\b|how\b|who\b|where\b|which\b|when\b|can\s+you\b)",
+    re.IGNORECASE,
+)
+
+_TRIVIAL_CHAT_RE = re.compile(
+    r"^(?:selam|merhaba|sa|slm|hey|hi|hello|tamam|ok|okay|evet|hay[ıi]r|olur|te[şs]ekk[üu]r\w*|sa[ğg]\s*ol\w*|eyv\w*|devam\s+et|devam|ba[şs]la|dene|test|thanks|thank\s+you)[\s!.,?]*$",
+    re.IGNORECASE,
+)
+
 _AUTO_CAPTURE_RULES: tuple[tuple[str, str, str, re.Pattern[str]], ...] = (
     (
         "constraint",
@@ -95,11 +114,20 @@ _AUTO_CAPTURE_RULES: tuple[tuple[str, str, str, re.Pattern[str]], ...] = (
         ),
     ),
     (
+        "profile",
+        "areas",
+        "global",
+        re.compile(
+            r"\b(?:benim\s+ad[ıi]m|ad[ıi]m\s+\w+|ben\s+.{2,50}\b(?:[çc]al[ıi][şs][ıi]yorum|okuyorum|geli[şs]tiriyorum|m[üu]hendis|öğrenci)|bilgisayar[ıi]m|ekran\s+kart[ıi]m|hesab[ıi]m\b|okulum\b|[üu]niversite\w*|hedefim\b|my\s+name\s+is|i\s+(?:work|study)\s+|my\s+(?:pc|laptop|gpu|setup|goal))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
         "decision",
         "projects",
         "project",
         re.compile(
-            r"\b(?:karar\s+verd\w+|karar[ıi]m[ıi]z|kullanaca[ğg][ıi]m|kullanaca[ğg][ıi]z|se[çc]tim|mimari\s+olarak|projemde\b|we\s+decided|i\s+decided|i\s+will\s+use|our\s+stack|tech\s+stack|target\s+platform)\b",
+            r"\b(?:karar\s+verd\w+|karar[ıi]m[ıi]z|kullanaca[ğg][ıi]m|kullanaca[ğg][ıi]z|se[çc]tim|mimari\s+olarak|projemde\b|projemiz\b|we\s+decided|i\s+decided|i\s+will\s+use|our\s+stack|tech\s+stack|target\s+platform)\b",
             re.IGNORECASE,
         ),
     ),
@@ -112,6 +140,14 @@ def should_bypass_brain(text: str) -> bool:
     if not s:
         return False
     return bool(_BYPASS_BRAIN_RE.search(fold_tr(s))) or bool(_BYPASS_BRAIN_RE.search(s))
+
+
+def should_skip_brain_save(text: str) -> bool:
+    """Return True if the user asked not to store/save this message into Second Brain."""
+    s = (text or "").strip()
+    if not s:
+        return True
+    return should_bypass_brain(s) or bool(_SKIP_SAVE_BRAIN_RE.search(fold_tr(s))) or bool(_SKIP_SAVE_BRAIN_RE.search(s))
 
 _TR_FOLD = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosucgiosu")
 _WIKILINK_RE = re.compile(r"\[\[([^\]|#\r\n]+?)(?:#[^\]|\r\n]+)?(?:\|[^\]\r\n]+)?\]\]")
@@ -1069,22 +1105,23 @@ class SecondBrain:
         All generated notes remain normal user-editable/deletable .md files.
         """
         raw = (user_prompt or "").strip()
-        if len(raw) < 18 or should_bypass_brain(raw):
+        if len(raw) < 16 or should_skip_brain_save(raw) or _TRIVIAL_CHAT_RE.match(raw):
             return {"captured": 0, "updated": 0, "notes": []}
 
-        # Split into clean clauses/sentences and match durable preference/decision/constraint cues
-        chunks = [c.strip() for c in re.split(r"(?:\r?\n|[.!?]+)\s*", raw) if len(c.strip()) >= 16]
+        # Split into clean clauses/sentences and classify into human-brain lobes (0 extra LLM tokens)
+        chunks = [c.strip() for c in re.split(r"(?:\r?\n|[.!?]+)\s*", raw) if len(c.strip()) >= 14]
         matched: list[tuple[str, str, str, str]] = []  # (kind, para, scope, sentence)
         seen_norm: set[str] = set()
         for ch in chunks:
-            if len(matched) >= 3:
+            if len(matched) >= 4:
                 break
-            if ch.endswith("?") or should_bypass_brain(ch):
+            if ch.endswith("?") or should_skip_brain_save(ch) or _TRIVIAL_CHAT_RE.match(ch):
                 continue
             try:
                 reject_credentials(ch)
             except ValueError:
                 continue
+            rule_hit = False
             for kind, para, pref_scope, pat in _AUTO_CAPTURE_RULES:
                 if pat.search(ch):
                     norm = fold_tr(re.sub(r"\s+", " ", ch))[:120]
@@ -1092,7 +1129,15 @@ class SecondBrain:
                         seen_norm.add(norm)
                         eff_scope = "project" if (pref_scope == "project" and project) else "global"
                         matched.append((kind, para, eff_scope, _truncate_utf8(ch, 340)))
+                    rule_hit = True
                     break
+            # Human episodic catch-all: remember informative user facts/context unless it's a bare question
+            if not rule_hit and len(ch) >= 28 and len(ch.split()) >= 5 and not _BARE_QUESTION_RE.match(ch):
+                norm = fold_tr(re.sub(r"\s+", " ", ch))[:120]
+                if norm not in seen_norm:
+                    seen_norm.add(norm)
+                    eff_scope = "project" if project else "global"
+                    matched.append(("knowledge", "resources", eff_scope, _truncate_utf8(ch, 340)))
 
         if not matched:
             return {"captured": 0, "updated": 0, "notes": []}
@@ -1104,7 +1149,9 @@ class SecondBrain:
         kind_hubs = {
             "preference": ("Tercihlerim ve Çalışma Tarzım", "kullanici-tercihleri"),
             "constraint": ("Kesin Kurallar ve Yasaklar", "kullanici-kurallari"),
+            "profile": ("Kişisel Profil ve Bilgilerim", "kisisel-profil"),
             "decision": (f"{project} — Mimari ve Kararlar" if project else "Genel Mimari Kararlar", make_slug(f"{project}-kararlar" if project else "genel-kararlar")),
+            "knowledge": (f"{project} — Bilgi ve Konuşma Hafızası" if project else "Genel Bilgi Hafızası", make_slug(f"{project}-bilgi-agi" if project else "genel-bilgi-agi")),
         }
 
         for kind, para, scope, sentence in matched:

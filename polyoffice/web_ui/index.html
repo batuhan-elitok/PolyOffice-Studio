@@ -183,21 +183,30 @@
         <!-- ========================================================== -->
         <section id="view-planner" class="screen active">
           <div class="chat-ws-shell">
-            <!-- FIXED TOP WORKSPACE HEADER -->
+            <!-- FIXED TOP WORKSPACE HEADER (Decluttered · Collapsible Status Tray) -->
             <div class="chat-ws-header">
-              <div class="chat-ws-head-left">
-                <h1 class="chat-ws-title" id="activeChatTitle">Genel Mimari &amp; Sohbet</h1>
-                <button type="button" id="btnRenameActiveChat" class="icon-btn-sm" title="Sohbeti Yeniden Adlandır" aria-label="Sohbeti Yeniden Adlandır">✎</button>
-                <div class="seg-toggle seg-sm" id="officeSubTabs" role="tablist">
-                  <button type="button" class="seg-btn active" data-osub="chat"><span data-i18n="office.tab_chat">💬 Sohbet</span> <span id="chatThreadMeta" class="inline-count">0</span></button>
-                  <button type="button" class="seg-btn" data-osub="team"><span data-i18n="office.tab_team">🧩 Ekip &amp; Mimari</span> <span id="teamTabBadge" class="inline-count hidden">0</span></button>
+              <div class="chat-ws-head-row">
+                <div class="chat-ws-head-left">
+                  <h1 class="chat-ws-title" id="activeChatTitle">Genel Mimari &amp; Sohbet</h1>
+                  <button type="button" id="btnRenameActiveChat" class="icon-btn-sm" title="Sohbeti Yeniden Adlandır" aria-label="Sohbeti Yeniden Adlandır">✎</button>
+                  <div class="seg-toggle seg-sm" id="officeSubTabs" role="tablist">
+                    <button type="button" class="seg-btn active" data-osub="chat"><span data-i18n="office.tab_chat">💬 Sohbet</span> <span id="chatThreadMeta" class="inline-count">0</span></button>
+                    <button type="button" class="seg-btn" data-osub="team"><span data-i18n="office.tab_team">🧩 Ekip &amp; Mimari</span> <span id="teamTabBadge" class="inline-count hidden">0</span></button>
+                  </div>
+                </div>
+                <div class="chat-ws-head-right">
+                  <button type="button" id="btnOpenBrainQuick" class="brain-pill-btn" title="Uygulama geneli 2. Beyin kasasını aç">
+                    <span>◈</span>
+                    <span id="brainPillLabel">2. Beyin (0)</span>
+                  </button>
+                  <button type="button" id="btnToggleHeaderMeta" class="btn-collapse-pill" aria-expanded="false" title="Sağlayıcı, Model, Skill ve Hafıza özetini aç/kapat">
+                    <span>ⓘ</span>
+                    <span class="collapse-lbl">Durum</span>
+                    <span class="collapse-caret">▾</span>
+                  </button>
                 </div>
               </div>
-              <div class="chat-ws-head-right">
-                <button type="button" id="btnOpenBrainQuick" class="brain-pill-btn" title="Uygulama geneli 2. Beyin (Obsidian MD + FTS5 + Graf) kasasını aç">
-                  <span>◈</span>
-                  <span id="brainPillLabel">2. Beyin (0)</span>
-                </button>
+              <div id="chatHeaderMetaTray" class="chat-header-meta-tray hidden">
                 <button type="button" id="btnOpenMemoryQuick" class="memory-pill-btn" title="Proje ortak hafızasını aç">
                   <span>🧠</span>
                   <span id="memoryPillLabel">Hafıza (0)</span>
@@ -309,25 +318,35 @@
               </div>
             </div>
 
-            <!-- FIXED BOTTOM CHATGPT / ANTIGRAVITY COMPOSER DOCK -->
+            <!-- FIXED BOTTOM CHATGPT / ANTIGRAVITY COMPOSER DOCK (Clean + Collapsible Options Tray) -->
             <div class="chat-composer-dock">
               <div class="chat-composer-inner">
-                <div class="composer-top-strip">
+                <div class="composer-top-strip composer-primary-bar">
                   <div class="seg-toggle seg-sm" id="workModeToggle" role="tablist">
                     <button type="button" class="seg-btn active" data-wmode="chat" data-i18n="mode.chat">💬 Sohbet</button>
                     <button type="button" class="seg-btn" data-wmode="agent" data-i18n="mode.agent" title="Proje içi dosya geliştirme + izinli PC klasörleri + 2. Beyin">🤖 Agent</button>
                     <button type="button" class="seg-btn" data-wmode="team" data-i18n="mode.team">⚡ Ekip</button>
                   </div>
 
-                  <!-- Modern AI Client Model Picker + Inline Reasoning Effort Pills -->
-                  <div class="model-and-effort-wrap">
-                    <button type="button" id="managerPickerBtn" class="model-picker-trigger mp-dock" aria-haspopup="listbox" aria-expanded="false">
-                      <span class="mp-dot fam-gemini"></span>
-                      <span class="mp-name">Model Seç…</span>
-                      <span class="mp-effort-tag">Orta</span>
-                      <span class="mp-caret">▾</span>
-                    </button>
-                    <select id="managerSelect" class="hidden" aria-hidden="true"></select>
+                  <button type="button" id="managerPickerBtn" class="model-picker-trigger mp-dock" aria-haspopup="listbox" aria-expanded="false">
+                    <span class="mp-dot fam-gemini"></span>
+                    <span class="mp-name">Model Seç…</span>
+                    <span class="mp-effort-tag">Orta</span>
+                    <span class="mp-caret">▾</span>
+                  </button>
+                  <select id="managerSelect" class="hidden" aria-hidden="true"></select>
+
+                  <button type="button" id="btnToggleComposerOptions" class="btn-collapse-pill composer-opts-btn" aria-expanded="false" title="Seviye, Skill'ler, 2. Beyin, Dosyalar ve Mod ayarlarını aç/kapat">
+                    <span>⚙</span>
+                    <span class="collapse-lbl" id="composerOptsLbl">Ayarlar</span>
+                    <span id="composerOptsBadge" class="inline-count">◈</span>
+                    <span class="collapse-caret">▾</span>
+                  </button>
+                </div>
+
+                <!-- Collapsible Composer Options Tray (Closed by default for calm, focused chat) -->
+                <div id="composerOptionsTray" class="composer-options-tray hidden">
+                  <div class="composer-tray-row">
                     <div id="inlineEffortBar" class="inline-effort-bar" role="group" aria-label="Düşünme Seviyesi">
                       <button type="button" class="eff-chip" data-ieff="low" data-i18n="composer.eff_low">Düşük</button>
                       <button type="button" class="eff-chip active" data-ieff="medium" data-i18n="composer.eff_med">Orta</button>
@@ -339,68 +358,67 @@
                       <span data-i18n="composer.skills">Skill'ler</span>
                       <span id="chatSkillsCountBadge" class="inline-count hidden">0</span>
                     </button>
-                  </div>
 
-                  <!-- Agent & Team compact settings -->
-                  <div class="dock-extra-settings">
-                    <button type="button" id="btnAgentRootsDock" class="btn-agent-dock agent-only-ctrl hidden" title="Agent'ın erişebileceği PC klasörlerini ve Geri Al yedeklerini yönet">
-                      <span>📁</span>
-                      <span id="agentRootsDockLabel">PC Klasörü (0)</span>
-                    </button>
+                    <!-- Agent & Team compact settings -->
+                    <div class="dock-extra-settings">
+                      <button type="button" id="btnAgentRootsDock" class="btn-agent-dock agent-only-ctrl hidden" title="Agent'ın erişebileceği PC klasörlerini ve Geri Al yedeklerini yönet">
+                        <span>📁</span>
+                        <span id="agentRootsDockLabel">PC Klasörü (0)</span>
+                      </button>
 
-                    <label class="dock-mini-lbl agent-only-ctrl hidden" title="Agent’ın tek görevde yapabileceği otonom dosya/araç işlem sınırı (sonsuz döngü koruması)." data-i18n-title="composer.steps_tip">
-                      <span data-i18n="composer.steps">Derinlik</span>
-                      <select id="agentStepsSelect" class="select-compact" style="width:118px;">
-                        <option value="8" data-i18n="composer.depth_fast">⚡ Hızlı (8)</option>
-                        <option value="16" selected data-i18n="composer.depth_bal">⚖ Dengeli (16)</option>
-                        <option value="32" data-i18n="composer.depth_deep">🚀 Derin (32)</option>
-                        <option value="60" data-i18n="composer.depth_max">∞ Sınırsız (60)</option>
+                      <label class="dock-mini-lbl agent-only-ctrl hidden" title="Agent’ın tek görevde yapabileceği otonom dosya/araç işlem sınırı (sonsuz döngü koruması)." data-i18n-title="composer.steps_tip">
+                        <span data-i18n="composer.steps">Derinlik</span>
+                        <select id="agentStepsSelect" class="select-compact" style="width:118px;">
+                          <option value="8" data-i18n="composer.depth_fast">⚡ Hızlı (8)</option>
+                          <option value="16" selected data-i18n="composer.depth_bal">⚖ Dengeli (16)</option>
+                          <option value="32" data-i18n="composer.depth_deep">🚀 Derin (32)</option>
+                          <option value="60" data-i18n="composer.depth_max">∞ Sınırsız (60)</option>
+                        </select>
+                      </label>
+
+                      <div class="seg-toggle seg-sm team-only-ctrl" id="execModeToggle" title="Planlama Davranışı">
+                        <button type="button" class="seg-btn active" data-mode="review" data-i18n="composer.plan_review">Önce Planla</button>
+                        <button type="button" class="seg-btn" data-mode="auto" data-i18n="composer.plan_auto">Otomatik Başlat</button>
+                      </div>
+
+                      <select id="complexitySelect" class="select-compact team-only-ctrl" title="Görev Zorluğu / Efor Profili">
+                        <option value="auto" selected data-i18n="composer.eff_auto">Efor: Otomatik</option>
+                        <option value="economy" data-i18n="composer.eff_eco">Hafif · Ekonomik</option>
+                        <option value="balanced" data-i18n="composer.eff_bal">Orta · Dengeli</option>
+                        <option value="deep" data-i18n="composer.eff_deep">Derin · Maksimum</option>
                       </select>
-                    </label>
 
-                    <div class="seg-toggle seg-sm team-only-ctrl" id="execModeToggle" title="Planlama Davranışı">
-                      <button type="button" class="seg-btn active" data-mode="review" data-i18n="composer.plan_review">Önce Planla</button>
-                      <button type="button" class="seg-btn" data-mode="auto" data-i18n="composer.plan_auto">Otomatik Başlat</button>
+                      <label class="dock-mini-lbl team-only-ctrl" title="QA Revizyon Turu">
+                        <span>QA</span>
+                        <select id="revSelect" class="select-compact" style="width:48px;">
+                          <option value="0">0</option>
+                          <option value="1" selected>1</option>
+                          <option value="2">2</option>
+                          <option value="3">3</option>
+                          <option value="4">4</option>
+                          <option value="5">5</option>
+                        </select>
+                      </label>
+
+                      <label class="chip-toggle chip-compact chip-brain is-on" id="useBrainToggleWrap" title="Açıkken karar ve tercihlerin otomatik öğrenilir ve az tokenla dal takibiyle kullanılır. Kapatırsan AI tamamen özgün yanıt verir." data-i18n-title="composer.brain_tip">
+                        <input type="checkbox" id="chkUseBrain" checked />
+                        <span id="useBrainLabel" data-i18n="composer.brain_on">◈ 2. Beyin</span>
+                      </label>
+
+                      <label class="chip-toggle chip-compact">
+                        <input type="checkbox" id="chkIncludeFiles" />
+                        <span data-i18n="composer.files">Dosyalar</span>
+                      </label>
+
+                      <label class="chip-toggle chip-warn chip-compact">
+                        <input type="checkbox" id="chkAllowPaid" />
+                        <span data-i18n="composer.api_ok">API İzni</span>
+                      </label>
                     </div>
-
-                    <select id="complexitySelect" class="select-compact team-only-ctrl" title="Görev Zorluğu / Efor Profili">
-                      <option value="auto" selected data-i18n="composer.eff_auto">Efor: Otomatik</option>
-                      <option value="economy" data-i18n="composer.eff_eco">Hafif · Ekonomik</option>
-                      <option value="balanced" data-i18n="composer.eff_bal">Orta · Dengeli</option>
-                      <option value="deep" data-i18n="composer.eff_deep">Derin · Maksimum</option>
-                    </select>
-
-                    <label class="dock-mini-lbl team-only-ctrl" title="QA Revizyon Turu">
-                      <span>QA</span>
-                      <select id="revSelect" class="select-compact" style="width:48px;">
-                        <option value="0">0</option>
-                        <option value="1" selected>1</option>
-                        <option value="2">2</option>
-                        <option value="3">3</option>
-                        <option value="4">4</option>
-                        <option value="5">5</option>
-                      </select>
-                    </label>
-
-                    <label class="chip-toggle chip-compact chip-brain is-on" id="useBrainToggleWrap" title="Açıkken karar ve tercihlerin otomatik öğrenilir ve az tokenla dal takibiyle kullanılır. Kapatırsan AI tamamen özgün yanıt verir." data-i18n-title="composer.brain_tip">
-                      <input type="checkbox" id="chkUseBrain" checked />
-                      <span id="useBrainLabel" data-i18n="composer.brain_on">◈ 2. Beyin</span>
-                    </label>
-
-                    <label class="chip-toggle chip-compact">
-                      <input type="checkbox" id="chkIncludeFiles" />
-                      <span data-i18n="composer.files">Dosyalar</span>
-                    </label>
-
-                    <label class="chip-toggle chip-warn chip-compact">
-                      <input type="checkbox" id="chkAllowPaid" />
-                      <span data-i18n="composer.api_ok">API İzni</span>
-                    </label>
                   </div>
+                  <!-- Friendly 1-Line Contextual Mode Tip inside Settings Tray -->
+                  <div id="composerModeTip" class="composer-mode-tip" data-i18n="mode.tip_chat">💬 Sohbet Modu: Tek modelle hızlı, en düşük tokenlı sohbet. Enter gönderir · Shift+Enter yeni satır.</div>
                 </div>
-
-                <!-- Friendly 1-Line Contextual Mode Tip for Beginners -->
-                <div id="composerModeTip" class="composer-mode-tip" data-i18n="mode.tip_chat">💬 Sohbet Modu: Tek modelle hızlı, en düşük tokenlı sohbet. Enter gönderir · Shift+Enter yeni satır.</div>
 
                 <!-- Active In-Chat Skills Strip (visible whenever 1+ skills are attached to this chat) -->
                 <div id="chatActiveSkillsStrip" class="chat-skills-strip hidden" aria-label="Aktif sohbet Skill'leri"></div>
