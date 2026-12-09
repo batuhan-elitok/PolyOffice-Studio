@@ -74,6 +74,7 @@ from .second_brain import (
     PARA_LABELS,
     SecondBrain,
     distill_candidate_from_text,
+    should_bypass_brain,
 )
 from .team import ROLE_DEPARTMENTS
 from .vault_v2 import ProviderVault
@@ -83,6 +84,42 @@ WEB_UI_DIR = Path(__file__).resolve().parent / "web_ui"
 MAX_BODY_BYTES = 2 * 1024 * 1024
 MAX_DIRECT_CHAT_SKILLS_BYTES = 14_000
 _SKILL_SLUG_FOLD = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosucgiosu")
+
+SKILL_CATEGORIES = (
+    {"id": "coding", "icon": "💻", "tr": "Kodlama & Mühendislik", "en": "Coding & Engineering"},
+    {"id": "research", "icon": "🔬", "tr": "Araştırma & Analiz", "en": "Research & Analysis"},
+    {"id": "management", "icon": "🧭", "tr": "Yönetim & Koordinasyon", "en": "Management & Coordination"},
+    {"id": "qa_security", "icon": "🛡", "tr": "QA, Test & Güvenlik", "en": "QA, Testing & Security"},
+    {"id": "design_ux", "icon": "🎨", "tr": "Tasarım, UX & İletişim", "en": "Design, UX & Comms"},
+    {"id": "custom", "icon": "✦", "tr": "Özel / Diğer", "en": "Custom & Other"},
+)
+_SKILL_CAT_IDS = frozenset(c["id"] for c in SKILL_CATEGORIES)
+_SKILL_CAT_FRONTMATTER_RE = re.compile(r"(?im)^category\s*:\s*([a-z0-9_-]+)\s*$")
+
+
+def infer_skill_category(name: str, description: str = "", content: str = "") -> str:
+    """Determine skill category from YAML frontmatter `category:` or deterministic keyword matching."""
+    head = (content or "")[:600]
+    if head.startswith("---"):
+        m = _SKILL_CAT_FRONTMATTER_RE.search(head)
+        if m:
+            val = m.group(1).strip().lower()
+            if val in _SKILL_CAT_IDS:
+                return val
+    blob = f"{name or ''} {description or ''}".lower()
+    if any(k in blob for k in ("qa", "bug", "testbench", "test-runner", "critic", "security", "audit", "evaluator", "guard", "review")):
+        if "user-experience" not in blob and "ux" not in blob:
+            return "qa_security"
+    if any(k in blob for k in ("user-experience", "ux", "ui-", "design", "comms", "persona", "tone", "sohbet", "audio", "vfx")):
+        if "rtl-designer" not in blob:
+            return "design_ux"
+    if any(k in blob for k in ("research", "partnership", "analysis", "analyst", "benchmark", "literature")):
+        return "research"
+    if any(k in blob for k in ("manager", "architect", "operations", "event", "education", "community", "coord", "planner", "product")):
+        return "management"
+    if any(k in blob for k in ("implementation", "engineer", "rtl", "verilog", "python", "csharp", "unity", "shader", "code", "dev", "api", "sql", "perf", "tooling", "save", "input", "data-so", "scene", "prefab")):
+        return "coding"
+    return "custom"
 
 
 def _normalize_skill_slug(raw: str) -> str:
@@ -595,6 +632,7 @@ class StudioBackend:
                     "id": s["id"],
                     "name": s["name"],
                     "description": s["description"],
+                    "category": infer_skill_category(s["name"], s["description"], s.get("content", "")),
                     "utf8_bytes": s["utf8_bytes"],
                     "oversized": s["oversized"],
                     "max_skill_bytes": MAX_SKILL_BYTES,
@@ -623,6 +661,7 @@ class StudioBackend:
             "policy": policy.to_dict(),
             "detected": detected,
             "approved_skills": approved_skills,
+            "skill_categories": list(SKILL_CATEGORIES),
             "total_skills": all_skills_count,
             "active_jobs": active_jobs,
             "chats": chats,
@@ -1140,8 +1179,13 @@ class StudioBackend:
             update_kwargs["skills"] = body.get("skills")
         self.memory.update_chat(chat["id"], **update_kwargs)
 
-        mem_block, mem_stats = self.memory.build_context_block(proj, chat["id"], exclude_message_id=user_msg["id"])
-        brain_block, brain_stats = self.brain.retrieve_context(content, project=proj)
+        use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(content)
+        if use_brain:
+            mem_block, mem_stats = self.memory.build_context_block(proj, chat["id"], exclude_message_id=user_msg["id"])
+            brain_block, brain_stats = self.brain.retrieve_context(content, project=proj)
+        else:
+            mem_block, mem_stats = "", {"memories_used": 0, "messages_used": 0, "bypassed": True}
+            brain_block, brain_stats = "", {"notes_used": 0, "notes": [], "branches": [], "bytes": 0, "bypassed": True}
         ref_files = self.collect_reference_context(proj, include_files)
 
         prompt_parts = [f"Proje: {proj}"]
@@ -1241,6 +1285,14 @@ class StudioBackend:
                     on_event=on_event,
                     cancel_event=cancel_ev,
                 )
+                auto_cap = self._maybe_auto_capture_brain(
+                    content,
+                    res.text,
+                    project=proj,
+                    model=res.model or model,
+                    chat_id=chat["id"],
+                    use_brain=use_brain,
+                )
                 asst_msg = self.memory.add_message(
                     chat["id"],
                     project=proj,
@@ -1256,6 +1308,9 @@ class StudioBackend:
                     meta={
                         "memory_stats": mem_stats,
                         "brain_notes": brain_stats.get("notes") or [],
+                        "brain_branches": brain_stats.get("branches") or [],
+                        "brain_bypassed": not use_brain,
+                        "brain_auto_captured": auto_cap.get("notes") or [],
                         "skills": active_skill_names,
                         "skills_skipped": skipped_skills,
                     },
@@ -1354,8 +1409,13 @@ class StudioBackend:
             upd_kw["skills"] = body.get("skills")
         self.memory.update_chat(chat["id"], **upd_kw)
 
-        mem_block, mem_stats = self.memory.build_context_block(proj, chat["id"], exclude_message_id=user_msg["id"])
-        brain_block, brain_stats = self.brain.retrieve_context(content, project=proj)
+        use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(content)
+        if use_brain:
+            mem_block, mem_stats = self.memory.build_context_block(proj, chat["id"], exclude_message_id=user_msg["id"])
+            brain_block, brain_stats = self.brain.retrieve_context(content, project=proj)
+        else:
+            mem_block, mem_stats = "", {"memories_used": 0, "messages_used": 0, "bypassed": True}
+            brain_block, brain_stats = "", {"notes_used": 0, "notes": [], "branches": [], "bytes": 0, "bypassed": True}
         ref_files = self.collect_reference_context(proj, include_files)
 
         ctx_parts: list[str] = []
@@ -1426,10 +1486,21 @@ class StudioBackend:
                     language=language,
                 )
                 is_paused = res.stopped_reason == "paused"
+                auto_cap = self._maybe_auto_capture_brain(
+                    content,
+                    res.text,
+                    project=proj,
+                    model=res.model or model,
+                    chat_id=chat["id"],
+                    use_brain=use_brain,
+                )
                 meta_obj = {
                     "run_id": res.run_id,
                     "memory_stats": mem_stats,
                     "brain_notes": brain_stats.get("notes") or [],
+                    "brain_branches": brain_stats.get("branches") or [],
+                    "brain_bypassed": not use_brain,
+                    "brain_auto_captured": auto_cap.get("notes") or [],
                     "skills": active_skill_names,
                     "skills_skipped": skipped_skills,
                     "agent_steps": res.steps,
@@ -1716,6 +1787,40 @@ class StudioBackend:
         chosen = (proc.stdout or "").strip()
         return {"path": chosen, "cancelled": not bool(chosen)}
 
+    def _maybe_auto_capture_brain(
+        self,
+        user_prompt: str,
+        assistant_reply: str = "",
+        *,
+        project: str = "",
+        model: str = "",
+        chat_id: str = "",
+        use_brain: bool = True,
+    ) -> dict:
+        if not use_brain or should_bypass_brain(user_prompt):
+            return {"captured": 0, "updated": 0, "notes": []}
+        try:
+            res = self.brain.auto_capture_from_turn(
+                user_prompt,
+                assistant_reply,
+                project=project,
+                model=model,
+                chat_id=chat_id,
+            )
+            if res.get("captured") or res.get("updated"):
+                self.sse.publish(
+                    "brain_updated",
+                    {
+                        "auto_learned": True,
+                        "captured": res["captured"],
+                        "updated": res["updated"],
+                        "notes": res["notes"],
+                    },
+                )
+            return res
+        except Exception:
+            return {"captured": 0, "updated": 0, "notes": []}
+
     # ---- App-Wide Second Brain (2. Beyin) ----
 
     def brain_list(
@@ -1923,12 +2028,24 @@ class StudioBackend:
                 )
                 user_msg_id = um["id"]
 
-            mem_block, _ = self.memory.build_context_block(
-                project,
-                chat_id or None,
-                exclude_message_id=user_msg_id,
-            )
-            brain_block, _ = self.brain.retrieve_context(draft.goal, project=project)
+            use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(draft.goal)
+            if use_brain:
+                mem_block, _ = self.memory.build_context_block(
+                    project,
+                    chat_id or None,
+                    exclude_message_id=user_msg_id,
+                )
+                brain_block, _ = self.brain.retrieve_context(draft.goal, project=project)
+                self._maybe_auto_capture_brain(
+                    draft.goal,
+                    "",
+                    project=project,
+                    model=draft.manager.model,
+                    chat_id=chat_id,
+                    use_brain=True,
+                )
+            else:
+                mem_block, brain_block = "", ""
             ref_pieces = [p for p in (brain_block, mem_block, draft.reference or "") if p]
             combined_ref = "\n\n".join(ref_pieces)
 
@@ -2258,6 +2375,7 @@ class StudioBackend:
                         "state": r["state"],
                         "archived": bool(r.get("archived")),
                         "description": desc,
+                        "category": infer_skill_category(r["name"], desc, content),
                         "content": content,
                         "digest": (r.get("digest") or "")[:12],
                         "utf8_bytes": utf8_bytes,
@@ -2289,7 +2407,9 @@ class StudioBackend:
             if not name or not content_body:
                 raise ValueError("Geçerli bir Skill adı (harf/rakam, örn: unity-csharp-gameplay) ve içerik gerekli.")
             safe_desc = _sanitize_yaml_scalar(description, name)
-            md = f"---\nname: {name}\ndescription: {safe_desc}\n---\n\n{content_body}\n"
+            raw_cat = str(body.get("category") or "").strip().lower()
+            cat_line = f"category: {raw_cat}\n" if raw_cat in _SKILL_CAT_IDS else ""
+            md = f"---\nname: {name}\ndescription: {safe_desc}\n{cat_line}---\n\n{content_body}\n"
 
         auto_approve = bool(body.get("auto_approve", False))
         confirmed = bool(body.get("confirmed", False))
@@ -2588,8 +2708,12 @@ class StudioBackend:
             recent = hist[-6:]
 
         transcript = "\n".join(f"{'Kullanıcı' if m['role'] == 'user' else 'Danışman'}: {m['text'][:900]}" for m in recent)
-        mem_block, _ = self.memory.build_context_block(project, None)
-        brain_block, _ = self.brain.retrieve_context(prompt, project=project)
+        use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(prompt)
+        if use_brain:
+            mem_block, _ = self.memory.build_context_block(project, None)
+            brain_block, _ = self.brain.retrieve_context(prompt, project=project)
+        else:
+            mem_block, brain_block = "", ""
         full_prompt = f"Proje: {project}\n\n{snapshot}"
         if brain_block:
             full_prompt += f"\n\n{brain_block}"

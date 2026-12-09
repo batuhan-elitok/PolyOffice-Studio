@@ -11,6 +11,7 @@
     diffView: 'preview',
     execMode: 'review', // 'review' | 'auto'
     skillFilter: 'all',
+    skillCategory: 'all',
     bootstrap: null,
     project: '',
     chats: [],
@@ -67,6 +68,17 @@
     const v = t(k);
     return v !== k ? v : (ef || 'default');
   };
+  const isBrainEnabled = () => ($('chkUseBrain') ? Boolean($('chkUseBrain').checked) : true);
+  function syncUseBrainUI() {
+    const on = isBrainEnabled();
+    if ($('useBrainToggleWrap')) $('useBrainToggleWrap').classList.toggle('is-on', on);
+    if ($('useBrainLabel')) $('useBrainLabel').textContent = on ? t('composer.brain_on') : t('composer.brain_off');
+  }
+  const SKILL_CAT_ORDER = ['coding', 'research', 'management', 'qa_security', 'design_ux', 'custom'];
+  function skillCategoryLabel(catId) {
+    const id = SKILL_CAT_ORDER.includes(catId) ? catId : 'custom';
+    return t(`skills.cat_${id}`);
+  }
 
   function esc(str) {
     return String(str ?? '')
@@ -989,12 +1001,16 @@
       await loadMemories();
     });
 
-    es.addEventListener('brain_updated', async () => {
+    es.addEventListener('brain_updated', async (e) => {
       try {
+        const d = e.data ? JSON.parse(e.data) : {};
         const res = await api(`/api/brain/notes?project=${encodeURIComponent(state.project || '')}`);
         state.brainStats = res.stats || null;
         updateBrainCounters();
         if (state.view === 'brain') await loadBrain();
+        if (d.auto_learned && (d.captured || d.updated)) {
+          toast(t('turn.brain_learned', { n: (d.captured || 0) + (d.updated || 0) }), 'ok', 3400);
+        }
       } catch {}
     });
 
@@ -1888,6 +1904,7 @@
           chat_id: state.activeChatId || '',
           draft: d,
           allow_paid_api: $('chkAllowPaid').checked || paidMembers.length > 0,
+          use_brain: isBrainEnabled(),
           confirmed: true,
         },
       });
@@ -2303,6 +2320,7 @@
           skills: state.activeChat?.skills || [],
           include_files: $('chkIncludeFiles').checked,
           allow_paid_api: Boolean(acc.is_paid_api),
+          use_brain: isBrainEnabled(),
           language: curLang(),
           confirmed: true,
         },
@@ -2398,6 +2416,7 @@
           skills: state.activeChat?.skills || [],
           include_files: $('chkIncludeFiles').checked,
           allow_paid_api: Boolean(acc.is_paid_api),
+          use_brain: isBrainEnabled(),
           language: curLang(),
           confirmed: true,
         },
@@ -2610,9 +2629,20 @@
           ? `<span class="chat-turn-skills-row">${msgSkills.map((sn) => `<span class="msg-skill-badge" title="Bu yanıtta aktif Skill">✦ ${esc(sn)}</span>`).join('')}</span>`
           : '';
         const brainNotesUsed = Array.isArray(m.meta?.brain_notes) ? m.meta.brain_notes : [];
-        const brainBadgeHtml = brainNotesUsed.length
-          ? `<span class="msg-brain-badge" title="${esc('2. Beyin notları: ' + brainNotesUsed.map((b) => b.title).join(', '))}">◈ 2. Beyin (${brainNotesUsed.length})</span>`
-          : '';
+        const brainBypassed = Boolean(m.meta?.brain_bypassed);
+        const brainAuto = Array.isArray(m.meta?.brain_auto_captured) ? m.meta.brain_auto_captured : [];
+        const brainBranches = Array.isArray(m.meta?.brain_branches) ? m.meta.brain_branches : [];
+        const brainTip = brainBranches.length
+          ? `${brainNotesUsed.map((b) => b.title).join(', ')} · ${brainBranches.join(' | ')}`
+          : brainNotesUsed.map((b) => b.title).join(', ');
+        const brainBadgeHtml = brainBypassed
+          ? `<span class="pill pill-muted">${esc(t('turn.brain_bypassed'))}</span>`
+          : (brainNotesUsed.length
+              ? `<span class="msg-brain-badge" title="${esc(brainTip)}">◈ ${esc(t('nav.brain'))} (${brainNotesUsed.length})</span>`
+              : '') +
+            (brainAuto.length
+              ? `<button type="button" class="msg-brain-auto-badge" data-jump-brain="1" title="${esc(brainAuto.map((x) => x.title).join(', '))}">${esc(t('turn.brain_learned', { n: brainAuto.length }))}</button>`
+              : '');
         const agentSteps = Array.isArray(m.meta?.agent_steps) ? m.meta.agent_steps : [];
         const agentBackups = Array.isArray(m.meta?.agent_backups) ? m.meta.agent_backups : [];
         const wsFiles = Array.isArray(m.meta?.workspace_files) ? m.meta.workspace_files : [];
@@ -2865,6 +2895,9 @@
     list.querySelectorAll('[data-open-ws-file]').forEach((btn) => {
       btn.onclick = () => openWorkspaceFile(btn.dataset.openWsFile);
     });
+    list.querySelectorAll('[data-jump-brain]').forEach((btn) => {
+      btn.onclick = () => setView('brain');
+    });
     list.querySelectorAll('[data-resume-agent]').forEach((btn) => {
       btn.onclick = () => resumePausedAgent(btn.dataset.resumeAgent);
     });
@@ -3051,24 +3084,36 @@
         wrap.innerHTML = '<div class="empty-inline">Aramanla eşleşen onaylı Skill bulunamadı.</div>';
         return;
       }
-      wrap.innerHTML = filtered
-        .map((s) => {
-          const isSel = selected.has(s.name);
-          const kb = ((s.utf8_bytes || 0) / 1024).toFixed(1);
-          const warnPill = s.oversized
-            ? '<span class="pill pill-amber" title="5.5 KB bağlam sınırını aştığı için sohbete enjekte edilmez">&gt; 5.5 KB</span>'
-            : `<span class="muted-sm mono">${kb} KB</span>`;
-          return `
-            <label class="skill-pick-row ${isSel ? 'selected' : ''}" data-spk="${esc(s.name)}">
-              <input type="checkbox" class="cs-pick-cb" value="${esc(s.name)}" ${isSel ? 'checked' : ''} />
-              <div class="skill-pick-info">
-                <div class="skill-pick-top">
-                  <span class="skill-pick-name">${esc(s.name)}</span>
-                  ${warnPill}
-                </div>
-                <div class="skill-pick-desc">${esc(s.description || 'Açıklama yok.')}</div>
-              </div>
-            </label>`;
+      const byCat = new Map();
+      for (const s of filtered) {
+        const cid = SKILL_CAT_ORDER.includes(s.category) ? s.category : 'custom';
+        if (!byCat.has(cid)) byCat.set(cid, []);
+        byCat.get(cid).push(s);
+      }
+      wrap.innerHTML = SKILL_CAT_ORDER.filter((cid) => byCat.has(cid))
+        .map((cid) => {
+          const rows = byCat
+            .get(cid)
+            .map((s) => {
+              const isSel = selected.has(s.name);
+              const kb = ((s.utf8_bytes || 0) / 1024).toFixed(1);
+              const warnPill = s.oversized
+                ? '<span class="pill pill-amber" title="5.5 KB bağlam sınırını aştığı için sohbete enjekte edilmez">&gt; 5.5 KB</span>'
+                : `<span class="muted-sm mono">${kb} KB</span>`;
+              return `
+                <label class="skill-pick-row ${isSel ? 'selected' : ''}" data-spk="${esc(s.name)}">
+                  <input type="checkbox" class="cs-pick-cb" value="${esc(s.name)}" ${isSel ? 'checked' : ''} />
+                  <div class="skill-pick-info">
+                    <div class="skill-pick-top">
+                      <span class="skill-pick-name">${esc(s.name)}</span>
+                      ${warnPill}
+                    </div>
+                    <div class="skill-pick-desc">${esc(s.description || '—')}</div>
+                  </div>
+                </label>`;
+            })
+            .join('');
+          return `<div class="skill-drawer-cat-head">${esc(skillCategoryLabel(cid))} (${byCat.get(cid).length})</div>${rows}`;
         })
         .join('');
 
@@ -4151,7 +4196,7 @@
   function renderSkillsGrid() {
     const q = ($('skillSearch').value || '').trim().toLowerCase();
     const activeSet = new Set(state.activeChat?.skills || []);
-    const list = state.skills.filter((s) => {
+    const baseList = state.skills.filter((s) => {
       if (state.skillFilter === 'approved' && (s.state !== 'approved' || s.archived)) return false;
       if (state.skillFilter === 'lab' && s.state !== 'lab') return false;
       if (state.skillFilter === 'archived' && !s.archived) return false;
@@ -4160,38 +4205,86 @@
       return true;
     });
 
+    // Render Category Filter Bar with live per-category counts
+    const catCounts = {};
+    for (const s of baseList) {
+      const c = SKILL_CAT_ORDER.includes(s.category) ? s.category : 'custom';
+      catCounts[c] = (catCounts[c] || 0) + 1;
+    }
+    const catBar = $('skillCategoryBar');
+    if (catBar) {
+      const pills = [
+        `<button type="button" class="skill-cat-pill ${state.skillCategory === 'all' ? 'active' : ''}" data-scat="all">${esc(t('skills.cat_all'))} <span class="skill-cat-count">${baseList.length}</span></button>`,
+        ...SKILL_CAT_ORDER.filter((cid) => catCounts[cid] > 0 || state.skillCategory === cid).map(
+          (cid) =>
+            `<button type="button" class="skill-cat-pill ${state.skillCategory === cid ? 'active' : ''}" data-scat="${esc(cid)}">${esc(skillCategoryLabel(cid))} <span class="skill-cat-count">${catCounts[cid] || 0}</span></button>`
+        ),
+      ];
+      catBar.innerHTML = pills.join('');
+      catBar.querySelectorAll('[data-scat]').forEach((btn) => {
+        btn.onclick = () => {
+          state.skillCategory = btn.dataset.scat;
+          renderSkillsGrid();
+        };
+      });
+    }
+
+    const list =
+      state.skillCategory === 'all'
+        ? baseList
+        : baseList.filter((s) => (SKILL_CAT_ORDER.includes(s.category) ? s.category : 'custom') === state.skillCategory);
+
     const grid = $('skillsGrid');
     if (!list.length) {
       grid.innerHTML = `
-        <div class="empty-blueprint" style="grid-column:1/-1;">
+        <div class="empty-blueprint">
           <div class="empty-icon">✦</div>
-          <div class="empty-title">Gösterilecek Skill bulunamadı</div>
-          <div class="empty-desc"><strong>15 Örnek Skill'i Yükle</strong> veya <strong>+ Yeni Skill</strong> ile yazılım, oyun (Unity), mimari, QA ve sohbet Skill'lerini ekleyebilirsin.</div>
+          <div class="empty-title">${curLang() === 'en' ? 'No Skills Found' : 'Gösterilecek Skill bulunamadı'}</div>
+          <div class="empty-desc">${curLang() === 'en' ? 'Click <strong>Load Sample Skills</strong> or <strong>+ New Skill</strong> to add categorized coding, research, management, QA, and UX skills.' : "<strong>15 Örnek Skill'i Yükle</strong> veya <strong>+ Yeni Skill</strong> ile kodlama, araştırma, yönetim, QA ve UX Skill'lerini ekleyebilirsin."}</div>
         </div>`;
       return;
     }
 
-    grid.innerHTML = list
-      .map((s) => {
-        const kb = ((s.utf8_bytes || 0) / 1024).toFixed(1);
-        const inChat = !s.archived && s.state === 'approved' && activeSet.has(s.name);
-        return `
+    const renderSkillCard = (s) => {
+      const kb = ((s.utf8_bytes || 0) / 1024).toFixed(1);
+      const inChat = !s.archived && s.state === 'approved' && activeSet.has(s.name);
+      return `
         <div class="skill-card ${s.archived ? 'is-archived' : ''}" data-sid="${esc(s.id)}">
           <div class="skill-card-head">
             <span class="skill-card-name">${esc(s.name)}</span>
             <span style="display:inline-flex;gap:4px;flex-wrap:wrap;">
-              ${inChat ? '<span class="pill pill-violet">✦ Sohbette</span>' : ''}
-              ${s.archived ? '<span class="pill pill-muted">Arşivli</span>' : `<span class="pill ${statePillClass(s.state)}">${esc(stateLabel(s.state))}</span>`}
+              ${inChat ? '<span class="pill pill-violet">✦ Active</span>' : ''}
+              ${s.archived ? '<span class="pill pill-muted">Archived</span>' : `<span class="pill ${statePillClass(s.state)}">${esc(stateLabel(s.state))}</span>`}
               ${s.oversized ? '<span class="pill pill-amber">&gt;5.5 KB</span>' : ''}
             </span>
           </div>
-          <div class="skill-card-desc">${esc(s.description || 'Açıklama yok.')}</div>
+          <div class="skill-card-desc">${esc(s.description || '—')}</div>
           <div class="skill-card-foot">
             <span>${esc(s.source)} · ${kb} KB</span>
-            <span style="color:var(--accent-violet);font-weight:600;">İncele →</span>
+            <span style="color:var(--accent-violet);font-weight:600;">${curLang() === 'en' ? 'Inspect →' : 'İncele →'}</span>
           </div>
         </div>`;
-      })
+    };
+
+    const grouped = new Map();
+    for (const s of list) {
+      const c = SKILL_CAT_ORDER.includes(s.category) ? s.category : 'custom';
+      if (!grouped.has(c)) grouped.set(c, []);
+      grouped.get(c).push(s);
+    }
+
+    grid.innerHTML = SKILL_CAT_ORDER.filter((cid) => grouped.has(cid))
+      .map(
+        (cid) => `
+        <section class="skill-cat-section" data-cat-section="${esc(cid)}">
+          <div class="skill-cat-head">
+            <h3><span>${esc(skillCategoryLabel(cid))}</span> <span class="pill pill-muted">${grouped.get(cid).length}</span></h3>
+          </div>
+          <div class="skills-grid">
+            ${grouped.get(cid).map(renderSkillCard).join('')}
+          </div>
+        </section>`
+      )
       .join('');
 
     grid.querySelectorAll('.skill-card').forEach((c) => {
@@ -4389,9 +4482,17 @@
             <label>Skill Adı <span id="skSlugHint" class="muted-sm mono" style="margin-left:6px;">${reviseSkill ? esc(reviseSkill.name) : ''}</span></label>
             <input id="skName" class="input-dark mono" value="${esc(reviseSkill?.name || '')}" ${reviseSkill ? 'disabled' : ''} placeholder="ör. unity-csharp-gameplay veya samimi-sohbet" />
           </div>
-          <div class="form-field">
-            <label>Kısa Açıklama</label>
-            <input id="skDesc" class="input-dark" value="${esc(initDesc)}" placeholder="Bu Skill ne zaman ve hangi kurallarla kullanılmalı?" />
+          <div class="form-row-2">
+            <div class="form-field">
+              <label>Kısa Açıklama</label>
+              <input id="skDesc" class="input-dark" value="${esc(initDesc)}" placeholder="Bu Skill ne zaman ve hangi kurallarla kullanılmalı?" />
+            </div>
+            <div class="form-field">
+              <label>${curLang() === 'en' ? 'Category' : 'Kategori'}</label>
+              <select id="skCategory" class="select-dark">
+                ${SKILL_CAT_ORDER.map((cid) => `<option value="${esc(cid)}" ${(reviseSkill?.category || 'coding') === cid ? 'selected' : ''}>${esc(skillCategoryLabel(cid))}</option>`).join('')}
+              </select>
+            </div>
           </div>
           <div class="form-field">
             <label>Skill Yönergesi (Markdown · önerilen &lt; 5.5 KB)</label>
@@ -4452,6 +4553,7 @@
             : {
                 name: $('skName').value.trim(),
                 description: $('skDesc').value.trim(),
+                category: $('skCategory') ? $('skCategory').value : 'custom',
                 body: $('skBody').value.trim(),
                 auto_approve: $('skAutoApprove').checked,
                 confirmed: true,
@@ -5219,7 +5321,10 @@
           <div class="brain-note-card ${isSel ? 'active' : ''}" data-bnid="${esc(n.id)}">
             <div class="brain-note-card-top">
               <span class="brain-note-title">${n.pinned ? '📌 ' : ''}${esc(n.title)}</span>
-              <span class="pill pill-muted">${esc(n.para_label)}</span>
+              <span style="display:inline-flex;gap:4px;align-items:center;">
+                ${n.auto_learned ? `<span class="pill pill-emerald" title="Sohbetlerden otomatik öğrenildi">${esc(t('brain.auto_badge'))}${n.hits ? ` · ${n.hits}` : ''}</span>` : ''}
+                <span class="pill pill-muted">${esc(n.para_label)}</span>
+              </span>
             </div>
             <div class="brain-note-snippet">${esc(n.content.replace(/\s+/g, ' ').slice(0, 140))}</div>
             <div class="brain-note-foot">
@@ -5922,6 +6027,7 @@
           effort: effort || 'default',
           include_files: $('chkObserverFiles').checked,
           allow_paid_api: allowPaid,
+          use_brain: isBrainEnabled(),
           language: curLang(),
           confirmed: true,
         },
@@ -6114,6 +6220,9 @@
         renderObserverMessages();
         updateBrainCounters();
         updateAgentCounters();
+        syncUseBrainUI();
+        if (state.view === 'skills') renderSkillsGrid();
+        if (state.view === 'brain') renderBrainNoteList();
         if (state.bootstrap) {
           const nonMock = (state.bootstrap.accounts || []).filter((a) => a.kind !== 'mock').length;
           $('sbProviders').textContent = t('sb.providers_n', { n: nonMock });
@@ -6124,6 +6233,12 @@
           $('sseStatus').innerHTML = `<span class="sb-dot"></span> ${esc(t('sb.live_conn'))}`;
         }
       });
+    }
+
+    // 2. Beyin per-turn bypass toggle
+    if ($('chkUseBrain')) {
+      $('chkUseBrain').onchange = syncUseBrainUI;
+      syncUseBrainUI();
     }
 
     // Interactive 3-Card Welcome Mode Selector

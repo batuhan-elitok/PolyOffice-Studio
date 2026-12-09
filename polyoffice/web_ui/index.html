@@ -376,6 +376,11 @@
                       </select>
                     </label>
 
+                    <label class="chip-toggle chip-compact chip-brain is-on" id="useBrainToggleWrap" title="Açıkken karar ve tercihlerin otomatik öğrenilir ve az tokenla dal takibiyle kullanılır. Kapatırsan AI tamamen özgün yanıt verir." data-i18n-title="composer.brain_tip">
+                      <input type="checkbox" id="chkUseBrain" checked />
+                      <span id="useBrainLabel" data-i18n="composer.brain_on">◈ 2. Beyin</span>
+                    </label>
+
                     <label class="chip-toggle chip-compact">
                       <input type="checkbox" id="chkIncludeFiles" />
                       <span data-i18n="composer.files">Dosyalar</span>
@@ -547,7 +552,9 @@
               </div>
             </div>
 
-            <div id="skillsGrid" class="skills-grid"></div>
+            <div id="skillCategoryBar" class="skill-cat-bar" role="tablist" aria-label="Skill Kategorileri"></div>
+
+            <div id="skillsGrid" class="skills-grouped-wrap"></div>
           </div>
         </section>
 
