@@ -97,13 +97,50 @@ class ProviderRegistry:
         profile, secret = self.resolve_account(account_id)
         return self.adapter_for(profile.kind).list_models(profile, secret)
 
+    @staticmethod
+    def _infer_model_family(model: str, fallback_family: str) -> str:
+        norm_fb = "google" if fallback_family == "google_antigravity" else fallback_family
+        low = str(model or "").strip().lower()
+        if not low or low == "default":
+            return norm_fb
+        if low.startswith("claude") or any(tok in low for tok in ("sonnet", "opus", "haiku")):
+            return "anthropic"
+        if low.startswith(("gpt-", "gpt5", "gpt6", "o1", "o3", "o4", "codex")):
+            return "openai"
+        if low.startswith("gemini"):
+            return "google"
+        return norm_fb
+
+    @staticmethod
+    def _resolve_failover_model(primary_profile: AccountProfile, backup: AccountProfile, requested_model: str) -> str:
+        if backup.kind is primary_profile.kind:
+            return requested_model
+        if backup.default_model:
+            return backup.default_model
+        low = str(requested_model or "").strip().lower()
+        if backup.kind is ProviderKind.GEMINI_CLI:
+            if low.startswith(("gemini-2.", "gemini-3.")):
+                return requested_model
+            return "gemini-2.5-pro"
+        if backup.kind is ProviderKind.CLAUDE_CLI:
+            if "opus" in low:
+                return "opus"
+            if "haiku" in low:
+                return "haiku"
+            return "sonnet"
+        if backup.kind is ProviderKind.CODEX_CLI:
+            return requested_model if low.startswith("gpt-") else "default"
+        return requested_model
+
     def _find_failover_candidates(
         self,
         failed_profile: AccountProfile,
         consent: ExecutionConsent,
         tried_ids: set[str],
+        *,
+        model: str = "",
     ) -> list[AccountProfile]:
-        """Find healthy sibling accounts of the same kind or family when quota hits.
+        """Find healthy sibling accounts matching the requested model family when quota hits.
 
         Security invariant: NEVER silently fail over from a free/subscription account
         into a paid API account unless the primary was already paid AND consent allows paid API.
@@ -114,6 +151,7 @@ class ProviderRegistry:
             all_accs = self.vault.list_accounts()
         except Exception:
             return []
+        target_family = self._infer_model_family(model, failed_profile.family)
         same_kind: list[AccountProfile] = []
         same_family: list[AccountProfile] = []
         for cand in all_accs:
@@ -123,9 +161,12 @@ class ProviderRegistry:
                 continue
             if cand.is_paid_api and not (failed_profile.is_paid_api and consent.allow_paid_api):
                 continue
+            cand_fam = "google" if cand.family == "google_antigravity" else cand.family
             if cand.kind is failed_profile.kind:
                 same_kind.append(cand)
-            elif cand.family == failed_profile.family:
+            elif cand_fam == target_family or (
+                target_family == "anthropic" and cand.kind is ProviderKind.ANTIGRAVITY_CLI
+            ):
                 same_family.append(cand)
         return [*same_kind, *same_family]
 
@@ -234,7 +275,7 @@ class ProviderRegistry:
                 raise
             tried = {primary_profile.id}
             last_exc: Exception = first_exc
-            for backup in self._find_failover_candidates(primary_profile, consent, tried):
+            for backup in self._find_failover_candidates(primary_profile, consent, tried, model=request.model):
                 tried.add(backup.id)
                 safe_emit(
                     on_event,
@@ -244,7 +285,7 @@ class ProviderRegistry:
                     ),
                 )
                 backup_secret = self.vault.get_secret(backup.id) if self.vault is not None else None
-                backup_model = request.model if backup.kind is primary_profile.kind else (backup.default_model or request.model)
+                backup_model = self._resolve_failover_model(primary_profile, backup, request.model)
                 backup_req = dc_replace(request, account_id=backup.id, model=backup_model)
                 backup_consent = dc_replace(
                     consent,

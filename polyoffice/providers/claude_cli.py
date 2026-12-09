@@ -5,6 +5,7 @@ mode (`-p --output-format stream-json --verbose --include-partial-messages`).
 Never reads, scrapes, or proxies consumer Claude.ai OAuth tokens or cookies.
 """
 import json
+from pathlib import Path
 import tempfile
 
 from ..budget_guard import AccountProfile, ProviderKind
@@ -66,6 +67,22 @@ class ClaudeCliAdapter:
             )
         return cmd
 
+    @staticmethod
+    def _has_oauth_creds(base_dir: Path) -> bool:
+        for rel in (
+            (".credentials.json",),
+            ("credentials.json",),
+            (".claude.json",),
+            ("auth.json",),
+        ):
+            cand = base_dir.joinpath(*rel)
+            try:
+                if cand.is_file() and cand.stat().st_size > 2:
+                    return True
+            except OSError:
+                continue
+        return False
+
     def health_check(self, profile: AccountProfile, secret: str | None = None) -> HealthStatus:
         cmd = resolve_cli_command(self.kind, profile.cli_path)
         if not cmd:
@@ -75,6 +92,23 @@ class ClaudeCliAdapter:
                 "Claude Code CLI kurulu değil (kurulum: npm install -g @anthropic-ai/claude-code).",
             )
         ver = probe_cli_version(cmd)
+        pdir = str(getattr(profile, "profile_dir", "") or "").strip()
+        if pdir:
+            has_auth = self._has_oauth_creds(Path(pdir).expanduser())
+            detail = (
+                f"Claude Code CLI hazır ({ver or 'kurulu'}) · Anthropic OAuth aktif (izole profil)."
+                if has_auth
+                else f"Claude Code CLI kurulu ({ver or 'kurulu'}) · Tarayıcıdan Claude girişi bekleniyor (🔑 butonuna tıklayın)."
+            )
+            return HealthStatus(
+                True,
+                self.kind,
+                detail,
+                version=ver,
+                authenticated=has_auth,
+                binary_path=cmd[-1],
+                models_count=len(CLAUDE_CLI_MODELS),
+            )
         return HealthStatus(
             True,
             self.kind,

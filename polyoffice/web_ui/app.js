@@ -5127,47 +5127,132 @@
       };
     });
 
-    // 3. Registered Accounts Grid
-    $('accountsGrid').innerHTML = accounts
-      .map((a) => {
-        const accModels = pool.filter((m) => m.account_id === a.id);
-        const healthBadge = a.health
-          ? `<span class="pill ${a.health.ok ? 'pill-emerald' : 'pill-red'}">${a.health.ok ? 'ÇEVRİMİÇİ' : 'HATA'}</span>`
-          : a.kind === 'mock'
-          ? '<span class="pill pill-muted">YEREL</span>'
-          : '<span class="pill pill-sky">HAZIR</span>';
-        const chips = accModels
-          .slice(0, 24)
-          .map((m) => `<span class="model-chip">${esc(m.model)}</span>`)
-          .join('');
-        return `
-          <div class="account-card">
-            <div class="account-head">
-              <div>
-                <div style="display:flex;align-items:center;gap:8px;">
-                  <strong>${esc(a.label)}</strong>
-                  <span class="pill ${famPillClass(a.family)}">${esc(a.kind_short)}</span>
-                </div>
-                <div class="muted-sm" style="margin-top:3px;">${esc(a.health?.detail || a.kind_label)}</div>
+    // 3. Registered Accounts Grouped by Provider Family (Gemini / GPT / Claude / Local)
+    const isEn = curLang() === 'en';
+    const providerGroupKey = (a) => {
+      if (a.kind === 'antigravity_cli' || a.kind === 'gemini_cli' || a.kind === 'gemini_api') return 'gemini';
+      if (a.kind === 'codex_cli' || a.kind === 'openai_api') return 'openai';
+      if (a.kind === 'claude_cli' || a.kind === 'anthropic_api') return 'anthropic';
+      return 'local';
+    };
+    const groupDefs = [
+      {
+        key: 'gemini',
+        dot: 'dot-gemini',
+        title: isEn ? 'Google Gemini Accounts' : 'Google Gemini Hesapları',
+        addKind: 'gemini',
+        addLabel: isEn ? '+ Add Gemini' : '+ Gemini Ekle',
+      },
+      {
+        key: 'openai',
+        dot: 'dot-openai',
+        title: isEn ? 'OpenAI / GPT & Codex Accounts' : 'OpenAI / GPT & Codex Hesapları',
+        addKind: 'gpt',
+        addLabel: isEn ? '+ Add GPT' : '+ GPT Ekle',
+      },
+      {
+        key: 'anthropic',
+        dot: 'dot-claude',
+        title: isEn ? 'Anthropic Claude Accounts' : 'Anthropic Claude Hesapları',
+        addKind: 'claude',
+        addLabel: isEn ? '+ Add Claude' : '+ Claude Ekle',
+      },
+      {
+        key: 'local',
+        dot: 'dot-local',
+        title: isEn ? 'Local & Custom Models' : 'Yerel & Özel Modeller',
+        addKind: null,
+        addLabel: '',
+      },
+    ];
+
+    const renderAccountCard = (a) => {
+      const accModels = pool.filter((m) => m.account_id === a.id);
+      let healthBadge = '<span class="pill pill-sky">HAZIR</span>';
+      if (a.health) {
+        if (!a.health.ok) {
+          healthBadge = `<span class="pill pill-red">${isEn ? 'ERROR' : 'HATA'}</span>`;
+        } else if (a.health.authenticated === false) {
+          healthBadge = `<span class="pill pill-amber">${isEn ? 'SIGN-IN NEEDED' : 'GİRİŞ BEKLİYOR'}</span>`;
+        } else {
+          healthBadge = `<span class="pill pill-emerald">${isEn ? 'ONLINE' : 'ÇEVRİMİÇİ'}</span>`;
+        }
+      } else if (a.kind === 'mock') {
+        healthBadge = `<span class="pill pill-muted">${isEn ? 'LOCAL' : 'YEREL'}</span>`;
+      }
+      const chips = accModels
+        .slice(0, 24)
+        .map((m) => `<span class="model-chip">${esc(m.model)}</span>`)
+        .join('');
+      const isoBadge = a.isolated
+        ? `<span class="pill pill-muted" title="${esc(isEn ? 'Isolated browser OAuth profile directory' : 'İzole tarayıcı OAuth profil klasörü')}">${isEn ? 'Isolated' : 'İzole'}</span>`
+        : '';
+      const renameBtn =
+        a.id !== 'mock-local'
+          ? `<button type="button" class="acc-rename-btn" data-aid="${esc(a.id)}" title="${esc(isEn ? 'Rename account' : 'Hesap adını düzenle')}">✎</button>`
+          : '';
+      return `
+        <div class="account-card">
+          <div class="account-head">
+            <div style="min-width:0;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <strong>${esc(a.label)}</strong>
+                ${renameBtn}
+                <span class="pill ${famPillClass(a.family)}">${esc(a.kind_short)}</span>
+                ${isoBadge}
               </div>
-              ${healthBadge}
+              <div class="muted-sm" style="margin-top:3px;">${esc(a.health?.detail || a.kind_label)}</div>
             </div>
-            <div class="account-meta">
-              <span>Mod: <strong>${esc(a.billing_label)}</strong></span>
-              <span>Paralel: <strong>${a.max_concurrency}</strong></span>
-              <span>Günlük: <strong>${a.max_daily_calls} çağrı${a.is_paid_api ? ` / $${a.max_daily_usd}` : ''}</strong></span>
+            ${healthBadge}
+          </div>
+          <div class="account-meta">
+            <span>${isEn ? 'Mode' : 'Mod'}: <strong>${esc(a.billing_label)}</strong></span>
+            <span>${isEn ? 'Parallel' : 'Paralel'}: <strong>${a.max_concurrency}</strong></span>
+            <span>${isEn ? 'Daily' : 'Günlük'}: <strong>${a.max_daily_calls} ${isEn ? 'calls' : 'çağrı'}${a.is_paid_api ? ` / $${a.max_daily_usd}` : ''}</strong></span>
+          </div>
+          <div class="model-chips-cloud">${chips || `<span class="muted-sm">${isEn ? 'Run health check to load models.' : 'Model listesi için sağlık kontrolü yapın.'}</span>`}</div>
+          <div class="account-actions">
+            <button class="btn btn-sm btn-emerald acc-use-btn" data-aid="${esc(a.id)}">${esc(t('models.use_account'))}</button>
+            ${a.kind.endsWith('_cli') ? `<button class="btn btn-sm btn-secondary acc-login-btn" data-aid="${esc(a.id)}">🔑 ${isEn ? 'Browser Sign-In' : 'Tarayıcıdan Giriş'}</button>` : ''}
+            <button class="btn btn-sm btn-ghost acc-health-btn" data-aid="${esc(a.id)}">${isEn ? 'Check Health & Models' : 'Sağlık &amp; Modelleri Oku'}</button>
+            ${a.id !== 'mock-local' ? `<button class="btn btn-sm btn-ghost acc-del-btn" data-aid="${esc(a.id)}">${isEn ? 'Delete' : 'Sil'}</button>` : ''}
+          </div>
+        </div>`;
+    };
+
+    const grouped = { gemini: [], openai: [], anthropic: [], local: [] };
+    for (const a of accounts) {
+      grouped[providerGroupKey(a)].push(a);
+    }
+
+    $('accountsGrid').innerHTML = groupDefs
+      .filter((g) => grouped[g.key].length > 0)
+      .map((g) => {
+        const items = grouped[g.key];
+        const addBtn = g.addKind
+          ? `<button type="button" class="btn btn-xs btn-secondary acc-group-add-btn" data-kind="${esc(g.addKind)}">${esc(g.addLabel)}</button>`
+          : '';
+        return `
+          <div class="acc-group-section" data-group="${esc(g.key)}">
+            <div class="acc-group-head">
+              <div class="acc-group-title">
+                <span class="acc-fam-dot ${g.dot}"></span>
+                <span>${esc(g.title)}</span>
+                <span class="pill pill-muted">${items.length}</span>
+              </div>
+              ${addBtn}
             </div>
-            <div class="model-chips-cloud">${chips || '<span class="muted-sm">Model listesi için sağlık kontrolü yapın.</span>'}</div>
-            <div class="account-actions">
-              <button class="btn btn-sm btn-emerald acc-use-btn" data-aid="${esc(a.id)}">${esc(t('models.use_account'))}</button>
-              ${a.kind.endsWith('_cli') ? `<button class="btn btn-sm btn-secondary acc-login-btn" data-aid="${esc(a.id)}">🔑 ${curLang() === 'en' ? 'Browser Sign-In' : 'Tarayıcıdan Giriş'}</button>` : ''}
-              <button class="btn btn-sm btn-ghost acc-health-btn" data-aid="${esc(a.id)}">Sağlık &amp; Modelleri Oku</button>
-              ${a.id !== 'mock-local' ? `<button class="btn btn-sm btn-ghost acc-del-btn" data-aid="${esc(a.id)}">Sil</button>` : ''}
-            </div>
+            <div class="accounts-grid">${items.map(renderAccountCard).join('')}</div>
           </div>`;
       })
       .join('');
 
+    document.querySelectorAll('.acc-group-add-btn').forEach((b) => {
+      b.onclick = () => openBrowserLoginModal(b.dataset.kind);
+    });
+    document.querySelectorAll('.acc-rename-btn').forEach((b) => {
+      b.onclick = () => openRenameAccountModal(b.dataset.aid);
+    });
     document.querySelectorAll('.acc-use-btn').forEach((b) => {
       b.onclick = () => useAccountInComposer(b.dataset.aid);
     });
@@ -5226,6 +5311,70 @@
         }
       };
     });
+  }
+
+  function openRenameAccountModal(accountId) {
+    const acc = accountById(accountId);
+    if (!acc || acc.id === 'mock-local') return;
+    const isEn = curLang() === 'en';
+    openModal(
+      isEn ? 'Rename Account' : 'Hesap Adını Düzenle',
+      `
+        <p class="muted-sm" style="margin:0 0 10px;">
+          ${isEn ? 'Give this account a clear name so you can easily tell accounts apart in the model selector.' : 'Model seçicide hesapları kolayca ayırt edebilmek için istediğin özel adı ver.'}
+        </p>
+        <div class="form-field">
+          <label>${isEn ? 'Account Name' : 'Hesap Adı'}</label>
+          <input id="renameAccInput" class="input-dark" maxlength="80" value="${esc(acc.label)}" placeholder="${esc(isEn ? 'e.g. Personal Gemini, School Gemini, Work GPT' : 'Ör: Kişisel Gemini, Okul Gemini, İş GPT')}" />
+        </div>
+      `,
+      `
+        <button type="button" class="btn btn-ghost" id="_rnAccCancel">${esc(t('turn.cancel_btn'))}</button>
+        <button type="button" class="btn btn-emerald" id="_rnAccSave">${isEn ? 'Save Name' : 'Adı Kaydet'}</button>
+      `
+    );
+    const inp = $('renameAccInput');
+    if (inp) {
+      inp.focus();
+      inp.select();
+    }
+    $('_rnAccCancel').onclick = closeModal;
+    const doSave = async () => {
+      const label = (inp?.value || '').trim();
+      if (!label) {
+        toast(isEn ? 'Account name cannot be empty.' : 'Hesap adı boş olamaz.', 'warn');
+        return;
+      }
+      const btn = $('_rnAccSave');
+      if (btn) btn.disabled = true;
+      try {
+        const res = await api(`/api/providers/accounts/${encodeURIComponent(acc.id)}/update`, {
+          method: 'POST',
+          body: { label },
+        });
+        if (state.bootstrap) {
+          state.bootstrap.accounts = res.accounts;
+          state.bootstrap.model_pool = res.model_pool;
+        }
+        closeModal();
+        updateModelSelectors();
+        updateTopbarQuotaAndCounts();
+        renderProvidersView();
+        toast(isEn ? `Account renamed to "${label}".` : `Hesap adı "${label}" olarak güncellendi.`, 'ok');
+      } catch (err) {
+        toast(err.message, 'err', 4500);
+        if (btn) btn.disabled = false;
+      }
+    };
+    $('_rnAccSave').onclick = doSave;
+    if (inp) {
+      inp.onkeydown = (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          doSave();
+        }
+      };
+    }
   }
 
   async function openBrowserLoginModal(providerFamilyKey = 'gemini') {

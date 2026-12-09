@@ -93,6 +93,19 @@ class CodexCliAdapter:
             )
         return cmd
 
+    def _call_metadata(self, exe: str, profile: AccountProfile, *, diagnostic: dict | None = None) -> dict:
+        pdir = str(getattr(profile, "profile_dir", "") or "").strip()
+        if pdir:
+            try:
+                if diagnostic is not None:
+                    return self._metadata_fn(exe, diagnostic=diagnostic, codex_home=pdir)
+                return self._metadata_fn(exe, codex_home=pdir)
+            except TypeError:
+                pass
+        if diagnostic is not None:
+            return self._metadata_fn(exe, diagnostic=diagnostic)
+        return self._metadata_fn(exe)
+
     def health_check(self, profile: AccountProfile, secret: str | None = None) -> HealthStatus:
         cmd = resolve_cli_command(self.kind, profile.cli_path)
         if not cmd:
@@ -100,7 +113,7 @@ class CodexCliAdapter:
         ver = probe_cli_version(cmd)
         diag: dict = {}
         try:
-            meta = self._metadata_fn(cmd[0], diagnostic=diag)
+            meta = self._call_metadata(cmd[0], profile, diagnostic=diag)
             limits = meta.get("limits", {})
             usage_rows = _format_codex_limits_as_usage(limits)
             quota_str = " · ".join(f"{r['window']}: {r['remaining']}" for r in usage_rows[:2])
@@ -118,12 +131,13 @@ class CodexCliAdapter:
                 diagnostics={"stages": diag, "limits": limits, "usage": usage_rows},
             )
         except Exception as exc:
+            iso_hint = " (izole profil — 🔑 Tarayıcıdan Giriş yapın)" if getattr(profile, "profile_dir", "") else ""
             return HealthStatus(
                 bool(ver),
                 self.kind,
-                f"Codex CLI bulundu ({ver or 'sürüm bilinmiyor'}), hesap/metaveri doğrulaması bekliyor.",
+                f"Codex CLI bulundu ({ver or 'sürüm bilinmiyor'}), hesap/metaveri doğrulaması bekliyor{iso_hint}.",
                 version=ver,
-                authenticated=None,
+                authenticated=False if getattr(profile, "profile_dir", "") else None,
                 binary_path=cmd[0],
                 models_count=0,
                 diagnostics={"stages": diag, "meta_error": type(exc).__name__},
@@ -133,7 +147,7 @@ class CodexCliAdapter:
         cmd = resolve_cli_command(self.kind, profile.cli_path)
         if cmd:
             try:
-                meta = self._metadata_fn(cmd[0])
+                meta = self._call_metadata(cmd[0], profile)
                 catalog = meta.get("catalog") or {}
                 if catalog:
                     pref_order = ("high", "medium", "xhigh", "low", "default")

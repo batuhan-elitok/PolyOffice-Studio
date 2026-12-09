@@ -1,5 +1,6 @@
 """Google Gemini CLI (Google account OAuth / subscription) adapter with NDJSON streaming."""
 import json
+from pathlib import Path
 import tempfile
 
 from ..budget_guard import AccountProfile, ProviderKind
@@ -28,13 +29,10 @@ from .process_guard import (
 )
 
 GEMINI_CLI_MODELS = (
-    ("gemini-4-neon-high", "Gemini 4 Neon (High · Gemini CLI)", 1_048_576, True),
-    ("gemini-4-hydrogen", "Gemini 4 Hydrogen (Gemini CLI)", 1_048_576, False),
-    ("gemini-3.8-flash", "Gemini 3.8 Flash (Gemini CLI)", 1_048_576, True),
     ("gemini-2.5-pro", "Gemini 2.5 Pro (Gemini CLI)", 1_048_576, True),
     ("gemini-2.5-flash", "Gemini 2.5 Flash (Gemini CLI)", 1_048_576, True),
     ("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite (Gemini CLI)", 1_048_576, False),
-    ("default", "Gemini CLI Varsayılan", None, True),
+    ("default", "Gemini CLI Otomatik", None, True),
 )
 
 
@@ -66,6 +64,22 @@ class GeminiCliAdapter:
             )
         return cmd
 
+    @staticmethod
+    def _has_oauth_creds(base_dir: Path) -> bool:
+        for rel in (
+            (".gemini", "oauth_creds.json"),
+            ("oauth_creds.json",),
+            (".gemini", "google_accounts.json"),
+            ("google_accounts.json",),
+        ):
+            cand = base_dir.joinpath(*rel)
+            try:
+                if cand.is_file() and cand.stat().st_size > 2:
+                    return True
+            except OSError:
+                continue
+        return False
+
     def health_check(self, profile: AccountProfile, secret: str | None = None) -> HealthStatus:
         cmd = resolve_cli_command(self.kind, profile.cli_path)
         if not cmd:
@@ -75,12 +89,30 @@ class GeminiCliAdapter:
                 "Gemini CLI kurulu değil (kurulum: npm install -g @google/gemini-cli).",
             )
         ver = probe_cli_version(cmd)
+        pdir = str(getattr(profile, "profile_dir", "") or "").strip()
+        if pdir:
+            has_auth = self._has_oauth_creds(Path(pdir).expanduser())
+            detail = (
+                f"Gemini CLI hazır ({ver or 'kurulu'}) · Google OAuth aktif (izole profil)."
+                if has_auth
+                else f"Gemini CLI kurulu ({ver or 'kurulu'}) · Tarayıcıdan Google girişi bekleniyor (🔑 butonuna tıklayın)."
+            )
+            return HealthStatus(
+                True,
+                self.kind,
+                detail,
+                version=ver,
+                authenticated=has_auth,
+                binary_path=cmd[-1],
+                models_count=len(GEMINI_CLI_MODELS),
+            )
+        has_default_auth = self._has_oauth_creds(Path.home())
         return HealthStatus(
             True,
             self.kind,
-            f"Gemini CLI hazır ({ver or 'kurulu'}) · Google OAuth oturumu kullanılır.",
+            f"Gemini CLI hazır ({ver or 'kurulu'}) · {'Google OAuth aktif' if has_default_auth else 'Google OAuth oturumu kullanılır'}.",
             version=ver,
-            authenticated=None,
+            authenticated=True if has_default_auth else None,
             binary_path=cmd[-1],
             models_count=len(GEMINI_CLI_MODELS),
         )

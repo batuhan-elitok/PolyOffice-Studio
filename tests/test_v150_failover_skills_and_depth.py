@@ -186,8 +186,75 @@ class TestV150FailoverSkillsAndDepth(unittest.TestCase):
             )
             self.assertFalse(res_miss["installed"])
             self.assertTrue(res_miss["can_auto_install"])
+
+            # 3) Rename account via /update endpoint
+            renamed = self._json(
+                f"/api/providers/accounts/{acc['id']}/update",
+                method="POST",
+                body={"label": "İş GPT Aboneliğim"},
+            )
+            self.assertEqual(renamed["account"]["label"], "İş GPT Aboneliğim")
+            self.assertTrue(any(a["label"] == "İş GPT Aboneliğim" for a in renamed["accounts"]))
+
+            # 4) Deleting isolated account cleans up its cli_profiles/<slug> directory
+            p_created = Path(acc["profile_dir"])
+            self.assertTrue(p_created.is_dir())
+            self._json(f"/api/providers/accounts/{acc['id']}", method="DELETE")
+            self.assertFalse(p_created.exists())
         finally:
             ws_mod.cli_login_command = orig_login_cmd
+
+    def test_model_family_aware_failover_and_isolated_oauth_health(self):
+        import time as _time
+        from polyoffice.budget_guard import ExecutionConsent
+        from polyoffice.providers.gemini_cli import GeminiCliAdapter
+        import polyoffice.providers.gemini_cli as gem_mod
+        from polyoffice.providers.registry import ProviderRegistry
+        from polyoffice.vault_v2 import ProviderVault
+
+        vault = ProviderVault(Path(self._td.name) / "v_fam")
+        agy = vault.add_account("Antigravity Ana", ProviderKind.ANTIGRAVITY_CLI, billing_mode=BillingMode.SUBSCRIPTION_CLI)
+        gem2 = vault.add_account("Okul Gemini", ProviderKind.GEMINI_CLI, billing_mode=BillingMode.SUBSCRIPTION_CLI, default_model="gemini-2.5-pro")
+        cl2 = vault.add_account("Yedek Claude", ProviderKind.CLAUDE_CLI, billing_mode=BillingMode.SUBSCRIPTION_CLI, default_model="sonnet")
+
+        reg = ProviderRegistry(vault=vault)
+        consent = ExecutionConsent(
+            allowed_accounts=frozenset({agy.id}),
+            allow_paid_api=False,
+            max_calls=5,
+            expires_at=_time.time() + 300,
+        )
+
+        # Antigravity running a Claude model MUST fail over to Claude CLI, NOT Gemini CLI!
+        cands_claude = reg._find_failover_candidates(agy, consent, {agy.id}, model="claude-opus-5-5-high")
+        self.assertEqual([c.id for c in cands_claude], [cl2.id])
+
+        # Antigravity running a Gemini model fails over to Gemini CLI with safe model mapping!
+        cands_gem = reg._find_failover_candidates(agy, consent, {agy.id}, model="gemini-4-neon-xhigh")
+        self.assertEqual([c.id for c in cands_gem], [gem2.id])
+        self.assertEqual(reg._resolve_failover_model(agy, gem2, "gemini-4-neon-xhigh"), "gemini-2.5-pro")
+
+        # Isolated Gemini CLI health_check accurately detects OAuth creds file
+        iso_dir = Path(self._td.name) / "iso_gem"
+        iso_dir.mkdir(parents=True, exist_ok=True)
+        prof = AccountProfile(id="g_iso", label="Gemini #2", kind=ProviderKind.GEMINI_CLI, billing_mode=BillingMode.SUBSCRIPTION_CLI, profile_dir=str(iso_dir))
+        orig_res = gem_mod.resolve_cli_command
+        orig_ver = gem_mod.probe_cli_version
+        try:
+            gem_mod.resolve_cli_command = lambda kind, p="": ["gemini"]
+            gem_mod.probe_cli_version = lambda cmd: "0.3.0"
+            h_before = GeminiCliAdapter().health_check(prof)
+            self.assertTrue(h_before.ok)
+            self.assertFalse(h_before.authenticated)
+
+            (iso_dir / ".gemini").mkdir(exist_ok=True)
+            (iso_dir / ".gemini" / "oauth_creds.json").write_text('{"access_token":"ok"}', encoding="utf-8")
+            h_after = GeminiCliAdapter().health_check(prof)
+            self.assertTrue(h_after.ok)
+            self.assertTrue(h_after.authenticated)
+        finally:
+            gem_mod.resolve_cli_command = orig_res
+            gem_mod.probe_cli_version = orig_ver
 
 
 if __name__ == "__main__":

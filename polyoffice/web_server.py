@@ -898,12 +898,15 @@ class StudioBackend:
                 rc = proc.wait(timeout=300)
             except Exception:
                 rc = -1
+            health_ok = False
             try:
-                if rc == 0:
-                    self.check_account_health(acc.id, publish=False)
+                # Re-check health even if the user closed the interactive CLI window (non-zero rc),
+                # because interactive CLIs like `gemini` persist OAuth tokens before exit.
+                res = self.check_account_health(acc.id, publish=False)
+                health_ok = bool((res.get("health") or {}).get("authenticated") is True)
             except Exception:
                 pass
-            self.sse.publish("oauth_login_done", {"account_id": acc.id, "label": acc.label, "ok": rc == 0})
+            self.sse.publish("oauth_login_done", {"account_id": acc.id, "label": acc.label, "ok": rc == 0 or health_ok})
             self.sse.publish("providers_updated", {"account_id": acc.id})
 
         threading.Thread(target=_watch, daemon=True, name=f"polyoffice-oauth-{acc.id[:8]}").start()
@@ -3341,6 +3344,35 @@ def make_handler(backend: StudioBackend):
                     self._send_json(backend.relogin_cli_account(acc_id))
                     return
 
+                if path.startswith("/api/providers/accounts/") and path.endswith("/update"):
+                    acc_id = urllib.parse.unquote(path[len("/api/providers/accounts/") : -len("/update")])
+                    if acc_id == "mock-local":
+                        raise ValueError("Yerleşik Mock hesabı yeniden adlandırılamaz.")
+                    changes: dict = {}
+                    if "label" in body:
+                        lbl = str(body.get("label") or "").strip()
+                        if not lbl:
+                            raise ValueError("Hesap adı boş olamaz.")
+                        changes["label"] = lbl[:80]
+                    if "notes" in body:
+                        changes["notes"] = str(body.get("notes") or "").strip()[:240]
+                    if "enabled" in body:
+                        changes["enabled"] = bool(body["enabled"])
+                    if "default_model" in body:
+                        changes["default_model"] = str(body.get("default_model") or "").strip()[:100]
+                    if not changes:
+                        raise ValueError("Güncellenecek alan belirtilmedi.")
+                    acc = backend.vault.update_account(acc_id, **changes)
+                    backend.sse.publish("providers_updated", {"account_id": acc.id})
+                    self._send_json(
+                        {
+                            "account": backend.serialize_account(acc),
+                            "accounts": [backend.serialize_account(a) for a in backend.all_accounts()],
+                            "model_pool": backend.serialize_model_pool(),
+                        }
+                    )
+                    return
+
                 if path == "/api/providers/accounts":
                     kind = ProviderKind(str(body.get("kind") or ""))
                     if kind is ProviderKind.MOCK:
@@ -3652,7 +3684,21 @@ def make_handler(backend: StudioBackend):
                     acc_id = urllib.parse.unquote(path[len("/api/providers/accounts/"):])
                     if acc_id == "mock-local":
                         raise ValueError("Yerleşik Mock hesabı silinemez.")
+                    old_profile_dir = ""
+                    try:
+                        old_acc = backend.vault.get_account(acc_id)
+                        old_profile_dir = str(getattr(old_acc, "profile_dir", "") or "").strip()
+                    except Exception:
+                        old_profile_dir = ""
                     backend.vault.delete_account(acc_id)
+                    if old_profile_dir:
+                        try:
+                            prof_root = (backend.base_dir / "cli_profiles").resolve()
+                            p_del = Path(old_profile_dir).resolve()
+                            if p_del != prof_root and prof_root in p_del.parents and p_del.is_dir():
+                                shutil.rmtree(p_del, ignore_errors=True)
+                        except OSError:
+                            pass
                     with backend._lock:
                         backend.model_cache.pop(acc_id, None)
                         backend.health_cache.pop(acc_id, None)

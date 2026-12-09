@@ -101,7 +101,7 @@ def metadata_error(exc):
     return type(exc).__name__
 
 
-def metadata(exe, *, diagnostic=None):
+def metadata(exe, *, diagnostic=None, codex_home=None):
     # Optional diagnostics are local stage labels only, never credentials or RPC bodies.
     def mark(stage, value):
         if diagnostic is not None:
@@ -109,7 +109,7 @@ def metadata(exe, *, diagnostic=None):
     stage = 'initialize'
     try:
         with tempfile.TemporaryDirectory(prefix='polyoffice-meta-') as cwd:
-            with server(exe,cwd,None) as client:
+            with server(exe,cwd,None,codex_home=codex_home) as client:
                 mark('initialize', 'ok');stage='account'
                 account=fingerprint(client.call('account/read',{'refreshToken':False})['account']);mark(stage,'ok')
                 try:

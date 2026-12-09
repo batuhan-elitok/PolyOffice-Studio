@@ -79,7 +79,7 @@ class Client:
         return RpcFault(str(code) if type(code) is int else "rpc_error")
 
 
-def child_environment(home):
+def child_environment(home, codex_home=None):
     # Keep API credentials and unrelated application settings out of the child.
     keep = {"systemroot", "windir", "path", "pathext", "temp", "tmp", "userprofile",
             "home", "localappdata", "appdata", "programdata", "programfiles", "comspec"}
@@ -104,17 +104,22 @@ def child_environment(home):
             _check(path)
             path.mkdir(exist_ok=True)
         env.update({k: str(v) for k, v in roots.items()})
+    elif codex_home:
+        ch = Path(codex_home).expanduser().resolve()
+        ch.mkdir(parents=True, exist_ok=True)
+        env = {k: v for k, v in env.items() if k.upper() != "CODEX_HOME"}
+        env["CODEX_HOME"] = str(ch)
     elif "CODEX_HOME" in os.environ:
         env["CODEX_HOME"] = os.environ["CODEX_HOME"]
     return env
 
 
 @contextmanager
-def server(exe, cwd, home):
+def server(exe, cwd, home, codex_home=None):
     args = [exe, "app-server", "--listen", "stdio://", "-c", "analytics.enabled=false"]
     if home:
         args.extend(["-c", 'cli_auth_credentials_store="file"'])
-    with stdio_server(args, cwd, child_environment(home), Client) as client:
+    with stdio_server(args, cwd, child_environment(home, codex_home=codex_home), Client) as client:
         yield client
 
 
