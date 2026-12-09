@@ -609,6 +609,7 @@ class StudioBackend:
             "models_count": len(models) or health.models_count,
             "usage": (health.diagnostics or {}).get("usage") or [],
             "limits": (health.diagnostics or {}).get("limits") or {},
+            "active_email": str((health.diagnostics or {}).get("active_email") or "").strip(),
             "checked_at": int(time.time()),
         }
         with self._lock:

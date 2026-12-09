@@ -5220,6 +5220,16 @@
       const isoBadge = a.isolated
         ? `<span class="pill pill-muted" title="${esc(isEn ? 'Isolated browser OAuth profile directory' : 'İzole tarayıcı OAuth profil klasörü')}">${isEn ? 'Isolated' : 'İzole'}</span>`
         : '';
+      const activeEmail = String(a.health?.active_email || '').trim();
+      const emailMismatch = Boolean(activeEmail && a.label.includes('@') && a.label.trim().toLowerCase() !== activeEmail.toLowerCase());
+      const liveSessionRow = activeEmail
+        ? `<div class="muted-sm" style="margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+             <span class="pill ${emailMismatch ? 'pill-amber' : 'pill-sky'}">👤 ${esc(activeEmail)}</span>
+             ${emailMismatch ? `<button type="button" class="btn btn-xs btn-ghost acc-sync-email-btn" data-aid="${esc(a.id)}" data-email="${esc(activeEmail)}">${isEn ? 'Sync label' : '↻ Adı eşitle'}</button>` : ''}
+           </div>`
+        : a.kind === 'antigravity_cli'
+        ? `<div class="muted-sm" style="margin-top:3px;opacity:0.85;">${isEn ? 'Follows active Antigravity desktop login · click ✎ to update display label after switching accounts.' : 'Aktif Antigravity oturumunu izler · hesap değiştirince ✎ ile görünen adı güncelleyebilirsin.'}</div>`
+        : '';
       const renameBtn =
         a.id !== 'mock-local'
           ? `<button type="button" class="acc-rename-btn" data-aid="${esc(a.id)}" title="${esc(isEn ? 'Rename account' : 'Hesap adını düzenle')}">✎</button>`
@@ -5234,6 +5244,7 @@
                 <span class="pill ${famPillClass(a.family)}">${esc(a.kind_short)}</span>
                 ${isoBadge}
               </div>
+              ${liveSessionRow}
               <div class="muted-sm" style="margin-top:3px;">${esc(a.health?.detail || a.kind_label)}</div>
             </div>
             ${healthBadge}
@@ -5285,6 +5296,28 @@
     });
     document.querySelectorAll('.acc-rename-btn').forEach((b) => {
       b.onclick = () => openRenameAccountModal(b.dataset.aid);
+    });
+    document.querySelectorAll('.acc-sync-email-btn').forEach((b) => {
+      b.onclick = async () => {
+        const email = b.dataset.email || '';
+        if (!email) return;
+        try {
+          const res = await api(`/api/providers/accounts/${encodeURIComponent(b.dataset.aid)}/update`, {
+            method: 'POST',
+            body: { label: email },
+          });
+          if (state.bootstrap) {
+            state.bootstrap.accounts = res.accounts;
+            state.bootstrap.model_pool = res.model_pool;
+          }
+          updateModelSelectors();
+          updateTopbarQuotaAndCounts();
+          renderProvidersView();
+          toast(curLang() === 'en' ? `Synced label to ${email}` : `Hesap adı "${email}" ile eşitlendi.`, 'ok');
+        } catch (err) {
+          toast(err.message, 'err', 4500);
+        }
+      };
     });
     document.querySelectorAll('.acc-use-btn').forEach((b) => {
       b.onclick = () => useAccountInComposer(b.dataset.aid);

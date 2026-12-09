@@ -101,7 +101,7 @@ def metadata_error(exc):
     return type(exc).__name__
 
 
-def metadata(exe, *, diagnostic=None, codex_home=None):
+def metadata(exe, *, diagnostic=None, codex_home=None, include_email=False):
     # Optional diagnostics are local stage labels only, never credentials or RPC bodies.
     def mark(stage, value):
         if diagnostic is not None:
@@ -111,7 +111,9 @@ def metadata(exe, *, diagnostic=None, codex_home=None):
         with tempfile.TemporaryDirectory(prefix='polyoffice-meta-') as cwd:
             with server(exe,cwd,None,codex_home=codex_home) as client:
                 mark('initialize', 'ok');stage='account'
-                account=fingerprint(client.call('account/read',{'refreshToken':False})['account']);mark(stage,'ok')
+                raw_acc=client.call('account/read',{'refreshToken':False})['account']
+                account=fingerprint(raw_acc);mark(stage,'ok')
+                active_email=str(raw_acc.get('email') or '').strip() if isinstance(raw_acc,dict) else ''
                 try:
                     raw_limits=client.call('account/rateLimits/read',{})
                     limits=limit_fields(raw_limits);policy=provider_policy(raw_limits);mark('quota','ok')
@@ -127,7 +129,10 @@ def metadata(exe, *, diagnostic=None, codex_home=None):
                 stage='account_recheck'
                 if fingerprint(client.call('account/read',{'refreshToken':False})['account'])!=account:raise LiveBlocked('CLI hesabı metaveri sırasında değişti.')
                 mark(stage,'ok')
-                return {'account':account,'limits':limits,'catalog':catalog,'quota_policy':policy}
+                out={'account':account,'limits':limits,'catalog':catalog,'quota_policy':policy}
+                if include_email and active_email:
+                    out['email']=active_email
+                return out
     except LiveBlocked:
         mark(stage,'blocked');raise
     except PROBE_ERRORS as exc:

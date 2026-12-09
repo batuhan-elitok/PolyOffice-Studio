@@ -80,6 +80,22 @@ class GeminiCliAdapter:
                 continue
         return False
 
+    @staticmethod
+    def _read_active_email(base_dir: Path) -> str:
+        """Read non-secret active Google account email from Gemini CLI's google_accounts.json."""
+        for rel in ((".gemini", "google_accounts.json"), ("google_accounts.json",)):
+            cand = base_dir.joinpath(*rel)
+            try:
+                if cand.is_file() and cand.stat().st_size <= 32_768:
+                    data = json.loads(cand.read_text(encoding="utf-8", errors="ignore"))
+                    if isinstance(data, dict):
+                        active = str(data.get("active") or "").strip()
+                        if "@" in active and len(active) <= 120:
+                            return active
+            except (OSError, ValueError):
+                continue
+        return ""
+
     def health_check(self, profile: AccountProfile, secret: str | None = None) -> HealthStatus:
         cmd = resolve_cli_command(self.kind, profile.cli_path)
         if not cmd:
@@ -91,7 +107,9 @@ class GeminiCliAdapter:
         ver = probe_cli_version(cmd)
         pdir = str(getattr(profile, "profile_dir", "") or "").strip()
         if pdir:
-            has_auth = self._has_oauth_creds(Path(pdir).expanduser())
+            base = Path(pdir).expanduser()
+            has_auth = self._has_oauth_creds(base)
+            active_email = self._read_active_email(base)
             detail = (
                 f"Gemini CLI hazır ({ver or 'kurulu'}) · Google OAuth aktif (izole profil)."
                 if has_auth
@@ -105,8 +123,10 @@ class GeminiCliAdapter:
                 authenticated=has_auth,
                 binary_path=cmd[-1],
                 models_count=len(GEMINI_CLI_MODELS),
+                diagnostics={"active_email": active_email} if active_email else {},
             )
         has_default_auth = self._has_oauth_creds(Path.home())
+        active_email = self._read_active_email(Path.home())
         return HealthStatus(
             True,
             self.kind,
@@ -115,6 +135,7 @@ class GeminiCliAdapter:
             authenticated=True if has_default_auth else None,
             binary_path=cmd[-1],
             models_count=len(GEMINI_CLI_MODELS),
+            diagnostics={"active_email": active_email} if active_email else {},
         )
 
     def list_models(self, profile: AccountProfile, secret: str | None = None) -> list[ModelSpec]:

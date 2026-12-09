@@ -93,18 +93,24 @@ class CodexCliAdapter:
             )
         return cmd
 
-    def _call_metadata(self, exe: str, profile: AccountProfile, *, diagnostic: dict | None = None) -> dict:
+    def _call_metadata(self, exe: str, profile: AccountProfile, *, diagnostic: dict | None = None, include_email: bool = False) -> dict:
         pdir = str(getattr(profile, "profile_dir", "") or "").strip()
-        if pdir:
-            try:
-                if diagnostic is not None:
-                    return self._metadata_fn(exe, diagnostic=diagnostic, codex_home=pdir)
-                return self._metadata_fn(exe, codex_home=pdir)
-            except TypeError:
-                pass
+        kwargs: dict = {}
         if diagnostic is not None:
-            return self._metadata_fn(exe, diagnostic=diagnostic)
-        return self._metadata_fn(exe)
+            kwargs["diagnostic"] = diagnostic
+        if pdir:
+            kwargs["codex_home"] = pdir
+        if include_email:
+            kwargs["include_email"] = True
+        try:
+            return self._metadata_fn(exe, **kwargs)
+        except TypeError:
+            kwargs.pop("include_email", None)
+            try:
+                return self._metadata_fn(exe, **kwargs)
+            except TypeError:
+                kwargs.pop("codex_home", None)
+                return self._metadata_fn(exe, **kwargs)
 
     def health_check(self, profile: AccountProfile, secret: str | None = None) -> HealthStatus:
         cmd = resolve_cli_command(self.kind, profile.cli_path)
@@ -113,13 +119,14 @@ class CodexCliAdapter:
         ver = probe_cli_version(cmd)
         diag: dict = {}
         try:
-            meta = self._call_metadata(cmd[0], profile, diagnostic=diag)
+            meta = self._call_metadata(cmd[0], profile, diagnostic=diag, include_email=True)
             limits = meta.get("limits", {})
             usage_rows = _format_codex_limits_as_usage(limits)
             quota_str = " · ".join(f"{r['window']}: {r['remaining']}" for r in usage_rows[:2])
             detail = f"Codex CLI hazır · {len(meta.get('catalog', {}))} canlı model"
             if quota_str:
                 detail += f" · {quota_str}"
+            active_email = str(meta.get("email") or "").strip()
             return HealthStatus(
                 True,
                 self.kind,
@@ -128,7 +135,7 @@ class CodexCliAdapter:
                 authenticated=True,
                 binary_path=cmd[0],
                 models_count=len(meta.get("catalog", {})),
-                diagnostics={"stages": diag, "limits": limits, "usage": usage_rows},
+                diagnostics={"stages": diag, "limits": limits, "usage": usage_rows, "active_email": active_email},
             )
         except Exception as exc:
             iso_hint = " (izole profil — 🔑 Tarayıcıdan Giriş yapın)" if getattr(profile, "profile_dir", "") else ""
