@@ -77,9 +77,12 @@ Most people jump between separate browser tabs for ChatGPT, Gemini, Claude, and 
    ```
 
 2. **Launch PolyOffice Studio**
-   - **Easiest way:** Double-click **`BASLAT.bat`**
-   - **From terminal:** `python -m polyoffice`
-   - **Safe Sandbox / Test Mode** *(separate test profile, external AI calls disabled)*: Double-click **`BASLAT_TEST.bat`**
+   - **Standalone Desktop App Icon (recommended):** Double-click **`MASAUSTU_KISAYOL_OLUSTUR.bat`** once (or click **`📱 Phone → Create Desktop Icon`** inside the app) to add a real **`PolyOffice Studio`** shortcut on your Desktop that launches cleanly with no terminal window.
+   - **Quick launch:** Double-click **`BASLAT.bat`** (or **`BASLAT_TELEFON.bat`** to start directly with Wi-Fi Phone Access enabled).
+   - **Safe Sandbox / Test Mode** *(separate test profile, external AI calls disabled)*: Double-click **`BASLAT_TEST.bat`**.
+
+3. **Monitor & Reply from Your Phone (Optional, Same Wi-Fi)**
+   - Click **`📱 Phone`** in the top bar → **`Enable Phone Access & Generate QR`** and scan the locally generated QR code with your phone camera. Check live status, quota limits, and send replies right from your phone — turn off anytime in 1 click.
 
 3. **Connect Your Accounts**
    - Go to the **Models** tab.
@@ -158,9 +161,11 @@ Günümüzde çoğu kişi ChatGPT, Gemini, Claude ve yerel yapay zeka modelleri 
    cd PolyOffice-Studio
    ```
 2. **Uygulamayı başlat:**
-   - **En kolay yol:** **`BASLAT.bat`** dosyasına çift tıkla.
-   - **Terminalden:** `python -m polyoffice`
-   - **İzole test / deneme modu:** **`BASLAT_TEST.bat`**
+   - **Masaüstü Uygulaması İkonu (önerilen):** Bir kez **`MASAUSTU_KISAYOL_OLUSTUR.bat`** çalıştır (veya uygulama içinden **`📱 Telefon → Masaüstü Kısayolu Oluştur`**) — siyah CMD penceresi olmadan doğrudan masaüstünden açılan gerçek **`PolyOffice Studio`** ikonu oluşur.
+   - **Hızlı başlatma:** **`BASLAT.bat`** (veya Wi-Fi telefon erişimi açık başlatmak için **`BASLAT_TELEFON.bat`**).
+   - **İzole test / deneme modu:** **`BASLAT_TEST.bat`**.
+3. **Telefondan Takip Et & Yanıt Ver (İsteğe Bağlı, Aynı Wi-Fi):**
+   - Üst çubuktan **`📱 Telefon`** → **`Telefon Erişimini Aç & QR Kod Üret`** tıkla, QR kodu telefon kamerasıyla okut. Canlı görevleri, kotaları ve yanıtları telefondan görüp yeni mesaj gönder; istediğin an tek tıkla kapat.
 3. **Hesaplarını bağla:**
    - **Model** sekmesinden **Yerel CLI'ları Tara** butonuna tıkla veya **`+ Gemini` / `+ GPT` / `+ Claude`** ile tarayıcıdan ek hesaplarını bağla.
 4. **Çalışmaya başla:**

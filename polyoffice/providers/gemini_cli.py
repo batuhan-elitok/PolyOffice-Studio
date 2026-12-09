@@ -29,15 +29,17 @@ from .process_guard import (
 )
 
 GEMINI_CLI_MODELS = (
+    ("auto", "Gemini CLI Otomatik (Önerilen)", 1_048_576, True),
     ("gemini-2.5-pro", "Gemini 2.5 Pro (Gemini CLI)", 1_048_576, True),
-    ("gemini-2.5-flash", "Gemini 2.5 Flash (Gemini CLI)", 1_048_576, True),
-    ("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite (Gemini CLI)", 1_048_576, False),
-    ("default", "Gemini CLI Otomatik", None, True),
+    ("gemini-3.5-flash", "Gemini 3.5 Flash (Gemini CLI)", 1_048_576, True),
+    ("gemini-3.1-flash-lite", "Gemini 3.1 Flash-Lite (Gemini CLI)", 1_048_576, False),
 )
 
 
 def _classify_gemini_stderr(stderr_text: str) -> str:
     low = stderr_text.lower()
+    if any(k in low for k in ("no longer supported", "migrate to the antigravity", "google_cloud_project")):
+        return "gemini_cli_deprecated_individual"
     if any(k in low for k in ("not authenticated", "login required", "oauth", "unauthorized", "401", "credentials")):
         return "gemini_auth_error"
     if any(k in low for k in ("quota", "rate limit", "resource_exhausted", "429", "too many requests")):
@@ -169,8 +171,9 @@ class GeminiCliAdapter:
         return models
 
     def build_argv(self, cmd_prefix: list[str], request: TurnRequest) -> list[str]:
-        argv = [*cmd_prefix, "-p", "", "--output-format", "stream-json"]
-        if request.model and request.model != "default":
+        # Gemini CLI 0.73+ (yargs) rejects empty `-p ""`; pass a minimal non-empty directive + `--skip-trust`.
+        argv = [*cmd_prefix, "-p", "Follow the instructions provided on stdin.", "--skip-trust", "--output-format", "stream-json"]
+        if request.model and request.model not in ("default", "auto"):
             argv += ["-m", request.model]
         if request.session_id:
             argv += ["-r", request.session_id]
@@ -277,6 +280,12 @@ class GeminiCliAdapter:
             )
 
         diag = _classify_gemini_stderr(stderr_text + " " + state["error_msg"])
+        if diag == "gemini_cli_deprecated_individual":
+            raise ProviderAuthError(
+                "Google, bireysel hesaplar için Gemini CLI desteğini Antigravity'ye taşıdı — lütfen Antigravity (agy) hesabını seçin "
+                "(Google Cloud/Enterprise hesabınız varsa GOOGLE_CLOUD_PROJECT tanımlanmalıdır).",
+                reason=diag,
+            )
         if diag == "gemini_auth_error":
             raise ProviderAuthError("Gemini CLI Google oturumu doğrulanamadı. Terminalde `gemini` ile giriş yapın.", reason=diag)
         if diag == "gemini_quota_limit":

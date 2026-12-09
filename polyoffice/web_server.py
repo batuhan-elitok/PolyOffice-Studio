@@ -69,6 +69,7 @@ from .orchestrator import AgentBinding, MultiAgentOrchestrator
 from .pc_fs_tool import PCFilesystemGuard, UndoConflictError
 from .providers import INSTALL_HINTS, ModelSpec, ProviderRegistry, TurnEvent, TurnRequest
 from .providers.process_guard import cli_login_command, profile_env_for_account, sanitized_cli_env
+from .remote_access import RemoteAccessController, is_private_lan_host
 from .second_brain import (
     BRAIN_FENCE_NOTICE,
     PARA_BUCKETS,
@@ -374,6 +375,8 @@ class StudioBackend:
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self.enabled = enabled
         self.token = secrets.token_urlsafe(32)
+        self.remote_token: str = ""
+        self.remote_controller: RemoteAccessController | None = None
         self.db_path = self.base_dir / "demo.sqlite"
 
         self.office_actor = _OfficeActor(self.db_path)
@@ -460,6 +463,51 @@ class StudioBackend:
                 pass
 
         threading.Thread(target=worker, daemon=True, name="polyoffice-discovery").start()
+
+    def create_desktop_shortcut(self) -> dict:
+        """Create a standalone Windows Desktop shortcut (.lnk) launching PolyOffice without a CMD box."""
+        if os.name != "nt":
+            raise ValueError("Masaüstü kısayolu yalnızca Windows üzerinde desteklenir.")
+        repo_dir = Path(__file__).resolve().parent.parent
+        bat = repo_dir / "BASLAT.bat"
+        if not bat.is_file():
+            raise FileNotFoundError("BASLAT.bat bulunamadı.")
+        vbs = repo_dir / "BASLAT_UYGULAMA.vbs"
+        vbs_body = (
+            'Set WshShell = CreateObject("WScript.Shell")\r\n'
+            f'WshShell.CurrentDirectory = "{repo_dir}"\r\n'
+            f'WshShell.Run "cmd.exe /c ""{bat}""", 0, False\r\n'
+        )
+        vbs.write_text(vbs_body, encoding="utf-8")
+        ico = WEB_UI_DIR / "favicon.ico"
+        ps_cmd = (
+            "$ws = New-Object -ComObject WScript.Shell; "
+            "$desk = [Environment]::GetFolderPath('Desktop'); "
+            "$out = Join-Path $desk 'PolyOffice Studio.lnk'; "
+            "$lnk = $ws.CreateShortcut($out); "
+            "$lnk.TargetPath = 'wscript.exe'; "
+            f"$lnk.Arguments = '\"{vbs}\"'; "
+            f"$lnk.WorkingDirectory = '{repo_dir}'; "
+            + (f"$lnk.IconLocation = '{ico},0'; " if ico.is_file() else "")
+            + "$lnk.Description = 'PolyOffice Studio - Coklu AI Masaustu Calisma Alani'; "
+            "$lnk.Save(); Write-Output $out"
+        )
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout or "Kısayol oluşturulamadı.").strip()[:240])
+        lnk_path = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else "Desktop\\PolyOffice Studio.lnk"
+        return {"created": True, "path": lnk_path, "launcher": str(vbs)}
+
+    def remote_status(self) -> dict:
+        if self.remote_controller is None:
+            return {"enabled": False, "ip": "127.0.0.1", "ips": [], "port": 0, "url": "", "qr_svg": "", "started_at": 0}
+        return self.remote_controller.status()
 
     def close(self) -> None:
         self.closed = True
@@ -3173,7 +3221,7 @@ class StudioBackend:
         }
 
 
-def make_handler(backend: StudioBackend):
+def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
     class StudioHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -3190,6 +3238,8 @@ def make_handler(backend: StudioBackend):
                 hostname = host.split("]", 1)[0] + "]"
             else:
                 hostname = host.split(":", 1)[0]
+            if lan_mode:
+                return is_private_lan_host(hostname)
             return hostname in ("127.0.0.1", "localhost", "[::1]")
 
         def _origin_ok(self) -> bool:
@@ -3199,6 +3249,8 @@ def make_handler(backend: StudioBackend):
             if not origin:
                 return True
             parsed = urllib.parse.urlparse(origin)
+            if lan_mode:
+                return parsed.scheme == "http" and is_private_lan_host(parsed.hostname or "")
             return parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost")
 
         def _extract_token(self, query: dict[str, list[str]]) -> str:
@@ -3209,19 +3261,21 @@ def make_handler(backend: StudioBackend):
             if qtok:
                 return qtok
             raw_cookie = self.headers.get("Cookie", "")
+            cookie_name = "po_remote_session" if lan_mode else "po_session"
             if raw_cookie:
                 c = SimpleCookie()
                 try:
                     c.load(raw_cookie)
                 except Exception:
                     pass
-                if "po_session" in c:
-                    return c["po_session"].value.strip()
+                if cookie_name in c:
+                    return c[cookie_name].value.strip()
             return ""
 
         def _authorized(self, query: dict[str, list[str]]) -> bool:
             tok = self._extract_token(query)
-            return bool(tok) and secrets.compare_digest(tok, backend.token)
+            expected = backend.remote_token if lan_mode else backend.token
+            return bool(tok) and bool(expected) and secrets.compare_digest(tok, expected)
 
         def _send_common_headers(self, content_type: str, length: int | None = None, *, extra_headers: list[tuple[str, str]] | None = None):
             self.send_header("Content-Type", content_type)
@@ -3285,7 +3339,10 @@ def make_handler(backend: StudioBackend):
                 ctype = ctype or "application/octet-stream"
             extra = []
             if set_cookie:
-                extra.append(("Set-Cookie", f"po_session={backend.token}; HttpOnly; SameSite=Strict; Path=/"))
+                if lan_mode:
+                    extra.append(("Set-Cookie", f"po_remote_session={backend.remote_token}; HttpOnly; SameSite=Strict; Path=/"))
+                else:
+                    extra.append(("Set-Cookie", f"po_session={backend.token}; HttpOnly; SameSite=Strict; Path=/"))
             self.send_response(200)
             self._send_common_headers(ctype, len(data), extra_headers=extra)
             self.end_headers()
@@ -3363,7 +3420,12 @@ def make_handler(backend: StudioBackend):
                     return
                 if path == "/api/bootstrap":
                     proj = (query.get("project") or [None])[0]
-                    self._send_json(backend.bootstrap(proj))
+                    boot = backend.bootstrap(proj)
+                    boot["remote"] = {**backend.remote_status(), "client_is_remote": lan_mode}
+                    self._send_json(boot)
+                    return
+                if path == "/api/remote/status":
+                    self._send_json({**backend.remote_status(), "client_is_remote": lan_mode})
                     return
                 if path == "/api/policy":
                     self._send_json({"policy": backend.policy_store.load().to_dict()})
@@ -3821,7 +3883,50 @@ def make_handler(backend: StudioBackend):
                     self._send_json(backend.brain_import_from_memory(proj))
                     return
 
+                if path == "/api/remote/enable":
+                    if lan_mode:
+                        self._send_error_json("Uzak erişim ayarı yalnızca bilgisayar ekranından değiştirilebilir.", 403)
+                        return
+                    if backend.remote_controller is None:
+                        raise ValueError("Uzak erişim denetleyicisi başlatılmamış.")
+                    st = backend.remote_controller.enable(port=int(body.get("port") or 0))
+                    backend.sse.publish("remote_updated", {"enabled": st["enabled"], "port": st["port"]})
+                    self._send_json({**st, "client_is_remote": False})
+                    return
+
+                if path == "/api/remote/disable":
+                    if lan_mode:
+                        self._send_error_json("Uzak erişim ayarı yalnızca bilgisayar ekranından değiştirilebilir.", 403)
+                        return
+                    if backend.remote_controller is None:
+                        raise ValueError("Uzak erişim denetleyicisi başlatılmamış.")
+                    st = backend.remote_controller.disable()
+                    backend.sse.publish("remote_updated", {"enabled": False, "port": 0})
+                    self._send_json({**st, "client_is_remote": False})
+                    return
+
+                if path == "/api/remote/rotate":
+                    if lan_mode:
+                        self._send_error_json("Token yenileme yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    if backend.remote_controller is None:
+                        raise ValueError("Uzak erişim denetleyicisi başlatılmamış.")
+                    st = backend.remote_controller.rotate_token()
+                    backend.sse.publish("remote_updated", {"enabled": st["enabled"], "port": st["port"], "rotated": True})
+                    self._send_json({**st, "client_is_remote": False})
+                    return
+
+                if path == "/api/desktop/shortcut":
+                    if lan_mode:
+                        self._send_error_json("Masaüstü kısayolu yalnızca bilgisayardan oluşturulabilir.", 403)
+                        return
+                    self._send_json(backend.create_desktop_shortcut())
+                    return
+
                 if path == "/api/agent/roots":
+                    if lan_mode:
+                        self._send_error_json("PC klasör izinleri güvenlik gereği yalnızca bilgisayar ekranından değiştirilebilir.", 403)
+                        return
                     root_item = backend.pc_fs.add_root(
                         str(body.get("path") or ""),
                         label=str(body.get("label") or ""),
@@ -3832,6 +3937,9 @@ def make_handler(backend: StudioBackend):
                     return
 
                 if path.startswith("/api/agent/roots/") and path.endswith("/update"):
+                    if lan_mode:
+                        self._send_error_json("PC klasör izinleri güvenlik gereği yalnızca bilgisayar ekranından değiştirilebilir.", 403)
+                        return
                     rid = urllib.parse.unquote(path[len("/api/agent/roots/") : -len("/update")])
                     kwargs = {}
                     if "label" in body:
@@ -3844,6 +3952,9 @@ def make_handler(backend: StudioBackend):
                     return
 
                 if path == "/api/agent/pick-folder":
+                    if lan_mode:
+                        self._send_error_json("Klasör seçici yalnızca bilgisayar ekranında açılabilir.", 403)
+                        return
                     self._send_json(backend.pick_pc_folder_dialog())
                     return
 
@@ -3924,6 +4035,9 @@ def make_handler(backend: StudioBackend):
                     self._send_json(backend.brain_delete(nid))
                     return
                 if path.startswith("/api/agent/roots/"):
+                    if lan_mode:
+                        self._send_error_json("PC klasör izinleri güvenlik gereği yalnızca bilgisayar ekranından değiştirilebilir.", 403)
+                        return
                     rid = urllib.parse.unquote(path[len("/api/agent/roots/"):])
                     ok = backend.pc_fs.remove_root(rid)
                     if not ok:
@@ -3941,11 +4055,13 @@ def make_handler(backend: StudioBackend):
 
 
 class StudioServer:
-    """Lifecycle wrapper around ThreadingHTTPServer + StudioBackend."""
+    """Lifecycle wrapper around ThreadingHTTPServer + StudioBackend + optional opt-in LAN remote server."""
 
     def __init__(self, base_dir: Path, *, port: int = 0, enabled: bool = True, vault_dir: Path | None = None):
         self.backend = StudioBackend(base_dir, enabled=enabled, vault_dir=vault_dir)
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(self.backend))
+        self.remote = RemoteAccessController(self.backend, make_handler)
+        self.backend.remote_controller = self.remote
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(self.backend, lan_mode=False))
         self.httpd.daemon_threads = True
         self.port = int(self.httpd.server_address[1])
         self._thread: threading.Thread | None = None
@@ -3966,6 +4082,10 @@ class StudioServer:
 
     def stop(self) -> None:
         try:
+            self.remote.disable()
+        except Exception:
+            pass
+        try:
             self.httpd.shutdown()
             self.httpd.server_close()
         except Exception:
@@ -3974,30 +4094,58 @@ class StudioServer:
 
 
 def _find_chromium_app_browser() -> str | None:
+    """Prefer Chrome (zero Edge Copilot/Compose popups) and fall back cleanly to Edge."""
     if os.name == "nt":
         candidates = (
-            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
-            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
             Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Google" / "Chrome" / "Application" / "chrome.exe",
             Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Google" / "Chrome" / "Application" / "chrome.exe",
             Path(os.environ.get("LOCALAPPDATA", "")) / "Google" / "Chrome" / "Application" / "chrome.exe",
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
         )
         for p in candidates:
             if p.is_file():
                 return str(p)
-    for name in ("msedge", "google-chrome", "chromium", "chromium-browser"):
+    for name in ("google-chrome", "chromium", "chromium-browser", "msedge"):
         found = shutil.which(name)
         if found:
             return found
     return None
 
 
+def _suppress_edge_compose_prefs(profile_dir: Path) -> None:
+    """Disable Microsoft Edge's built-in Compose/Copilot blue-pencil bubble in the isolated app profile."""
+    try:
+        def_dir = profile_dir / "Default"
+        def_dir.mkdir(parents=True, exist_ok=True)
+        pref_path = def_dir / "Preferences"
+        prefs: dict = {}
+        if pref_path.is_file():
+            try:
+                prefs = json.loads(pref_path.read_text(encoding="utf-8", errors="ignore"))
+                if not isinstance(prefs, dict):
+                    prefs = {}
+            except ValueError:
+                prefs = {}
+        prefs.setdefault("edge_compose", {})["enabled"] = False
+        prefs.setdefault("compose", {})["proactive_nudge_enabled"] = False
+        prefs.setdefault("browser", {})["show_hub_apps_tower"] = False
+        prefs.setdefault("edge", {})["text_prediction_enabled"] = False
+        prefs.setdefault("edge", {})["mini_menu_enabled"] = False
+        pref_path.write_text(json.dumps(prefs, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def launch_desktop_window(url: str, data_dir: Path) -> subprocess.Popen | None:
-    """Open PolyOffice Studio in a maximized native Edge/Chrome desktop app window."""
+    """Open PolyOffice Studio in a clean, maximized standalone desktop app window (no Edge Compose popups)."""
     browser = _find_chromium_app_browser()
     if browser:
         profile_dir = data_dir / "studio-app-profile"
         profile_dir.mkdir(parents=True, exist_ok=True)
+        is_edge = Path(browser).name.lower().startswith("msedge")
+        if is_edge:
+            _suppress_edge_compose_prefs(profile_dir)
         args = [
             browser,
             f"--app={url}",
@@ -4006,6 +4154,7 @@ def launch_desktop_window(url: str, data_dir: Path) -> subprocess.Popen | None:
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-extensions",
+            "--disable-features=msEdgeCompose,msComposeTextArea,msEdgeTextPrediction,msEdgeMiniMenu,msEdgeSidebarV2,msEdgeHoverCard,ComposeProactiveNudge",
         ]
         kwargs: dict = {}
         if os.name == "nt":
@@ -4026,6 +4175,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-dir", type=Path, help="İzole veri klasörü (test modu)")
     parser.add_argument("--port", type=int, default=-1, help="Yerel 127.0.0.1 portu (varsayılan: 18765, meşgulse otomatik)")
     parser.add_argument("--no-browser", action="store_true", help="Tarayıcı penceresi açmadan yalnız sunucuyu başlat")
+    parser.add_argument("--lan", action="store_true", help="Aynı Wi-Fi/LAN üzerinden güvenli telefon erişimini aç")
     args = parser.parse_args(argv)
 
     base = args.data_dir or (
@@ -4057,6 +4207,9 @@ def main(argv: list[str] | None = None) -> int:
             server = StudioServer(base, port=args.port, enabled=enabled)
         server.start(background_discovery=enabled)
         print(f"PolyOffice Studio v{__version__} hazır: {server.url}", flush=True)
+        if args.lan:
+            rst = server.remote.enable()
+            print(f"[Telefon / LAN Erişimi AÇIK] {rst['url']}", flush=True)
         proc = None
         t0 = time.monotonic()
         if not args.no_browser:

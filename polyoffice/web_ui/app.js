@@ -18,6 +18,8 @@
     activeChatId: null,
     activeChat: null,
     directChatStreaming: {}, // { chatId: { askId, text, thinking, model, accountLabel } }
+    chatErrors: {}, // { chatId: { error, prompt, at } }
+    remote: null,
     memories: [],
     brainNotes: [],
     brainStats: null,
@@ -250,14 +252,29 @@
   // =========================================================================
   // NAVIGATION & GLOBAL STATUS
   // =========================================================================
+  function closeMobileDrawers() {
+    document.body.classList.remove('mob-left-open', 'mob-right-open');
+    if ($('mobileDrawerScrim')) $('mobileDrawerScrim').classList.add('hidden');
+  }
+
+  function syncMobileNavActive(view) {
+    document.querySelectorAll('.mob-nav-btn').forEach((b) => {
+      const target = b.dataset.mobNav;
+      const isLeftOpen = document.body.classList.contains('mob-left-open');
+      b.classList.toggle('active', target === 'chats' ? isLeftOpen : !isLeftOpen && target === view);
+    });
+  }
+
   function setView(view) {
     state.view = view;
+    closeMobileDrawers();
     document.querySelectorAll('.act-btn').forEach((b) => {
       b.classList.toggle('active', b.dataset.view === view);
     });
     document.querySelectorAll('.screen').forEach((s) => {
       s.classList.toggle('active', s.id === `view-${view}`);
     });
+    syncMobileNavActive(view);
     if (view === 'live') loadJobs(state.currentJobId);
     if (view === 'files') {
       loadFiles();
@@ -283,6 +300,8 @@
     const q = requestedProject ? `?project=${encodeURIComponent(requestedProject)}` : '';
     const data = await api(`/api/bootstrap${q}`);
     state.bootstrap = data;
+    state.remote = data.remote || null;
+    syncRemoteAccessPill();
     state.policy = data.policy || state.policy || {
       mode: 'all_except_blocked',
       disabled_families: [],
@@ -947,6 +966,8 @@
     es.addEventListener('providers_updated', async () => {
       const data = await api(`/api/bootstrap?project=${encodeURIComponent(state.project)}`);
       state.bootstrap = data;
+    state.remote = data.remote || null;
+    syncRemoteAccessPill();
       updateModelSelectors();
       updateTopbarQuotaAndCounts();
       renderPlannerQuickStats();
@@ -1110,6 +1131,8 @@
       try {
         const data = await api(`/api/bootstrap?project=${encodeURIComponent(state.project)}`);
         state.bootstrap = data;
+    state.remote = data.remote || null;
+    syncRemoteAccessPill();
         updateModelSelectors();
         renderPlannerQuickStats();
         renderActiveChatSkills();
@@ -1140,6 +1163,7 @@
       if (!cur || cur.askId === 'pending' || !d.ask_id || cur.askId === d.ask_id) {
         delete state.directChatStreaming[d.chat_id];
       }
+      delete state.chatErrors[d.chat_id];
       if (d.chat_id === state.activeChatId) syncStreamingStopButtons(d.chat_id);
       if (d.project === state.project) {
         if (d.chat_id === state.activeChatId && d.chat) {
@@ -1156,9 +1180,20 @@
       const cur = state.directChatStreaming[d.chat_id];
       if (cur && cur.askId !== 'pending' && d.ask_id && cur.askId !== d.ask_id) return;
       delete state.directChatStreaming[d.chat_id];
+      state.chatErrors[d.chat_id] = { error: String(d.error || 'Bilinmeyen hata'), at: Date.now() };
       if (d.chat_id === state.activeChatId) syncStreamingStopButtons(d.chat_id);
-      toast(`${d.error}`, 'err', 6000);
-      if (d.chat_id === state.activeChatId) renderChatThread();
+      toast(`${d.error}`, 'err', 7000);
+      if (d.chat_id === state.activeChatId) {
+        renderChatThread();
+        scrollChatToBottom(true);
+      }
+    });
+
+    es.addEventListener('remote_updated', async () => {
+      try {
+        state.remote = await api('/api/remote/status');
+        syncRemoteAccessPill();
+      } catch {}
     });
 
     es.addEventListener('job_pausing', () => {
@@ -1220,9 +1255,13 @@
       const cur = state.agentStreaming[d.chat_id];
       if (cur && cur.runId !== 'pending' && d.run_id && cur.runId !== d.run_id) return;
       delete state.agentStreaming[d.chat_id];
+      state.chatErrors[d.chat_id] = { error: `Agent: ${d.error || 'Bilinmeyen hata'}`, at: Date.now() };
       if (d.chat_id === state.activeChatId) syncStreamingStopButtons(d.chat_id);
-      toast(`Agent: ${d.error}`, 'err', 6500);
-      if (d.chat_id === state.activeChatId) renderChatThread();
+      toast(`Agent: ${d.error}`, 'err', 7000);
+      if (d.chat_id === state.activeChatId) {
+        renderChatThread();
+        scrollChatToBottom(true);
+      }
     });
 
     es.addEventListener('agent_fs_updated', async () => {
@@ -2299,7 +2338,10 @@
       renderInlinePlanReadyCard();
       syncStreamingStopButtons(chat.id);
       scrollChatToBottom(true);
-      if (!silent) setView('planner');
+      if (!silent) {
+        closeMobileDrawers();
+        setView('planner');
+      }
     } catch (err) {
       if (!silent) toast(err.message, 'err');
     }
@@ -2391,6 +2433,7 @@
         created_at: Math.floor(Date.now() / 1000),
       });
     }
+    delete state.chatErrors[cid];
     state.directChatStreaming[cid] = {
       askId: 'pending',
       text: '',
@@ -2988,7 +3031,54 @@
         </article>`;
     }
 
+    const errChatId = chat?.id || state.activeChatId;
+    const chatErr = errChatId ? state.chatErrors[errChatId] : null;
+    if (chatErr && !stream && !agentStream) {
+      const isEn = curLang() === 'en';
+      const mentionsAgy = /antigravity/i.test(chatErr.error || '');
+      const agyAcc = (state.bootstrap?.accounts || []).find((a) => a.kind === 'antigravity_cli');
+      html += `
+        <div class="chat-error-card" role="alert">
+          <div class="chat-error-head">
+            <span>⚠ ${isEn ? 'Model Request Failed' : 'Model İsteği Başarısız Oldu'}</span>
+            <button type="button" class="icon-btn" id="btnDismissChatErr" title="${isEn ? 'Dismiss' : 'Kapat'}" style="width:24px;height:24px;">✕</button>
+          </div>
+          <div class="chat-error-msg">${esc(chatErr.error)}</div>
+          <div class="chat-error-actions">
+            <button type="button" class="btn btn-sm btn-secondary" id="btnRetryLastPrompt">↻ ${isEn ? 'Load Last Message to Retry' : 'Son Mesajı Kutuya Al'}</button>
+            ${mentionsAgy && agyAcc ? `<button type="button" class="btn btn-sm btn-emerald" id="btnSwitchToAgyErr">⚡ ${isEn ? 'Switch to Antigravity' : "Antigravity'ye Geç"}</button>` : ''}
+          </div>
+        </div>`;
+    }
+
     list.innerHTML = html;
+    if ($('btnDismissChatErr')) {
+      $('btnDismissChatErr').onclick = () => {
+        delete state.chatErrors[errChatId];
+        renderChatThread();
+      };
+    }
+    if ($('btnRetryLastPrompt')) {
+      $('btnRetryLastPrompt').onclick = () => {
+        const lastUser = [...msgs].reverse().find((m) => m.role === 'user');
+        if (lastUser?.content) {
+          $('goalInput').value = lastUser.content;
+          autoSizeGoalInput();
+          $('goalInput').focus();
+        }
+        delete state.chatErrors[errChatId];
+        renderChatThread();
+      };
+    }
+    if ($('btnSwitchToAgyErr')) {
+      $('btnSwitchToAgyErr').onclick = () => {
+        const agyAcc = (state.bootstrap?.accounts || []).find((a) => a.kind === 'antigravity_cli');
+        if (agyAcc) {
+          delete state.chatErrors[errChatId];
+          useAccountInComposer(agyAcc.id);
+        }
+      };
+    }
     list.querySelectorAll('[data-undo-bak]').forEach((btn) => {
       btn.onclick = () => undoAgentBackup(btn.dataset.undoBak);
     });
@@ -6610,13 +6700,59 @@
     };
     $('quotaMiniBtn').onclick = () => setView('providers');
 
+    if ($('btnRemoteAccess')) {
+      $('btnRemoteAccess').onclick = () => openRemoteAccessModal();
+    }
+
+    // Mobile Bottom Navigation & Slide-Over Drawer
+    const toggleMobLeftDrawer = () => {
+      const opening = !document.body.classList.contains('mob-left-open');
+      closeMobileDrawers();
+      if (opening) {
+        $('explorerPane').classList.remove('hidden');
+        document.body.classList.add('mob-left-open');
+        if ($('mobileDrawerScrim')) $('mobileDrawerScrim').classList.remove('hidden');
+      }
+      syncMobileNavActive(state.view);
+    };
+    if ($('mobileDrawerScrim')) {
+      $('mobileDrawerScrim').onclick = () => {
+        closeMobileDrawers();
+        syncMobileNavActive(state.view);
+      };
+    }
+    document.querySelectorAll('.mob-nav-btn').forEach((btn) => {
+      btn.onclick = () => {
+        const target = btn.dataset.mobNav;
+        if (target === 'chats') {
+          toggleMobLeftDrawer();
+        } else {
+          setView(target);
+        }
+      };
+    });
+
     // Toggle sidebars
     $('btnToggleExplorer').onclick = () => {
+      if (window.innerWidth <= 768) {
+        toggleMobLeftDrawer();
+        return;
+      }
       state.userToggledExplorer = true;
       const hidden = $('explorerPane').classList.toggle('hidden');
       $('btnToggleExplorer').classList.toggle('active', !hidden);
     };
     $('btnToggleObserver').onclick = () => {
+      if (window.innerWidth <= 768) {
+        const opening = !document.body.classList.contains('mob-right-open');
+        closeMobileDrawers();
+        if (opening) {
+          $('observerPane').classList.remove('hidden');
+          document.body.classList.add('mob-right-open');
+          if ($('mobileDrawerScrim')) $('mobileDrawerScrim').classList.remove('hidden');
+        }
+        return;
+      }
       state.userToggledObserver = true;
       const hidden = $('observerPane').classList.toggle('hidden');
       $('btnToggleObserver').classList.toggle('active', !hidden);
@@ -7313,6 +7449,146 @@
       menu.style.left = `${Math.max(8, x)}px`;
       menu.style.top = `${Math.max(8, y)}px`;
     });
+  }
+
+  function syncRemoteAccessPill() {
+    const btn = $('btnRemoteAccess');
+    const txt = $('remoteBtnText');
+    if (!btn || !txt) return;
+    const isEn = curLang() === 'en';
+    const rem = state.remote || {};
+    const active = Boolean(rem.enabled);
+    btn.classList.toggle('is-active', active);
+    if (rem.client_is_remote) {
+      txt.textContent = isEn ? '📱 Connected' : '📱 Bağlı';
+    } else if (active) {
+      txt.textContent = isEn ? '📱 Phone ON' : '📱 Telefon Açık';
+    } else {
+      txt.textContent = isEn ? '📱 Phone' : '📱 Telefon';
+    }
+  }
+
+  async function openRemoteAccessModal() {
+    const isEn = curLang() === 'en';
+    try {
+      state.remote = await api('/api/remote/status');
+      syncRemoteAccessPill();
+    } catch {}
+    const rem = state.remote || {};
+    const isRemoteClient = Boolean(rem.client_is_remote);
+    const active = Boolean(rem.enabled);
+
+    const renderBody = () => {
+      if (isRemoteClient) {
+        return `
+          <div style="padding:10px 12px;border-radius:10px;background:rgba(52,211,153,0.1);border:1px solid rgba(52,211,153,0.3);margin-bottom:10px;">
+            <strong style="color:#6ee7b7;">✓ ${isEn ? 'Connected to your PC over private Wi-Fi / LAN' : 'Bilgisayarındaki PolyOffice sunucusuna özel Wi-Fi / LAN üzerinden bağlısın'}</strong>
+            <div class="muted-sm" style="margin-top:4px;">${isEn ? 'You can view live status, check quotas, read answers, and send new replies from your phone. PC folder permissions stay locked to the desktop screen for security.' : 'Canlı durumu, kotaları ve gelen yanıtları izleyebilir, yeni mesaj veya yanıt gönderebilirsin. Güvenlik gereği PC klasör izinleri yalnızca bilgisayar ekranından değiştirilebilir.'}</div>
+          </div>`;
+      }
+      const qrBlock = active
+        ? `
+          <div class="remote-qr-box">
+            <span class="pill pill-emerald">${isEn ? 'LIVE ON PRIVATE WI-FI / LAN' : 'ÖZEL WI-FI / LAN ÜZERİNDE AKTİF'} · :${esc(rem.port)}</span>
+            <div class="remote-qr-frame">${rem.qr_svg || ''}</div>
+            <div class="remote-url-box mono">${esc(rem.url || '')}</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
+              <button type="button" class="btn btn-sm btn-secondary" id="_remCopyUrl">📋 ${isEn ? 'Copy Link' : 'Linki Kopyala'}</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="_remRotate">↻ ${isEn ? 'Rotate Token' : 'Kodu Yenile'}</button>
+              <button type="button" class="btn btn-sm btn-danger" id="_remDisable">⏹ ${isEn ? 'Turn Off' : 'Erişimi Kapat'}</button>
+            </div>
+            <div class="muted-sm" style="text-align:center;line-height:1.45;">
+              ${isEn
+                ? 'Scan the QR code with your phone camera (on the same Wi-Fi). If Windows Firewall prompts, allow Private Networks.'
+                : 'Aynı Wi-Fi’daki telefonunun kamerasıyla QR kodu okut — doğrudan giriş yapar. Windows Güvenlik Duvarı sorarsa "Özel ağlar" iznini onayla.'}
+            </div>
+          </div>`
+        : `
+          <div style="padding:12px 14px;border-radius:10px;background:var(--bg-void);border:1px solid var(--border-subtle);margin-bottom:12px;">
+            <div style="font-weight:700;margin-bottom:6px;">📱 ${isEn ? 'Monitor & Reply from Your Phone (Wi-Fi / LAN)' : 'Telefondan Takip Et & Yanıt Ver (Aynı Wi-Fi)'}</div>
+            <p class="muted-sm" style="margin:0 0 10px;line-height:1.5;">
+              ${isEn
+                ? 'By default PolyOffice runs strictly on 127.0.0.1. Turn this on whenever you want to track tasks, check model limits, and send replies from your phone over private Wi-Fi using a revocable token + QR code.'
+                : 'PolyOffice varsayılan olarak yalnızca 127.0.0.1’de kapalı çalışır. İstediğinde tek tıkla açıp aynı Wi-Fi’daki telefonundan limitleri, canlı akışı ve gelen yanıtları takip edebilir, telefondan yeni mesaj gönderebilirsin. İstediğin an tek tıkla kapatırsın.'}
+            </p>
+            <button type="button" class="btn btn-emerald" id="_remEnable" style="width:100%;">▶ ${isEn ? 'Enable Phone Access & Generate QR' : 'Telefon Erişimini Aç & QR Kod Üret'}</button>
+          </div>`;
+
+      const desktopBlock = `
+        <div style="padding:12px 14px;border-radius:10px;background:var(--bg-void);border:1px solid var(--border-subtle);margin-top:10px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <div>
+              <div style="font-weight:700;font-size:13px;">🖥 ${isEn ? 'Standalone Desktop App Shortcut' : 'Ayrı Masaüstü Uygulaması Kısayolu'}</div>
+              <div class="muted-sm" style="margin-top:2px;">${isEn ? 'Adds a "PolyOffice Studio" icon on your Desktop (opens cleanly with zero CMD box).' : 'Masaüstüne kendi ikonuyla "PolyOffice Studio" kısayolu ekler (siyah CMD kutusu olmadan açılır).'}</div>
+            </div>
+            <button type="button" class="btn btn-sm btn-secondary" id="_btnCreateShortcut">${isEn ? 'Create Desktop Icon' : 'Masaüstü Kısayolu Oluştur'}</button>
+          </div>
+        </div>`;
+      return qrBlock + desktopBlock;
+    };
+
+    openModal(
+      isEn ? 'Phone Access & Desktop App' : 'Telefon Erişimi & Masaüstü Uygulaması',
+      renderBody(),
+      `<button type="button" class="btn btn-ghost" id="_remClose">${esc(t('help.close'))}</button>`
+    );
+
+    if ($('_remClose')) $('_remClose').onclick = closeModal;
+    if ($('_remEnable')) {
+      $('_remEnable').onclick = async () => {
+        $('_remEnable').disabled = true;
+        try {
+          state.remote = await api('/api/remote/enable', { method: 'POST', body: {} });
+          syncRemoteAccessPill();
+          toast(isEn ? 'Phone access enabled!' : 'Telefon erişimi açıldı! QR kodu telefonla okutabilirsin.', 'ok', 4200);
+          openRemoteAccessModal();
+        } catch (err) {
+          toast(err.message, 'err', 5500);
+          $('_remEnable').disabled = false;
+        }
+      };
+    }
+    if ($('_remDisable')) {
+      $('_remDisable').onclick = async () => {
+        try {
+          state.remote = await api('/api/remote/disable', { method: 'POST', body: {} });
+          syncRemoteAccessPill();
+          toast(isEn ? 'Phone access turned off.' : 'Telefon erişimi kapatıldı.', 'ok');
+          openRemoteAccessModal();
+        } catch (err) {
+          toast(err.message, 'err', 5000);
+        }
+      };
+    }
+    if ($('_remRotate')) {
+      $('_remRotate').onclick = async () => {
+        try {
+          state.remote = await api('/api/remote/rotate', { method: 'POST', body: {} });
+          syncRemoteAccessPill();
+          toast(isEn ? 'Pairing token rotated — old phone sessions revoked.' : 'Eşleştirme kodu yenilendi — eski telefon oturumları iptal edildi.', 'ok', 4500);
+          openRemoteAccessModal();
+        } catch (err) {
+          toast(err.message, 'err', 5000);
+        }
+      };
+    }
+    if ($('_remCopyUrl')) {
+      $('_remCopyUrl').onclick = () => copyPlainText(rem.url || '', $('_remCopyUrl'));
+    }
+    if ($('_btnCreateShortcut')) {
+      $('_btnCreateShortcut').onclick = async () => {
+        const b = $('_btnCreateShortcut');
+        b.disabled = true;
+        try {
+          const res = await api('/api/desktop/shortcut', { method: 'POST', body: {} });
+          toast(isEn ? `Desktop shortcut created: ${res.path}` : `Masaüstü kısayolu oluşturuldu: ${res.path}`, 'ok', 5000);
+        } catch (err) {
+          toast(err.message, 'err', 5500);
+        } finally {
+          b.disabled = false;
+        }
+      };
+    }
   }
 
   async function init() {

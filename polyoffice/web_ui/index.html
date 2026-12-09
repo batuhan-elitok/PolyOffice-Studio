@@ -56,6 +56,11 @@
           <span id="quotaMiniText">Kota</span>
         </button>
 
+        <button id="btnRemoteAccess" class="btn-remote-pill" title="Telefondan Bağlan (Wi-Fi / LAN QR Kod) &amp; Masaüstü Kısayolu">
+          <span class="remote-pill-dot"></span>
+          <span id="remoteBtnText">📱 Telefon</span>
+        </button>
+
         <div id="langToggle" class="lang-toggle" role="group" aria-label="Language / Dil">
           <button type="button" class="lang-btn active" data-lang="tr">TR</button>
           <button type="button" class="lang-btn" data-lang="en">EN</button>
@@ -401,7 +406,7 @@
                 <div id="chatActiveSkillsStrip" class="chat-skills-strip hidden" aria-label="Aktif sohbet Skill'leri"></div>
 
                 <div class="composer-input-row">
-                  <textarea id="goalInput" class="composer-textarea dock-textarea" rows="2" placeholder="Mesajını yaz… (Enter gönder · Shift+Enter alt satır)"></textarea>
+                  <textarea id="goalInput" class="composer-textarea dock-textarea" rows="2" spellcheck="false" autocomplete="off" data-ms-editor="false" placeholder="Mesajını yaz… (Enter gönder · Shift+Enter alt satır)"></textarea>
                   <div class="composer-actions dock-actions">
                     <button id="btnPlanLocal" class="btn btn-sm btn-ghost team-only-ctrl" data-i18n="composer.quick_plan">Hızlı Plan</button>
                     <button id="btnPlanAI" class="btn btn-sm btn-secondary team-only-ctrl">
@@ -840,11 +845,32 @@
         </div>
 
         <div class="obs-composer">
-          <textarea id="observerInput" class="obs-textarea" rows="2" placeholder="Proje hakkında sor… (Enter gönderir)" data-i18n-placeholder="obs.ph"></textarea>
+          <textarea id="observerInput" class="obs-textarea" rows="2" spellcheck="false" autocomplete="off" data-ms-editor="false" placeholder="Proje hakkında sor… (Enter gönderir)" data-i18n-placeholder="obs.ph"></textarea>
           <button id="btnObserverSend" class="obs-send-btn" title="Gönder">↑</button>
         </div>
       </aside>
     </div>
+
+    <!-- MOBILE SLIDE-OVER DRAWER SCRIM & BOTTOM TAB BAR (Phones <= 768px) -->
+    <div id="mobileDrawerScrim" class="mobile-drawer-scrim hidden" aria-hidden="true"></div>
+    <nav id="mobileBottomNav" class="mobile-bottom-nav" aria-label="Mobil Gezinme">
+      <button type="button" class="mob-nav-btn active" data-mob-nav="planner">
+        <span class="mob-nav-ic">💬</span>
+        <span>Sohbet</span>
+      </button>
+      <button type="button" class="mob-nav-btn" data-mob-nav="live">
+        <span class="mob-nav-ic">⚡</span>
+        <span>Akış</span>
+      </button>
+      <button type="button" class="mob-nav-btn" data-mob-nav="providers">
+        <span class="mob-nav-ic">📊</span>
+        <span>Limitler</span>
+      </button>
+      <button type="button" class="mob-nav-btn" data-mob-nav="chats">
+        <span class="mob-nav-ic">📁</span>
+        <span>Sohbetler</span>
+      </button>
+    </nav>
 
     <!-- SLIM VS CODE STATUS BAR -->
     <footer class="statusbar">
