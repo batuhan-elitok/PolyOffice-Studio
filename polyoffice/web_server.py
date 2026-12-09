@@ -3353,10 +3353,33 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                     return c[cookie_name].value.strip()
             return ""
 
+        def _client_ip(self) -> str:
+            addr = getattr(self, "client_address", None)
+            return str(addr[0]) if isinstance(addr, tuple) and addr else "unknown"
+
+        def _lan_rate_limited(self) -> int:
+            if not lan_mode or backend.remote_controller is None:
+                return 0
+            locked, retry_s = backend.remote_controller.auth_guard.is_locked(self._client_ip())
+            return retry_s if locked else 0
+
         def _authorized(self, query: dict[str, list[str]]) -> bool:
+            if lan_mode and backend.remote_controller is not None:
+                locked, _ = backend.remote_controller.auth_guard.is_locked(self._client_ip())
+                if locked:
+                    return False
             tok = self._extract_token(query)
             expected = backend.remote_token if lan_mode else backend.token
-            return bool(tok) and bool(expected) and secrets.compare_digest(tok, expected)
+            ok = bool(tok) and bool(expected) and secrets.compare_digest(tok, expected)
+            if lan_mode and backend.remote_controller is not None:
+                ip = self._client_ip()
+                if ok:
+                    backend.remote_controller.auth_guard.record_success(
+                        ip, self.headers.get("User-Agent", "")
+                    )
+                else:
+                    backend.remote_controller.auth_guard.record_failure(ip)
+            return ok
 
         def _send_common_headers(self, content_type: str, length: int | None = None, *, extra_headers: list[tuple[str, str]] | None = None):
             self.send_header("Content-Type", content_type)
@@ -3474,7 +3497,13 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                 return
 
             if path == "/" or path == "/index.html":
+                if self._lan_rate_limited():
+                    self._send_error_json("Çok fazla hatalı erişim denemesi; lütfen biraz sonra tekrar deneyin.", 429)
+                    return
                 if not self._authorized(query):
+                    if self._lan_rate_limited():
+                        self._send_error_json("Çok fazla hatalı erişim denemesi; IP geçici olarak engellendi.", 429)
+                        return
                     self.send_response(401)
                     body = b"<h1>401 Unauthorized</h1><p>PolyOffice Studio must be opened via its authenticated local launcher URL.</p>"
                     self._send_common_headers("text/html; charset=utf-8", len(body))
@@ -3485,13 +3514,22 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                 return
 
             if path.startswith("/assets/"):
+                if self._lan_rate_limited():
+                    self._send_error_json("Çok fazla hatalı erişim denemesi.", 429)
+                    return
                 if not self._authorized(query):
                     self._send_error_json("Yetkisiz erişim.", 401)
                     return
                 self._serve_static(path[len("/assets/"):])
                 return
 
+            if self._lan_rate_limited():
+                self._send_error_json("Çok fazla hatalı erişim denemesi; lütfen biraz sonra tekrar deneyin.", 429)
+                return
             if not self._origin_ok() or not self._authorized(query):
+                if self._lan_rate_limited():
+                    self._send_error_json("Çok fazla hatalı erişim denemesi; IP geçici olarak engellendi.", 429)
+                    return
                 self._send_error_json("Yetkisiz erişim.", 401)
                 return
 
@@ -3646,7 +3684,13 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
             path = parsed.path
             query = urllib.parse.parse_qs(parsed.query)
 
+            if self._lan_rate_limited():
+                self._send_error_json("Çok fazla hatalı erişim denemesi; lütfen biraz sonra tekrar deneyin.", 429)
+                return
             if not self._origin_ok() or not self._authorized(query):
+                if self._lan_rate_limited():
+                    self._send_error_json("Çok fazla hatalı erişim denemesi; IP geçici olarak engellendi.", 429)
+                    return
                 self._send_error_json("Yetkisiz erişim.", 401)
                 return
 
@@ -4142,7 +4186,13 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
             path = parsed.path
             query = urllib.parse.parse_qs(parsed.query)
 
+            if self._lan_rate_limited():
+                self._send_error_json("Çok fazla hatalı erişim denemesi; lütfen biraz sonra tekrar deneyin.", 429)
+                return
             if not self._origin_ok() or not self._authorized(query):
+                if self._lan_rate_limited():
+                    self._send_error_json("Çok fazla hatalı erişim denemesi; IP geçici olarak engellendi.", 429)
+                    return
                 self._send_error_json("Yetkisiz erişim.", 401)
                 return
 

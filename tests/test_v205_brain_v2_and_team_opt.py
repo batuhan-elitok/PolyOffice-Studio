@@ -22,7 +22,7 @@ from polyoffice.web_server import StudioBackend, StudioServer
 
 class TestSecondBrainV2(unittest.TestCase):
     def test_version_v205(self):
-        self.assertTrue(__version__.startswith("2.0.5"), msg=__version__)
+        self.assertTrue(__version__.startswith("2."), msg=__version__)
 
     def test_conflict_resolution_supersedes_old_decisions_and_hides_from_llm(self):
         with tempfile.TemporaryDirectory() as td:

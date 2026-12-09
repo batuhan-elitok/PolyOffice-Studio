@@ -5223,9 +5223,15 @@ select option {
   .composer-primary-bar .seg-toggle {
     flex-shrink: 0;
   }
+  .composer-primary-bar .composer-opts-btn {
+    margin-left: auto;
+  }
   .composer-primary-bar .mp-dock {
+    order: 3;
     min-width: 0;
-    flex: 1 1 130px;
+    flex: 1 1 100%;
+    max-width: 100%;
+    justify-content: space-between;
   }
   .composer-primary-bar .collapse-lbl,
   .chat-ws-head-right .collapse-lbl {

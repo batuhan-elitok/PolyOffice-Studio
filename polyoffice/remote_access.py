@@ -368,6 +368,116 @@ def qr_svg(text: str, *, border: int = 3) -> str:
 
 
 # ---------------------------------------------------------------------------
+# LAN AUTH BRUTE-FORCE RATE LIMITER & ACTIVE CLIENT SESSION TRACKER
+# ---------------------------------------------------------------------------
+
+LAN_RATE_WINDOW_SEC = 60.0
+LAN_MAX_FAILURES = 8
+LAN_LOCKOUT_SEC = 120.0
+LAN_CLIENT_TTL_SEC = 900.0
+
+
+def _short_ua(ua: str) -> str:
+    raw = str(ua or "").strip()
+    low = raw.lower()
+    if "iphone" in low:
+        return "iPhone"
+    if "ipad" in low:
+        return "iPad"
+    if "android" in low:
+        return "Android"
+    if "windows" in low:
+        return "Windows Tarayıcı"
+    if "macintosh" in low or "mac os" in low:
+        return "Mac Tarayıcı"
+    return raw[:36] or "Bilinmeyen Cihaz"
+
+
+class LanAuthGuard:
+    """Thread-safe IP-based brute-force limiter & active LAN phone session tracker."""
+
+    def __init__(
+        self,
+        *,
+        max_failures: int = LAN_MAX_FAILURES,
+        window_sec: float = LAN_RATE_WINDOW_SEC,
+        lockout_sec: float = LAN_LOCKOUT_SEC,
+    ):
+        self._lock = threading.Lock()
+        self._max_failures = max(2, int(max_failures))
+        self._window_sec = float(window_sec)
+        self._lockout_sec = float(lockout_sec)
+        self._failures: dict[str, list[float]] = {}
+        self._locked_until: dict[str, float] = {}
+        self._clients: dict[str, dict] = {}
+
+    def is_locked(self, ip: str, *, now: float | None = None) -> tuple[bool, int]:
+        t = time.monotonic() if now is None else float(now)
+        key = str(ip or "unknown")
+        with self._lock:
+            until = self._locked_until.get(key, 0.0)
+            if until > t:
+                return True, max(1, int(until - t))
+            if until:
+                self._locked_until.pop(key, None)
+            return False, 0
+
+    def record_failure(self, ip: str, *, now: float | None = None) -> tuple[bool, int]:
+        t = time.monotonic() if now is None else float(now)
+        key = str(ip or "unknown")
+        with self._lock:
+            hist = [ts for ts in self._failures.get(key, []) if (t - ts) <= self._window_sec]
+            hist.append(t)
+            self._failures[key] = hist
+            if len(hist) >= self._max_failures:
+                until = t + self._lockout_sec
+                self._locked_until[key] = until
+                self._failures.pop(key, None)
+                return True, int(self._lockout_sec)
+            return False, 0
+
+    def record_success(self, ip: str, user_agent: str = "") -> None:
+        key = str(ip or "unknown")
+        wall = int(time.time())
+        with self._lock:
+            self._failures.pop(key, None)
+            self._locked_until.pop(key, None)
+            cur = self._clients.get(key)
+            if cur:
+                cur["last_seen"] = wall
+                cur["requests"] = int(cur.get("requests") or 0) + 1
+                if user_agent:
+                    cur["device"] = _short_ua(user_agent)
+            else:
+                self._clients[key] = {
+                    "ip": key,
+                    "device": _short_ua(user_agent),
+                    "first_seen": wall,
+                    "last_seen": wall,
+                    "requests": 1,
+                }
+
+    def list_clients(self) -> list[dict]:
+        cutoff = int(time.time() - LAN_CLIENT_TTL_SEC)
+        with self._lock:
+            stale = [k for k, v in self._clients.items() if int(v.get("last_seen") or 0) < cutoff]
+            for k in stale:
+                self._clients.pop(k, None)
+            out = [dict(v) for v in self._clients.values()]
+        out.sort(key=lambda x: x.get("last_seen", 0), reverse=True)
+        return out
+
+    def blocked_count(self) -> int:
+        t = time.monotonic()
+        with self._lock:
+            return sum(1 for until in self._locked_until.values() if until > t)
+
+    def clear_clients(self) -> None:
+        with self._lock:
+            self._clients.clear()
+
+
+# ---------------------------------------------------------------------------
 # OPT-IN LAN REMOTE COMPANION CONTROLLER
 # ---------------------------------------------------------------------------
 
@@ -382,6 +492,7 @@ class RemoteAccessController:
         self._thread: threading.Thread | None = None
         self._port: int = 0
         self._started_at: int = 0
+        self.auth_guard = LanAuthGuard()
 
     @property
     def active(self) -> bool:
@@ -416,6 +527,7 @@ class RemoteAccessController:
             if self._httpd is None:
                 raise ValueError("Önce Telefon / Uzak Erişim modunu açın.")
             self._backend.remote_token = secrets.token_urlsafe(24)
+            self.auth_guard.clear_clients()
             return self.status()
 
     def disable(self) -> dict:
@@ -425,6 +537,7 @@ class RemoteAccessController:
             self._port = 0
             self._started_at = 0
             self._backend.remote_token = ""
+            self.auth_guard.clear_clients()
         if httpd is not None:
             try:
                 httpd.shutdown()
@@ -450,6 +563,8 @@ class RemoteAccessController:
                 "url": "",
                 "qr_svg": "",
                 "started_at": 0,
+                "clients": [],
+                "blocked_ips": 0,
             }
         url = f"http://{primary_ip}:{port}/?token={tok}"
         svg = qr_svg(url)
@@ -462,4 +577,6 @@ class RemoteAccessController:
             "base_url": f"http://{primary_ip}:{port}",
             "qr_svg": svg,
             "started_at": started_at,
+            "clients": self.auth_guard.list_clients(),
+            "blocked_ips": self.auth_guard.blocked_count(),
         }

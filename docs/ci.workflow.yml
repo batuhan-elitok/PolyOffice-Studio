@@ -1,0 +1,45 @@
+name: PolyOffice Studio CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+jobs:
+  verify-windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Set up Node.js (for JS syntax check)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Check Frontend JS Syntax
+        shell: pwsh
+        run: |
+          node --check polyoffice/web_ui/app.js
+          node --check polyoffice/web_ui/i18n.js
+
+      - name: Compile-check all Python modules
+        shell: pwsh
+        run: |
+          python -B -m compileall -q polyoffice tests
+
+      - name: Run full offline security & regression test suite
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s tests -p "test_*.py" -v

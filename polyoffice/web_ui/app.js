@@ -74,6 +74,42 @@
     return v !== k ? v : (ef || 'default');
   };
   const isBrainEnabled = () => ($('chkUseBrain') ? Boolean($('chkUseBrain').checked) : true);
+  const isNotifyEnabled = () => ($('chkNotifyDone') ? Boolean($('chkNotifyDone').checked) : localStorage.getItem('po_notify_done') !== '0');
+
+  function playTaskChime(tone = 'ok') {
+    if (!isNotifyEnabled()) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      const ctx = new AC();
+      const now = ctx.currentTime;
+      const freqs = tone === 'err' ? [340, 250] : [523.25, 659.25];
+      freqs.forEach((f, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(f, now + idx * 0.11);
+        gain.gain.setValueAtTime(0.0001, now + idx * 0.11);
+        gain.gain.exponentialRampToValueAtTime(0.06, now + idx * 0.11 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.11 + 0.18);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + idx * 0.11);
+        osc.stop(now + idx * 0.11 + 0.2);
+      });
+      setTimeout(() => { try { ctx.close(); } catch {} }, 600);
+    } catch {}
+  }
+
+  function notifyTaskEvent(title, body, tone = 'ok') {
+    if (!isNotifyEnabled()) return;
+    playTaskChime(tone);
+    try {
+      if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
+        new Notification(`PolyOffice · ${title}`, { body: String(body || '').slice(0, 140), silent: true });
+      }
+    } catch {}
+  }
   function syncUseBrainUI() {
     const on = isBrainEnabled();
     if ($('useBrainToggleWrap')) $('useBrainToggleWrap').classList.toggle('is-on', on);
@@ -1106,6 +1142,7 @@
       if (state.activeChatId) await selectChat(state.activeChatId, { silent: true, keepDraft: true });
       const tone = d.state === 'completed' ? 'ok' : d.state === 'quota_paused' || d.state === 'paused' ? 'warn' : 'err';
       toast(`${stateLabel(d.state)} (${d.job_id.slice(0, 8)})`, tone, 5000);
+      notifyTaskEvent(stateLabel(d.state), `${state.project} · Ekip görevi`, tone === 'err' ? 'err' : 'ok');
       if ((d.job?.artifacts || []).length > 0) {
         toast(`${d.job.artifacts.length} ${t('live.k_artifacts')}`, 'ok', 6000);
       }
@@ -1194,6 +1231,7 @@
         }
         await loadChats(state.activeChatId);
       }
+      notifyTaskEvent(curLang() === 'en' ? 'Reply Ready' : 'Yanıt Hazır', d.message?.content || '', 'ok');
     });
 
     es.addEventListener('chat_error', (e) => {
@@ -1204,6 +1242,7 @@
       state.chatErrors[d.chat_id] = { error: String(d.error || 'Bilinmeyen hata'), at: Date.now() };
       if (d.chat_id === state.activeChatId) syncStreamingStopButtons(d.chat_id);
       toast(`${d.error}`, 'err', 7000);
+      notifyTaskEvent(curLang() === 'en' ? 'Chat Error' : 'Sohbet Hatası', d.error || '', 'err');
       if (d.chat_id === state.activeChatId) {
         renderChatThread();
         scrollChatToBottom(true);
@@ -1264,10 +1303,15 @@
       }
       if (d.paused) {
         toast(t('turn.paused_agent_desc'), 'warn', 5000);
+        notifyTaskEvent(curLang() === 'en' ? 'Agent Paused' : 'Agent Duraklatıldı', state.project, 'ok');
       } else if ((d.workspace_files || []).length) {
         toast(`${d.workspace_files.length} ${t('turn.ws_files_title')}`, 'ok', 4500);
+        notifyTaskEvent(curLang() === 'en' ? 'Agent Finished' : 'Agent Tamamlandı', `${d.workspace_files.length} dosya`, 'ok');
       } else if ((d.backups || []).length) {
         toast(`${d.backups.length} ${t('turn.pc_files_title')}`, 'ok', 4500);
+        notifyTaskEvent(curLang() === 'en' ? 'Agent Finished' : 'Agent Tamamlandı', `${d.backups.length} yedekli değişiklik`, 'ok');
+      } else {
+        notifyTaskEvent(curLang() === 'en' ? 'Agent Finished' : 'Agent Tamamlandı', d.message?.content || '', 'ok');
       }
     });
 
@@ -1279,6 +1323,7 @@
       state.chatErrors[d.chat_id] = { error: `Agent: ${d.error || 'Bilinmeyen hata'}`, at: Date.now() };
       if (d.chat_id === state.activeChatId) syncStreamingStopButtons(d.chat_id);
       toast(`Agent: ${d.error}`, 'err', 7000);
+      notifyTaskEvent(curLang() === 'en' ? 'Agent Error' : 'Agent Hatası', d.error || '', 'err');
       if (d.chat_id === state.activeChatId) {
         renderChatThread();
         scrollChatToBottom(true);
@@ -7327,6 +7372,17 @@
     if ($('chkIncludeFiles')) $('chkIncludeFiles').onchange = syncComposerOptionsSummary;
     if ($('chkAllowWeb')) $('chkAllowWeb').onchange = syncComposerOptionsSummary;
     if ($('chkAllowPaid')) $('chkAllowPaid').onchange = syncComposerOptionsSummary;
+    if ($('chkNotifyDone')) {
+      $('chkNotifyDone').checked = localStorage.getItem('po_notify_done') !== '0';
+      $('chkNotifyDone').onchange = () => {
+        const on = Boolean($('chkNotifyDone').checked);
+        localStorage.setItem('po_notify_done', on ? '1' : '0');
+        if (on && 'Notification' in window && Notification.permission === 'default') {
+          try { Notification.requestPermission(); } catch {}
+        }
+        if (on) playTaskChime('ok');
+      };
+    }
     if ($('btnAddMcpServer')) $('btnAddMcpServer').onclick = () => openAddMcpModal(null);
 
     // 2. Beyin per-turn bypass toggle
@@ -7942,8 +7998,27 @@
             </div>
             <div class="muted-sm" style="text-align:center;line-height:1.45;">
               ${isEn
-                ? 'Scan the QR code with your phone camera (on the same Wi-Fi). If Windows Firewall prompts, allow Private Networks.'
-                : 'Aynı Wi-Fi’daki telefonunun kamerasıyla QR kodu okut — doğrudan giriş yapar. Windows Güvenlik Duvarı sorarsa "Özel ağlar" iznini onayla.'}
+                ? 'Scan the QR code with your phone camera (on the same Wi-Fi). If Windows Firewall prompts, allow Private Networks. Rate-limit & brute-force lockout active.'
+                : 'Aynı Wi-Fi’daki telefonunun kamerasıyla QR kodu okut — doğrudan giriş yapar. Windows Güvenlik Duvarı sorarsa "Özel ağlar" iznini onayla. Hatalı token hız sınırı aktiftir.'}
+            </div>
+            ${
+              (rem.clients || []).length
+                ? `<div style="width:100%;margin-top:8px;padding:8px 10px;border-radius:8px;background:rgba(15,23,42,0.7);border:1px solid var(--border-subtle);text-align:left;">
+                    <div class="muted-sm" style="font-weight:700;margin-bottom:4px;">${isEn ? `Connected Devices (${rem.clients.length})` : `Bağlı Cihazlar (${rem.clients.length})`}</div>
+                    ${rem.clients
+                      .map(
+                        (c) =>
+                          `<div class="muted-sm mono" style="display:flex;justify-content:space-between;gap:8px;"><span>📱 ${esc(c.device)} (${esc(c.ip)})</span><span>${fmtTime(c.last_seen)}</span></div>`
+                      )
+                      .join('')}
+                  </div>`
+                : ''
+            }
+            <div class="muted-sm" style="margin-top:6px;padding:7px 9px;border-radius:8px;background:rgba(56,189,248,0.06);border:1px solid rgba(56,189,248,0.2);text-align:left;line-height:1.4;">
+              <strong>🔐 ${isEn ? 'Outside Home / Public Wi-Fi?' : 'Ev Dışından / Ortak Wi-Fi Güvenliği:'}</strong>
+              ${isEn
+                ? 'Keep LAN mode for trusted private Wi-Fi. For encrypted access from anywhere over cellular, install free Tailscale on PC + phone and open your PC’s 100.x Tailscale IP.'
+                : 'Ortak Wi-Fi yerine güvenli ev/özel ağ kullanın. Ev dışından şifreli erişim için PC + telefona ücretsiz Tailscale kurup özel VPN üzerinden bağlanabilirsiniz.'}
             </div>
           </div>`
         : `

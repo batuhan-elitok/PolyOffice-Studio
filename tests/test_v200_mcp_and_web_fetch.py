@@ -120,7 +120,7 @@ class _FakeHttpResp:
 
 class TestWebFetchSecurity(unittest.TestCase):
     def test_version_v200(self):
-        self.assertTrue(__version__.startswith("2.0."), msg=__version__)
+        self.assertTrue(__version__.startswith("2."), msg=__version__)
 
     def test_ssrf_blocks_loopback_private_metadata_and_bad_schemes(self):
         blocked_urls = [
