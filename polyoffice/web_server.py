@@ -58,6 +58,7 @@ from .budget_guard import (
 from .data_guard import reject_credentials
 from .demo import DemoOffice, TITLES
 from .dispatch_context import MAX_SKILL_BYTES, digest as skill_digest
+from .mcp_client import MCP_PRESETS, MCPRegistry
 from .memory_store import (
     MAX_CHAT_SKILLS,
     MEMORY_CATEGORIES,
@@ -401,6 +402,7 @@ class StudioBackend:
         self.memory = MemoryStore(self.base_dir / "studio-memory.sqlite")
         self.brain = SecondBrain(self.base_dir / "second_brain")
         self.attachments = AttachmentStore(self.base_dir)
+        self.mcp = MCPRegistry(self.base_dir)
         self.pc_fs = PCFilesystemGuard(
             self.base_dir,
             extra_forbidden=(resolved_vault,),
@@ -417,7 +419,7 @@ class StudioBackend:
                 effort=eff or "default",
             ),
         )
-        self.agent_tools = AgentToolRegistry(self.pc_fs, self.brain, workspace=self.workspace)
+        self.agent_tools = AgentToolRegistry(self.pc_fs, self.brain, workspace=self.workspace, mcp=self.mcp)
         self.agent_runner = UniversalAgentRunner(self.registry, self.agent_tools)
         self.orchestrator = MultiAgentOrchestrator(self.base_dir / "multimodel-office.sqlite", self.registry)
         self.orchestrator.recover()
@@ -736,6 +738,8 @@ class StudioBackend:
             "brain_para_buckets": [{"id": k, "label": PARA_LABELS[k]} for k in PARA_BUCKETS],
             "agent_roots": self.pc_fs.list_roots(),
             "agent_backups_count": sum(1 for b in self.pc_fs.list_backups(limit=100) if not b["undone"]),
+            "mcp_servers": self.mcp.list_servers(),
+            "mcp_presets": list(MCP_PRESETS),
             "openai_compat_presets": list(OPENAI_COMPAT_PRESETS),
             "memory_categories": [
                 {"id": c, "label": MEMORY_CATEGORY_LABELS[c]} for c in MEMORY_CATEGORIES
@@ -1626,6 +1630,7 @@ class StudioBackend:
         effort = str(body.get("effort") or "default").strip() or "default"
         max_steps = max(1, min(60, int(body.get("max_steps", 16))))
         include_files = bool(body.get("include_files", False))
+        allow_web = bool(body.get("allow_web", False))
         allow_paid = bool(body.get("allow_paid_api", False))
         confirmed = bool(body.get("confirmed", False))
 
@@ -1763,6 +1768,7 @@ class StudioBackend:
                     pause_event=pause_ev,
                     language=language,
                     use_brain=use_brain,
+                    allow_web=allow_web,
                     start_step=1,
                     attachments=att_model_images,
                 )
@@ -1809,6 +1815,7 @@ class StudioBackend:
                         "use_brain": use_brain,
                         "skills": active_skill_names,
                         "include_files": include_files,
+                        "allow_web": allow_web,
                         "allow_paid_api": allow_paid,
                         "language": language,
                         "steps": res.steps[-20:],
@@ -1942,6 +1949,9 @@ class StudioBackend:
             include_files = bool(ckpt.get("include_files", False))
             if "include_files" in body:
                 include_files = bool(include_files and bool(body["include_files"]))
+            allow_web = bool(ckpt.get("allow_web", False))
+            if "allow_web" in body:
+                allow_web = bool(allow_web and bool(body["allow_web"]))
 
             accounts = {a.id: a for a in self.all_accounts()}
             acc = accounts.get(account_id)
@@ -2032,6 +2042,7 @@ class StudioBackend:
                         initial_workspace_files=list(ckpt.get("workspace_files") or []),
                         language=language,
                         use_brain=use_brain,
+                        allow_web=allow_web,
                         start_step=saved_next_step,
                     )
                     is_paused = res.stopped_reason == "paused"
@@ -2078,6 +2089,7 @@ class StudioBackend:
                             "remaining_steps": new_remaining,
                             "use_brain": use_brain,
                             "include_files": include_files,
+                            "allow_web": allow_web,
                             "skills": active_skill_names,
                             "steps": res.steps[-20:],
                             "scratchpad": res.scratchpad[-10:],
@@ -3611,6 +3623,9 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                 if path == "/api/agent/audit":
                     self._send_json({"audit": backend.pc_fs.list_audit()})
                     return
+                if path == "/api/mcp/servers":
+                    self._send_json({"servers": backend.mcp.list_servers(), "presets": list(MCP_PRESETS)})
+                    return
                 if path.startswith("/api/attachments/"):
                     att_id = urllib.parse.unquote(path[len("/api/attachments/"):]).strip()
                     rec, fpath = backend.attachments.get_file(att_id)
@@ -4064,6 +4079,58 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                     self._send_json({"result": undone, "backups": backend.pc_fs.list_backups()})
                     return
 
+                if path == "/api/mcp/servers":
+                    if lan_mode:
+                        self._send_error_json("MCP sunucu ekleme/izin değişikliği yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    raw_args = body.get("args")
+                    if isinstance(raw_args, str):
+                        import shlex as _shlex
+                        parsed_args = _shlex.split(raw_args, posix=(os.name != "nt"))
+                    elif isinstance(raw_args, list):
+                        parsed_args = [str(x) for x in raw_args]
+                    else:
+                        parsed_args = []
+                    srv = backend.mcp.add_server(
+                        name=str(body.get("name") or "").strip(),
+                        command=str(body.get("command") or "").strip(),
+                        args=parsed_args,
+                        read_only=bool(body.get("read_only", True)),
+                        enabled=bool(body.get("enabled", True)),
+                        description=str(body.get("description") or "").strip(),
+                    )
+                    backend.sse.publish("mcp_updated", {"server_id": srv["id"]})
+                    self._send_json({"server": srv, "servers": backend.mcp.list_servers()})
+                    return
+
+                if path.startswith("/api/mcp/servers/") and path.endswith("/update"):
+                    if lan_mode:
+                        self._send_error_json("MCP izinleri yalnızca bilgisayar ekranından değiştirilebilir.", 403)
+                        return
+                    sid = urllib.parse.unquote(path[len("/api/mcp/servers/") : -len("/update")])
+                    changes = {}
+                    for k in ("name", "command", "description", "read_only", "enabled"):
+                        if k in body:
+                            changes[k] = body[k]
+                    if "args" in body:
+                        ra = body["args"]
+                        if isinstance(ra, str):
+                            import shlex as _shlex
+                            changes["args"] = _shlex.split(ra, posix=(os.name != "nt"))
+                        elif isinstance(ra, list):
+                            changes["args"] = [str(x) for x in ra]
+                    srv = backend.mcp.update_server(sid, **changes)
+                    backend.sse.publish("mcp_updated", {"server_id": sid})
+                    self._send_json({"server": srv, "servers": backend.mcp.list_servers()})
+                    return
+
+                if path.startswith("/api/mcp/servers/") and path.endswith("/discover"):
+                    sid = urllib.parse.unquote(path[len("/api/mcp/servers/") : -len("/discover")])
+                    srv = backend.mcp.discover_tools(sid)
+                    backend.sse.publish("mcp_updated", {"server_id": sid})
+                    self._send_json({"server": srv, "servers": backend.mcp.list_servers()})
+                    return
+
                 self._send_error_json("Bilinmeyen uç nokta.", 404)
             except LookupError as exc:
                 self._send_error_json(str(exc), 404)
@@ -4135,6 +4202,17 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                         raise LookupError("İzinli klasör bulunamadı.")
                     backend.sse.publish("agent_fs_updated", {"removed": rid})
                     self._send_json({"deleted": rid, "roots": backend.pc_fs.list_roots()})
+                    return
+                if path.startswith("/api/mcp/servers/"):
+                    if lan_mode:
+                        self._send_error_json("MCP sunucusu silme işlemi yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    sid = urllib.parse.unquote(path[len("/api/mcp/servers/"):])
+                    ok = backend.mcp.remove_server(sid)
+                    if not ok:
+                        raise LookupError("MCP sunucusu bulunamadı.")
+                    backend.sse.publish("mcp_updated", {"removed": sid})
+                    self._send_json({"deleted": sid, "servers": backend.mcp.list_servers()})
                     return
                 self._send_error_json("Bilinmeyen uç nokta.", 404)
             except LookupError as exc:

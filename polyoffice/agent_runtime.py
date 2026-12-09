@@ -22,12 +22,14 @@ from uuid import uuid4
 
 from .budget_guard import AccountProfile, ExecutionConsent
 from .data_guard import reject_credentials
+from .mcp_client import MCPRegistry
 from .memory_store import MEMORY_FENCE_NOTICE
 from .pc_fs_tool import PCFilesystemGuard
 from .providers.base import ProviderCancelledError, TurnEvent, TurnRequest
 from .providers.registry import ProviderRegistry
 from .safe_cmd_tool import run_bounded_argv, run_git_readonly, validate_safe_command
 from .second_brain import BRAIN_FENCE_NOTICE, SecondBrain
+from .web_fetch_tool import fetch_web_page
 
 DEFAULT_MAX_STEPS = 16
 HARD_MAX_STEPS = 60
@@ -121,10 +123,17 @@ class AgentRunResult:
 class AgentToolRegistry:
     """Extensible tool catalog shared across all AI models (Project Workspace, PC FS, Second Brain)."""
 
-    def __init__(self, pc_fs: PCFilesystemGuard, brain: SecondBrain, workspace=None):
+    def __init__(
+        self,
+        pc_fs: PCFilesystemGuard,
+        brain: SecondBrain,
+        workspace=None,
+        mcp: MCPRegistry | None = None,
+    ):
         self.pc_fs = pc_fs
         self.brain = brain
         self.workspace = workspace
+        self.mcp = mcp
 
     def _ws_prepare_target(self, project: str, rel: str, *, create_parents: bool = False) -> tuple[str, Path]:
         if self.workspace is None:
@@ -146,7 +155,14 @@ class AgentToolRegistry:
         target = self.workspace.path(project, clean)
         return clean, target
 
-    def catalog_prompt(self, *, project: str, language: str = "tr", use_brain: bool = True) -> str:
+    def catalog_prompt(
+        self,
+        *,
+        project: str,
+        language: str = "tr",
+        use_brain: bool = True,
+        allow_web: bool = False,
+    ) -> str:
         roots = self.pc_fs.list_roots()
         is_en = (language or "tr").lower().startswith("en")
         if roots:
@@ -193,11 +209,30 @@ class AgentToolRegistry:
                     f"Aktif Proje Çalışma Alanı Dosyaları: {ws_preview}\n"
                 )
 
+        enabled_mcp = [s for s in (self.mcp.list_servers() if self.mcp else []) if s.get("enabled", True)]
         if is_en:
+            web_line_en = (
+                '18. `web_fetch` — args: `{"url":"https://..."}` — Read-only SSRF-protected web page text reader (public HTTP/HTTPS only).\n'
+                if allow_web
+                else ""
+            )
+            mcp_lines_en = ""
+            if enabled_mcp:
+                srv_summ = "; ".join(
+                    f"{s['name']} ({'RO' if s.get('read_only', True) else 'RW'}"
+                    + (f": {', '.join(t['name'] for t in (s.get('tools') or [])[:8])}" if s.get("tools") else "")
+                    + ")"
+                    for s in enabled_mcp[:8]
+                )
+                mcp_lines_en = (
+                    '19. `mcp_list_tools` — args: `{}` — List enabled MCP plugin servers & their tools.\n'
+                    '20. `mcp_call` — args: `{"server":"<server_name_or_id>","tool":"<tool_name>","arguments":{...}}` — Call a tool on a configured MCP server.\n'
+                    f"Enabled MCP Servers: {srv_summ}\n"
+                )
             brain_lines = (
-                '14. `brain_search` — args: `{"query":"<query>"}` — Search Second Brain (Global + project) notes.\n'
-                '15. `brain_read` — args: `{"slug":"<note-slug>"}` — Read full Second Brain note.\n'
-                '16. `brain_save` — args: `{"title":"<title>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","tags":["tag"]}` — Save note to Second Brain.\n\n'
+                '21. `brain_search` — args: `{"query":"<query>"}` — Search Second Brain (Global + project) notes.\n'
+                '22. `brain_read` — args: `{"slug":"<note-slug>"}` — Read full Second Brain note.\n'
+                '23. `brain_save` — args: `{"title":"<title>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","tags":["tag"]}` — Save note to Second Brain.\n\n'
                 if use_brain
                 else "(Second Brain is DISABLED for this task — do not attempt to read or write Second Brain memory notes.)\n\n"
             )
@@ -220,6 +255,8 @@ class AgentToolRegistry:
                 '15. `git_status` — args: `{"path":"workspace|<allowed_dir>"}` — Read-only git branch & changed files status.\n'
                 '16. `git_diff` — args: `{"path":"workspace|<allowed_dir>","file":"","staged":false}` — Read-only git diff (bounded).\n'
                 '17. `git_log` — args: `{"path":"workspace|<allowed_dir>","limit":8}` — Read-only recent git commits.\n'
+                + web_line_en
+                + mcp_lines_en
                 + brain_lines
                 + f"Allowlisted External PC Folders:\n{roots_lines}\n"
                 + f"Active Project: {project}\n\n"
@@ -231,10 +268,28 @@ class AgentToolRegistry:
                 "- When finished, reply WITHOUT `<<<TOOL_CALL>>>` in crisp, clear English Markdown summarizing what you built or changed."
             )
 
+        web_line_tr = (
+            '18. `web_fetch` — args: `{"url":"https://..."}` — Salt-okunur, SSRF korumalı web sayfası metin okuyucu (yalnızca genel HTTP/HTTPS).\n'
+            if allow_web
+            else ""
+        )
+        mcp_lines_tr = ""
+        if enabled_mcp:
+            srv_summ_tr = "; ".join(
+                f"{s['name']} ({'Salt-Okunur' if s.get('read_only', True) else 'Yazma Açık'}"
+                + (f": {', '.join(t['name'] for t in (s.get('tools') or [])[:8])}" if s.get("tools") else "")
+                + ")"
+                for s in enabled_mcp[:8]
+            )
+            mcp_lines_tr = (
+                '19. `mcp_list_tools` — args: `{}` — Etkin MCP eklenti sunucularını ve araçlarını listele.\n'
+                '20. `mcp_call` — args: `{"server":"<sunucu_adi_veya_id>","tool":"<arac_adi>","arguments":{...}}` — Kayıtlı MCP sunucusundaki aracı çalıştır.\n'
+                f"Aktif MCP Sunucuları: {srv_summ_tr}\n"
+            )
         brain_lines_tr = (
-            '14. `brain_search` — args: `{"query":"<sorgu>"}` — 2. Beyin (Global + proje) notlarında ara.\n'
-            '15. `brain_read` — args: `{"slug":"<not-slug>"}` — 2. Beyin notunun tam içeriğini oku.\n'
-            '16. `brain_save` — args: `{"title":"<başlık>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","tags":["etiket"]}` — 2. Beyin\'e kalıcı not ekle.\n\n'
+            '21. `brain_search` — args: `{"query":"<sorgu>"}` — 2. Beyin (Global + proje) notlarında ara.\n'
+            '22. `brain_read` — args: `{"slug":"<not-slug>"}` — 2. Beyin notunun tam içeriğini oku.\n'
+            '23. `brain_save` — args: `{"title":"<başlık>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","tags":["etiket"]}` — 2. Beyin\'e kalıcı not ekle.\n\n'
             if use_brain
             else "(Bu görev için 2. Beyin KAPALI — hafıza notlarını okuma veya kaydetme araçları devre dışıdır.)\n\n"
         )
@@ -257,6 +312,8 @@ class AgentToolRegistry:
             '15. `git_status` — args: `{"path":"workspace|<izinli_klasör>"}` — Salt-okunur Git dal ve değişen dosya durumu.\n'
             '16. `git_diff` — args: `{"path":"workspace|<izinli_klasör>","file":"","staged":false}` — Salt-okunur Git fark (diff) çıktısı.\n'
             '17. `git_log` — args: `{"path":"workspace|<izinli_klasör>","limit":8}` — Salt-okunur son Git commit geçmişi.\n'
+            + web_line_tr
+            + mcp_lines_tr
             + brain_lines_tr
             + f"İzinli Harici PC Klasörleri:\n{roots_lines}\n"
             + f"Aktif Proje: {project}\n\n"
@@ -291,6 +348,7 @@ class AgentToolRegistry:
         model: str,
         account_label: str,
         use_brain: bool = True,
+        allow_web: bool = False,
         cancel_event: threading.Event | None = None,
     ) -> tuple[bool, dict, str]:
         """Run one validated tool call. Returns `(ok, result_dict, short_human_summary)`."""
@@ -506,6 +564,58 @@ class AgentToolRegistry:
                 cnt = len(res["stdout"].splitlines()) if res["stdout"] else 0
                 return res["ok"], res, f"Git geçmişi ({cwd_dir.name}): {cnt} commit"
 
+            if t == "web_fetch":
+                url = str(a.get("url") or "").strip()
+                if not allow_web:
+                    self.pc_fs._log_audit("web_fetch", url[:200], "denied", "allow_web=False", run_id=run_id, model=model)
+                    return (
+                        False,
+                        {"error": "Web erişimi bu görevde kapalı. Composer Ayarları'ndan '🌐 Web' iznini açın."},
+                        "Engellendi: Web okuma bu görevde kapalı.",
+                    )
+                res = fetch_web_page(url, timeout=int(a.get("timeout") or 12))
+                self.pc_fs._log_audit("web_fetch", res["url"][:200], "ok", f"{res['bytes']} B", run_id=run_id, model=model)
+                return True, res, f"Web okundu: {res['title'] or res['url'][:60]} ({res['bytes']} B)"
+
+            if t == "mcp_list_tools":
+                if self.mcp is None:
+                    return True, {"servers": []}, "Kayıtlı MCP eklentisi yok."
+                srvs = [
+                    {
+                        "id": s["id"],
+                        "name": s["name"],
+                        "read_only": bool(s.get("read_only", True)),
+                        "tools": [{"name": x["name"], "description": x.get("description", ""), "mutating": bool(x.get("mutating", False))} for x in (s.get("tools") or [])],
+                    }
+                    for s in self.mcp.list_servers()
+                    if s.get("enabled", True)
+                ]
+                return True, {"servers": srvs}, f"MCP sunucuları listelendi ({len(srvs)} aktif sunucu)"
+
+            if t == "mcp_call":
+                if self.mcp is None:
+                    raise ValueError("MCP eklenti köprüsü etkin değil.")
+                srv_key = str(a.get("server") or "").strip()
+                mcp_tool = str(a.get("tool") or "").strip()
+                mcp_args = a.get("arguments") if isinstance(a.get("arguments"), dict) else {}
+                cwd_dir = self.workspace.root(project).resolve() if self.workspace is not None else None
+                res = self.mcp.call_tool(
+                    srv_key,
+                    mcp_tool,
+                    mcp_args,
+                    cwd=cwd_dir,
+                    cancel_event=cancel_event,
+                )
+                self.pc_fs._log_audit(
+                    "mcp_call",
+                    f"{res['server_name']}:{mcp_tool}",
+                    "ok" if res["ok"] else "fail",
+                    str(res.get("output") or "")[:140],
+                    run_id=run_id,
+                    model=model,
+                )
+                return res["ok"], res, f"MCP ({res['server_name']}/{mcp_tool}): {'tamamlandı' if res['ok'] else 'hata'}"
+
             if t in ("brain_search", "brain_read", "brain_save") and not use_brain:
                 return (
                     False,
@@ -582,6 +692,7 @@ class UniversalAgentRunner:
         initial_workspace_files: list[str] | None = None,
         language: str = "tr",
         use_brain: bool = True,
+        allow_web: bool = False,
         start_step: int | None = None,
         attachments: tuple[dict, ...] = (),
     ) -> AgentRunResult:
@@ -614,7 +725,7 @@ class UniversalAgentRunner:
             )
         instruction = (
             lead_inst
-            + self.tools.catalog_prompt(project=project, language=language, use_brain=use_brain)
+            + self.tools.catalog_prompt(project=project, language=language, use_brain=use_brain, allow_web=allow_web)
             + (f"\n\n{skills_notice}" if skills_notice else "")
             + "\n\n"
             + MEMORY_FENCE_NOTICE
@@ -755,6 +866,7 @@ class UniversalAgentRunner:
                 model=actual_model,
                 account_label=account.label,
                 use_brain=use_brain,
+                allow_web=allow_web,
                 cancel_event=cancel_ev,
             )
 

@@ -31,6 +31,8 @@
     agentRoots: [],
     agentBackups: [],
     agentAudit: [],
+    mcpServers: [],
+    mcpPresets: [],
     undoneBackupIds: {},
     agentStreaming: {}, // { chatId: { runId, steps: [], text: '', thinking: '', model, accountLabel } }
     pickerTarget: null, // 'manager' | 'observer' | null
@@ -86,6 +88,7 @@
     const skCount = (state.activeChat?.skills || []).length;
     if (skCount > 0) parts.push(`✦${skCount}`);
     if ($('chkIncludeFiles')?.checked) parts.push('📄');
+    if ($('chkAllowWeb')?.checked) parts.push('🌐');
     if ($('chkAllowPaid')?.checked) parts.push('$');
     badge.textContent = parts.length ? parts.join(' ') : '0';
     badge.classList.toggle('hidden', parts.length === 0);
@@ -1288,6 +1291,15 @@
         state.agentRoots = res.roots || [];
         updateAgentCounters();
         if (state.view === 'agent') await loadAgentScreen();
+      } catch {}
+    });
+
+    es.addEventListener('mcp_updated', async () => {
+      try {
+        const res = await api('/api/mcp/servers');
+        state.mcpServers = res.servers || [];
+        state.mcpPresets = res.presets || state.mcpPresets;
+        if (state.view === 'agent') renderMcpServers();
       } catch {}
     });
 
@@ -2680,6 +2692,7 @@
           max_steps: Number($('agentStepsSelect')?.value || 10),
           skills: state.activeChat?.skills || [],
           include_files: $('chkIncludeFiles').checked,
+          allow_web: Boolean($('chkAllowWeb')?.checked),
           allow_paid_api: Boolean(acc.is_paid_api),
           use_brain: isBrainEnabled(),
           language: curLang(),
@@ -6490,24 +6503,221 @@
 
   async function loadAgentScreen() {
     try {
-      const [rRes, bRes, aRes] = await Promise.all([
+      const [rRes, bRes, aRes, mRes] = await Promise.all([
         api('/api/agent/roots'),
         api('/api/agent/backups'),
         api('/api/agent/audit'),
+        api('/api/mcp/servers'),
       ]);
       state.agentRoots = rRes.roots || [];
       state.agentBackups = bRes.backups || [];
       state.agentAudit = aRes.audit || [];
+      state.mcpServers = mRes.servers || [];
+      state.mcpPresets = mRes.presets || [];
       for (const b of state.agentBackups) {
         if (b.undone) state.undoneBackupIds[b.id] = true;
       }
       updateAgentCounters();
       renderAgentRoots();
+      renderMcpServers();
       renderAgentBackups();
       renderAgentAudit();
     } catch (err) {
       toast(err.message, 'err');
     }
+  }
+
+  function openAddMcpModal(preset) {
+    const p = preset || {};
+    const defArgs = Array.isArray(p.args) ? p.args.join(' ') : '';
+    openModal(
+      '🔌 MCP Sunucusu Ekle (Stdio)',
+      `<div class="form-field">
+        <label>Sunucu Adı</label>
+        <input id="mcpAddName" class="input-dark" value="${esc(p.name || '')}" placeholder="Örn: GitHub MCP veya Yerel Python MCP" />
+      </div>
+      <div class="form-field">
+        <label>Komut (Executable)</label>
+        <input id="mcpAddCmd" class="input-dark mono" value="${esc(p.command || 'npx')}" placeholder="npx / uvx / python / node" />
+      </div>
+      <div class="form-field">
+        <label>Argümanlar (boşlukla ayrılmış)</label>
+        <input id="mcpAddArgs" class="input-dark mono" value="${esc(defArgs)}" placeholder="-y @modelcontextprotocol/server-memory" />
+      </div>
+      <div class="form-field">
+        <label>Açıklama (isteğe bağlı)</label>
+        <input id="mcpAddDesc" class="input-dark" value="${esc(p.description || '')}" placeholder="Ne işe yarar?" />
+      </div>
+      <label class="chip-toggle chip-compact" style="margin-top:6px;">
+        <input type="checkbox" id="mcpAddReadOnly" checked />
+        <span>Salt-Okunur Başlat (Önerilen · yazma/silme araçlarını kilitler)</span>
+      </label>`,
+      `<button type="button" class="btn btn-ghost" id="_mcpCancel">Vazgeç</button><button type="button" class="btn btn-primary" id="_mcpSave">Ekle</button>`
+    );
+    $('mcpAddName')?.focus();
+    if ($('_mcpCancel')) $('_mcpCancel').onclick = closeModal;
+    const submitMcp = async () => {
+      const name = $('mcpAddName').value.trim();
+      const command = $('mcpAddCmd').value.trim();
+      const args = $('mcpAddArgs').value.trim();
+      const description = $('mcpAddDesc').value.trim();
+      const read_only = Boolean($('mcpAddReadOnly').checked);
+      if (!name || !command) {
+        toast('Sunucu adı ve komut zorunludur.', 'warn');
+        return;
+      }
+      try {
+        const res = await api('/api/mcp/servers', {
+          method: 'POST',
+          body: { name, command, args, description, read_only, enabled: true },
+        });
+        closeModal();
+        state.mcpServers = res.servers || [];
+        renderMcpServers();
+        toast(`MCP sunucusu eklendi: ${name}`, 'ok');
+      } catch (err) {
+        toast(err.message, 'err', 6000);
+      }
+    };
+    if ($('_mcpSave')) $('_mcpSave').onclick = submitMcp;
+    ['mcpAddName', 'mcpAddCmd', 'mcpAddArgs', 'mcpAddDesc'].forEach((fid) => {
+      if ($(fid)) {
+        $(fid).onkeydown = (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            submitMcp();
+          }
+        };
+      }
+    });
+  }
+
+  function renderMcpServers() {
+    const grid = $('mcpServersGrid');
+    const preRow = $('mcpPresetsRow');
+    const pill = $('mcpServersCountPill');
+    if (pill) pill.textContent = `${state.mcpServers.length} Sunucu`;
+    if (preRow) {
+      const presets = state.mcpPresets || [];
+      preRow.innerHTML = presets
+        .map(
+          (pr) =>
+            `<button type="button" class="mcp-preset-btn" data-mcp-preset="${esc(pr.id)}" title="${esc(pr.description || '')}">+ ${esc(pr.name)}</button>`
+        )
+        .join('');
+      preRow.querySelectorAll('[data-mcp-preset]').forEach((b) => {
+        b.onclick = () => {
+          const pr = presets.find((x) => x.id === b.dataset.mcpPreset);
+          if (pr) openAddMcpModal(pr);
+        };
+      });
+    }
+    if (!grid) return;
+    if (!state.mcpServers.length) {
+      grid.innerHTML = `
+        <div class="empty-blueprint" style="grid-column:1/-1;">
+          <div class="empty-icon">🔌</div>
+          <div class="empty-title">Henüz MCP Eklenti Sunucusu Eklenmedi</div>
+          <div class="empty-desc">Yukarıdaki hazır şablonlardan birine tıkla veya <strong>+ MCP Sunucusu Ekle</strong> ile kendi yerel Python/Node MCP sunucunu bağla.</div>
+        </div>`;
+      return;
+    }
+    grid.innerHTML = state.mcpServers
+      .map((s) => {
+        const tools = Array.isArray(s.tools) ? s.tools : [];
+        const toolsHtml = tools.length
+          ? `<div class="mcp-tools-chips">${tools
+              .slice(0, 12)
+              .map(
+                (tl) =>
+                  `<span class="mcp-tool-chip ${tl.mutating ? 'is-mut' : ''}" title="${esc(tl.description || '')}">${tl.mutating ? '✎ ' : ''}${esc(tl.name)}</span>`
+              )
+              .join('')}${tools.length > 12 ? `<span class="muted-sm">+${tools.length - 12}</span>` : ''}</div>`
+          : `<div class="muted-sm" style="margin-top:6px;">${s.last_error ? `⚠ ${esc(s.last_error)}` : 'Araçları görmek için "🔍 Araçları Tara"ya tıkla.'}</div>`;
+        const cmdLine = `${s.command} ${(s.args || []).join(' ')}`.trim();
+        return `
+          <div class="agent-root-card">
+            <div class="agent-root-head">
+              <span class="agent-root-title">🔌 ${esc(s.name)}</span>
+              <div style="display:inline-flex;gap:5px;flex-wrap:wrap;">
+                <span class="pill ${s.enabled ? 'pill-emerald' : 'pill-muted'}">${s.enabled ? 'AKTİF' : 'PASİF'}</span>
+                <span class="pill ${s.read_only ? 'pill-amber' : 'pill-sky'}">${s.read_only ? 'SALT-OKUNUR' : 'YAZMA AÇIK'}</span>
+              </div>
+            </div>
+            <div class="agent-root-path mono">${esc(cmdLine)}</div>
+            ${toolsHtml}
+            <div class="agent-root-foot" style="margin-top:10px;">
+              <button type="button" class="btn btn-sm btn-secondary" data-mcp-disc="${esc(s.id)}">🔍 Araçları Tara</button>
+              <div style="display:inline-flex;gap:5px;flex-wrap:wrap;">
+                <button type="button" class="btn btn-sm btn-ghost" data-mcp-ro="${esc(s.id)}">${s.read_only ? 'Yazmaya Aç' : 'Salt-Okunur'}</button>
+                <button type="button" class="btn btn-sm btn-ghost" data-mcp-en="${esc(s.id)}">${s.enabled ? 'Kapat' : 'Aç'}</button>
+                <button type="button" class="btn btn-sm btn-danger" data-mcp-del="${esc(s.id)}">Sil</button>
+              </div>
+            </div>
+          </div>`;
+      })
+      .join('');
+
+    grid.querySelectorAll('[data-mcp-disc]').forEach((btn) => {
+      btn.onclick = async () => {
+        const sid = btn.dataset.mcpDisc;
+        btn.disabled = true;
+        btn.textContent = '⏳ Taranıyor…';
+        try {
+          const res = await api(`/api/mcp/servers/${encodeURIComponent(sid)}/discover`, { method: 'POST', body: {} });
+          state.mcpServers = res.servers || [];
+          renderMcpServers();
+          toast(`${res.server?.name}: ${(res.server?.tools || []).length} araç keşfedildi.`, 'ok');
+        } catch (err) {
+          toast(err.message, 'err', 6500);
+          await loadAgentScreen();
+        }
+      };
+    });
+    grid.querySelectorAll('[data-mcp-ro]').forEach((btn) => {
+      btn.onclick = async () => {
+        const s = state.mcpServers.find((x) => x.id === btn.dataset.mcpRo);
+        if (!s) return;
+        if (s.read_only) {
+          const ok = await confirmModal(
+            'MCP Sunucusu İçin Yazma İzni Ver',
+            `<p><strong>${esc(s.name)}</strong> sunucusundaki yazma/değişiklik araçları Agent kullanımına açılsın mı?</p>`,
+            'Yazmaya Aç',
+            'btn-primary'
+          );
+          if (!ok) return;
+        }
+        const res = await api(`/api/mcp/servers/${encodeURIComponent(s.id)}/update`, {
+          method: 'POST',
+          body: { read_only: !s.read_only },
+        });
+        state.mcpServers = res.servers || [];
+        renderMcpServers();
+      };
+    });
+    grid.querySelectorAll('[data-mcp-en]').forEach((btn) => {
+      btn.onclick = async () => {
+        const s = state.mcpServers.find((x) => x.id === btn.dataset.mcpEn);
+        if (!s) return;
+        const res = await api(`/api/mcp/servers/${encodeURIComponent(s.id)}/update`, {
+          method: 'POST',
+          body: { enabled: !s.enabled },
+        });
+        state.mcpServers = res.servers || [];
+        renderMcpServers();
+      };
+    });
+    grid.querySelectorAll('[data-mcp-del]').forEach((btn) => {
+      btn.onclick = async () => {
+        const s = state.mcpServers.find((x) => x.id === btn.dataset.mcpDel);
+        if (!s) return;
+        const ok = await confirmModal('MCP Sunucusunu Sil', `<p><strong>${esc(s.name)}</strong> listeden kaldırılsın mı?</p>`, 'Sil', 'btn-danger');
+        if (!ok) return;
+        const res = await api(`/api/mcp/servers/${encodeURIComponent(s.id)}`, { method: 'DELETE' });
+        state.mcpServers = res.servers || [];
+        renderMcpServers();
+      };
+    });
   }
 
   function renderAgentRoots() {
@@ -7088,7 +7298,9 @@
       };
     }
     if ($('chkIncludeFiles')) $('chkIncludeFiles').onchange = syncComposerOptionsSummary;
+    if ($('chkAllowWeb')) $('chkAllowWeb').onchange = syncComposerOptionsSummary;
     if ($('chkAllowPaid')) $('chkAllowPaid').onchange = syncComposerOptionsSummary;
+    if ($('btnAddMcpServer')) $('btnAddMcpServer').onclick = () => openAddMcpModal(null);
 
     // 2. Beyin per-turn bypass toggle
     if ($('chkUseBrain')) {

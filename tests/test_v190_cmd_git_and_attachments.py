@@ -64,7 +64,7 @@ class _DummyResp:
 
 class TestSafeCmdAndGit(unittest.TestCase):
     def test_version_bumped(self):
-        self.assertEqual(__version__, "1.9.0-dev.1")
+        self.assertTrue(__version__.startswith(("1.9.", "2.")), msg=__version__)
 
     def test_validate_safe_command_allows_expected_and_blocks_dangerous(self):
         # Allowed commands

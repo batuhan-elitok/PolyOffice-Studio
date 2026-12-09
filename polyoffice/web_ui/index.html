@@ -410,6 +410,11 @@
                         <span data-i18n="composer.files">Dosyalar</span>
                       </label>
 
+                      <label class="chip-toggle chip-compact agent-only-ctrl hidden" title="Açıkken Agent herkese açık web sayfalarını salt-okunur okuyabilir (SSRF korumalı; yerel/özel ağ kapalı).">
+                        <input type="checkbox" id="chkAllowWeb" />
+                        <span>🌐 Web</span>
+                      </label>
+
                       <label class="chip-toggle chip-warn chip-compact">
                         <input type="checkbox" id="chkAllowPaid" />
                         <span data-i18n="composer.api_ok">API İzni</span>
@@ -805,6 +810,24 @@
               </div>
 
               <div id="agentRootsGrid" class="agent-roots-grid"></div>
+            </div>
+
+            <!-- Section 1.5: Universal MCP Plugin Center (Model Context Protocol) -->
+            <div class="section-block">
+              <div class="section-head">
+                <div class="section-title-row">
+                  <h2>🔌 MCP Eklenti Merkezi (Model Context Protocol)</h2>
+                  <span id="mcpServersCountPill" class="pill pill-violet">0 Sunucu</span>
+                </div>
+                <div class="section-actions">
+                  <button type="button" id="btnAddMcpServer" class="btn btn-sm btn-primary">+ MCP Sunucusu Ekle</button>
+                </div>
+              </div>
+              <p class="hint-text" style="margin:0 0 10px;">
+                Standart stdio MCP sunucularını ekle — Antigravity, Codex, Claude, Gemini veya yerel Ollama fark etmeksizin tüm modeller güvenli izin kapısıyla araçları kullanabilir. Yeni sunucular varsayılan olarak <strong>Salt-Okunur</strong> başlar.
+              </p>
+              <div id="mcpPresetsRow" class="mcp-presets-row"></div>
+              <div id="mcpServersGrid" class="agent-roots-grid"></div>
             </div>
 
             <!-- Section 2: Automatic Undo Backups -->
