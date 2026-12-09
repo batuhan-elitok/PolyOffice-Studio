@@ -17,20 +17,24 @@ from contextlib import contextmanager
 import difflib
 import fnmatch
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import stat
+import subprocess
 import tempfile
 import threading
 import time
 from uuid import uuid4
 
 from .data_guard import reject_credentials
+from .providers.process_guard import silent_windows_popen_kwargs
 
-MAX_READ_BYTES = 200_000
-MAX_WRITE_BYTES = 256_000
+MAX_READ_BYTES = 768_000
+MAX_WRITE_BYTES = 768_000
 MAX_LIST_ENTRIES = 120
 MAX_SEARCH_HITS = 50
 MAX_SEARCH_FILES = 1500
@@ -168,6 +172,134 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
             raise last_err
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+def _css_braces_balanced(text: str) -> bool:
+    """Fast O(n) brace balance checker for CSS ignoring /* comments */ and quoted strings."""
+    depth = 0
+    i = 0
+    n = len(text)
+    in_comment = False
+    quote: str | None = None
+    while i < n:
+        ch = text[i]
+        if in_comment:
+            if ch == "*" and i + 1 < n and text[i + 1] == "/":
+                in_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if quote is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote or ch == "\n":
+                quote = None
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            in_comment = True
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                return False
+        i += 1
+    return depth == 0 and not in_comment
+
+
+def _verify_selfdev_integrity(target: Path, new_text: str) -> None:
+    """Prevent AI self-development edits from bricking PolyOffice source or Web UI files.
+
+    Active whenever writing inside a `polyoffice/` source tree:
+    - `.py`: Python AST/bytecode syntax check (`compile`)
+    - `.js`: `node --check` syntax verification (hidden subprocess, zero CMD flash)
+    - `.json`: strict `json.loads` validation
+    - `.css` (under `web_ui/`): balanced `{` / `}` validation
+    - `web_ui/index.html`: ensures core HTML shell (`</html>` and `app.js`) stays intact
+    """
+    parts_low = [p.lower() for p in target.parts]
+    if "polyoffice" not in parts_low:
+        return
+    suf = target.suffix.lower()
+    name_low = target.name.lower()
+
+    if suf == ".py":
+        try:
+            compile(new_text, str(target), "exec")
+        except SyntaxError as syn_exc:
+            raise ValueError(
+                f"PolyOffice Öz-Koruma: '{target.name}' dosyasında Python sözdizimi hatası var "
+                f"(satır {syn_exc.lineno}: {syn_exc.msg}). Uygulamanın bozulmaması için yazma engellendi; "
+                "kodu düzeltip tekrar deneyin."
+            ) from None
+        return
+
+    if suf == ".js":
+        if not new_text.strip():
+            raise ValueError(f"PolyOffice Öz-Koruma: '{target.name}' dosyası boş yazılamaz.")
+        node_exe = shutil.which("node.exe" if os.name == "nt" else "node")
+        if node_exe:
+            fd, tmp_js = tempfile.mkstemp(prefix=".po-jschk-", suffix=".js")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(new_text)
+                proc = subprocess.run(
+                    [node_exe, "--check", tmp_js],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                    **silent_windows_popen_kwargs(),
+                )
+                if proc.returncode != 0:
+                    err_lines = [ln.strip() for ln in (proc.stderr or proc.stdout or "").splitlines() if ln.strip()]
+                    detail = next((ln for ln in err_lines if "SyntaxError" in ln), err_lines[-1] if err_lines else "SyntaxError")
+                    raise ValueError(
+                        f"PolyOffice Öz-Koruma: '{target.name}' dosyasında JavaScript sözdizimi hatası var "
+                        f"({detail[:180]}). Arayüzün çökmemesi için yazma engellendi; kodu düzeltip tekrar deneyin."
+                    )
+            except subprocess.TimeoutExpired:
+                pass
+            finally:
+                try:
+                    Path(tmp_js).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return
+
+    if suf == ".json":
+        try:
+            json.loads(new_text)
+        except json.JSONDecodeError as jexc:
+            raise ValueError(
+                f"PolyOffice Öz-Koruma: '{target.name}' dosyasında geçersiz JSON var "
+                f"(satır {jexc.lineno}: {jexc.msg}). Yazma engellendi."
+            ) from None
+        return
+
+    if suf == ".css" and "web_ui" in parts_low:
+        if not new_text.strip() or not _css_braces_balanced(new_text):
+            raise ValueError(
+                f"PolyOffice Öz-Koruma: '{target.name}' dosyasında dengesiz CSS süslü parantezi ({{ / }}) veya boş içerik var. "
+                "Arayüzün bozulmaması için yazma engellendi."
+            )
+        return
+
+    if name_low == "index.html" and "web_ui" in parts_low:
+        low_html = new_text.lower()
+        if "</html>" not in low_html or "app.js" not in low_html:
+            raise ValueError(
+                "PolyOffice Öz-Koruma: 'index.html' ana kabuğu eksik (`</html>` veya `app.js` bağlantısı yok). "
+                "Arayüzün kilitlenmemesi için yazma engellendi."
+            )
 
 
 class UndoConflictError(Exception):
@@ -656,17 +788,9 @@ class PCFilesystemGuard:
             raise ValueError(f"Yazılacak içerik {MAX_WRITE_BYTES // 1000} KB sınırını aşıyor.")
         reject_credentials(new_text)
 
-        # Self-Development Syntax Shield: if an AI edits PolyOffice's own Python modules (`polyoffice/*.py`),
-        # refuse writes with Python SyntaxErrors so AI self-development can NEVER brick the running app!
-        if target.suffix.lower() == ".py" and "polyoffice" in [p.lower() for p in target.parts]:
-            try:
-                compile(new_text, str(target), "exec")
-            except SyntaxError as syn_exc:
-                raise ValueError(
-                    f"PolyOffice Öz-Koruma: '{target.name}' dosyasında Python sözdizimi hatası var "
-                    f"(satır {syn_exc.lineno}: {syn_exc.msg}). Uygulamanın bozulmaması için yazma engellendi; "
-                    "kodu düzeltip tekrar deneyin."
-                ) from None
+        # Self-Development Integrity Shield: protect PolyOffice's own source/UI files
+        # (.py, .js, .json, .css, index.html) so AI self-development can NEVER brick the running app!
+        _verify_selfdev_integrity(target, new_text)
 
         with self._path_lock(target):
             existed = target.exists() and target.is_file()
