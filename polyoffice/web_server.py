@@ -30,6 +30,7 @@ import webbrowser
 
 from . import __version__
 from .agent_runtime import AgentToolRegistry, UniversalAgentRunner
+from .attachments import AttachmentStore
 from .auto_planner import (
     DraftMember,
     DraftTask,
@@ -70,6 +71,7 @@ from .pc_fs_tool import PCFilesystemGuard, UndoConflictError
 from .providers import INSTALL_HINTS, ModelSpec, ProviderRegistry, TurnEvent, TurnRequest
 from .providers.process_guard import cli_login_command, profile_env_for_account, sanitized_cli_env
 from .remote_access import RemoteAccessController, is_private_lan_host
+from .safe_cmd_tool import run_git_readonly
 from .second_brain import (
     BRAIN_FENCE_NOTICE,
     PARA_BUCKETS,
@@ -84,6 +86,7 @@ from .workspace import Workspace
 
 WEB_UI_DIR = Path(__file__).resolve().parent / "web_ui"
 MAX_BODY_BYTES = 2 * 1024 * 1024
+MAX_UPLOAD_BODY_BYTES = 6_500_000
 MAX_DIRECT_CHAT_SKILLS_BYTES = 48_000
 _SKILL_SLUG_FOLD = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosucgiosu")
 
@@ -397,6 +400,7 @@ class StudioBackend:
         self.policy_store = ModelPolicyStore(self.base_dir / "model_policy.json")
         self.memory = MemoryStore(self.base_dir / "studio-memory.sqlite")
         self.brain = SecondBrain(self.base_dir / "second_brain")
+        self.attachments = AttachmentStore(self.base_dir)
         self.pc_fs = PCFilesystemGuard(
             self.base_dir,
             extra_forbidden=(resolved_vault,),
@@ -1343,8 +1347,13 @@ class StudioBackend:
         proj = self._ensure_project_exists(body.get("project") or "")
         chat = self.memory.get_chat(chat_id, project=proj)
         content = str(body.get("content") or "").strip()
-        if not content:
+        raw_att_ids = body.get("attachments") if isinstance(body.get("attachments"), list) else []
+        att_public, att_prompt_block, att_model_images = self.attachments.resolve_for_turn(raw_att_ids, project=proj)
+        if not content and not att_public:
             raise ValueError("Mesaj içeriği boş olamaz.")
+        if not content:
+            lang_hint = str(body.get("language") or "tr").strip().lower()
+            content = "Inspect the attached file(s)." if lang_hint.startswith("en") else "Ekli dosya/görselleri incele."
 
         account_id = str(body.get("account_id") or "mock-local").strip()
         model = str(body.get("model") or "mock-coder").strip()
@@ -1371,6 +1380,12 @@ class StudioBackend:
         resolved_skills, skipped_skills = self._resolve_approved_skills(requested_skills, project=proj)
         active_skill_names = [s["name"] for s in resolved_skills]
 
+        user_meta: dict = {}
+        if active_skill_names:
+            user_meta["skills"] = active_skill_names
+        if att_public:
+            user_meta["attachments"] = att_public
+
         user_msg = self.memory.add_message(
             chat["id"],
             project=proj,
@@ -1381,7 +1396,7 @@ class StudioBackend:
             account_label=acc.label,
             model=model,
             effort=effort,
-            meta={"skills": active_skill_names} if active_skill_names else {},
+            meta=user_meta,
         )
         update_kwargs: dict = {
             "project": proj,
@@ -1426,6 +1441,8 @@ class StudioBackend:
             prompt_parts.append(mem_block)
         if ref_files:
             prompt_parts.append(f"### [PROJE DOSYALARI — DATA ONLY]\n{ref_files[:18000]}")
+        if att_prompt_block:
+            prompt_parts.append(att_prompt_block)
         prompt_parts.append(f"### KULLANICI MESAJI\n{content}")
         full_prompt = "\n\n".join(prompt_parts)
 
@@ -1510,6 +1527,7 @@ class StudioBackend:
                     instruction=instruction,
                     prompt=full_prompt,
                     metadata={"kind": "direct_chat", "project": proj, "chat_id": chat["id"]},
+                    attachments=att_model_images,
                 )
                 res = self.registry.execute_turn(
                     req,
@@ -1595,8 +1613,13 @@ class StudioBackend:
         proj = self._ensure_project_exists(body.get("project") or "")
         chat = self.memory.get_chat(chat_id, project=proj)
         content = str(body.get("content") or "").strip()
-        if not content:
+        raw_att_ids = body.get("attachments") if isinstance(body.get("attachments"), list) else []
+        att_public, att_prompt_block, att_model_images = self.attachments.resolve_for_turn(raw_att_ids, project=proj)
+        if not content and not att_public:
             raise ValueError("Agent görevi boş olamaz.")
+        if not content:
+            lang_hint = str(body.get("language") or "tr").strip().lower()
+            content = "Inspect the attached file(s)." if lang_hint.startswith("en") else "Ekli dosya/görselleri incele."
 
         account_id = str(body.get("account_id") or "mock-local").strip()
         model = str(body.get("model") or "mock-coder").strip()
@@ -1624,6 +1647,12 @@ class StudioBackend:
         resolved_skills, skipped_skills = self._resolve_approved_skills(requested_skills, project=proj)
         active_skill_names = [s["name"] for s in resolved_skills]
 
+        agent_user_meta: dict = {}
+        if active_skill_names:
+            agent_user_meta["skills"] = active_skill_names
+        if att_public:
+            agent_user_meta["attachments"] = att_public
+
         user_msg = self.memory.add_message(
             chat["id"],
             project=proj,
@@ -1634,7 +1663,7 @@ class StudioBackend:
             account_label=acc.label,
             model=model,
             effort=effort,
-            meta={"skills": active_skill_names} if active_skill_names else {},
+            meta=agent_user_meta,
         )
         upd_kw: dict = {
             "project": proj,
@@ -1677,6 +1706,8 @@ class StudioBackend:
             ctx_parts.append(mem_block)
         if ref_files:
             ctx_parts.append(f"### [PROJE DOSYALARI — DATA ONLY]\n{ref_files[:14000]}")
+        if att_prompt_block:
+            ctx_parts.append(att_prompt_block)
         base_context = "\n\n".join(ctx_parts)
         skills_notice = (
             "Kullanıcı bu sohbete onaylı Skill setleri ekledi ([AKTİF ONAYLI SKILL SETLERİ]); "
@@ -1733,6 +1764,7 @@ class StudioBackend:
                     language=language,
                     use_brain=use_brain,
                     start_step=1,
+                    attachments=att_model_images,
                 )
                 is_paused = res.stopped_reason == "paused"
                 auto_cap = self._maybe_auto_capture_brain(
@@ -3051,6 +3083,30 @@ class StudioBackend:
                             pass
                 sections.append("#### İzinli PC Klasörleri (Agent)\n" + "\n".join(root_lines))
 
+            # Compact read-only Git awareness for project workspace & allowlisted git repos
+            try:
+                git_targets: list[tuple[str, Path]] = []
+                ws_dir = self.workspace.root(project).resolve()
+                if (ws_dir / ".git").exists():
+                    git_targets.append((f"Workspace ({project})", ws_dir))
+                for r in pc_roots[:4]:
+                    rp = Path(str(r.get("path") or "")).resolve()
+                    if (rp / ".git").exists() and all(rp != existing for _, existing in git_targets):
+                        git_targets.append((str(r.get("label") or rp.name), rp))
+                git_lines: list[str] = []
+                for lbl, gdir in git_targets[:4]:
+                    gres = run_git_readonly(gdir, "status", ["--short", "--branch"], timeout=4)
+                    if gres.get("ok"):
+                        lines = [ln.strip() for ln in str(gres.get("stdout") or "").splitlines() if ln.strip()]
+                        branch_hdr = lines[0].lstrip("#").strip() if lines and lines[0].startswith("##") else "HEAD"
+                        dirty_cnt = max(0, len(lines) - (1 if lines and lines[0].startswith("##") else 0))
+                        state_txt = f"{dirty_cnt} değişiklik" if dirty_cnt else "temiz"
+                        git_lines.append(f"- {lbl}: `{branch_hdr}` ({state_txt})")
+                if git_lines:
+                    sections.append("#### Git Durumu (Salt Okunur)\n" + "\n".join(git_lines))
+            except Exception:
+                pass
+
             # Only include Agent backups belonging to the active project workspace or currently allowlisted PC roots
             try:
                 proj_ws_root = (self.workspace.base / project).resolve()
@@ -3314,9 +3370,9 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
         def _send_error_json(self, message: str, status: int = 400):
             self._send_json({"error": message}, status=status)
 
-        def _read_json(self) -> dict:
+        def _read_json(self, max_bytes: int = MAX_BODY_BYTES) -> dict:
             length = int(self.headers.get("Content-Length") or "0")
-            if length < 0 or length > MAX_BODY_BYTES:
+            if length < 0 or length > max_bytes:
                 raise ValueError("İstek gövdesi izin verilen boyutu aşıyor.")
             raw = self.rfile.read(length) if length else b"{}"
             if not raw.strip():
@@ -3555,6 +3611,15 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                 if path == "/api/agent/audit":
                     self._send_json({"audit": backend.pc_fs.list_audit()})
                     return
+                if path.startswith("/api/attachments/"):
+                    att_id = urllib.parse.unquote(path[len("/api/attachments/"):]).strip()
+                    rec, fpath = backend.attachments.get_file(att_id)
+                    raw = fpath.read_bytes()
+                    self.send_response(200)
+                    self._send_common_headers(str(rec.get("mime") or "application/octet-stream"), len(raw))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
                 self._send_error_json("Bilinmeyen uç nokta.", 404)
             except LookupError as exc:
                 self._send_error_json(str(exc), 404)
@@ -3571,7 +3636,20 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                 return
 
             try:
-                body = self._read_json()
+                max_b = MAX_UPLOAD_BODY_BYTES if path == "/api/attachments/upload" else MAX_BODY_BYTES
+                body = self._read_json(max_bytes=max_b)
+
+                if path == "/api/attachments/upload":
+                    proj_raw = str(body.get("project") or "").strip()
+                    proj = backend._ensure_project_exists(proj_raw) if proj_raw else ""
+                    meta = backend.attachments.save_upload(
+                        project=proj,
+                        filename=str(body.get("filename") or body.get("name") or "ek_dosya"),
+                        data_b64=str(body.get("data_b64") or body.get("data") or ""),
+                        mime_hint=str(body.get("mime") or ""),
+                    )
+                    self._send_json({"attachment": meta})
+                    return
 
                 if path == "/api/policy":
                     saved = backend.policy_store.save(body)

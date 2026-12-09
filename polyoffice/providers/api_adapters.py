@@ -200,8 +200,12 @@ class GeminiApiAdapter:
         key = self._require_secret(secret)
         model = request.model if request.model != "default" else (profile.default_model or "gemini-2.5-flash")
         url = f"{self.base_url}/models/{quote(model, safe='')}:streamGenerateContent?alt=sse"
+        user_parts: list[dict] = [{"text": request.prompt}]
+        for att in (request.attachments or ()):
+            if isinstance(att, dict) and att.get("mime") and att.get("data_b64"):
+                user_parts.append({"inline_data": {"mime_type": att["mime"], "data": att["data_b64"]}})
         body: dict = {
-            "contents": [{"role": "user", "parts": [{"text": request.prompt}]}],
+            "contents": [{"role": "user", "parts": user_parts}],
             "generationConfig": {"maxOutputTokens": request.max_output_tokens},
         }
         if request.instruction.strip():
@@ -348,11 +352,25 @@ class AnthropicApiAdapter:
         validate_turn_request(request)
         key = self._require_secret(secret)
         model = request.model if request.model != "default" else (profile.default_model or "claude-sonnet-4-6")
+        img_atts = [
+            a for a in (request.attachments or ())
+            if isinstance(a, dict) and a.get("mime") and a.get("data_b64")
+        ]
+        if img_atts:
+            user_content: str | list[dict] = [
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": a["mime"], "data": a["data_b64"]},
+                }
+                for a in img_atts
+            ] + [{"type": "text", "text": request.prompt}]
+        else:
+            user_content = request.prompt
         body: dict = {
             "model": model,
             "max_tokens": request.max_output_tokens,
             "stream": True,
-            "messages": [{"role": "user", "content": request.prompt}],
+            "messages": [{"role": "user", "content": user_content}],
         }
         if request.instruction.strip():
             body["system"] = request.instruction
@@ -516,12 +534,23 @@ class OpenAiApiAdapter:
         validate_turn_request(request)
         key = self._require_secret(secret)
         model = request.model if request.model != "default" else (profile.default_model or "gpt-5.4")
+        img_atts = [
+            a for a in (request.attachments or ())
+            if isinstance(a, dict) and a.get("mime") and a.get("data_b64")
+        ]
+        if img_atts:
+            oai_content: str | list[dict] = [{"type": "input_text", "text": request.prompt}] + [
+                {"type": "input_image", "image_url": f"data:{a['mime']};base64,{a['data_b64']}"}
+                for a in img_atts
+            ]
+        else:
+            oai_content = request.prompt
         body: dict = {
             "model": model,
             "store": False,
             "stream": True,
             "max_output_tokens": request.max_output_tokens,
-            "input": [{"role": "user", "content": request.prompt}],
+            "input": [{"role": "user", "content": oai_content}],
         }
         if request.instruction.strip():
             body["instructions"] = request.instruction
@@ -721,7 +750,18 @@ class OpenAiCompatAdapter:
         messages: list[dict] = []
         if request.instruction.strip():
             messages.append({"role": "system", "content": request.instruction})
-        messages.append({"role": "user", "content": request.prompt})
+        img_atts = [
+            a for a in (request.attachments or ())
+            if isinstance(a, dict) and a.get("mime") and a.get("data_b64")
+        ]
+        if img_atts:
+            compat_content: str | list[dict] = [{"type": "text", "text": request.prompt}] + [
+                {"type": "image_url", "image_url": {"url": f"data:{a['mime']};base64,{a['data_b64']}"}}
+                for a in img_atts
+            ]
+            messages.append({"role": "user", "content": compat_content})
+        else:
+            messages.append({"role": "user", "content": request.prompt})
 
         body: dict = {
             "model": model,

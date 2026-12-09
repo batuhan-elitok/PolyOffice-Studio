@@ -107,6 +107,7 @@ class TurnRequest:
     allow_native_tools: bool = False
     workdir: str | None = None
     metadata: dict = field(default_factory=dict)
+    attachments: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True)

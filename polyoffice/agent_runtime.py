@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+from pathlib import Path
 import re
 import threading
 import time
@@ -25,6 +26,7 @@ from .memory_store import MEMORY_FENCE_NOTICE
 from .pc_fs_tool import PCFilesystemGuard
 from .providers.base import ProviderCancelledError, TurnEvent, TurnRequest
 from .providers.registry import ProviderRegistry
+from .safe_cmd_tool import run_bounded_argv, run_git_readonly, validate_safe_command
 from .second_brain import BRAIN_FENCE_NOTICE, SecondBrain
 
 DEFAULT_MAX_STEPS = 16
@@ -214,11 +216,16 @@ class AgentToolRegistry:
                 '11. `fs_edit` — args: `{"path":"<file>","target":"<old>","replacement":"<new>","replace_all":false}` — Edit external file (auto Undo backup).\n'
                 '12. `fs_write` — args: `{"path":"<file>","content":"<full content>"}` — Write external file (auto Undo backup).\n'
                 '13. `fs_mkdir` — args: `{"path":"<folder>"}` — Create external subfolder.\n'
+                '14. `cmd_run` — args: `{"command":"python -m unittest ...","cwd":"workspace|<allowed_dir>","timeout":25}` — Run allowlisted test/lint/build/syntax checks (`python -m unittest/pytest/py_compile`, `pytest`, `node --check/--test`, `npm test`, `dotnet/cargo/go test|build`). Never runs destructive shell commands.\n'
+                '15. `git_status` — args: `{"path":"workspace|<allowed_dir>"}` — Read-only git branch & changed files status.\n'
+                '16. `git_diff` — args: `{"path":"workspace|<allowed_dir>","file":"","staged":false}` — Read-only git diff (bounded).\n'
+                '17. `git_log` — args: `{"path":"workspace|<allowed_dir>","limit":8}` — Read-only recent git commits.\n'
                 + brain_lines
                 + f"Allowlisted External PC Folders:\n{roots_lines}\n"
                 + f"Active Project: {project}\n\n"
                 + "Rules:\n"
                 "- When asked to create/edit/build files in the project, use `ws_write`/`ws_edit`/`ws_read` directly!\n"
+                "- After editing code, run `cmd_run` (e.g. `python -m unittest` or `node --check`) to verify your changes actually work!\n"
                 "- Always read an existing file (`ws_read`/`fs_read`) before editing it.\n"
                 "- Never touch credentials or system files.\n"
                 "- When finished, reply WITHOUT `<<<TOOL_CALL>>>` in crisp, clear English Markdown summarizing what you built or changed."
@@ -246,15 +253,33 @@ class AgentToolRegistry:
             '11. `fs_edit` — args: `{"path":"<dosya>","target":"<eski metin>","replacement":"<yeni metin>","replace_all":false}` — Harici dosyada hedefli düzenleme yap (otomatik Geri Al yedeği).\n'
             '12. `fs_write` — args: `{"path":"<dosya>","content":"<tam içerik>"}` — Harici dosya oluştur/yaz (otomatik Geri Al yedeği).\n'
             '13. `fs_mkdir` — args: `{"path":"<klasör>"}` — Harici alt klasör oluştur.\n'
+            '14. `cmd_run` — args: `{"command":"python -m unittest ...","cwd":"workspace|<izinli_klasör>","timeout":25}` — İzinli test/derleme/sözdizimi komutlarını çalıştır (`python -m unittest/pytest/py_compile`, `pytest`, `node --check/--test`, `npm test`, `dotnet/cargo/go test|build`). Yıkıcı kabuk komutları engellidir.\n'
+            '15. `git_status` — args: `{"path":"workspace|<izinli_klasör>"}` — Salt-okunur Git dal ve değişen dosya durumu.\n'
+            '16. `git_diff` — args: `{"path":"workspace|<izinli_klasör>","file":"","staged":false}` — Salt-okunur Git fark (diff) çıktısı.\n'
+            '17. `git_log` — args: `{"path":"workspace|<izinli_klasör>","limit":8}` — Salt-okunur son Git commit geçmişi.\n'
             + brain_lines_tr
             + f"İzinli Harici PC Klasörleri:\n{roots_lines}\n"
             + f"Aktif Proje: {project}\n\n"
             + "Kurallar:\n"
             "- Kullanıcı aktif projede dosya oluşturmanı veya geliştirme yapmanı istediğinde doğrudan `ws_write`, `ws_edit`, `ws_read`, `ws_list` araçlarını kullan.\n"
+            "- Kod yazdıktan veya düzenledikten sonra mümkünse `cmd_run` ile test/sözdizimi doğrulaması yapıp sonucunu gerçek kanıtla raporla.\n"
             "- Mevcut bir dosyayı düzenlemeden önce mutlaka `ws_read` veya `fs_read` ile güncel içeriğini oku.\n"
             "- Yalnızca proje çalışma alanı ve izinli klasörler içinde çalış; sistem/şifre dosyalarına dokunma.\n"
             "- Görev tamamlandığında `<<<TOOL_CALL>>>` bloğu OLMADAN, yaptığın değişiklikleri ve sonucu net Türkçe Markdown ile raporla."
         )
+
+    def _resolve_exec_dir(self, raw_dir: str, project: str) -> Path:
+        raw = str(raw_dir or "").strip()
+        if not raw or raw.lower() in ("workspace", "project", "."):
+            if self.workspace is None:
+                raise ValueError("Proje çalışma alanı bağlı değil; izinli bir PC klasörü yolu verin.")
+            ws_dir = self.workspace.root(project).resolve()
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            return ws_dir
+        target, _ = self.pc_fs.resolve_allowed_path(raw, write=False)
+        if not target.is_dir():
+            raise ValueError(f"Çalışma dizini bulunamadı veya klasör değil: {target}")
+        return target
 
     def execute(
         self,
@@ -266,6 +291,7 @@ class AgentToolRegistry:
         model: str,
         account_label: str,
         use_brain: bool = True,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[bool, dict, str]:
         """Run one validated tool call. Returns `(ok, result_dict, short_human_summary)`."""
         t = (tool or "").strip().lower()
@@ -424,6 +450,62 @@ class AgentToolRegistry:
                 res = self.pc_fs.make_dir(str(a.get("path") or ""), run_id=run_id, model=model)
                 return True, res, f"Klasör oluşturuldu: {res['path']}"
 
+            if t == "cmd_run":
+                cmd_raw = a.get("command") or ""
+                cwd_dir = self._resolve_exec_dir(str(a.get("cwd") or "workspace"), project)
+                argv = validate_safe_command(cmd_raw)
+                res = run_bounded_argv(
+                    argv,
+                    cwd=cwd_dir,
+                    timeout=int(a.get("timeout") or 25),
+                    cancel_event=cancel_event,
+                )
+                status_tag = "ok" if res["ok"] else ("timeout" if res["timed_out"] else "fail")
+                self.pc_fs._log_audit(
+                    "cmd_run",
+                    str(cwd_dir),
+                    status_tag,
+                    f"rc={res['returncode']} cmd={str(cmd_raw)[:140]}",
+                    run_id=run_id,
+                    model=model,
+                )
+                summary = (
+                    f"Komut geçti (rc=0, {res['duration_ms']} ms): {str(cmd_raw)[:70]}"
+                    if res["ok"]
+                    else f"Komut hata/süre aşımı (rc={res['returncode']}, {res['duration_ms']} ms): {str(cmd_raw)[:70]}"
+                )
+                return res["ok"], res, summary
+
+            if t == "git_status":
+                cwd_dir = self._resolve_exec_dir(str(a.get("path") or a.get("cwd") or "workspace"), project)
+                res = run_git_readonly(cwd_dir, "status", ["--short", "--branch"])
+                self.pc_fs._log_audit("git_status", str(cwd_dir), "ok" if res["ok"] else "fail", "", run_id=run_id, model=model)
+                first_line = (res["stdout"].splitlines() or ["(temiz)"])[0][:80]
+                return res["ok"], res, f"Git durumu ({cwd_dir.name}): {first_line}"
+
+            if t == "git_diff":
+                cwd_dir = self._resolve_exec_dir(str(a.get("path") or a.get("cwd") or "workspace"), project)
+                extra = ["--no-color"]
+                if bool(a.get("staged", False)):
+                    extra.append("--cached")
+                rel_file = str(a.get("file") or "").strip()
+                if rel_file:
+                    if rel_file.startswith("-") or ".." in Path(rel_file).parts:
+                        raise ValueError("Geçersiz göreli dosya yolu.")
+                    extra += ["--", rel_file]
+                res = run_git_readonly(cwd_dir, "diff", extra)
+                self.pc_fs._log_audit("git_diff", str(cwd_dir), "ok" if res["ok"] else "fail", rel_file[:80], run_id=run_id, model=model)
+                lines_n = len(res["stdout"].splitlines()) if res["stdout"] else 0
+                return res["ok"], res, f"Git diff ({cwd_dir.name}): {lines_n} satır"
+
+            if t == "git_log":
+                cwd_dir = self._resolve_exec_dir(str(a.get("path") or a.get("cwd") or "workspace"), project)
+                lim = max(1, min(25, int(a.get("limit") or 8)))
+                res = run_git_readonly(cwd_dir, "log", [f"-n{lim}", "--oneline", "--date=short", "--format=%h %ad %s"])
+                self.pc_fs._log_audit("git_log", str(cwd_dir), "ok" if res["ok"] else "fail", f"n={lim}", run_id=run_id, model=model)
+                cnt = len(res["stdout"].splitlines()) if res["stdout"] else 0
+                return res["ok"], res, f"Git geçmişi ({cwd_dir.name}): {cnt} commit"
+
             if t in ("brain_search", "brain_read", "brain_save") and not use_brain:
                 return (
                     False,
@@ -501,6 +583,7 @@ class UniversalAgentRunner:
         language: str = "tr",
         use_brain: bool = True,
         start_step: int | None = None,
+        attachments: tuple[dict, ...] = (),
     ) -> AgentRunResult:
         rid = run_id or ("agent-" + str(uuid4())[:8])
         limit = max(1, min(HARD_MAX_STEPS, int(max_steps or DEFAULT_MAX_STEPS)))
@@ -613,6 +696,7 @@ class UniversalAgentRunner:
                 prompt=step_prompt,
                 allow_native_tools=False,
                 metadata={"kind": "universal_agent", "project": project, "run_id": rid, "step": step_idx},
+                attachments=attachments if step_idx == eff_start_step else (),
             )
             try:
                 res = self.registry.execute_turn(
@@ -671,6 +755,7 @@ class UniversalAgentRunner:
                 model=actual_model,
                 account_label=account.label,
                 use_brain=use_brain,
+                cancel_event=cancel_ev,
             )
 
             step_record = {

@@ -19,6 +19,7 @@
     activeChat: null,
     directChatStreaming: {}, // { chatId: { askId, text, thinking, model, accountLabel } }
     chatErrors: {}, // { chatId: { error, prompt, at } }
+    pendingAttachments: [], // [{ id, name, kind, mime, size, url }]
     remote: null,
     memories: [],
     brainNotes: [],
@@ -2415,9 +2416,102 @@
     el.style.overflowY = el.scrollHeight > 150 ? 'auto' : 'hidden';
   }
 
+  function formatBytesShort(n) {
+    const v = Number(n || 0);
+    if (v >= 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(1)} MB`;
+    if (v >= 1024) return `${Math.max(1, Math.round(v / 1024))} KB`;
+    return `${v} B`;
+  }
+
+  function renderPendingAttachments() {
+    const strip = $('pendingAttachmentsStrip');
+    const btn = $('btnAttachFile');
+    if (btn) btn.classList.toggle('has-files', state.pendingAttachments.length > 0);
+    if (!strip) return;
+    if (!state.pendingAttachments.length) {
+      strip.innerHTML = '';
+      strip.classList.add('hidden');
+      return;
+    }
+    strip.classList.remove('hidden');
+    strip.innerHTML = state.pendingAttachments
+      .map(
+        (a) => `
+      <span class="att-chip" data-att-id="${esc(a.id)}">
+        ${a.kind === 'image' ? `<img class="att-thumb" src="${esc(a.url)}" alt="${esc(a.name)}" />` : '<span>📄</span>'}
+        <span class="att-name" title="${esc(a.name)}">${esc(a.name)}</span>
+        <span class="att-size">${esc(formatBytesShort(a.size))}</span>
+        <button type="button" class="att-rm" data-rm-att="${esc(a.id)}" title="Kaldır" aria-label="Kaldır">×</button>
+      </span>`
+      )
+      .join('');
+    strip.querySelectorAll('[data-rm-att]').forEach((b) => {
+      b.onclick = () => {
+        const rid = b.dataset.rmAtt;
+        state.pendingAttachments = state.pendingAttachments.filter((x) => x.id !== rid);
+        renderPendingAttachments();
+      };
+    });
+  }
+
+  async function uploadAttachmentFile(file) {
+    if (!file) return;
+    if (state.pendingAttachments.length >= 5) {
+      return toast(curLang() === 'en' ? 'Maximum 5 attachments per message.' : 'Mesaj başına en fazla 5 dosya eklenebilir.', 'warn');
+    }
+    if (file.size > 4.2 * 1024 * 1024) {
+      return toast(curLang() === 'en' ? 'File exceeds the 4 MB limit.' : 'Dosya 4 MB sınırını aşıyor.', 'err');
+    }
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Dosya okunamadı.'));
+      reader.readAsDataURL(file);
+    });
+    const fallbackName = file.type?.startsWith('image/')
+      ? `screenshot-${Date.now()}.${(file.type.split('/')[1] || 'png').replace('jpeg', 'jpg')}`
+      : `file-${Date.now()}.txt`;
+    const res = await api('/api/attachments/upload', {
+      method: 'POST',
+      body: {
+        project: state.project,
+        filename: file.name || fallbackName,
+        mime: file.type || '',
+        data_b64: dataUrl,
+      },
+    });
+    if (res?.attachment) {
+      state.pendingAttachments.push(res.attachment);
+      renderPendingAttachments();
+    }
+  }
+
+  async function handleAttachFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    let added = 0;
+    for (const f of files) {
+      if (state.pendingAttachments.length >= 5) break;
+      try {
+        await uploadAttachmentFile(f);
+        added += 1;
+      } catch (err) {
+        toast(err.message || 'Dosya eklenemedi.', 'err', 5500);
+      }
+    }
+    if (added > 0) {
+      toast(
+        curLang() === 'en' ? `${added} file(s) attached.` : `${added} dosya eklendi.`,
+        'ok',
+        2200
+      );
+    }
+  }
+
   async function sendDirectChat() {
     const text = $('goalInput').value.trim();
-    if (!text) return toast('Önce mesajını yaz.', 'warn');
+    const sentAtts = state.pendingAttachments.slice();
+    if (!text && !sentAtts.length) return toast('Önce mesajını yaz veya dosya ekle.', 'warn');
     if (!state.activeChatId) await createNewChat('chat');
     const cidCheck = state.activeChatId;
     if (state.directChatStreaming[cidCheck] || state.agentStreaming[cidCheck]) {
@@ -2437,16 +2531,20 @@
       if (!ok) return;
     }
 
+    const displayText = text || (curLang() === 'en' ? 'Inspect the attached file(s).' : 'Ekli dosya/görselleri incele.');
     $('goalInput').value = '';
     autoSizeGoalInput();
+    state.pendingAttachments = [];
+    renderPendingAttachments();
     const cid = state.activeChatId;
     const tmpId = `tmp-u-${Date.now()}`;
     if (state.activeChat && state.activeChat.id === cid) {
       state.activeChat.messages.push({
         id: tmpId,
         role: 'user',
-        content: text,
+        content: displayText,
         mode: 'chat',
+        meta: sentAtts.length ? { attachments: sentAtts } : {},
         created_at: Math.floor(Date.now() / 1000),
       });
     }
@@ -2470,6 +2568,7 @@
         body: {
           project: state.project,
           content: text,
+          attachments: sentAtts.map((a) => a.id),
           account_id: mc.account_id,
           model: mc.model,
           effort: mc.effort,
@@ -2504,6 +2603,10 @@
         $('goalInput').value = text;
         autoSizeGoalInput();
       }
+      if (sentAtts.length && !state.pendingAttachments.length) {
+        state.pendingAttachments = sentAtts;
+        renderPendingAttachments();
+      }
       syncStreamingStopButtons(cid);
       toast(err.message, 'err', 6000);
       renderChatThread();
@@ -2512,7 +2615,8 @@
 
   async function sendAgentTurn() {
     const text = $('goalInput').value.trim();
-    if (!text) return toast('Önce Agent görevini yaz.', 'warn');
+    const sentAtts = state.pendingAttachments.slice();
+    if (!text && !sentAtts.length) return toast('Önce Agent görevini yaz veya dosya ekle.', 'warn');
     if (!state.activeChatId) await createNewChat('agent');
     const cidCheck = state.activeChatId;
     if (state.directChatStreaming[cidCheck] || state.agentStreaming[cidCheck]) {
@@ -2532,16 +2636,20 @@
       if (!ok) return;
     }
 
+    const displayText = text || (curLang() === 'en' ? 'Inspect the attached file(s).' : 'Ekli dosya/görselleri incele.');
     $('goalInput').value = '';
     autoSizeGoalInput();
+    state.pendingAttachments = [];
+    renderPendingAttachments();
     const cid = state.activeChatId;
     const tmpId = `tmp-a-${Date.now()}`;
     if (state.activeChat && state.activeChat.id === cid) {
       state.activeChat.messages.push({
         id: tmpId,
         role: 'user',
-        content: text,
+        content: displayText,
         mode: 'agent',
+        meta: sentAtts.length ? { attachments: sentAtts } : {},
         created_at: Math.floor(Date.now() / 1000),
       });
     }
@@ -2565,6 +2673,7 @@
         body: {
           project: state.project,
           content: text,
+          attachments: sentAtts.map((a) => a.id),
           account_id: mc.account_id,
           model: mc.model,
           effort: mc.effort,
@@ -2588,6 +2697,10 @@
       if (!$('goalInput').value.trim()) {
         $('goalInput').value = text;
         autoSizeGoalInput();
+      }
+      if (sentAtts.length && !state.pendingAttachments.length) {
+        state.pendingAttachments = sentAtts;
+        renderPendingAttachments();
       }
       syncStreamingStopButtons(cid);
       toast(err.message, 'err', 6000);
@@ -2755,6 +2868,16 @@
       .map((m, idx) => {
         if (m.role === 'user') {
           const uMode = m.mode === 'team' ? t('turn.mode_team_u') : m.mode === 'agent' ? t('turn.mode_agent_u') : t('turn.mode_chat_u');
+          const userAtts = Array.isArray(m.meta?.attachments) ? m.meta.attachments : [];
+          const attHtml = userAtts.length
+            ? `<div class="msg-attachments-row">${userAtts
+                .map((a) =>
+                  a.kind === 'image'
+                    ? `<a href="${esc(a.url)}" target="_blank" rel="noopener" class="msg-att-chip is-img"><img class="msg-att-thumb" src="${esc(a.url)}" alt="${esc(a.name)}" /><span>${esc(a.name)}</span></a>`
+                    : `<span class="msg-att-chip">📄 ${esc(a.name)}</span>`
+                )
+                .join('')}</div>`
+            : '';
           return `
             <div class="chat-turn-user">
               <div class="chat-turn-user-meta">
@@ -2762,6 +2885,7 @@
                 <span>${fmtTime(m.created_at)}</span>
               </div>
               <div>${esc(m.content).replace(/\n/g, '<br>')}</div>
+              ${attHtml}
             </div>`;
         }
 
@@ -6811,6 +6935,8 @@
       state.currentJobId = null;
       state.activeChatId = null;
       state.activeChat = null;
+      state.pendingAttachments = [];
+      renderPendingAttachments();
       await loadBootstrap(targetProj);
       renderDraft();
       renderWorkspaceEditor();
@@ -7023,6 +7149,45 @@
     $('btnOpenPolicyQuick').onclick = openPolicyDrawer;
     $('btnLoadSamplesQuick').onclick = loadSampleSkills;
     $('goalInput').addEventListener('input', autoSizeGoalInput);
+    $('goalInput').addEventListener('paste', (e) => {
+      const items = Array.from(e.clipboardData?.items || []);
+      const files = items
+        .filter((it) => it.kind === 'file')
+        .map((it) => it.getAsFile())
+        .filter(Boolean);
+      if (files.length) {
+        e.preventDefault();
+        handleAttachFiles(files);
+      }
+    });
+    if ($('btnAttachFile')) {
+      $('btnAttachFile').onclick = () => $('chatAttachFileInput')?.click();
+    }
+    if ($('chatAttachFileInput')) {
+      $('chatAttachFileInput').onchange = (e) => {
+        if (e.target.files?.length) handleAttachFiles(e.target.files);
+        e.target.value = '';
+      };
+    }
+    const compDock = document.querySelector('.chat-composer-dock');
+    if (compDock) {
+      compDock.addEventListener('dragover', (e) => {
+        if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
+          e.preventDefault();
+          compDock.classList.add('composer-drop-active');
+        }
+      });
+      compDock.addEventListener('dragleave', (e) => {
+        if (!compDock.contains(e.relatedTarget)) compDock.classList.remove('composer-drop-active');
+      });
+      compDock.addEventListener('drop', (e) => {
+        compDock.classList.remove('composer-drop-active');
+        if (e.dataTransfer?.files?.length) {
+          e.preventDefault();
+          handleAttachFiles(e.dataTransfer.files);
+        }
+      });
+    }
     $('goalInput').addEventListener('keydown', (e) => {
       if ((state.workMode === 'chat' || state.workMode === 'agent') && e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();

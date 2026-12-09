@@ -423,9 +423,14 @@
                 <!-- Active In-Chat Skills Strip (visible whenever 1+ skills are attached to this chat) -->
                 <div id="chatActiveSkillsStrip" class="chat-skills-strip hidden" aria-label="Aktif sohbet Skill'leri"></div>
 
+                <!-- Pending File & Screenshot Attachments Strip (📎 / Drag & Drop / Ctrl+V) -->
+                <input type="file" id="chatAttachFileInput" multiple accept="image/png,image/jpeg,image/webp,image/gif,.txt,.md,.py,.js,.ts,.tsx,.jsx,.json,.yaml,.yml,.toml,.html,.css,.sql,.cs,.cpp,.c,.h,.rs,.go,.java,.v,.sv,.csv,.log,.xml,.ini,.bat,.sh" class="hidden" />
+                <div id="pendingAttachmentsStrip" class="pending-att-strip hidden" aria-label="Ekli dosyalar"></div>
+
                 <div class="composer-input-row">
-                  <textarea id="goalInput" class="composer-textarea dock-textarea" rows="2" spellcheck="false" autocomplete="off" data-ms-editor="false" placeholder="Mesajını yaz… (Enter gönder · Shift+Enter alt satır)"></textarea>
+                  <textarea id="goalInput" class="composer-textarea dock-textarea" rows="2" spellcheck="false" autocomplete="off" data-ms-editor="false" placeholder="Mesajını yaz… (Enter gönder · Shift+Enter alt satır · Ctrl+V görsel yapıştır)"></textarea>
                   <div class="composer-actions dock-actions">
+                    <button type="button" id="btnAttachFile" class="btn-attach-icon" title="Görsel veya kod/metin dosyası ekle (veya sürükle-bırak / Ctrl+V)" aria-label="Dosya veya görsel ekle">📎</button>
                     <button id="btnPlanLocal" class="btn btn-sm btn-ghost team-only-ctrl" data-i18n="composer.quick_plan">Hızlı Plan</button>
                     <button id="btnPlanAI" class="btn btn-sm btn-secondary team-only-ctrl">
                       <span class="spark-icon">✦</span> <span data-i18n="composer.ai_plan">AI Planla</span>

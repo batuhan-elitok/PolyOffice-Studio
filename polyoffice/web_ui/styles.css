@@ -5327,3 +5327,116 @@ select option {
 .composer-options-tray .dock-extra-settings {
   margin-left: 0;
 }
+
+/* ===================================================================== */
+/* FILE & SCREENSHOT ATTACHMENTS (📎 / DRAG & DROP / CTRL+V PASTE)       */
+/* ===================================================================== */
+.btn-attach-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-secondary);
+  font-size: 15px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: all var(--ease);
+}
+.btn-attach-icon:hover {
+  color: var(--text-primary);
+  border-color: var(--accent-sky);
+  background: rgba(56, 189, 248, 0.12);
+}
+.btn-attach-icon.has-files {
+  border-color: var(--accent-emerald);
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.14);
+}
+.chat-composer-dock.composer-drop-active {
+  outline: 2px dashed var(--accent-sky);
+  outline-offset: -4px;
+  background: rgba(14, 165, 233, 0.08);
+}
+.pending-att-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  margin-bottom: 4px;
+}
+.att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-default);
+  background: rgba(15, 23, 42, 0.85);
+  color: var(--text-primary);
+  font-size: 11.5px;
+}
+.att-thumb {
+  width: 26px;
+  height: 26px;
+  object-fit: cover;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+.att-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 120px;
+  font-weight: 500;
+}
+.att-size {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  flex-shrink: 0;
+}
+.att-rm {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 2px;
+}
+.att-rm:hover {
+  color: #f87171;
+}
+.msg-attachments-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.msg-att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(15, 23, 42, 0.65);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  text-decoration: none;
+}
+.msg-att-chip:hover {
+  border-color: var(--accent-sky);
+}
+.msg-att-thumb {
+  width: 44px;
+  height: 44px;
+  object-fit: cover;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+}

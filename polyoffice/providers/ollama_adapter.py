@@ -136,12 +136,19 @@ class OllamaLocalAdapter:
                 reason="ollama_model_not_found",
             )
         pinned = catalog[model_name]
+        user_msg: dict = {"role": "user", "content": request.prompt}
+        img_b64s = [
+            a["data_b64"] for a in (request.attachments or ())
+            if isinstance(a, dict) and a.get("data_b64")
+        ]
+        if img_b64s:
+            user_msg["images"] = img_b64s
         body = json.dumps(
             {
                 "model": model_name,
                 "messages": [
                     {"role": "system", "content": request.instruction},
-                    {"role": "user", "content": request.prompt},
+                    user_msg,
                 ],
                 "stream": True,
                 "keep_alive": self.turn_profile.keep_alive_seconds,
