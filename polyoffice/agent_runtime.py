@@ -27,8 +27,8 @@ from .providers.base import ProviderCancelledError, TurnEvent, TurnRequest
 from .providers.registry import ProviderRegistry
 from .second_brain import BRAIN_FENCE_NOTICE, SecondBrain
 
-DEFAULT_MAX_STEPS = 10
-HARD_MAX_STEPS = 16
+DEFAULT_MAX_STEPS = 16
+HARD_MAX_STEPS = 60
 MAX_TOOL_RESULT_BYTES = 8_000
 MAX_SCRATCHPAD_BYTES = 26_000
 

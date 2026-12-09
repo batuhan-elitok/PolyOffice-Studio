@@ -279,8 +279,10 @@
       disabled_model_efforts: [],
       max_effort: 'xhigh',
       auto_scale_complexity: true,
+      auto_failover: true,
       summary: 'Hepsi Açık',
     };
+    syncAutoFailoverUI();
     state.project = data.active_project || '';
 
     // Project select
@@ -571,6 +573,7 @@
     let cur = findPickerEntryForValue(sel.value);
     let activeEffort = cur?.effort || 'high';
     let searchTerm = '';
+    let activeAccFilter = '';
 
     const applySelection = (entry, chosenEff, closeAfter = true) => {
       const eff = entry.variants[chosenEff] ? chosenEff : entry.defaultEffort;
@@ -594,12 +597,28 @@
       const q = searchTerm.trim().toLowerCase();
       const filtered = entries.filter(
         (e) =>
-          !q ||
-          e.title.toLowerCase().includes(q) ||
-          e.base.toLowerCase().includes(q) ||
-          e.account_label.toLowerCase().includes(q) ||
-          e.family.toLowerCase().includes(q)
+          (!activeAccFilter || e.account_id === activeAccFilter) &&
+          (!q ||
+            e.title.toLowerCase().includes(q) ||
+            e.base.toLowerCase().includes(q) ||
+            e.account_label.toLowerCase().includes(q) ||
+            e.family.toLowerCase().includes(q))
       );
+
+      const realAccs = (state.bootstrap?.accounts || []).filter((a) => a.kind !== 'mock');
+      const accountsBarHtml = realAccs.length
+        ? `<div class="mp-accounts-bar">
+             <span class="muted-sm" style="font-size:10.5px;">${esc(t('mp.accounts_lbl'))}</span>
+             <button type="button" class="mp-acc-chip ${!activeAccFilter ? 'active' : ''}" data-mpacc="">${esc(t('mp.all_accounts'))}</button>
+             ${realAccs
+               .map((a) => {
+                 const isAct = activeAccFilter === a.id || (!activeAccFilter && curEntry?.account_id === a.id);
+                 const famCls = a.kind === 'ollama_local' ? 'fam-local' : `fam-${a.family || 'gemini'}`;
+                 return `<button type="button" class="mp-acc-chip ${isAct ? 'active' : ''}" data-mpacc="${esc(a.id)}" title="${esc(a.kind_label || a.label)}"><span class="mp-dot ${esc(famCls)}"></span>${esc(a.label)}</button>`;
+               })
+               .join('')}
+           </div>`
+        : '';
 
       const isLocalEntry = (e) => e.kind === 'ollama_local' || (e.kind === 'openai_compat' && e.billing_mode === 'local_zero_cost');
       const isRemoteCustomOrApi = (e) => !isLocalEntry(e) && (e.kind === 'openai_compat' || e.is_paid_api);
@@ -683,14 +702,20 @@
             .join('')
         : `<div class="empty-inline" style="margin:12px;">${esc(t('mp.no_match'))}</div>`;
 
+      const foChecked = state.policy?.auto_failover !== false;
       pop.innerHTML = `
         <div class="mp-pop-head">
           <input id="mpSearchInput" type="search" class="mp-search" placeholder="${esc(t('mp.search_ph'))}" value="${esc(searchTerm)}" />
+          ${accountsBarHtml}
           ${effortHtml}
         </div>
         <div class="mp-list">${listHtml}</div>
-        <div class="mp-pop-footer">
-          <span>${esc(t('mp.footer_note'))}</span>
+        <div class="mp-pop-footer" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <label class="mp-failover-chk" title="${esc(t('models.failover_tip'))}">
+            <input type="checkbox" id="mpAutoFailoverChk" ${foChecked ? 'checked' : ''} />
+            <span>${esc(t('mp.failover_short'))}</span>
+          </label>
+          <button type="button" id="mpManageAccountsBtn" class="btn btn-sm btn-ghost" style="padding:2px 7px;font-size:11px;">+ ${esc(t('nav.models'))}</button>
         </div>
       `;
 
@@ -705,6 +730,26 @@
             nextInp.focus();
             nextInp.setSelectionRange(pos, pos);
           }
+        };
+      }
+      pop.querySelectorAll('.mp-acc-chip').forEach((b) => {
+        b.onclick = (ev) => {
+          ev.stopPropagation();
+          activeAccFilter = b.dataset.mpacc || '';
+          renderPopover();
+        };
+      });
+      if ($('mpAutoFailoverChk')) {
+        $('mpAutoFailoverChk').onchange = (ev) => {
+          ev.stopPropagation();
+          toggleAutoFailover(ev.target.checked);
+        };
+      }
+      if ($('mpManageAccountsBtn')) {
+        $('mpManageAccountsBtn').onclick = (ev) => {
+          ev.stopPropagation();
+          closeModelPicker();
+          setView('providers');
         };
       }
       pop.querySelectorAll('.mp-eff-pill').forEach((b) => {
@@ -886,9 +931,17 @@
       const d = JSON.parse(e.data);
       if (d.policy) {
         state.policy = d.policy;
+        syncAutoFailoverUI();
         renderPlannerQuickStats();
         if (state.view === 'providers') renderPolicyOverview();
       }
+    });
+
+    es.addEventListener('account_failover', (e) => {
+      try {
+        const d = JSON.parse(e.data);
+        toast(`🔁 ${d.from} → ${d.to}`, 'warn', 5500);
+      } catch {}
     });
 
     es.addEventListener('files_updated', async () => {
@@ -1657,7 +1710,7 @@
           <input id="edMemCustomModel" class="input-dark mono" placeholder="Örn: gemini-4-neon-xhigh" />
         </div>
         <div class="form-field">
-          <label>Atanacak Onaylı Skill'ler (en fazla 3)</label>
+          <label>Atanacak Onaylı Skill'ler (Sınırsız)</label>
           <div class="skill-picker-grid">${skillsHtml}</div>
         </div>
       `,
@@ -1683,9 +1736,6 @@
     $('btnCancelEdMem').onclick = closeDrawer;
     $('btnSaveEdMem').onclick = () => {
       const chosenSkills = [...document.querySelectorAll('.ed-skill-cb:checked')].map((cb) => cb.value);
-      if (chosenSkills.length > 3) {
-        return toast('Bir çalışana en fazla 3 Skill atanabilir.', 'warn');
-      }
       const acc = accountById($('edMemAcc').value);
       m.name = $('edMemName').value.trim() || m.name;
       if (!isMgr && $('edMemRole')) m.role = $('edMemRole').value;
@@ -2628,6 +2678,9 @@
         const msgSkillsHtml = msgSkills.length
           ? `<span class="chat-turn-skills-row">${msgSkills.map((sn) => `<span class="msg-skill-badge" title="Bu yanıtta aktif Skill">✦ ${esc(sn)}</span>`).join('')}</span>`
           : '';
+        const failoverBadgeHtml = m.meta?.failover_to
+          ? `<span class="pill pill-amber" title="${esc(m.meta.failover_from + ' → ' + m.meta.failover_to)}">🔁 ${esc(m.meta.failover_to)}</span>`
+          : '';
         const brainNotesUsed = Array.isArray(m.meta?.brain_notes) ? m.meta.brain_notes : [];
         const brainBypassed = Boolean(m.meta?.brain_bypassed);
         const brainAuto = Array.isArray(m.meta?.brain_auto_captured) ? m.meta.brain_auto_captured : [];
@@ -2805,6 +2858,7 @@
                 ${m.account_label ? `<span class="muted-sm">· ${esc(m.account_label)}</span>` : ''}
                 <span class="chat-mode-tag ${m.mode === 'chat' ? 'mode-chat' : m.mode === 'agent' ? 'mode-agent' : 'mode-team'}">${esc(m.mode === 'chat' ? t('turn.mode_chat') : m.mode === 'agent' ? t('turn.mode_agent') : t('turn.mode_team'))}</span>
                 ${agentPaused ? `<span class="pill pill-amber">${esc(t('turn.agent_paused_badge'))}</span>` : ''}
+                ${failoverBadgeHtml}
                 ${msgSkillsHtml}
                 ${brainBadgeHtml}
                 ${billingTag ? `<span class="muted-sm">· ${esc(billingTag)}</span>` : ''}
@@ -3015,7 +3069,7 @@
 
   async function setActiveChatSkills(nextSkills, { silent = false } = {}) {
     if (!state.activeChatId || !state.project) return;
-    const clean = [...new Set((nextSkills || []).map((s) => String(s || '').trim().toLowerCase()).filter(Boolean))].slice(0, 6);
+    const clean = [...new Set((nextSkills || []).map((s) => String(s || '').trim().toLowerCase()).filter(Boolean))];
     try {
       const res = await api(`/api/chats/${encodeURIComponent(state.activeChatId)}/update`, {
         method: 'POST',
@@ -3047,7 +3101,6 @@
     if (idx >= 0) {
       cur.splice(idx, 1);
     } else {
-      if (cur.length >= 6) return toast('Bir sohbete en fazla 6 Skill eklenebilir.', 'warn');
       cur.push(skillName);
     }
     await setActiveChatSkills(cur);
@@ -3121,39 +3174,37 @@
         cb.onchange = () => {
           const nm = cb.value;
           if (cb.checked) {
-            if (selected.size >= 6) {
-              cb.checked = false;
-              return toast('Bir sohbete en fazla 6 Skill bağlanabilir.', 'warn');
-            }
             selected.add(nm);
           } else {
             selected.delete(nm);
           }
           const row = cb.closest('.skill-pick-row');
           if (row) row.classList.toggle('selected', cb.checked);
-          if ($('_csCountHint')) $('_csCountHint').textContent = `${selected.size} / 6 seçili`;
+          if ($('_csCountHint')) $('_csCountHint').textContent = curLang() === 'en' ? `${selected.size} selected · ∞` : `${selected.size} seçili · Sınırsız`;
         };
       });
     };
 
     openDrawer(
-      'Sohbet İçin Skill Setleri',
-      'Seçtiğin onaylı Skill’ler Doğrudan Sohbet ve Çoklu Ajan Ekibi modlarında otomatik uygulanır',
+      curLang() === 'en' ? 'Chat Skill Sets (Unlimited)' : 'Sohbet İçin Skill Setleri (Sınırsız)',
+      curLang() === 'en'
+        ? 'Selected approved Skills apply automatically in Direct Chat, Agent, and Multi-Agent Team modes'
+        : 'Seçtiğin onaylı Skill’ler Sohbet, Agent ve Ekip modlarında otomatik uygulanır',
       `
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
-          <input id="_csSearch" type="search" class="input-dark" style="flex:1;min-width:170px;" placeholder="Skill ara (örn: unity, qa, security, python…)" />
-          <button type="button" id="_csNewSkill" class="btn btn-sm btn-secondary">+ Yeni Skill Oluştur</button>
+          <input id="_csSearch" type="search" class="input-dark" style="flex:1;min-width:170px;" placeholder="${esc(t('skills.search_ph'))}" />
+          <button type="button" id="_csNewSkill" class="btn btn-sm btn-secondary">${esc(t('skills.new'))}</button>
         </div>
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
-          <span class="muted-sm">Yalnızca statik güvenlik analizinden geçmiş onaylı Skill’ler kullanılabilir.</span>
-          <span id="_csCountHint" class="pill pill-violet">${selected.size} / 6 seçili</span>
+          <span class="muted-sm">${curLang() === 'en' ? 'Only static-verified approved Skills are listed.' : 'Yalnızca statik güvenlik analizinden geçmiş onaylı Skill’ler kullanılabilir.'}</span>
+          <span id="_csCountHint" class="pill pill-violet">${curLang() === 'en' ? `${selected.size} selected · ∞` : `${selected.size} seçili · Sınırsız`}</span>
         </div>
         <div id="chatSkillPickList" class="skill-picker-list"></div>
       `,
       `
         <button type="button" class="btn btn-ghost" id="_csClear" style="margin-right:auto;">Temizle</button>
-        <button type="button" class="btn btn-ghost" id="_csCancel">Vazgeç</button>
-        <button type="button" class="btn btn-primary" id="_csSave">Sohbete Uygula</button>
+        <button type="button" class="btn btn-ghost" id="_csCancel">${esc(t('turn.cancel_btn'))}</button>
+        <button type="button" class="btn btn-primary" id="_csSave">${curLang() === 'en' ? 'Apply to Chat' : 'Sohbete Uygula'}</button>
       `
     );
 
@@ -3168,7 +3219,7 @@
     };
     $('_csClear').onclick = () => {
       selected.clear();
-      if ($('_csCountHint')) $('_csCountHint').textContent = '0 / 6 seçili';
+      if ($('_csCountHint')) $('_csCountHint').textContent = curLang() === 'en' ? '0 selected · ∞' : '0 seçili · Sınırsız';
       renderList();
     };
     $('_csCancel').onclick = closeDrawer;
@@ -4635,8 +4686,10 @@
       disabled_model_efforts: [],
       max_effort: 'xhigh',
       auto_scale_complexity: true,
+      auto_failover: true,
       summary: 'Hepsi Açık',
     };
+    syncAutoFailoverUI();
     const badge = $('policySummaryBadge');
     if (badge) {
       const restricted = pol.summary && pol.summary !== 'Hepsi Açık';
@@ -4927,7 +4980,47 @@
   // =========================================================================
   // SCREEN 5: PROVIDERS & LIVE QUOTA
   // =========================================================================
+  function syncAutoFailoverUI() {
+    const on = state.policy?.auto_failover !== false;
+    if ($('chkAutoFailover')) $('chkAutoFailover').checked = on;
+    if ($('autoFailoverWrap')) $('autoFailoverWrap').classList.toggle('is-on', on);
+    if ($('autoFailoverLabel')) $('autoFailoverLabel').textContent = on ? t('models.failover_on') : t('models.failover_off');
+  }
+
+  async function toggleAutoFailover(enabled) {
+    const next = { ...(state.policy || {}), auto_failover: Boolean(enabled) };
+    try {
+      await savePolicy(next);
+      syncAutoFailoverUI();
+      toast(enabled ? t('models.failover_on') : t('models.failover_off'), 'ok', 2800);
+    } catch (err) {
+      toast(err.message, 'err', 4500);
+      syncAutoFailoverUI();
+    }
+  }
+
+  function useAccountInComposer(accountId) {
+    const pool = state.bootstrap?.model_pool || [];
+    const acc = accountById(accountId);
+    if (!acc) return;
+    const match = pool.find((m) => m.account_id === accountId);
+    const val = match
+      ? `${match.account_id}::${match.model}::${match.effort || 'default'}`
+      : `${acc.id}::${acc.default_model || 'default'}::${acc.default_effort || 'default'}`;
+    setHiddenSelectValue($('managerSelect'), val);
+    syncModelPickerTrigger('manager');
+    if (state.activeChatId && state.project) {
+      api(`/api/chats/${encodeURIComponent(state.activeChatId)}/update`, {
+        method: 'POST',
+        body: { project: state.project, model_choice: selectedManagerChoice() },
+      }).catch(() => {});
+    }
+    setView('planner');
+    toast(`⚡ ${acc.label} (${match?.model || acc.default_model || 'default'})`, 'ok', 2800);
+  }
+
   function renderProvidersView() {
+    syncAutoFailoverUI();
     renderPolicyOverview();
     const accounts = state.bootstrap?.accounts || [];
     const detected = state.bootstrap?.detected || {};
@@ -5053,12 +5146,17 @@
             </div>
             <div class="model-chips-cloud">${chips || '<span class="muted-sm">Model listesi için sağlık kontrolü yapın.</span>'}</div>
             <div class="account-actions">
+              <button class="btn btn-sm btn-emerald acc-use-btn" data-aid="${esc(a.id)}">${esc(t('models.use_account'))}</button>
               <button class="btn btn-sm btn-secondary acc-health-btn" data-aid="${esc(a.id)}">Sağlık &amp; Modelleri Oku</button>
               ${a.id !== 'mock-local' ? `<button class="btn btn-sm btn-ghost acc-del-btn" data-aid="${esc(a.id)}">Sil</button>` : ''}
             </div>
           </div>`;
       })
       .join('');
+
+    document.querySelectorAll('.acc-use-btn').forEach((b) => {
+      b.onclick = () => useAccountInComposer(b.dataset.aid);
+    });
 
     document.querySelectorAll('.acc-health-btn').forEach((b) => {
       b.onclick = async () => {
@@ -5100,10 +5198,11 @@
     });
   }
 
-  function openAddAccountModal() {
+  function openAddAccountModal(presetKind = null) {
     const kinds = state.bootstrap?.provider_kinds || [];
     const billings = state.bootstrap?.billing_modes || [];
     const presets = state.bootstrap?.openai_compat_presets || [];
+    const existingCountFor = (kind) => (state.bootstrap?.accounts || []).filter((a) => a.kind === kind).length;
     openModal(
       'Yeni Sağlayıcı Hesabı / Model Bağla',
       `
@@ -5201,7 +5300,8 @@
       const isCompat = k === 'openai_compat';
       if (meta) $('naBilling').value = meta.default_billing;
       const [lbl, mod, usd, pathHint] = defaults[k] || [k, 'default', '0', ''];
-      $('naLabel').value = lbl;
+      const nth = existingCountFor(k) + 1;
+      $('naLabel').value = nth > 1 ? `${lbl} #${nth}` : lbl;
       $('naModel').value = mod;
       $('naUsd').value = usd;
       $('naPath').placeholder = pathHint;
@@ -5217,6 +5317,9 @@
       else $('naSecretLbl').textContent = 'API Anahtarı (Yalnızca Windows DPAPI ile şifrelenir)';
     };
     $('naKind').onchange = syncKind;
+    if (presetKind && [...$('naKind').options].some((o) => o.value === presetKind)) {
+      $('naKind').value = presetKind;
+    }
     syncKind();
 
     $('_naCancel').onclick = closeModal;
@@ -6221,6 +6324,7 @@
         updateBrainCounters();
         updateAgentCounters();
         syncUseBrainUI();
+        syncAutoFailoverUI();
         if (state.view === 'skills') renderSkillsGrid();
         if (state.view === 'brain') renderBrainNoteList();
         if (state.bootstrap) {
@@ -6468,7 +6572,13 @@
         toast(err.message, 'err');
       }
     };
-    $('btnAddAccount').onclick = openAddAccountModal;
+    $('btnAddAccount').onclick = () => openAddAccountModal();
+    if ($('chkAutoFailover')) {
+      $('chkAutoFailover').onchange = (e) => toggleAutoFailover(e.target.checked);
+    }
+    if ($('btnQuickAddGemini')) $('btnQuickAddGemini').onclick = () => openAddAccountModal('gemini_api');
+    if ($('btnQuickAddGpt')) $('btnQuickAddGpt').onclick = () => openAddAccountModal('openai_api');
+    if ($('btnQuickAddClaude')) $('btnQuickAddClaude').onclick = () => openAddAccountModal('anthropic_api');
     $('btnConfigurePolicy').onclick = openPolicyDrawer;
 
     // Analytics & Second Brain views

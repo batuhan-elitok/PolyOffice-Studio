@@ -1,9 +1,11 @@
 """Unified ProviderRegistry binding Vault v2, BudgetGuard, and all adapters."""
+from dataclasses import replace as dc_replace
 from ..budget_guard import (
     AccountProfile,
     BillingMode,
     BudgetGuard,
     ExecutionConsent,
+    PoolPausedError,
     ProviderKind,
 )
 from ..vault_v2 import ProviderVault
@@ -18,8 +20,10 @@ from .base import (
     ProviderCancelledError,
     ProviderError,
     ProviderQuotaError,
+    TurnEvent,
     TurnRequest,
     TurnResult,
+    safe_emit,
 )
 from .claude_cli import ClaudeCliAdapter
 from .codex_cli import CodexCliAdapter
@@ -38,9 +42,11 @@ class ProviderRegistry:
         budget: BudgetGuard | None = None,
         *,
         adapters: dict[ProviderKind, ProviderAdapter] | None = None,
+        auto_failover_fn=None,
     ):
         self.vault = vault
         self.budget = budget
+        self.auto_failover_fn = auto_failover_fn
         self._adapters: dict[ProviderKind, ProviderAdapter] = {
             ProviderKind.ANTIGRAVITY_CLI: AntigravityCliAdapter(),
             ProviderKind.CODEX_CLI: CodexCliAdapter(),
@@ -91,19 +97,51 @@ class ProviderRegistry:
         profile, secret = self.resolve_account(account_id)
         return self.adapter_for(profile.kind).list_models(profile, secret)
 
-    def execute_turn(
+    def _find_failover_candidates(
         self,
+        failed_profile: AccountProfile,
+        consent: ExecutionConsent,
+        tried_ids: set[str],
+    ) -> list[AccountProfile]:
+        """Find healthy sibling accounts of the same kind or family when quota hits.
+
+        Security invariant: NEVER silently fail over from a free/subscription account
+        into a paid API account unless the primary was already paid AND consent allows paid API.
+        """
+        if self.vault is None:
+            return []
+        try:
+            all_accs = self.vault.list_accounts()
+        except Exception:
+            return []
+        same_kind: list[AccountProfile] = []
+        same_family: list[AccountProfile] = []
+        for cand in all_accs:
+            if cand.id in tried_ids or not cand.enabled:
+                continue
+            if cand.kind is ProviderKind.MOCK:
+                continue
+            if cand.is_paid_api and not (failed_profile.is_paid_api and consent.allow_paid_api):
+                continue
+            if cand.kind is failed_profile.kind:
+                same_kind.append(cand)
+            elif cand.family == failed_profile.family:
+                same_family.append(cand)
+        return [*same_kind, *same_family]
+
+    def _run_single_account(
+        self,
+        profile: AccountProfile,
+        secret: str | None,
         request: TurnRequest,
         consent: ExecutionConsent,
         *,
-        job_id: str = "direct",
-        step_id: str = "single",
-        estimated_usd: float = 0.0,
-        on_event: EventCallback | None = None,
-        cancel_event=None,
+        job_id: str,
+        step_id: str,
+        estimated_usd: float,
+        on_event: EventCallback | None,
+        cancel_event,
     ) -> TurnResult:
-        """Reserve budget/consent, run the bound provider adapter, and finalize usage."""
-        profile, secret = self.resolve_account(request.account_id)
         adapter = self.adapter_for(profile.kind)
         reservation_id = None
         if self.budget is not None:
@@ -160,3 +198,76 @@ class ProviderRegistry:
                 actual_usd=result.estimated_usd,
             )
         return result
+
+    def execute_turn(
+        self,
+        request: TurnRequest,
+        consent: ExecutionConsent,
+        *,
+        job_id: str = "direct",
+        step_id: str = "single",
+        estimated_usd: float = 0.0,
+        on_event: EventCallback | None = None,
+        cancel_event=None,
+        auto_failover: bool | None = None,
+    ) -> TurnResult:
+        """Reserve budget/consent, run the bound provider adapter, and optionally auto-failover
+        to a healthy sibling account (e.g. Gemini #1 -> Gemini #2) on quota exhaustion."""
+        primary_profile, primary_secret = self.resolve_account(request.account_id)
+        try:
+            return self._run_single_account(
+                primary_profile,
+                primary_secret,
+                request,
+                consent,
+                job_id=job_id,
+                step_id=step_id,
+                estimated_usd=estimated_usd,
+                on_event=on_event,
+                cancel_event=cancel_event,
+            )
+        except (ProviderQuotaError, PoolPausedError) as first_exc:
+            allow_fo = bool(auto_failover) if auto_failover is not None else bool(
+                self.auto_failover_fn() if callable(self.auto_failover_fn) else False
+            )
+            if not allow_fo:
+                raise
+            tried = {primary_profile.id}
+            last_exc: Exception = first_exc
+            for backup in self._find_failover_candidates(primary_profile, consent, tried):
+                tried.add(backup.id)
+                safe_emit(
+                    on_event,
+                    TurnEvent(
+                        "progress",
+                        detail=f"Kota doldu ({primary_profile.label}) → otomatik yedek hesaba geçildi: {backup.label}",
+                    ),
+                )
+                backup_secret = self.vault.get_secret(backup.id) if self.vault is not None else None
+                backup_model = request.model if backup.kind is primary_profile.kind else (backup.default_model or request.model)
+                backup_req = dc_replace(request, account_id=backup.id, model=backup_model)
+                backup_consent = dc_replace(
+                    consent,
+                    allowed_accounts=frozenset({*consent.allowed_accounts, backup.id}),
+                )
+                try:
+                    res = self._run_single_account(
+                        backup,
+                        backup_secret,
+                        backup_req,
+                        backup_consent,
+                        job_id=job_id,
+                        step_id=step_id,
+                        estimated_usd=estimated_usd,
+                        on_event=on_event,
+                        cancel_event=cancel_event,
+                    )
+                    diag = dict(res.diagnostics or {})
+                    diag["failover_from"] = primary_profile.label
+                    diag["failover_to"] = backup.label
+                    diag["failover_account_id"] = backup.id
+                    return dc_replace(res, diagnostics=diag)
+                except (ProviderQuotaError, PoolPausedError) as next_exc:
+                    last_exc = next_exc
+                    continue
+            raise last_exc

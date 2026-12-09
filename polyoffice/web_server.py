@@ -82,7 +82,7 @@ from .workspace import Workspace
 
 WEB_UI_DIR = Path(__file__).resolve().parent / "web_ui"
 MAX_BODY_BYTES = 2 * 1024 * 1024
-MAX_DIRECT_CHAT_SKILLS_BYTES = 14_000
+MAX_DIRECT_CHAT_SKILLS_BYTES = 48_000
 _SKILL_SLUG_FOLD = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosucgiosu")
 
 SKILL_CATEGORIES = (
@@ -329,7 +329,7 @@ def deserialize_draft(raw: dict, fallback_project: str = "") -> PlanDraft:
             account_label=str(item.get("account_label") or item.get("account_id") or "Mock").strip(),
             model=str(item.get("model") or "default").strip(),
             effort=str(item.get("effort") or "default").strip() or "default",
-            skills=[str(s).strip() for s in (item.get("skills") or []) if str(s).strip()][:3],
+            skills=[str(s).strip() for s in (item.get("skills") or []) if str(s).strip()],
             locked=bool(item.get("locked", False)),
             rationale=str(item.get("rationale") or ""),
         )
@@ -399,7 +399,11 @@ class StudioBackend:
             workspace_base=self.workspace.base,
         )
         self.budget = BudgetGuard(self.base_dir / "multimodel-budget.sqlite")
-        self.registry = ProviderRegistry(self.vault, self.budget)
+        self.registry = ProviderRegistry(
+            self.vault,
+            self.budget,
+            auto_failover_fn=lambda: self.policy_store.load().auto_failover,
+        )
         self.agent_tools = AgentToolRegistry(self.pc_fs, self.brain, workspace=self.workspace)
         self.agent_runner = UniversalAgentRunner(self.registry, self.agent_tools)
         self.orchestrator = MultiAgentOrchestrator(self.base_dir / "multimodel-office.sqlite", self.registry)
@@ -1293,14 +1297,21 @@ class StudioBackend:
                     chat_id=chat["id"],
                     use_brain=use_brain,
                 )
+                failover_to = str((res.diagnostics or {}).get("failover_to") or "")
+                failover_from = str((res.diagnostics or {}).get("failover_from") or "")
+                if failover_to:
+                    self.sse.publish(
+                        "account_failover",
+                        {"from": failover_from, "to": failover_to, "chat_id": chat["id"], "project": proj},
+                    )
                 asst_msg = self.memory.add_message(
                     chat["id"],
                     project=proj,
                     role="assistant",
                     content=res.text,
                     mode="chat",
-                    account_id=acc.id,
-                    account_label=acc.label,
+                    account_id=str((res.diagnostics or {}).get("failover_account_id") or acc.id),
+                    account_label=failover_to or acc.label,
                     model=res.model or model,
                     effort=effort,
                     thinking=res.thinking or "",
@@ -1311,6 +1322,8 @@ class StudioBackend:
                         "brain_branches": brain_stats.get("branches") or [],
                         "brain_bypassed": not use_brain,
                         "brain_auto_captured": auto_cap.get("notes") or [],
+                        "failover_from": failover_from,
+                        "failover_to": failover_to,
                         "skills": active_skill_names,
                         "skills_skipped": skipped_skills,
                     },
@@ -1365,7 +1378,7 @@ class StudioBackend:
         account_id = str(body.get("account_id") or "mock-local").strip()
         model = str(body.get("model") or "mock-coder").strip()
         effort = str(body.get("effort") or "default").strip() or "default"
-        max_steps = max(1, min(16, int(body.get("max_steps", 10))))
+        max_steps = max(1, min(60, int(body.get("max_steps", 16))))
         include_files = bool(body.get("include_files", False))
         allow_paid = bool(body.get("allow_paid_api", False))
         confirmed = bool(body.get("confirmed", False))
@@ -1601,7 +1614,7 @@ class StudioBackend:
         account_id = str(body.get("account_id") or ckpt.get("account_id") or "mock-local").strip()
         model = str(body.get("model") or ckpt.get("model") or "mock-coder").strip()
         effort = str(body.get("effort") or ckpt.get("effort") or "default").strip() or "default"
-        max_steps = max(1, min(20, int(body.get("max_steps") or ckpt.get("max_steps") or 10)))
+        max_steps = max(1, min(60, int(body.get("max_steps") or ckpt.get("max_steps") or 16)))
         allow_paid = bool(body.get("allow_paid_api", ckpt.get("allow_paid_api", False)))
         confirmed = bool(body.get("confirmed", False))
         language = str(body.get("language") or ckpt.get("language") or "tr").strip().lower()

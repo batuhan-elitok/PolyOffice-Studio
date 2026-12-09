@@ -166,7 +166,7 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(self.state(op),'uncertain'); self.assertEqual(self.d.tick(),{})
 
     def test_bundled_skills_remain_lab(self):
-        base=Path(__file__).resolve().parent.parent/'samples'/'skills'; paths=list(base.glob('*/SKILL.md')); self.assertEqual(len(paths),15)
+        base=Path(__file__).resolve().parent.parent/'samples'/'skills'; paths=list(base.glob('*/SKILL.md')); self.assertGreaterEqual(len(paths),29)
         for p in paths:
             ref=self.d.import_skill(p); self.d.inspect_skill(ref)
         self.assertTrue(all(s['state']=='lab' for s in self.d.skills()))

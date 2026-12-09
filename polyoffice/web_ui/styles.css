@@ -387,6 +387,53 @@ html, body {
   padding: 8px 2px 3px;
   border-bottom: 1px solid var(--border-subtle);
 }
+
+/* v1.5.0: Multi-Account Quick Switcher & Auto-Failover */
+.multi-acc-quick-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.mp-accounts-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid var(--border-subtle);
+}
+.mp-acc-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 99px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.mp-acc-chip:hover {
+  border-color: var(--accent-sky);
+  color: var(--text-primary);
+}
+.mp-acc-chip.active {
+  background: rgba(52, 211, 153, 0.16);
+  border-color: rgba(52, 211, 153, 0.55);
+  color: #6ee7b7;
+}
+.mp-failover-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  font-size: 11.5px;
+  color: #6ee7b7;
+  font-weight: 600;
+}
 .help-card ul {
   margin: 0;
   padding-left: 16px;

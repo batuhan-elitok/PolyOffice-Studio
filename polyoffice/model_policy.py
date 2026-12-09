@@ -54,6 +54,7 @@ class ModelPolicy:
     disabled_model_efforts: list[str] = field(default_factory=list)
     max_effort: str = "xhigh"  # low | medium | high | xhigh
     auto_scale_complexity: bool = True
+    auto_failover: bool = True
 
     def normalized(self) -> "ModelPolicy":
         mode = self.mode if self.mode in VALID_MODES else "all_except_blocked"
@@ -69,6 +70,7 @@ class ModelPolicy:
             ),
             max_effort=max_eff,
             auto_scale_complexity=bool(self.auto_scale_complexity),
+            auto_failover=bool(self.auto_failover),
         )
 
     def to_dict(self) -> dict:
@@ -82,6 +84,7 @@ class ModelPolicy:
             "disabled_model_efforts": n.disabled_model_efforts,
             "max_effort": n.max_effort,
             "auto_scale_complexity": n.auto_scale_complexity,
+            "auto_failover": n.auto_failover,
             "summary": n.summary_tr(),
         }
 
@@ -98,6 +101,7 @@ class ModelPolicy:
             disabled_model_efforts=list(raw.get("disabled_model_efforts") or []),
             max_effort=str(raw.get("max_effort") or "xhigh"),
             auto_scale_complexity=bool(raw.get("auto_scale_complexity", True)),
+            auto_failover=bool(raw.get("auto_failover", True)),
         ).normalized()
 
     def allows(self, *, family: str, model_id: str, effort: str = "default") -> bool:
