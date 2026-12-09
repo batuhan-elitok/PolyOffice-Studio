@@ -290,6 +290,19 @@ def resolve_cli_command(kind: ProviderKind, override_path: str = "") -> list[str
     return None
 
 
+def silent_windows_popen_kwargs() -> dict:
+    """Return Windows subprocess kwargs that suppress EVERY console/CMD flash (CREATE_NO_WINDOW + SW_HIDE)."""
+    if os.name != "nt":
+        return {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 0  # SW_HIDE
+    return {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        "startupinfo": si,
+    }
+
+
 def probe_cli_version(cmd_prefix: list[str], *, timeout: float = 8.0) -> str:
     try:
         kwargs = {
@@ -298,9 +311,8 @@ def probe_cli_version(cmd_prefix: list[str], *, timeout: float = 8.0) -> str:
             "stderr": subprocess.PIPE,
             "timeout": timeout,
             "check": False,
+            **silent_windows_popen_kwargs(),
         }
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.run([*cmd_prefix, "--version"], **kwargs)
         text = (proc.stdout or proc.stderr or b"").decode("utf-8", "replace").strip()
         first = text.splitlines()[0] if text else ""
@@ -433,7 +445,7 @@ def run_streaming_cli(
         "bufsize": 0,
     }
     if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        kwargs.update(silent_windows_popen_kwargs())
     else:
         kwargs["start_new_session"] = True
 

@@ -366,6 +366,15 @@
                         </select>
                       </label>
 
+                      <label class="dock-mini-lbl" title="İnternet kullanımı: Varsayılan, Tasarruf (arka plan yok + düşük veri), Limit (0 İnternet — yalnız yerel Ollama/LM Studio/Mock).">
+                        <span>📶 İnternet</span>
+                        <select id="networkModeSelect" class="select-compact" style="width:142px;">
+                          <option value="default" selected>🌐 Varsayılan</option>
+                          <option value="saver">📉 Tasarruf</option>
+                          <option value="limit">✈ Limit (0 İnternet)</option>
+                        </select>
+                      </label>
+
                     <!-- Agent & Team compact settings -->
                     <div class="dock-extra-settings">
                       <button type="button" id="btnAgentRootsDock" class="btn-agent-dock agent-only-ctrl hidden" title="Agent'ın erişebileceği PC klasörlerini ve Geri Al yedeklerini yönet">

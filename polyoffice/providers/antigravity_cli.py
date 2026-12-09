@@ -33,6 +33,7 @@ from .process_guard import (
     resolve_cli_command,
     run_streaming_cli,
     sanitized_cli_env,
+    silent_windows_popen_kwargs,
 )
 
 # Exact fallback catalog matching `agy.exe models` v1.5.x slugs
@@ -149,9 +150,8 @@ def _run_agy_subcommand(cmd_prefix: list[str], subcmd: str, *, timeout: float = 
         "timeout": timeout,
         "check": False,
         "env": sanitized_cli_env(strip_api_keys=True),
+        **silent_windows_popen_kwargs(),
     }
-    if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.run([*cmd_prefix, subcmd], **kwargs)
         return proc.returncode, (proc.stdout or b"").decode("utf-8", "replace")

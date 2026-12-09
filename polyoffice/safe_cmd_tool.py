@@ -19,7 +19,7 @@ import subprocess
 import threading
 import time
 
-from .providers.process_guard import ProcessTreeGuard, sanitized_cli_env
+from .providers.process_guard import ProcessTreeGuard, sanitized_cli_env, silent_windows_popen_kwargs
 from .data_guard import reject_credentials
 
 MAX_CMD_TIMEOUT = 45
@@ -222,7 +222,7 @@ def run_bounded_argv(
         "env": env,
     }
     if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        kwargs.update(silent_windows_popen_kwargs())
     else:
         kwargs["start_new_session"] = True
 

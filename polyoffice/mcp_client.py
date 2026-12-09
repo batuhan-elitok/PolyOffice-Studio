@@ -21,7 +21,7 @@ import time
 from uuid import uuid4
 
 from .data_guard import reject_credentials
-from .providers.process_guard import ProcessTreeGuard, sanitized_cli_env
+from .providers.process_guard import ProcessTreeGuard, sanitized_cli_env, silent_windows_popen_kwargs
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 MAX_MCP_OUTPUT_BYTES = 16_000
@@ -176,7 +176,7 @@ class MCPStdioSession:
         if self.cwd is not None and Path(self.cwd).is_dir():
             kwargs["cwd"] = str(self.cwd)
         if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            kwargs.update(silent_windows_popen_kwargs())
         else:
             kwargs["start_new_session"] = True
 

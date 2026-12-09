@@ -70,7 +70,7 @@ from .model_policy import ModelPolicyStore
 from .orchestrator import AgentBinding, MultiAgentOrchestrator
 from .pc_fs_tool import PCFilesystemGuard, UndoConflictError
 from .providers import INSTALL_HINTS, ModelSpec, ProviderRegistry, TurnEvent, TurnRequest
-from .providers.process_guard import cli_login_command, profile_env_for_account, sanitized_cli_env
+from .providers.process_guard import cli_login_command, profile_env_for_account, sanitized_cli_env, silent_windows_popen_kwargs
 from .remote_access import RemoteAccessController, is_private_lan_host
 from .safe_cmd_tool import run_git_readonly
 from .second_brain import (
@@ -541,6 +541,29 @@ class StudioBackend:
         self._resuming_messages: set[str] = set()
         self.closed = False
 
+    def _is_local_only_account(self, acc: AccountProfile) -> bool:
+        if acc.kind in (ProviderKind.MOCK, ProviderKind.OLLAMA_LOCAL):
+            return True
+        if acc.kind is ProviderKind.OPENAI_COMPAT and acc.billing_mode is BillingMode.LOCAL_ZERO_COST:
+            host = (urllib.parse.urlparse(acc.base_url or "").hostname or "").lower()
+            return host in ("127.0.0.1", "localhost", "::1")
+        return False
+
+    def _network_mode(self) -> str:
+        try:
+            return str(self.policy_store.load().network_mode or "default").strip().lower()
+        except Exception:
+            return "default"
+
+    def _enforce_network_mode(self, acc: AccountProfile) -> str:
+        net_mode = self._network_mode()
+        if net_mode == "limit" and not self._is_local_only_account(acc):
+            raise ValueError(
+                f"✈ İnternet Limit Modu (0 Harcama) aktif — '{acc.label}' bulut sağlayıcısına erişim engellendi. "
+                "Yerel Ollama/LM Studio seçin veya Ayarlar'dan İnternet modunu değiştirin."
+            )
+        return net_mode
+
     def start_background_discovery(self) -> None:
         """Warm up local CLI detection & live model/quota metadata in background without blocking startup."""
         if not self.enabled:
@@ -548,7 +571,15 @@ class StudioBackend:
 
         def worker():
             try:
+                net_mode = self._network_mode()
+                if net_mode == "limit":
+                    # Zero-internet mode: NEVER spawn cloud CLI probes or touch the network on startup!
+                    return
                 self.scan_local()
+                if net_mode == "saver":
+                    # Internet Saver mode: skip automatic background quota/health polling on startup
+                    self.sse.publish("providers_updated", {"reason": "startup_discovery_saver"})
+                    return
                 accounts = self.vault.list_accounts()
                 local_cli_ids = [
                     a.id
@@ -577,16 +608,18 @@ class StudioBackend:
         if os.name != "nt":
             raise ValueError("Masaüstü kısayolu yalnızca Windows üzerinde desteklenir.")
         repo_dir = Path(__file__).resolve().parent.parent
-        bat = repo_dir / "BASLAT.bat"
-        if not bat.is_file():
-            raise FileNotFoundError("BASLAT.bat bulunamadı.")
-        vbs = repo_dir / "BASLAT_UYGULAMA.vbs"
-        vbs_body = (
-            'Set WshShell = CreateObject("WScript.Shell")\r\n'
-            f'WshShell.CurrentDirectory = "{repo_dir}"\r\n'
-            f'WshShell.Run "cmd.exe /c ""{bat}""", 0, False\r\n'
-        )
-        vbs.write_text(vbs_body, encoding="utf-8")
+        vbs = repo_dir / "BASLAT.vbs"
+        if not vbs.is_file():
+            bat = repo_dir / "BASLAT.bat"
+            if not bat.is_file():
+                raise FileNotFoundError("BASLAT.bat / BASLAT.vbs bulunamadı.")
+            vbs = repo_dir / "BASLAT_UYGULAMA.vbs"
+            vbs_body = (
+                'Set WshShell = CreateObject("WScript.Shell")\r\n'
+                f'WshShell.CurrentDirectory = "{repo_dir}"\r\n'
+                f'WshShell.Run "cmd.exe /c ""{bat}""", 0, False\r\n'
+            )
+            vbs.write_text(vbs_body, encoding="utf-8")
         ico = WEB_UI_DIR / "favicon.ico"
         ps_cmd = (
             "$ws = New-Object -ComObject WScript.Shell; "
@@ -605,7 +638,7 @@ class StudioBackend:
             capture_output=True,
             text=True,
             timeout=15,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            **silent_windows_popen_kwargs(),
         )
         if proc.returncode != 0:
             raise RuntimeError((proc.stderr or proc.stdout or "Kısayol oluşturulamadı.").strip()[:240])
@@ -754,6 +787,25 @@ class StudioBackend:
     def check_account_health(self, acc_id: str, *, publish: bool = True) -> dict:
         if not self.enabled and acc_id != "mock-local":
             raise ValueError("İzole test modunda dış sağlayıcı taraması kapalı.")
+        accounts = {a.id: a for a in self.all_accounts()}
+        acc = accounts.get(acc_id)
+        if acc is not None and self._network_mode() == "limit" and not self._is_local_only_account(acc):
+            return {
+                "account_id": acc_id,
+                "health": {
+                    "ok": False,
+                    "detail": "✈ İnternet Limit Modu (0 Harcama) açık — bulut sağlık kontrolü atlandı.",
+                    "version": "",
+                    "authenticated": None,
+                    "binary_path": "",
+                    "models_count": 0,
+                    "usage": [],
+                    "limits": {},
+                    "active_email": "",
+                    "checked_at": int(time.time()),
+                },
+                "models": [],
+            }
         health = self.registry.health_check(acc_id)
         models = self.registry.list_models(acc_id) if health.ok else []
         health_dict = {
@@ -1481,6 +1533,11 @@ class StudioBackend:
                 raise ValueError("Canlı AI sohbeti için açık kullanıcı onayı gerekli.")
             if acc.is_paid_api and not allow_paid:
                 raise ValueError(f"Seçilen hesap ({acc.label}) ücretli API kullanıyor; ücretli API iznini işaretleyin.")
+        net_mode = self._enforce_network_mode(acc)
+        if net_mode == "saver" and tok_prof["mode"] in ("default", "ultra"):
+            tok_prof = resolve_token_profile("saver", prompt=content, effort=effort)
+            eff_effort = tok_prof["effort"]
+            include_files = include_files and tok_prof["ref_files_cap"] > 0
 
         requested_skills = (
             body.get("skills") if isinstance(body.get("skills"), list) else list(chat.get("skills") or [])
@@ -1787,6 +1844,14 @@ class StudioBackend:
                 raise ValueError("Canlı Agent çalıştırması için açık kullanıcı onayı gerekli.")
             if acc.is_paid_api and not allow_paid:
                 raise ValueError(f"Seçilen hesap ({acc.label}) ücretli API kullanıyor; ücretli API iznini onaylayın.")
+        net_mode_ag = self._enforce_network_mode(acc)
+        if net_mode_ag in ("saver", "limit"):
+            allow_web = False
+        if net_mode_ag == "saver" and tok_prof["mode"] in ("default", "ultra"):
+            tok_prof = resolve_token_profile("saver", prompt=content, effort=effort)
+            eff_effort = tok_prof["effort"]
+            max_steps = min(max_steps, 12)
+            include_files = include_files and tok_prof["ref_files_cap"] > 0
 
         requested_skills = (
             body.get("skills") if isinstance(body.get("skills"), list) else list(chat.get("skills") or [])
@@ -2590,6 +2655,11 @@ class StudioBackend:
         try:
             # Validate team bindings and execution consent BEFORE writing user message to chat history
             bindings, prebuilt_tasks = self.office_actor.call(lambda office: materialize_plan(office, project, draft))
+            all_accs_map = {a.id: a for a in self.all_accounts()}
+            for b in bindings:
+                ba = all_accs_map.get(b.account_id)
+                if ba is not None:
+                    self._enforce_network_mode(ba)
             consent = self._build_consent(bindings, allow_paid_api=allow_paid, confirmed=confirmed)
 
             user_msg_id = ""
@@ -3357,6 +3427,7 @@ class StudioBackend:
         acc = accounts.get(account_id)
         if not acc:
             raise ValueError("Seçilen Danışman hesabı bulunamadı.")
+        self._enforce_network_mode(acc)
         if acc.kind is not ProviderKind.MOCK:
             if not self.enabled:
                 raise ValueError("İzole test modunda dış Danışman çağrısı kapalı (Mock seçin).")

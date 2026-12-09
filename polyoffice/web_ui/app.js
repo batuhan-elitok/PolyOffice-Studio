@@ -75,6 +75,14 @@
   };
   const isBrainEnabled = () => ($('chkUseBrain') ? Boolean($('chkUseBrain').checked) : true);
   const currentTokenMode = () => ($('tokenModeSelect')?.value || localStorage.getItem('po_token_mode') || 'default');
+  const currentNetworkMode = () => ($('networkModeSelect')?.value || state.policy?.network_mode || 'default');
+  function syncNetworkModeUI() {
+    const nm = state.policy?.network_mode || 'default';
+    if ($('networkModeSelect') && ['default', 'saver', 'limit'].includes(nm)) {
+      $('networkModeSelect').value = nm;
+    }
+    syncComposerOptionsSummary();
+  }
   const isNotifyEnabled = () => ($('chkNotifyDone') ? Boolean($('chkNotifyDone').checked) : localStorage.getItem('po_notify_done') !== '0');
 
   function playTaskChime(tone = 'ok') {
@@ -128,6 +136,9 @@
     if (tm === 'limit') parts.push('🪫');
     else if (tm === 'saver') parts.push('🌱');
     else if (tm === 'ultra') parts.push('🚀');
+    const nm = currentNetworkMode();
+    if (nm === 'limit') parts.push('✈');
+    else if (nm === 'saver') parts.push('📉');
     if ($('chkIncludeFiles')?.checked) parts.push('📄');
     if ($('chkAllowWeb')?.checked) parts.push('🌐');
     if ($('chkAllowPaid')?.checked) parts.push('$');
@@ -373,6 +384,7 @@
       summary: 'Hepsi Açık',
     };
     syncAutoFailoverUI();
+    syncNetworkModeUI();
     state.project = data.active_project || '';
 
     // Project select
@@ -1037,6 +1049,8 @@
       if (d.policy) {
         state.policy = d.policy;
         syncAutoFailoverUI();
+    syncNetworkModeUI();
+        syncNetworkModeUI();
         renderPlannerQuickStats();
         if (state.view === 'providers') renderPolicyOverview();
       }
@@ -5018,6 +5032,7 @@
   async function savePolicy(nextPolicy) {
     const res = await api('/api/policy', { method: 'POST', body: nextPolicy });
     state.policy = res.policy;
+    syncNetworkModeUI();
     renderPlannerQuickStats();
     renderPolicyOverview();
     return res.policy;
@@ -5039,6 +5054,7 @@
       summary: 'Hepsi Açık',
     };
     syncAutoFailoverUI();
+    syncNetworkModeUI();
     const badge = $('policySummaryBadge');
     if (badge) {
       const restricted = pol.summary && pol.summary !== 'Hepsi Açık';
@@ -5341,10 +5357,12 @@
     try {
       await savePolicy(next);
       syncAutoFailoverUI();
+    syncNetworkModeUI();
       toast(enabled ? t('models.failover_on') : t('models.failover_off'), 'ok', 2800);
     } catch (err) {
       toast(err.message, 'err', 4500);
       syncAutoFailoverUI();
+    syncNetworkModeUI();
     }
   }
 
@@ -5370,6 +5388,7 @@
 
   function renderProvidersView() {
     syncAutoFailoverUI();
+    syncNetworkModeUI();
     renderPolicyOverview();
     const accounts = state.bootstrap?.accounts || [];
     const detected = state.bootstrap?.detected || {};
@@ -7348,6 +7367,7 @@
         updateAgentCounters();
         syncUseBrainUI();
         syncAutoFailoverUI();
+    syncNetworkModeUI();
         if (state.view === 'skills') renderSkillsGrid();
         if (state.view === 'brain') renderBrainNoteList();
         if (state.bootstrap) {
@@ -7394,6 +7414,24 @@
         syncComposerOptionsSummary();
       };
       syncComposerOptionsSummary();
+    }
+    if ($('networkModeSelect')) {
+      $('networkModeSelect').onchange = async () => {
+        const nextNm = $('networkModeSelect').value;
+        try {
+          await savePolicy({ ...(state.policy || {}), network_mode: nextNm });
+          const labels = {
+            default: '🌐 İnternet Modu: Varsayılan',
+            saver: '📉 İnternet Tasarrufu AÇIK (arka plan taraması ve web okuma kapalı)',
+            limit: '✈ İnternet Limit Modu (0 Harcama) AÇIK — yalnızca yerel Ollama/LM Studio/Mock',
+          };
+          toast(labels[nextNm] || nextNm, nextNm === 'limit' ? 'warn' : 'ok', 4200);
+        } catch (err) {
+          toast(err.message, 'err', 5000);
+          syncNetworkModeUI();
+        }
+      };
+      syncNetworkModeUI();
     }
     if ($('chkNotifyDone')) {
       $('chkNotifyDone').checked = localStorage.getItem('po_notify_done') !== '0';

@@ -1,6 +1,13 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+if "%~1"=="" (
+    if exist "%~dp0BASLAT.vbs" (
+        start "" wscript.exe //nologo "%~dp0BASLAT.vbs"
+        endlocal & exit /b 0
+    )
+)
+if /i "%~1"=="--console" shift
 call "%~dp0_find_python.bat"
 if errorlevel 1 (
     set "RC=%ERRORLEVEL%"
