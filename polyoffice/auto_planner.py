@@ -305,12 +305,18 @@ def assess_task_complexity(goal: str, reference: str = "", *, override: str = "a
 
     # Detect pure Q&A / research / recommendation intent before manual overrides
     # so even "deep" mode assigns Researcher (+ QA) instead of mistakenly forcing Developer.
-    build_intent = bool(
+    research_only_cue = bool(
         re.search(
-            r"([a-z0-9_/-]+\.(py|ts|tsx|js|jsx|html|css|sql|md|v|sv|cs|rs|go|json)\b|\b(kod|code|python|script|modul|uygula|implement|tasarla|gelistir|olustur|uret|cli|api|arayuz|ui|test|verilog|rtl|fpga|asic|veritabani|sqlite|refactor|duzelt|fix|mimari|guvenlik|audit|denet)\b)",
+            r"\b(skill\s+set\w*|neler\s+var|nedir|karsilastir|literatur|arastir\w*|oner\w*|listele\w*|bul\b)\b",
             low,
         )
     )
+    build_intent = bool(
+        re.search(
+            r"([a-z0-9_/-]+\.(py|ts|tsx|js|jsx|html|css|sql|md|v|sv|cs|rs|go|json)\b|\b(kod|code|python|script|modul|uygula|implement|tasarla|gelistir|olustur|uret|cli|api|arayuz|ui|test\w*|verilog|rtl|fpga|asic|veritabani|sqlite|refactor|duzelt|fix|mimari|guvenlik|audit|denet\w*|unity|csharp|shader|prefab|platformer|oyun|game|hareket|hasar|sistem\w*|backend|frontend|react|vue|flutter|yaz\b|yap\b|ekle\b|build|create|write)\b)",
+            low,
+        )
+    ) and not (research_only_cue and not re.search(r"\b(yaz\b|olustur|gelistir|tasarla|uygula|implement|fix|duzelt|denet\w*|audit|test\w*)\b", low))
     is_qa_research = (not build_intent) and ref_bytes <= 4_000 and n_words <= 45
 
     # Manual profile override if operator explicitly picks Economy / Balanced / Deep
@@ -637,9 +643,37 @@ def parse_skill_frontmatter_description(content: str) -> str:
     return ""
 
 
+_TR_TO_EN_SKILL_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("guvenlik", ("security", "hardening", "auditor", "audit")),
+    ("denet", ("review", "verification", "check")),
+    ("arayuz", ("ui", "polish", "designer", "ux", "frontend")),
+    ("tasarla", ("designer", "design", "architect", "ui")),
+    ("mobil", ("mobile", "responsive", "ui", "ux")),
+    ("karanlik", ("dark", "theme", "ui", "polish")),
+    ("test", ("tdd", "test", "testing", "verification", "qa")),
+    ("hata", ("bug", "debugging", "systematic", "hunter")),
+    ("bug", ("bug", "debugging", "hunter", "qa")),
+    ("performans", ("performance", "profiler", "memory", "optimize")),
+    ("oyun", ("unity", "gameplay", "csharp", "game")),
+    ("hareket", ("unity", "gameplay", "movement", "csharp")),
+    ("hasar", ("unity", "gameplay", "damage", "csharp")),
+    ("mimari", ("architect", "architecture", "fullstack", "api")),
+    ("veritabani", ("database", "sql", "sqlite", "fullstack", "api")),
+    ("arastir", ("research", "researcher", "comparative")),
+    ("sohbet", ("friendly", "daily", "assistant", "chat")),
+    ("plan", ("planning", "plans", "brainstorming", "manager")),
+)
+
+
 def _skill_tokens(text: str) -> set[str]:
     norm = (text or "").replace("İ", "i").replace("I\u0307", "i").lower().translate(_TR_FOLD)
-    return {tok for tok in re.findall(r"[a-z0-9]{3,}", norm) if tok not in _SKILL_STOPWORDS}
+    toks = {tok for tok in re.findall(r"[a-z0-9]{3,}", norm) if tok not in _SKILL_STOPWORDS}
+    extra: set[str] = set()
+    for t in toks:
+        for tr_prefix, en_words in _TR_TO_EN_SKILL_HINTS:
+            if t == tr_prefix or t.startswith(tr_prefix):
+                extra.update(en_words)
+    return toks | extra
 
 
 def match_custom_skills(goal: str, catalog: list[dict], *, exclude: set[str] | None = None, limit: int = 2) -> list[str]:
@@ -893,7 +927,7 @@ def plan_deterministic(
             if role in REVIEW_ROLES:
                 skill_names = list(dict.fromkeys([*base_suggested, *chat_preferred]))[:MAX_AGENT_SKILLS]
             else:
-                skill_names = list(dict.fromkeys([*chat_preferred, *custom_matched, *base_suggested]))[:MAX_AGENT_SKILLS]
+                skill_names = list(dict.fromkeys([*chat_preferred, *base_suggested, *custom_matched]))[:MAX_AGENT_SKILLS]
 
         fam = infer_model_family(chosen_model, acc.kind)
         used_families.add(fam)

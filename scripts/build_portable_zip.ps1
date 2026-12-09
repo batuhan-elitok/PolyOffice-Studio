@@ -44,6 +44,12 @@ try {
     Get-ChildItem -Path $PkgDst -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
     Get-ChildItem -Path $PkgDst -Recurse -File -Filter "*.pyc" | Remove-Item -Force
 
+    # Copy bundled skills (samples/skills) so fresh portable installs have all 29 skills ready offline
+    $SamplesSrc = Join-Path $RepoRoot "samples"
+    if (Test-Path $SamplesSrc) {
+        Copy-Item -Path $SamplesSrc -Destination (Join-Path $StageRoot "samples") -Recurse -Force
+    }
+
     # Verify required launchers exist in package
     foreach ($req in @("BASLAT.bat", "_find_python.bat", "polyoffice\web_server.py")) {
         if (-not (Test-Path (Join-Path $StageRoot $req))) {

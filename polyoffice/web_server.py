@@ -571,6 +571,16 @@ class StudioBackend:
 
         def worker():
             try:
+                # Auto-import bundled local skills once on a brand-new live install (100% offline, 0 network!)
+                try:
+                    existing_cnt = self.office_actor.call(lambda o: len(o.skills()))
+                    if existing_cnt == 0:
+                        projs = self.office_actor.call(lambda o: o.projects())
+                        first_p = projs[0]["name"] if projs else "SUBÜ ASIC"
+                        self.office_actor.call(lambda o: ensure_sample_skills_approved(o, first_p))
+                        self.sse.publish("skills_updated", {"reason": "auto_seed_bundled"})
+                except Exception:
+                    pass
                 net_mode = self._network_mode()
                 if net_mode == "limit":
                     # Zero-internet mode: NEVER spawn cloud CLI probes or touch the network on startup!
@@ -1189,6 +1199,12 @@ class StudioBackend:
         policy = self.policy_store.load()
         ref = self.collect_reference_context(project, include_files)
         accounts = self.all_accounts()
+        if policy.network_mode == "limit":
+            accounts = [a for a in accounts if self._is_local_only_account(a)]
+            if mgr_tuple is not None:
+                allowed_ids = {a.id for a in accounts}
+                if mgr_tuple[0] not in allowed_ids:
+                    mgr_tuple = None
         with self._lock:
             cache_copy = dict(self.model_cache)
 
@@ -1224,6 +1240,9 @@ class StudioBackend:
         mgr_acc = acc_map.get(mgr_acc_id)
         if not mgr_acc:
             raise ValueError("Seçilen Yönetici hesabı bulunamadı.")
+        self._enforce_network_mode(mgr_acc)
+        if self._network_mode() == "limit":
+            accounts = [a for a in accounts if self._is_local_only_account(a)]
         if mgr_acc.kind is not ProviderKind.MOCK:
             if not self.enabled:
                 raise ValueError("İzole test modunda dış AI çağrısı kapalı; Hızlı Plan veya Mock kullanın.")

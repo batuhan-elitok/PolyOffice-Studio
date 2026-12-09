@@ -66,10 +66,10 @@ BRAIN_FENCE_NOTICE = (
 
 _BYPASS_BRAIN_RE = re.compile(
     r"(?:"
-    r"(?:2\.?\s*beyin\w*|ikinci\s+beyin\w*)\s*(?:kullanma\w*|olmadan|devre\s*d[ıi][sş][ıi]|kapal[ıi]|yok\s*say\w*|atla\w*|dahil\s*etme\w*|bakma\w*)"
+    r"(?:2\.?\s*bey(?:in|n)\w*|ikinci\s+bey(?:in|n)\w*)\s*(?:kullanma\w*|olmadan|devre\s*d[ıi][sş][ıi]|kapal[ıi]|yok\s*say\w*|atla\w*|dahil\s*etme\w*|bakma\w*)"
     r"|(?:haf[ıi]za\w*)\s*(?:kullanma\w*|olmadan|yok\s*say\w*|atla\w*|bakma\w*)"
     r"|haf[ıi]zas[ıi]z"
-    r"|kendi\s+[öo]zg[üu]n\s+(?:yap[ıi]\w*|bilgi\w*)"
+    r"|kendi\s+[öo]zg[üu]n\s+(?:yap[ıi]\w*|bilgi\w*|ceva[bp]\w*|yan[ıi]t\w*)"
     r"|(?:don'?t|do\s+not|never|skip|ignore|without|no)\s+(?:use\s+)?(?:the\s+)?(?:second\s*brain|2nd\s*brain|brain\s*memory|memory)"
     r")",
     re.IGNORECASE,
@@ -77,7 +77,7 @@ _BYPASS_BRAIN_RE = re.compile(
 
 _SKIP_SAVE_BRAIN_RE = re.compile(
     r"(?:"
-    r"(?:kaydetme\w*|not\s+alma\w*|haf[ıi]zaya\s+alma\w*|bunu\s+tutma\w*|bunu\s+unut\w*|2\.?\s*beyin\w*\s*(?:yazma\w*|ekleme\w*|kaydetme\w*))"
+    r"(?:kaydetme\w*|not\s+alma\w*|haf[ıi]zaya\s+alma\w*|bunu\s+tutma\w*|bunu\s+unut\w*|2\.?\s*bey(?:in|n)\w*\s*(?:yazma\w*|ekleme\w*|kaydetme\w*))"
     r"|(?:don'?t|do\s+not|never)\s+(?:save|remember|store|record)\b"
     r"|\boff\s+the\s+record\b"
     r")",
@@ -97,6 +97,7 @@ _TRIVIAL_CHAT_RE = re.compile(
 _QUESTION_OR_REQUEST_RE = re.compile(
     r"(?:\?$"
     r"|\b(?:hangi|nedir|neden|niye|nas[ıi]l|nerede|nereye|ne\s+zaman|ne\s+abi|ne\s+demek|ka[çc]|misin\w*|m[ıi]s[ıi]n\w*|musun\w*|m[üu]s[üu]n\w*)\b"
+    r"|\bne\s+(?:yapt[ıi]k|yapt[ıi]n|oldu|var|dedim|sordum|yazd[ıi]k|konu[şs]tuk|biliyorsun)\b"
     r"|\b(?:yapsana|yazsana|baksana|ara[şs]t[ıi]rma\s+yap\w*|ara[şs]t[ıi]r\w*|listele\w*|anlat\w*|a[çc][ıi]kla\w*|g[öo]ster\w*|[öo]zetle\w*|hedefliyor)\b"
     r"|\b(?:can\s+you|could\s+you|please\s+(?:find|search|list|explain|research)|tell\s+me|what\s+is|which\s+ones?)\b)",
     re.IGNORECASE,
@@ -195,6 +196,7 @@ _SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
     ("kisa", "ozet", "concise", "short", "detayli", "detailed", "uzun"),
     ("python", "fastapi", "flask", "django"),
     ("javascript", "typescript", "node", "react", "vue", "nextjs"),
+    ("profil", "isim", "adim", "name", "kimim", "okul", "okulum", "universite", "okuyorum", "muhendis", "ogrenci", "tubitak", "2209b", "2209a"),
 )
 
 _REPLACE_CUE_RE = re.compile(
@@ -1361,7 +1363,7 @@ class SecondBrain:
                         scope=scope,
                         project=eff_proj,
                         tags=tags,
-                        pinned=(kind in ("preference", "constraint")),
+                        pinned=(kind in ("preference", "constraint", "profile")),
                         slug=hub_slug,
                         source_model=model or "auto-brain",
                         source_chat_id=chat_id,
@@ -1530,7 +1532,7 @@ class SecondBrain:
                     seen_ids.add(r["id"])
                     pinned_added.append((r, "pinned"))
 
-            ordered = [*pinned_added[:2], *picked_rows][:max_notes]
+            ordered = [*pinned_added[:3], *picked_rows][:max_notes]
 
         if not ordered:
             return "", {"notes_used": 0, "notes": [], "branches": [], "bytes": 0}
