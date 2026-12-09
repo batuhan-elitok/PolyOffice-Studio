@@ -5492,3 +5492,8 @@ select option {
   background: rgba(245, 158, 11, 0.1);
   color: #fcd34d;
 }
+.brain-superseded {
+  color: var(--text-muted);
+  opacity: 0.65;
+  text-decoration: line-through;
+}

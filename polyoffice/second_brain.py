@@ -127,7 +127,7 @@ _AUTO_CAPTURE_RULES: tuple[tuple[str, str, str, re.Pattern[str]], ...] = (
         "projects",
         "project",
         re.compile(
-            r"\b(?:karar\s+verd\w+|karar[ıi]m[ıi]z|kullanaca[ğg][ıi]m|kullanaca[ğg][ıi]z|se[çc]tim|mimari\s+olarak|projemde\b|projemiz\b|we\s+decided|i\s+decided|i\s+will\s+use|our\s+stack|tech\s+stack|target\s+platform)\b",
+            r"\b(?:karar\s+verd\w+|karar[ıi]m[ıi]z|kullanaca[ğg][ıi]m|kullanaca[ğg][ıi]z|kullan[ıi]yorum|se[çc]tim|mimari\s+olarak|projemde\b|projemiz\b|art[ıi]k\b.{2,60}\b(?:kullan|ge[çc]tim)|yerine\b.{2,60}\b(?:kullan|ge[çc]tim)|we\s+decided|i\s+decided|i\s+will\s+use|switched\s+to|moved\s+to|our\s+stack|tech\s+stack|target\s+platform)\b",
             re.IGNORECASE,
         ),
     ),
@@ -159,6 +159,117 @@ _QUERY_STOPWORDS = frozenset(
         "yapar", "yap", "yaz", "bul", "ver", "ekle", "olsun", "olmalı", "olmali", "gerekli",
     }
 )
+
+# Zero-token local TR <-> EN technical synonym groups for high-recall FTS5 retrieval
+_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("veritabani", "db", "database", "sqlite", "postgres", "postgresql", "mysql", "sql"),
+    ("performans", "hiz", "fps", "latency", "bellek", "memory", "ram", "gc", "optimizasyon"),
+    ("hata", "bug", "sorun", "error", "exception", "crash", "ariza", "fix"),
+    ("guvenlik", "security", "auth", "yetki", "gizlilik", "privacy", "sifre", "secret"),
+    ("arayuz", "ui", "ux", "tasarim", "design", "ekran", "mobil", "mobile", "tema"),
+    ("oyun", "game", "unity", "godot", "unreal", "shader", "prefab", "csharp"),
+    ("dil", "turkce", "turkish", "ingilizce", "english", "i18n", "ceviri"),
+    ("test", "unittest", "pytest", "qa", "dogrulama", "verification"),
+    ("dosya", "klasor", "file", "folder", "workspace", "dizin"),
+    ("mimari", "architecture", "stack", "yapi", "backend", "frontend"),
+    ("model", "llm", "agent", "ajan", "ekip", "dag", "ollama"),
+    ("git", "commit", "branch", "dal", "diff", "repo"),
+    ("ag", "network", "web", "http", "lan", "telefon", "phone"),
+    ("yedek", "backup", "undo", "geri"),
+    ("hafiza", "memory", "beyin", "brain", "tercih", "preference", "karar", "decision"),
+    ("kisa", "ozet", "concise", "short", "detayli", "detailed", "uzun"),
+    ("python", "fastapi", "flask", "django"),
+    ("javascript", "typescript", "node", "react", "vue", "nextjs"),
+)
+
+_REPLACE_CUE_RE = re.compile(
+    r"\b(?:artik|yerine|vazgectim|degistirdim|gectim|biraktim|iptal|instead\s+of|switched\s+to|"
+    r"switching\s+to|moved\s+to|moving\s+to|migrated\s+to|no\s+longer|replaced)\b",
+    re.IGNORECASE,
+)
+
+_DOMAIN_FAMILIES: dict[str, frozenset[str]] = {
+    "game_engine": frozenset({"unity", "godot", "unreal", "bevy", "gamemaker"}),
+    "database": frozenset({"sqlite", "postgres", "postgresql", "mysql", "mariadb", "mongodb", "redis", "duckdb"}),
+    "ui_framework": frozenset({"ugui", "uitoolkit", "react", "vue", "svelte", "angular", "nextjs", "tkinter", "pyqt"}),
+    "render_pipeline": frozenset({"urp", "hdrp", "builtin"}),
+    "web_backend": frozenset({"fastapi", "flask", "django", "express", "hono", "nestjs"}),
+    "reply_style": frozenset({"kisa", "ozet", "concise", "short", "detayli", "uzun", "detailed", "verbose"}),
+    "reply_lang": frozenset({"turkce", "turkish", "ingilizce", "english"}),
+}
+_VERSION_NUM_RE = re.compile(r"\b(\d{1,4}(?:\.\d+)*)\b")
+
+
+def _extract_domain_hits(folded_text: str) -> dict[str, set[str]]:
+    toks = set(re.findall(r"[a-z0-9]+", folded_text))
+    hits: dict[str, set[str]] = {}
+    for fam, members in _DOMAIN_FAMILIES.items():
+        found = {m for m in members if m in toks or any(t.startswith(m) and len(m) >= 4 for t in toks)}
+        if found:
+            hits[fam] = found
+    return hits
+
+
+def _detect_superseded_bullets(existing_body: str, new_sentence: str, stamp: str) -> tuple[str, int]:
+    """Mark older conflicting/outdated bullets inside a hub note with Obsidian strikethrough."""
+    new_fold = fold_tr(new_sentence)
+    new_domains = _extract_domain_hits(new_fold)
+    new_nums = set(_VERSION_NUM_RE.findall(new_fold))
+    has_replace_cue = bool(_REPLACE_CUE_RE.search(new_fold))
+    new_kws = {w for w in re.findall(r"[a-z]{4,}", new_fold) if w not in _QUERY_STOPWORDS}
+
+    out_lines: list[str] = []
+    superseded = 0
+    for ln in (existing_body or "").splitlines():
+        stripped = ln.strip()
+        if not stripped.startswith("- ") or stripped.startswith("- ~~"):
+            out_lines.append(ln)
+            continue
+        # Strip trailing provenance italic ` _(...)_` for clean comparison & strikethrough
+        core = re.sub(r"\s+_\([^)]*\)_\s*$", "", stripped[2:]).strip()
+        old_fold = fold_tr(core)
+        if not core or old_fold == new_fold:
+            out_lines.append(ln)
+            continue
+
+        old_domains = _extract_domain_hits(old_fold)
+        old_nums = set(_VERSION_NUM_RE.findall(old_fold))
+        old_kws = {w for w in re.findall(r"[a-z]{4,}", old_fold) if w not in _QUERY_STOPWORDS}
+
+        conflict = False
+        shared_fams = set(new_domains.keys()) & set(old_domains.keys())
+        for fam in shared_fams:
+            # Opposing choice in same tech/style family (e.g. sqlite -> postgres, kisa -> detayli)
+            if new_domains[fam] != old_domains[fam]:
+                conflict = True
+                break
+            # Same tech anchor with different version number (e.g. Unity 2022 -> Unity 6)
+            if new_nums and old_nums and new_nums != old_nums:
+                conflict = True
+                break
+            # Explicit replacement cue on same domain family (e.g. "Artik Unity 6 kullaniyorum")
+            if has_replace_cue:
+                conflict = True
+                break
+        if not conflict and has_replace_cue:
+            # Explicit replacement cue sharing >= 1 concrete technical keyword (e.g. "yerine")
+            if len(new_kws & old_kws) >= 1 and (new_nums != old_nums or len(new_kws - old_kws) >= 1):
+                conflict = True
+
+        if conflict:
+            out_lines.append(f"- ~~{core}~~ _[güncellendi: {stamp}]_")
+            superseded += 1
+        else:
+            out_lines.append(ln)
+
+    return "\n".join(out_lines), superseded
+
+
+def _strip_superseded_lines(content: str) -> str:
+    """Remove struck-through outdated bullets before injecting a note into LLM context."""
+    active = [ln for ln in (content or "").splitlines() if not ln.strip().startswith("- ~~")]
+    cleaned = "\n".join(active).strip()
+    return cleaned or (content or "").strip()
 
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS brain_note(
@@ -1144,6 +1255,7 @@ class SecondBrain:
 
         captured = 0
         updated = 0
+        superseded_total = 0
         touched: list[dict] = []
 
         kind_hubs = {
@@ -1180,15 +1292,18 @@ class SecondBrain:
             try:
                 if existing:
                     cur_body = existing["content"] or ""
-                    # Avoid duplicate bullet if already captured
-                    if fold_tr(sentence[:60]) in fold_tr(cur_body):
+                    # Avoid duplicate bullet if already active (ignore struck-through superseded lines)
+                    active_only = _strip_superseded_lines(cur_body)
+                    if fold_tr(sentence[:60]) in fold_tr(active_only):
                         with self._tx() as conn:
                             conn.execute(
                                 "UPDATE brain_note SET hits = hits + 1, updated_at = ? WHERE id=?",
                                 (int(time.time()), existing["id"]),
                             )
                         continue
-                    new_body = (cur_body.rstrip() + "\n" + bullet).strip()
+                    resolved_body, sup_cnt = _detect_superseded_bullets(cur_body, sentence, stamp)
+                    superseded_total += sup_cnt
+                    new_body = (resolved_body.rstrip() + "\n" + bullet).strip()
                     if len(new_body.encode("utf-8")) > MAX_NOTE_BYTES - 512:
                         # Trim oldest auto-bullets if hub grows very large
                         lines_keep = new_body.splitlines()
@@ -1206,7 +1321,7 @@ class SecondBrain:
                             (note["id"],),
                         )
                     updated += 1
-                    touched.append({"id": note["id"], "slug": note["slug"], "title": note["title"], "kind": kind, "links": related})
+                    touched.append({"id": note["id"], "slug": note["slug"], "title": note["title"], "kind": kind, "links": related, "superseded": sup_cnt})
                 else:
                     header_intro = (
                         f"Otomatik 2. Beyin düğümü ({kind}). İstediğin zaman 2. Beyin ekranından düzenleyebilir veya silebilirsin.\n\n"
@@ -1234,7 +1349,7 @@ class SecondBrain:
             except Exception:
                 continue
 
-        return {"captured": captured, "updated": updated, "notes": touched}
+        return {"captured": captured, "updated": updated, "superseded": superseded_total, "notes": touched}
 
     # ------------------------------------------------------------------
     # MODEL-AGNOSTIC NEURAL RETRIEVAL (Branch-Following · Token-Lean)
@@ -1244,11 +1359,29 @@ class SecondBrain:
         toks = [t for t in re.findall(r"[a-z0-9]{3,}", fold_tr(query)) if t not in _QUERY_STOPWORDS]
         if not toks:
             toks = re.findall(r"[a-z0-9]{2,}", fold_tr(query))
-        unique = list(dict.fromkeys(toks))[:10]
-        if not unique:
+        base = list(dict.fromkeys(toks))[:8]
+        if not base:
             return ""
+        expanded: list[str] = list(base)
+        seen = set(expanded)
+        # Bilingual TR <-> EN zero-token synonym expansion (handles Turkish suffixes via prefix match)
+        for tok in base:
+            for grp in _SYNONYM_GROUPS:
+                matched = any(tok == g or (len(g) >= 4 and tok.startswith(g)) for g in grp)
+                if not matched:
+                    continue
+                added_here = 0
+                for syn in grp:
+                    if syn not in seen:
+                        expanded.append(syn)
+                        seen.add(syn)
+                        added_here += 1
+                    if added_here >= 3 or len(expanded) >= 16:
+                        break
+            if len(expanded) >= 16:
+                break
         # Double-quote every prefix token so Turkish "not" / "or" / "and" never collides with FTS5 operators!
-        return " OR ".join(f'"{t}"*' for t in unique)
+        return " OR ".join(f'"{t}"*' for t in expanded)
 
     def retrieve_context(
         self,
@@ -1389,11 +1522,12 @@ class SecondBrain:
                 continue
             scope_lbl = "Global" if row["scope"] == "global" else f"Proje:{row['project']}"
             para_lbl = PARA_LABELS.get(row["para"], row["para"])
+            active_content = _strip_superseded_lines(row["content"])
             # Primary hits get compact excerpt; secondary graph/branch hops get ultra-lean 1-line digest
             if reason in ("graph", "branch") and len(used_meta) >= 2:
-                excerpt = self._first_meaningful_line(row["content"], max_bytes=180)
+                excerpt = self._first_meaningful_line(active_content, max_bytes=180)
             else:
-                excerpt = _truncate_utf8(row["content"].strip(), MAX_SINGLE_NOTE_EXCERPT)
+                excerpt = _truncate_utf8(active_content, MAX_SINGLE_NOTE_EXCERPT)
             entry = f"- [{scope_lbl} · {para_lbl}] **{row['title']}** (`[[{row['slug']}]]`): {excerpt}"
             entry_bytes = len(entry.encode("utf-8")) + 1
             if used_bytes + entry_bytes > max_bytes:

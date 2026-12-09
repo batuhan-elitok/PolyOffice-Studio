@@ -1452,6 +1452,7 @@
           manager_choice: selectedManagerChoice(),
           allow_paid_api: $('chkAllowPaid').checked,
           include_files: $('chkIncludeFiles').checked,
+          use_brain: isBrainEnabled(),
           max_revisions: Number($('revSelect').value),
           complexity_mode: $('complexitySelect').value,
         },
@@ -1515,6 +1516,7 @@
           manager_choice: mgr,
           allow_paid_api: $('chkAllowPaid').checked,
           include_files: $('chkIncludeFiles').checked,
+          use_brain: isBrainEnabled(),
           max_revisions: Number($('revSelect').value),
           complexity_mode: $('complexitySelect').value,
           confirmed: true,
@@ -6097,6 +6099,7 @@
 
     // Highlight clickable [[wikilinks]] inside rendered markdown
     let bodyHtml = formatRichText(note.content);
+    bodyHtml = bodyHtml.replace(/~~([^~<]+?)~~/g, '<del class="brain-superseded">$1</del>');
     bodyHtml = bodyHtml.replace(/\[\[([^\]<]+?)\]\]/g, (_, rawTarget) => {
       const clean = rawTarget.split('|')[0].trim();
       return `<button type="button" class="wikilink-btn" data-wlink="${esc(clean)}">[[${esc(rawTarget)}]]</button>`;
@@ -6118,6 +6121,7 @@
           ${tagsHtml ? `<div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:8px;">${tagsHtml}</div>` : ''}
         </div>
         <div style="display:inline-flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" id="btnBrainMoveScope" class="btn btn-sm btn-ghost" title="Notu Global ve aktif proje kapsamı arasında taşı">${note.scope === 'global' ? '📁 Bu Projeye Taşı' : "🌐 Global'e Taşı"}</button>
           <button type="button" id="btnBrainPinNote" class="btn btn-sm btn-ghost">${note.pinned ? '★ Sabitli' : '☆ Sabitle'}</button>
           <button type="button" id="btnBrainEditNote" class="btn btn-sm btn-secondary">✎ Düzenle</button>
           <button type="button" id="btnBrainDelNote" class="btn btn-sm btn-danger">Sil</button>
@@ -6146,6 +6150,29 @@
       </div>
     `;
 
+    if ($('btnBrainMoveScope')) {
+      $('btnBrainMoveScope').onclick = async () => {
+        const targetScope = note.scope === 'global' ? 'project' : 'global';
+        if (targetScope === 'project' && !state.project) {
+          return toast('Önce aktif bir proje seçin.', 'warn');
+        }
+        try {
+          await api(`/api/brain/notes/${encodeURIComponent(note.id)}/update`, {
+            method: 'POST',
+            body: { scope: targetScope, project: targetScope === 'project' ? state.project : '' },
+          });
+          await loadBrain(note.id);
+          toast(
+            targetScope === 'global'
+              ? 'Not Global kapsama taşındı (tüm projelerde görünür).'
+              : `Not '${state.project}' projesine taşındı.`,
+            'ok'
+          );
+        } catch (err) {
+          toast(err.message, 'err', 5000);
+        }
+      };
+    }
     $('btnBrainPinNote').onclick = async () => {
       await api(`/api/brain/notes/${encodeURIComponent(note.id)}/update`, {
         method: 'POST',

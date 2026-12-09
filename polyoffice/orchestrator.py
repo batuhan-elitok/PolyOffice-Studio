@@ -724,7 +724,7 @@ class MultiAgentOrchestrator:
 
             ans = n["answer"] or ""
             enc = ans.encode("utf-8")
-            cap = MAX_QA_HANDOFF_BYTES if n["kind"] == "qa" else (4_500 if n["node_id"] == own_prev_id else MAX_HANDOFF_BYTES)
+            cap = MAX_QA_HANDOFF_BYTES if n["kind"] == "qa" else (3_200 if n["node_id"] == own_prev_id else MAX_HANDOFF_BYTES)
             upstream.append(
                 {
                     "node_id": n["node_id"],
@@ -748,7 +748,20 @@ class MultiAgentOrchestrator:
             "upstream_omitted": 0,
         }
         if job["reference"]:
-            packet["reference"] = job["reference"]
+            ref_txt = str(job["reference"])
+            if node["kind"] == "worker" and int(node["round"] or 0) > 0:
+                ref_enc = ref_txt.encode("utf-8")
+                if len(ref_enc) > 2_400:
+                    packet["reference"] = ref_enc[:2_400].decode("utf-8", "ignore") + "\n…(revizyon turu için kısaltıldı)"
+                    packet["reference_trimmed"] = True
+                else:
+                    packet["reference"] = ref_txt
+                instruction += (
+                    "\nREVİZYON ODAĞI (Token Tasarrufu): Bu bir QA düzeltme turudur. "
+                    "Önceki çıktıyı baştan sona gereksiz yere yeniden şişirme; YALNIZCA QA bulgularındaki somut kusurları hedefli düzelt."
+                )
+            else:
+                packet["reference"] = ref_txt
         if extra is not None:
             packet["available_specialists"] = extra
 

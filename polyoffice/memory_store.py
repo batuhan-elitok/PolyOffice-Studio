@@ -521,13 +521,23 @@ class MemoryStore:
             ).fetchone()
             if not row:
                 return None
+            try:
+                merged_meta = json.loads(row["meta_json"] or "{}")
+            except ValueError:
+                merged_meta = {}
+            if not isinstance(merged_meta, dict):
+                merged_meta = {}
+            if isinstance(meta, dict):
+                merged_meta.update(meta)
+            merged_meta_json = json.dumps(merged_meta, ensure_ascii=False)
+            reject_credentials(merged_meta_json)
             conn.execute(
                 """UPDATE chat_message
                    SET content=?, model=COALESCE(NULLIF(?,''), model), effort=COALESCE(NULLIF(?,''), effort),
                        account_id=COALESCE(NULLIF(?,''), account_id), account_label=COALESCE(NULLIF(?,''), account_label),
                        usage_json=?, meta_json=?
                    WHERE id=?""",
-                (text, model, effort, account_id, account_label, usage_json, meta_json, row["id"]),
+                (text, model, effort, account_id, account_label, usage_json, merged_meta_json, row["id"]),
             )
             conn.execute("UPDATE chat_thread SET updated_at=? WHERE id=?", (now, row["chat_id"]))
             updated = conn.execute("SELECT * FROM chat_message WHERE id=?", (row["id"],)).fetchone()

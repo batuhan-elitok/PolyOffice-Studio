@@ -2509,7 +2509,7 @@ class StudioBackend:
                     model=draft.manager.model,
                     effort=draft.manager.effort,
                     job_id=job_id,
-                    meta={"state": "running"},
+                    meta={"state": "running", "brain_bypassed": not use_brain},
                     auto_title=False,
                 )
                 self.sse.publish("chats_updated", {"project": project, "chat_id": chat_id, "job_id": job_id})
