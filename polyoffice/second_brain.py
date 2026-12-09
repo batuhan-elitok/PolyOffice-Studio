@@ -90,7 +90,20 @@ _BARE_QUESTION_RE = re.compile(
 )
 
 _TRIVIAL_CHAT_RE = re.compile(
-    r"^(?:selam|merhaba|sa|slm|hey|hi|hello|tamam|ok|okay|evet|hay[ıi]r|olur|te[şs]ekk[üu]r\w*|sa[ğg]\s*ol\w*|eyv\w*|devam\s+et|devam|ba[şs]la|dene|test|thanks|thank\s+you)[\s!.,?]*$",
+    r"^(?:naber|nbr|selam\w*|merhaba|sa|slm|mrb|hey|hi|hello|g[üu]nayd[ıi]n|iyi\s+(?:geceler|ak[şs]amlar|g[üu]nler)|nas[ıi]ls[ıi]n\w*|ne\s+haber|tamam|ok|okay|evet|hay[ıi]r|olur|te[şs]ekk[üu]r\w*|sa[ğg]\s*ol\w*|eyv\w*|devam\s+et|devam|ba[şs]la|dene|test|thanks|thank\s+you)[\s!.,?]*$",
+    re.IGNORECASE,
+)
+
+_QUESTION_OR_REQUEST_RE = re.compile(
+    r"(?:\?$"
+    r"|\b(?:hangi|nedir|neden|niye|nas[ıi]l|nerede|nereye|ne\s+zaman|ne\s+abi|ne\s+demek|ka[çc]|misin\w*|m[ıi]s[ıi]n\w*|musun\w*|m[üu]s[üu]n\w*)\b"
+    r"|\b(?:yapsana|yazsana|baksana|ara[şs]t[ıi]rma\s+yap\w*|ara[şs]t[ıi]r\w*|listele\w*|anlat\w*|a[çc][ıi]kla\w*|g[öo]ster\w*|[öo]zetle\w*|hedefliyor)\b"
+    r"|\b(?:can\s+you|could\s+you|please\s+(?:find|search|list|explain|research)|tell\s+me|what\s+is|which\s+ones?)\b)",
+    re.IGNORECASE,
+)
+
+_PERSONAL_FACT_EXTRACT_RE = re.compile(
+    r"\b(ben(?:im)?\s+(?:mesela\s+)?[^.?!]{8,220}?(?:ba[şs]vurdum|g[öo]nderdim|yazd[ıi]m|yaz[ıi]p\s+g[öo]nderdim|haz[ıi]rlad[ıi]m|kat[ıi]ld[ıi]m|kazand[ıi]m|yapt[ıi]m|bitirdim|ald[ıi]m|[çc]al[ıi][şs][ıi]yorum|okuyorum|geli[şs]tiriyorum|mezun\w*|m[üu]hendis\w*|[öo][ğg]renci\w*))",
     re.IGNORECASE,
 )
 
@@ -118,7 +131,7 @@ _AUTO_CAPTURE_RULES: tuple[tuple[str, str, str, re.Pattern[str]], ...] = (
         "areas",
         "global",
         re.compile(
-            r"\b(?:benim\s+ad[ıi]m|ad[ıi]m\s+\w+|ben\s+.{2,50}\b(?:[çc]al[ıi][şs][ıi]yorum|okuyorum|geli[şs]tiriyorum|m[üu]hendis|öğrenci)|bilgisayar[ıi]m|ekran\s+kart[ıi]m|hesab[ıi]m\b|okulum\b|[üu]niversite\w*|hedefim\b|my\s+name\s+is|i\s+(?:work|study)\s+|my\s+(?:pc|laptop|gpu|setup|goal))\b",
+            r"\b(?:benim\s+ad[ıi]m|ad[ıi]m\s+\w+|ben\s+(?:de\s+|mesela\s+)?.{0,70}\b(?:[çc]al[ıi][şs][ıi]yorum|okuyorum|geli[şs]tiriyorum|m[üu]hendis\w*|[öo][ğg]renci\w*|ba[şs]vurdum|g[öo]nderdim|yazd[ıi]m|yaz[ıi]p|haz[ıi]rlad[ıi]m|kat[ıi]ld[ıi]m|kazand[ıi]m|bitirdim|yapt[ıi]m|ald[ıi]m)|2209[ab]\b|t[üu]bitak\b.{0,40}\b(?:ba[şs]vur|rapor|proje)|bilgisayar[ıi]m|ekran\s+kart[ıi]m|hesab[ıi]m\b|okulum\b|[üu]niversite\w*|hedefim\b|my\s+name\s+is|i\s+(?:work|study|built|submitted|applied)\s+|my\s+(?:pc|laptop|gpu|setup|goal))\b",
             re.IGNORECASE,
         ),
     ),
@@ -157,6 +170,8 @@ _QUERY_STOPWORDS = frozenset(
         "bir", "icin", "ile", "veya", "gibi", "olan", "olarak", "gore", "daha", "tum", "her",
         "bana", "bize", "nasil", "nedir", "hakkinda", "lutfen", "simdi", "bunu", "sunu", "olan",
         "yapar", "yap", "yaz", "bul", "ver", "ekle", "olsun", "olmalı", "olmali", "gerekli",
+        "abi", "mesela", "ben", "sen", "ama", "ufak", "yapsana", "falan", "felan", "yani",
+        "iste", "sey", "zaten", "hangi", "bilmiyorum", "genel",
     }
 )
 
@@ -1235,15 +1250,27 @@ class SecondBrain:
             rule_hit = False
             for kind, para, pref_scope, pat in _AUTO_CAPTURE_RULES:
                 if pat.search(ch):
-                    norm = fold_tr(re.sub(r"\s+", " ", ch))[:120]
+                    clean_fact = ch
+                    if kind == "profile":
+                        # If a user mixed a question with a personal fact, extract only the clean personal fact
+                        m_fact = _PERSONAL_FACT_EXTRACT_RE.search(ch)
+                        if m_fact:
+                            clean_fact = m_fact.group(1).strip(" ,;:-")
+                    norm = fold_tr(re.sub(r"\s+", " ", clean_fact))[:120]
                     if norm not in seen_norm:
                         seen_norm.add(norm)
                         eff_scope = "project" if (pref_scope == "project" and project) else "global"
-                        matched.append((kind, para, eff_scope, _truncate_utf8(ch, 340)))
+                        matched.append((kind, para, eff_scope, _truncate_utf8(clean_fact, 340)))
                     rule_hit = True
                     break
-            # Human episodic catch-all: remember informative user facts/context unless it's a bare question
-            if not rule_hit and len(ch) >= 28 and len(ch.split()) >= 5 and not _BARE_QUESTION_RE.match(ch):
+            # Human episodic catch-all: remember declarative user context ONLY — never capture bare questions or research requests
+            if (
+                not rule_hit
+                and len(ch) >= 32
+                and len(ch.split()) >= 6
+                and not _BARE_QUESTION_RE.match(ch)
+                and not _QUESTION_OR_REQUEST_RE.search(ch)
+            ):
                 norm = fold_tr(re.sub(r"\s+", " ", ch))[:120]
                 if norm not in seen_norm:
                     seen_norm.add(norm)

@@ -91,6 +91,108 @@ MAX_UPLOAD_BODY_BYTES = 6_500_000
 MAX_DIRECT_CHAT_SKILLS_BYTES = 48_000
 _SKILL_SLUG_FOLD = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosucgiosu")
 
+TOKEN_MODES = ("limit", "saver", "default", "ultra")
+_SMALL_TALK_PROMPT_RE = re.compile(
+    r"^(?:naber|nbr|selam\w*|merhaba|slm|sa|mrb|hey|hi|hello|g[üu]nayd[ıi]n|iyi\s+(?:geceler|ak[şs]amlar|g[üu]nler)|nas[ıi]ls[ıi]n\w*|ne\s+haber|tamam|ok|okay|te[şs]ekk[üu]r\w*|sa[ğg]\s*ol\w*|eyv\w*|harika|s[üu]per|thanks|thank\s+you)[\s!?.,]*$",
+    re.IGNORECASE,
+)
+
+
+def resolve_token_profile(raw_mode: str, *, prompt: str = "", effort: str = "default") -> dict:
+    """Translate user-chosen token budget mode (`limit` | `saver` | `default` | `ultra`)
+    into concrete context caps, output token limits, and effective reasoning effort."""
+    mode = str(raw_mode or "default").strip().lower()
+    if mode not in TOKEN_MODES:
+        mode = "default"
+    eff = str(effort or "default").strip().lower() or "default"
+    is_small_talk = bool(_SMALL_TALK_PROMPT_RE.match((prompt or "").strip()))
+
+    if is_small_talk and mode != "ultra":
+        # Zero-bloat fast path for casual greetings ("naber", "selam", "hi"): skip memory, brain, history & files!
+        return {
+            "mode": mode,
+            "small_talk": True,
+            "effort": "low" if eff in ("medium", "high", "xhigh", "max") else eff,
+            "chat_max_output": 384 if mode == "limit" else 512,
+            "agent_max_output": 1024,
+            "mem_bytes": 0,
+            "hist_turns": 0,
+            "hist_bytes": 0,
+            "brain_notes": 0,
+            "brain_bytes": 0,
+            "ref_files_cap": 0,
+            "team_complexity": "economy",
+            "team_max_revisions": 0,
+        }
+
+    if mode == "limit":
+        eff_out = "low" if eff in ("medium", "high", "xhigh", "max") else eff
+        return {
+            "mode": "limit",
+            "small_talk": False,
+            "effort": eff_out,
+            "chat_max_output": 768,
+            "agent_max_output": 1536,
+            "mem_bytes": 0,
+            "hist_turns": 2,
+            "hist_bytes": 1_200,
+            "brain_notes": 1,
+            "brain_bytes": 550,
+            "ref_files_cap": 2_000,
+            "team_complexity": "economy",
+            "team_max_revisions": 0,
+        }
+    if mode == "saver":
+        eff_out = "medium" if eff in ("high", "xhigh", "max") else eff
+        return {
+            "mode": "saver",
+            "small_talk": False,
+            "effort": eff_out,
+            "chat_max_output": 1536,
+            "agent_max_output": 2560,
+            "mem_bytes": 1_200,
+            "hist_turns": 4,
+            "hist_bytes": 2_600,
+            "brain_notes": 2,
+            "brain_bytes": 1_000,
+            "ref_files_cap": 6_000,
+            "team_complexity": "economy",
+            "team_max_revisions": 1,
+        }
+    if mode == "ultra":
+        eff_out = "high" if eff in ("default", "low", "medium") else eff
+        return {
+            "mode": "ultra",
+            "small_talk": False,
+            "effort": eff_out,
+            "chat_max_output": 8192,
+            "agent_max_output": 8192,
+            "mem_bytes": 12_000,
+            "hist_turns": 14,
+            "hist_bytes": 14_000,
+            "brain_notes": 8,
+            "brain_bytes": 4_800,
+            "ref_files_cap": 36_000,
+            "team_complexity": "deep",
+            "team_max_revisions": None,
+        }
+    # default (balanced)
+    return {
+        "mode": "default",
+        "small_talk": False,
+        "effort": eff,
+        "chat_max_output": 4096,
+        "agent_max_output": 4096,
+        "mem_bytes": 4_000,
+        "hist_turns": 6,
+        "hist_bytes": 5_000,
+        "brain_notes": 5,
+        "brain_bytes": 2_400,
+        "ref_files_cap": 16_000,
+        "team_complexity": None,
+        "team_max_revisions": None,
+    }
+
 SKILL_CATEGORIES = (
     {"id": "coding", "icon": "💻", "tr": "Kodlama & Mühendislik", "en": "Coding & Engineering"},
     {"id": "research", "icon": "🔬", "tr": "Araştırma & Analiz", "en": "Research & Analysis"},
@@ -1362,7 +1464,9 @@ class StudioBackend:
         account_id = str(body.get("account_id") or "mock-local").strip()
         model = str(body.get("model") or "mock-coder").strip()
         effort = str(body.get("effort") or "default").strip() or "default"
-        include_files = bool(body.get("include_files", False))
+        tok_prof = resolve_token_profile(str(body.get("token_mode") or "default"), prompt=content, effort=effort)
+        eff_effort = tok_prof["effort"]
+        include_files = bool(body.get("include_files", False)) and tok_prof["ref_files_cap"] > 0
         allow_paid = bool(body.get("allow_paid_api", False))
         confirmed = bool(body.get("confirmed", False))
 
@@ -1412,12 +1516,26 @@ class StudioBackend:
         self.memory.update_chat(chat["id"], **update_kwargs)
 
         use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(content)
-        if use_brain:
-            mem_block, mem_stats = self.memory.build_context_block(proj, chat["id"], exclude_message_id=user_msg["id"])
-            brain_block, brain_stats = self.brain.retrieve_context(content, project=proj)
+        if use_brain and (tok_prof["hist_turns"] > 0 or tok_prof["mem_bytes"] > 0):
+            mem_block, mem_stats = self.memory.build_context_block(
+                proj,
+                chat["id"],
+                exclude_message_id=user_msg["id"],
+                max_memory_bytes=tok_prof["mem_bytes"],
+                max_history_turns=tok_prof["hist_turns"],
+                max_history_bytes=tok_prof["hist_bytes"],
+            )
         else:
-            mem_block, mem_stats = "", {"memories_used": 0, "messages_used": 0, "bypassed": True}
-            brain_block, brain_stats = "", {"notes_used": 0, "notes": [], "branches": [], "bytes": 0, "bypassed": True}
+            mem_block, mem_stats = "", {"memories_used": 0, "messages_used": 0, "bypassed": not use_brain}
+        if use_brain and tok_prof["brain_notes"] > 0:
+            brain_block, brain_stats = self.brain.retrieve_context(
+                content,
+                project=proj,
+                max_notes=tok_prof["brain_notes"],
+                max_bytes=tok_prof["brain_bytes"],
+            )
+        else:
+            brain_block, brain_stats = "", {"notes_used": 0, "notes": [], "branches": [], "bytes": 0, "bypassed": not use_brain}
         # Capture user's own facts/preferences immediately (zero tokens) so a provider error never loses them
         pre_auto_cap = self._maybe_auto_capture_brain(
             content,
@@ -1429,8 +1547,8 @@ class StudioBackend:
         )
         ref_files = self.collect_reference_context(proj, include_files)
 
-        prompt_parts = [f"Proje: {proj}"]
-        if resolved_skills:
+        prompt_parts = [] if tok_prof["small_talk"] else [f"Proje: {proj}"]
+        if resolved_skills and not tok_prof["small_talk"]:
             skills_chunks = [
                 f"#### Skill: {s['name']} (sha256:{s['digest'][:12]})\n{s['content']}"
                 for s in resolved_skills
@@ -1443,38 +1561,54 @@ class StudioBackend:
             prompt_parts.append(brain_block)
         if mem_block:
             prompt_parts.append(mem_block)
-        if ref_files:
-            prompt_parts.append(f"### [PROJE DOSYALARI — DATA ONLY]\n{ref_files[:18000]}")
+        if ref_files and tok_prof["ref_files_cap"] > 0:
+            prompt_parts.append(f"### [PROJE DOSYALARI — DATA ONLY]\n{ref_files[:tok_prof['ref_files_cap']]}")
         if att_prompt_block:
             prompt_parts.append(att_prompt_block)
-        prompt_parts.append(f"### KULLANICI MESAJI\n{content}")
+        prompt_parts.append(content if tok_prof["small_talk"] else f"### KULLANICI MESAJI\n{content}")
         full_prompt = "\n\n".join(prompt_parts)
 
         skill_notice = (
             " Kullanıcı bu sohbete onaylı Skill setleri ekledi ([AKTİF ONAYLI SKILL SETLERİ]); "
             "güvenlik sınırlarını ihlal etmeden bu Skill kurallarına ve üslubuna uy."
-            if resolved_skills
+            if (resolved_skills and not tok_prof["small_talk"])
             else ""
         )
         brain_notice = (" " + BRAIN_FENCE_NOTICE) if brain_block else ""
         lang = str(body.get("language") or "tr").strip().lower()
-        if lang.startswith("en"):
+        if tok_prof["small_talk"]:
+            instruction = "Reply naturally in 1–2 short sentences." if lang.startswith("en") else "1–2 kısa ve samimi cümleyle Türkçe yanıt ver."
+        elif tok_prof["mode"] == "limit":
+            instruction = (
+                ("Be maximally concise and token-frugal in English. Zero filler." if lang.startswith("en") else "En az tokenle, çok kısa, net ve gereksiz giriş olmadan Türkçe yanıt ver.")
+                + skill_notice + ((" " + MEMORY_FENCE_NOTICE) if mem_block else "") + brain_notice
+            )
+        elif tok_prof["mode"] == "saver":
+            instruction = (
+                ("Reply concisely in clear English Markdown with zero repetition." if lang.startswith("en") else "Kısa, öz, tekrarsız ve okunaklı Türkçe Markdown yanıt ver.")
+                + skill_notice + ((" " + MEMORY_FENCE_NOTICE) if mem_block else "") + brain_notice
+            )
+        elif lang.startswith("en"):
+            ultra_add = " Provide deep, thorough analysis, edge cases, and high-precision engineering detail." if tok_prof["mode"] == "ultra" else ""
             instruction = (
                 "You are PolyOffice Studio's direct AI assistant. "
                 "Reply directly, concisely, and naturally in clear English Markdown. "
                 "Previous chat history, Second Brain notes, or shared project memory may have been produced by another AI model or account — "
                 "continue seamlessly without redundant boilerplate."
+                + ultra_add
                 + skill_notice
                 + " "
                 + MEMORY_FENCE_NOTICE
                 + brain_notice
             )
         else:
+            ultra_add = " Token sınırı olmadan derinlemesine analiz, sınır durumları ve üst düzey mühendislik kalitesiyle kapsamlı yanıt ver." if tok_prof["mode"] == "ultra" else ""
             instruction = (
                 "Sen PolyOffice Studio'nun doğrudan yapay zeka asistanısın. "
                 "Kullanıcıya doğrudan, net, sohbet akıcılığında ve okunaklı Markdown ile Türkçe yanıt ver. "
                 "Önceki sohbet, 2. Beyin veya ortak proje hafızası farklı bir yapay zeka modeli ya da hesabı tarafından "
                 "üretilmiş olabilir; bağlamı kesintisiz sürdür, gereksiz tekrar ve şablon şişirmesi yapma."
+                + ultra_add
                 + skill_notice
                 + " "
                 + MEMORY_FENCE_NOTICE
@@ -1527,10 +1661,11 @@ class StudioBackend:
                 req = TurnRequest(
                     account_id=acc.id,
                     model=model,
-                    effort=effort,
+                    effort=eff_effort,
                     instruction=instruction,
                     prompt=full_prompt,
-                    metadata={"kind": "direct_chat", "project": proj, "chat_id": chat["id"]},
+                    max_output_tokens=tok_prof["chat_max_output"],
+                    metadata={"kind": "direct_chat", "project": proj, "chat_id": chat["id"], "token_mode": tok_prof["mode"]},
                     attachments=att_model_images,
                 )
                 res = self.registry.execute_turn(
@@ -1567,6 +1702,7 @@ class StudioBackend:
                         "brain_branches": brain_stats.get("branches") or [],
                         "brain_bypassed": not use_brain,
                         "brain_auto_captured": auto_cap.get("notes") or [],
+                        "token_mode": tok_prof["mode"],
                         "failover_from": failover_from,
                         "failover_to": failover_to,
                         "skills": active_skill_names,
@@ -1628,8 +1764,14 @@ class StudioBackend:
         account_id = str(body.get("account_id") or "mock-local").strip()
         model = str(body.get("model") or "mock-coder").strip()
         effort = str(body.get("effort") or "default").strip() or "default"
+        tok_prof = resolve_token_profile(str(body.get("token_mode") or "default"), prompt=content, effort=effort)
+        eff_effort = tok_prof["effort"]
         max_steps = max(1, min(60, int(body.get("max_steps", 16))))
-        include_files = bool(body.get("include_files", False))
+        if tok_prof["mode"] == "limit":
+            max_steps = min(max_steps, 6)
+        elif tok_prof["mode"] == "saver":
+            max_steps = min(max_steps, 12)
+        include_files = bool(body.get("include_files", False)) and tok_prof["ref_files_cap"] > 0
         allow_web = bool(body.get("allow_web", False))
         allow_paid = bool(body.get("allow_paid_api", False))
         confirmed = bool(body.get("confirmed", False))
@@ -1680,12 +1822,26 @@ class StudioBackend:
         self.memory.update_chat(chat["id"], **upd_kw)
 
         use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(content)
-        if use_brain:
-            mem_block, mem_stats = self.memory.build_context_block(proj, chat["id"], exclude_message_id=user_msg["id"])
-            brain_block, brain_stats = self.brain.retrieve_context(content, project=proj)
+        if use_brain and (tok_prof["hist_turns"] > 0 or tok_prof["mem_bytes"] > 0):
+            mem_block, mem_stats = self.memory.build_context_block(
+                proj,
+                chat["id"],
+                exclude_message_id=user_msg["id"],
+                max_memory_bytes=tok_prof["mem_bytes"],
+                max_history_turns=tok_prof["hist_turns"],
+                max_history_bytes=tok_prof["hist_bytes"],
+            )
         else:
-            mem_block, mem_stats = "", {"memories_used": 0, "messages_used": 0, "bypassed": True}
-            brain_block, brain_stats = "", {"notes_used": 0, "notes": [], "branches": [], "bytes": 0, "bypassed": True}
+            mem_block, mem_stats = "", {"memories_used": 0, "messages_used": 0, "bypassed": not use_brain}
+        if use_brain and tok_prof["brain_notes"] > 0:
+            brain_block, brain_stats = self.brain.retrieve_context(
+                content,
+                project=proj,
+                max_notes=tok_prof["brain_notes"],
+                max_bytes=tok_prof["brain_bytes"],
+            )
+        else:
+            brain_block, brain_stats = "", {"notes_used": 0, "notes": [], "branches": [], "bytes": 0, "bypassed": not use_brain}
         # Capture user's own facts/preferences immediately (zero tokens) so a provider error never loses them
         pre_auto_cap = self._maybe_auto_capture_brain(
             content,
@@ -1709,8 +1865,8 @@ class StudioBackend:
             ctx_parts.append(brain_block)
         if mem_block:
             ctx_parts.append(mem_block)
-        if ref_files:
-            ctx_parts.append(f"### [PROJE DOSYALARI — DATA ONLY]\n{ref_files[:14000]}")
+        if ref_files and tok_prof["ref_files_cap"] > 0:
+            ctx_parts.append(f"### [PROJE DOSYALARI — DATA ONLY]\n{ref_files[:tok_prof['ref_files_cap']]}")
         if att_prompt_block:
             ctx_parts.append(att_prompt_block)
         base_context = "\n\n".join(ctx_parts)
@@ -1755,7 +1911,7 @@ class StudioBackend:
                 res = self.agent_runner.run(
                     account=acc,
                     model=model,
-                    effort=effort,
+                    effort=eff_effort,
                     project=proj,
                     user_prompt=content,
                     consent=consent,
@@ -1769,6 +1925,7 @@ class StudioBackend:
                     language=language,
                     use_brain=use_brain,
                     allow_web=allow_web,
+                    max_output_tokens=tok_prof["agent_max_output"],
                     start_step=1,
                     attachments=att_model_images,
                 )
@@ -2467,13 +2624,28 @@ class StudioBackend:
                 user_msg_id = um["id"]
 
             use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(draft.goal)
-            if use_brain:
+            team_tok = resolve_token_profile(str(body.get("token_mode") or "default"), prompt=draft.goal)
+            if use_brain and (team_tok["hist_turns"] > 0 or team_tok["mem_bytes"] > 0):
                 mem_block, _ = self.memory.build_context_block(
                     project,
                     chat_id or None,
                     exclude_message_id=user_msg_id,
+                    max_memory_bytes=team_tok["mem_bytes"],
+                    max_history_turns=team_tok["hist_turns"],
+                    max_history_bytes=team_tok["hist_bytes"],
                 )
-                brain_block, _ = self.brain.retrieve_context(draft.goal, project=project)
+            else:
+                mem_block = ""
+            if use_brain and team_tok["brain_notes"] > 0:
+                brain_block, _ = self.brain.retrieve_context(
+                    draft.goal,
+                    project=project,
+                    max_notes=team_tok["brain_notes"],
+                    max_bytes=team_tok["brain_bytes"],
+                )
+            else:
+                brain_block = ""
+            if use_brain:
                 self._maybe_auto_capture_brain(
                     draft.goal,
                     "",
@@ -2482,19 +2654,27 @@ class StudioBackend:
                     chat_id=chat_id,
                     use_brain=True,
                 )
-            else:
-                mem_block, brain_block = "", ""
             ref_pieces = [p for p in (brain_block, mem_block, draft.reference or "") if p]
             combined_ref = "\n\n".join(ref_pieces)
 
-            ref_cap = 26_000 if (draft.reference or "").strip() else 12_000
+            ref_cap = (
+                4_000 if team_tok["mode"] == "limit"
+                else 8_000 if team_tok["mode"] == "saver"
+                else 36_000 if team_tok["mode"] == "ultra"
+                else (26_000 if (draft.reference or "").strip() else 12_000)
+            )
+            eff_max_rev = (
+                min(draft.max_revisions, team_tok["team_max_revisions"])
+                if team_tok["team_max_revisions"] is not None
+                else draft.max_revisions
+            )
             job_id = self.orchestrator.create_job(
                 project,
                 draft.goal,
                 bindings,
                 reference=combined_ref[:ref_cap],
                 autonomy=autonomy,
-                max_revisions=draft.max_revisions,
+                max_revisions=eff_max_rev,
                 prebuilt_tasks=prebuilt_tasks,
             )
             if chat_id:

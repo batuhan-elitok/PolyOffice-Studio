@@ -74,6 +74,7 @@
     return v !== k ? v : (ef || 'default');
   };
   const isBrainEnabled = () => ($('chkUseBrain') ? Boolean($('chkUseBrain').checked) : true);
+  const currentTokenMode = () => ($('tokenModeSelect')?.value || localStorage.getItem('po_token_mode') || 'default');
   const isNotifyEnabled = () => ($('chkNotifyDone') ? Boolean($('chkNotifyDone').checked) : localStorage.getItem('po_notify_done') !== '0');
 
   function playTaskChime(tone = 'ok') {
@@ -123,6 +124,10 @@
     if (isBrainEnabled()) parts.push('◈');
     const skCount = (state.activeChat?.skills || []).length;
     if (skCount > 0) parts.push(`✦${skCount}`);
+    const tm = currentTokenMode();
+    if (tm === 'limit') parts.push('🪫');
+    else if (tm === 'saver') parts.push('🌱');
+    else if (tm === 'ultra') parts.push('🚀');
     if ($('chkIncludeFiles')?.checked) parts.push('📄');
     if ($('chkAllowWeb')?.checked) parts.push('🌐');
     if ($('chkAllowPaid')?.checked) parts.push('$');
@@ -1498,6 +1503,7 @@
           allow_paid_api: $('chkAllowPaid').checked,
           include_files: $('chkIncludeFiles').checked,
           use_brain: isBrainEnabled(),
+          token_mode: currentTokenMode(),
           max_revisions: Number($('revSelect').value),
           complexity_mode: $('complexitySelect').value,
         },
@@ -1562,6 +1568,7 @@
           allow_paid_api: $('chkAllowPaid').checked,
           include_files: $('chkIncludeFiles').checked,
           use_brain: isBrainEnabled(),
+          token_mode: currentTokenMode(),
           max_revisions: Number($('revSelect').value),
           complexity_mode: $('complexitySelect').value,
           confirmed: true,
@@ -2117,6 +2124,7 @@
           draft: d,
           allow_paid_api: $('chkAllowPaid').checked || paidMembers.length > 0,
           use_brain: isBrainEnabled(),
+          token_mode: currentTokenMode(),
           confirmed: true,
         },
       });
@@ -2635,6 +2643,7 @@
           include_files: $('chkIncludeFiles').checked,
           allow_paid_api: Boolean(acc.is_paid_api),
           use_brain: isBrainEnabled(),
+          token_mode: currentTokenMode(),
           language: curLang(),
           confirmed: true,
         },
@@ -2742,6 +2751,7 @@
           allow_web: Boolean($('chkAllowWeb')?.checked),
           allow_paid_api: Boolean(acc.is_paid_api),
           use_brain: isBrainEnabled(),
+          token_mode: currentTokenMode(),
           language: curLang(),
           confirmed: true,
         },
@@ -3788,15 +3798,17 @@
       updateTopbarQuotaAndCounts();
     }
 
-    // Update artifact badge from latest job
+    // Update artifact counter inside Files screen (left activity bar stays distraction-free)
     const latestWithArts = state.jobs.find((j) => j.artifact_count > 0);
     if (latestWithArts) {
-      $('badgeArtifacts').textContent = String(latestWithArts.artifact_count);
-      $('badgeArtifacts').classList.remove('hidden');
-      $('filesArtCount').textContent = String(latestWithArts.artifact_count);
+      if ($('badgeArtifacts')) {
+        $('badgeArtifacts').textContent = String(latestWithArts.artifact_count);
+        $('badgeArtifacts').classList.remove('hidden');
+      }
+      if ($('filesArtCount')) $('filesArtCount').textContent = String(latestWithArts.artifact_count);
     } else {
-      $('badgeArtifacts').classList.add('hidden');
-      $('filesArtCount').textContent = '0';
+      if ($('badgeArtifacts')) $('badgeArtifacts').classList.add('hidden');
+      if ($('filesArtCount')) $('filesArtCount').textContent = '0';
     }
 
     const sel = $('jobSelect');
@@ -7372,6 +7384,17 @@
     if ($('chkIncludeFiles')) $('chkIncludeFiles').onchange = syncComposerOptionsSummary;
     if ($('chkAllowWeb')) $('chkAllowWeb').onchange = syncComposerOptionsSummary;
     if ($('chkAllowPaid')) $('chkAllowPaid').onchange = syncComposerOptionsSummary;
+    if ($('tokenModeSelect')) {
+      const savedTm = localStorage.getItem('po_token_mode') || 'default';
+      if (['limit', 'saver', 'default', 'ultra'].includes(savedTm)) {
+        $('tokenModeSelect').value = savedTm;
+      }
+      $('tokenModeSelect').onchange = () => {
+        localStorage.setItem('po_token_mode', $('tokenModeSelect').value);
+        syncComposerOptionsSummary();
+      };
+      syncComposerOptionsSummary();
+    }
     if ($('chkNotifyDone')) {
       $('chkNotifyDone').checked = localStorage.getItem('po_notify_done') !== '0';
       $('chkNotifyDone').onchange = () => {

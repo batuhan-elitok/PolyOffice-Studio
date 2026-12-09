@@ -693,6 +693,7 @@ class UniversalAgentRunner:
         language: str = "tr",
         use_brain: bool = True,
         allow_web: bool = False,
+        max_output_tokens: int = 4096,
         start_step: int | None = None,
         attachments: tuple[dict, ...] = (),
     ) -> AgentRunResult:
@@ -805,6 +806,7 @@ class UniversalAgentRunner:
                 effort=effort,
                 instruction=instruction,
                 prompt=step_prompt,
+                max_output_tokens=max(512, min(8192, int(max_output_tokens or 4096))),
                 allow_native_tools=False,
                 metadata={"kind": "universal_agent", "project": project, "run_id": rid, "step": step_idx},
                 attachments=attachments if step_idx == eff_start_step else (),
