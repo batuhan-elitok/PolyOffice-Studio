@@ -49,7 +49,14 @@ class OllamaLocalAdapter:
     kind = ProviderKind.OLLAMA_LOCAL
 
     def __init__(self, *, turn_profile: TurnProfile | None = None):
-        self.turn_profile = turn_profile or TurnProfile()
+        # Keep local Ollama models warm in VRAM for 5 minutes and allow generous local generation
+        # without altering legacy ollama_protocol.TurnProfile defaults.
+        self.turn_profile = turn_profile or TurnProfile(
+            seconds=240,
+            num_predict=4096,
+            num_ctx=16384,
+            keep_alive_seconds=300,
+        )
 
     def _get_tags(self, port: int) -> dict:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=CATALOG_SECONDS)
@@ -181,9 +188,15 @@ class OllamaLocalAdapter:
         thinking_parts: list[str] = []
         usage: dict = {}
         completed = False
+        stop_reason = "completed"
         wire_bytes = 0
         thinking_bytes = 0
         try:
+            # Fast connect timeout (5s), then raise socket read timeout to full turn timeout so
+            # cold-loading / prefill of large local GGUF models never falsely dies after 5 seconds.
+            conn.connect()
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout_s)
             conn.request(
                 "POST",
                 "/api/chat",
@@ -219,8 +232,11 @@ class OllamaLocalAdapter:
                     thinking_parts.append(think)
                     safe_emit(on_event, TurnEvent("thinking_delta", text=think))
                 if ev.get("done") is True:
-                    if ev.get("done_reason") not in ("stop", None, ""):
+                    d_reason = ev.get("done_reason")
+                    if d_reason not in ("stop", "length", None, ""):
                         raise ProviderUncertainError("Ollama yanıtı tamamlanmadan kesildi.", reason="ollama_truncated")
+                    if d_reason == "length":
+                        stop_reason = "length"
                     usage = normalize_usage(
                         {
                             "input_tokens": ev.get("prompt_eval_count"),
@@ -264,7 +280,7 @@ class OllamaLocalAdapter:
             model=model_name,
             provider_kind=self.kind,
             thinking="".join(thinking_parts),
-            stop_reason="completed",
+            stop_reason=stop_reason,
             estimated_usd=0.0,
             diagnostics={"engine": "ollama_local", "digest": pinned.digest},
         )

@@ -113,8 +113,13 @@ def _is_reparse_or_symlink(p: Path) -> bool:
     if stat.S_ISLNK(st.st_mode):
         return True
     attrs = getattr(st, "st_file_attributes", 0)
-    if attrs & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT (Windows junctions/symlinks)
-        return True
+    if attrs & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
+        # On Windows 11, OneDrive Known Folder Move (Desktop/Documents) sets cloud reparse tags
+        # (IO_REPARSE_TAG_CLOUD*). Block actual symlink/junction/app-exec reparse points only.
+        tag = getattr(st, "st_reparse_tag", 0)
+        if tag == 0 or tag in (0xA000000C, 0xA0000003):  # SYMLINK, MOUNT_POINT (Junction)
+            return True
+        return False
     return False
 
 
@@ -149,7 +154,17 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
             tmp_path.unlink(missing_ok=True)
             raise
     try:
-        os.replace(tmp_path, target)
+        last_err: OSError | None = None
+        for attempt in range(4):
+            try:
+                os.replace(tmp_path, target)
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.04 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -494,7 +509,12 @@ class PCFilesystemGuard:
                         continue
                     for idx, line in enumerate(text.splitlines(), 1):
                         if q_low in line.lower():
-                            hits.append({"path": str(fpath), "line": idx, "match": line.strip()[:200]})
+                            snippet = line.strip()[:200]
+                            try:
+                                reject_credentials(snippet)
+                            except ValueError:
+                                snippet = "[hassas satır gizlendi]"
+                            hits.append({"path": str(fpath), "line": idx, "match": snippet})
                             if len(hits) >= cap:
                                 break
                     if len(hits) >= cap:
@@ -654,15 +674,25 @@ class PCFilesystemGuard:
             raw = target.read_bytes()
             if b"\x00" in raw[:4096]:
                 raise ValueError("İkili dosya düzenlenemez.")
-            original = raw.decode("utf-8", errors="replace")
-            count = original.count(target_text)
+            has_bom = raw.startswith(b"\xef\xbb\xbf")
+            raw_body = raw[3:] if has_bom else raw
+            original_raw = raw_body.decode("utf-8", errors="replace")
+            uses_crlf = "\r\n" in original_raw
+            # Normalize CRLF -> LF for matching so LLM multi-line edits work on Windows CRLF & BOM files
+            norm_orig = original_raw.replace("\r\n", "\n")
+            norm_target = target_text.replace("\r\n", "\n")
+            norm_repl = replacement.replace("\r\n", "\n")
+            count = norm_orig.count(norm_target)
             if count == 0:
                 raise ValueError("Hedef metin dosyada bulunamadı; önce fs_read ile güncel satırları okuyun.")
             if count > 1 and not replace_all:
                 raise ValueError(
                     f"Hedef metin dosyada {count} kez geçiyor; benzersiz daha geniş bağlam verin veya replace_all=true kullanın."
                 )
-            updated = original.replace(target_text, replacement) if replace_all else original.replace(target_text, replacement, 1)
+            updated_norm = norm_orig.replace(norm_target, norm_repl) if replace_all else norm_orig.replace(norm_target, norm_repl, 1)
+            updated = updated_norm.replace("\n", "\r\n") if uses_crlf else updated_norm
+            if has_bom:
+                updated = "\ufeff" + updated
             res = self._record_backup_and_write(
                 target, updated, op="fs_edit", run_id=run_id, model=model, account_label=account_label
             )

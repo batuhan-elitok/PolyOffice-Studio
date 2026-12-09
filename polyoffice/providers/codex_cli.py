@@ -288,7 +288,8 @@ class CodexCliAdapter:
                 safe_emit(on_event, TurnEvent("usage", usage=usage))
             elif kind in ("error", "turn.failed"):
                 state["failure"] = True
-                msg = ev.get("message") or (ev.get("error") or {}).get("message") if isinstance(ev.get("error"), dict) else ""
+                err_obj = ev.get("error")
+                msg = ev.get("message") or (err_obj.get("message") if isinstance(err_obj, dict) else (err_obj if isinstance(err_obj, str) else ""))
                 if isinstance(msg, str):
                     state["error_text"] = msg[:240]
 

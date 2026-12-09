@@ -293,6 +293,138 @@ class TestUniversalAgentAndPCFs(unittest.TestCase):
         leak_try = json.loads(self._req("/api/brain/notes?scope=project").read())["notes"]
         self.assertEqual(leak_try, [])
 
+    def test_p0_audit_regressions_observer_after_edit_crlf_paths_cancel_and_brain_sync(self):
+        import threading
+        from polyoffice.agent_runtime import AgentToolRegistry, UniversalAgentRunner, parse_tool_call
+        from polyoffice.budget_guard import ExecutionConsent, ProviderKind
+        from polyoffice.providers.base import ProviderCancelledError, ProviderQuotaError, TurnRequest
+        from polyoffice.providers.codex_cli import CodexCliAdapter
+        from polyoffice.providers.mock_adapter import MockProviderAdapter
+
+        backend = self.server.backend
+
+        # 1. Windows path backslash escaping for \n, \t, \r, \u, \b, \f prefixes
+        for raw_win_path in (r"C:\new_proj\test\readme.txt", r"D:\users\files\build.py"):
+            raw_json = '<<<TOOL_CALL>>>\n{"tool": "fs_read", "args": {"path": "' + raw_win_path + '"}}\n<<<END_TOOL_CALL>>>'
+            parsed = parse_tool_call(raw_json)
+            self.assertIsNotNone(parsed)
+            self.assertEqual(parsed["args"]["path"], raw_win_path)
+
+        # 2. Multi-line fs_edit on Windows CRLF + UTF-8 BOM file preserves CRLF & BOM
+        crlf_file = self.pc_work / "Script.cs"
+        crlf_file.write_bytes(b"\xef\xbb\xbfusing UnityEngine;\r\npublic class A {\r\n    int hp = 10;\r\n}\r\n")
+        backend.pc_fs.add_root(str(self.pc_work), label="Unity Oyun", read_only=False)
+        edit_res = backend.pc_fs.edit_file(
+            str(crlf_file),
+            "public class A {\n    int hp = 10;\n}",
+            "public class A {\n    int hp = 99;\n}",
+        )
+        self.assertTrue(edit_res["backup_id"])
+        raw_after = crlf_file.read_bytes()
+        self.assertTrue(raw_after.startswith(b"\xef\xbb\xbf"))
+        self.assertIn(b"int hp = 99;\r\n", raw_after)
+
+        # 3. Observer ask AFTER an Agent PC edit must NOT crash with KeyError('operation')
+        captured_obs: list[str] = []
+        orig_mock = backend.registry._adapters[ProviderKind.MOCK]
+        backend.registry._adapters[ProviderKind.MOCK] = MockProviderAdapter(
+            responder=lambda prof, req: (captured_obs.append(req.prompt), "Danışman düzenlemeyi gördü.")[1]
+        )
+        try:
+            r = self._req(
+                "/api/observer/ask",
+                method="POST",
+                body={
+                    "project": "SUBÜ ASIC",
+                    "prompt": "Son yapılan dosya değişiklikleri neler?",
+                    "account_id": "mock-local",
+                    "model": "mock-coder",
+                    "effort": "medium",
+                    "include_files": True,
+                },
+            )
+            self.assertEqual(r.status, 200)
+            for _ in range(80):
+                if captured_obs:
+                    break
+                time.sleep(0.05)
+        finally:
+            backend.registry._adapters[ProviderKind.MOCK] = orig_mock
+        self.assertEqual(len(captured_obs), 1)
+        self.assertIn("[fs_edit]", captured_obs[0])
+        self.assertIn("Script.cs", captured_obs[0])
+
+        # 4. Agent mid-run cancel (ProviderCancelledError) preserves completed steps & backups
+        step_counter = {"n": 0}
+        cancel_ev = threading.Event()
+
+        def step_then_cancel(prof, req):
+            step_counter["n"] += 1
+            if step_counter["n"] == 1:
+                return (
+                    '<<<TOOL_CALL>>>\n'
+                    + json.dumps({"tool": "fs_write", "args": {"path": str(self.pc_work / "mid.txt"), "content": "ok"}})
+                    + "\n<<<END_TOOL_CALL>>>"
+                )
+            raise ProviderCancelledError("Kullanıcı durdurdu", reason="user_cancelled")
+
+        backend.registry._adapters[ProviderKind.MOCK] = MockProviderAdapter(responder=step_then_cancel)
+        try:
+            runner = UniversalAgentRunner(backend.registry, AgentToolRegistry(backend.pc_fs, backend.brain))
+            mock_acc = next(a for a in backend.all_accounts() if a.kind is ProviderKind.MOCK)
+            consent = ExecutionConsent(
+                allowed_accounts=frozenset({mock_acc.id}),
+                allow_paid_api=False,
+                allow_native_cli_tools=False,
+                max_calls=8,
+                expires_at=time.time() + 120,
+                confirmed_by_user=True,
+            )
+            run_res = runner.run(
+                account=mock_acc,
+                model="mock-coder",
+                effort="medium",
+                project="SUBÜ ASIC",
+                user_prompt="mid.txt yaz",
+                consent=consent,
+                cancel_event=cancel_ev,
+            )
+        finally:
+            backend.registry._adapters[ProviderKind.MOCK] = orig_mock
+        self.assertEqual(run_res.stopped_reason, "cancelled")
+        self.assertEqual(len(run_res.steps), 1)
+        self.assertEqual(len(run_res.backups), 1)
+
+        # 5. Second Brain sync_from_vault prunes externally deleted files & relocates moved PARA files
+        n_move = backend.brain.create_note(title="Tasinacak Not", content="Icerik 1", para="inbox", scope="global")
+        n_del = backend.brain.create_note(title="Silinecek Not", content="Icerik 2", para="inbox", scope="global")
+        old_move_path = backend.brain.vault_dir / n_move["file_rel"]
+        new_move_path = backend.brain.vault_dir / "10_Projects" / old_move_path.name
+        new_move_path.parent.mkdir(parents=True, exist_ok=True)
+        old_move_path.replace(new_move_path)
+        (backend.brain.vault_dir / n_del["file_rel"]).unlink()
+
+        sync_out = backend.brain.sync_from_vault()
+        self.assertEqual(sync_out["removed"], 1)
+        all_after = backend.brain.list_notes(include_archives=True)
+        ids_after = {x["id"]: x for x in all_after}
+        self.assertNotIn(n_del["id"], ids_after)
+        self.assertIn(n_move["id"], ids_after)
+        self.assertEqual(ids_after[n_move["id"]]["para"], "projects")
+        self.assertEqual(sum(1 for x in all_after if x["title"] == "Tasinacak Not"), 1)
+
+        # 6. Codex CLI error event with message only (no nested error dict) properly detects quota error
+        def fake_quota_runner(argv, stdin_text, *, cwd, env, timeout, cancel_event, on_line):
+            on_line(json.dumps({"type": "turn.failed", "message": "Usage limit reached for account"}).encode() + b"\n")
+            return 1, "", True
+
+        codex = CodexCliAdapter(runner=fake_quota_runner)
+        from polyoffice.budget_guard import AccountProfile, BillingMode
+        import sys
+        prof = AccountProfile("c1", "Codex", ProviderKind.CODEX_CLI, BillingMode.SUBSCRIPTION_CLI, cli_path=sys.executable)
+        with self.assertRaises(ProviderQuotaError):
+            codex.run_turn(prof, TurnRequest("c1", "gpt-5.4", "medium", "sys", "hi"))
+
 
 if __name__ == "__main__":
     unittest.main()

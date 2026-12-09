@@ -181,6 +181,11 @@
   }
 
   function openModal(title, bodyHtml, footerHtml) {
+    if (state.activeModalResolver) {
+      const prev = state.activeModalResolver;
+      state.activeModalResolver = null;
+      prev(false);
+    }
     $('modalTitle').textContent = title;
     $('modalBody').innerHTML = bodyHtml;
     $('modalBody').scrollTop = 0;
@@ -190,6 +195,11 @@
 
   function closeModal() {
     $('modalBackdrop').classList.add('hidden');
+    if (state.activeModalResolver) {
+      const resolve = state.activeModalResolver;
+      state.activeModalResolver = null;
+      resolve(false);
+    }
   }
 
   function confirmModal(title, bodyHtml, confirmLabel = 'Onayla', confirmClass = 'btn-primary') {
@@ -200,10 +210,15 @@
         `<button class="btn btn-ghost" id="_mCancel">Vazgeç</button>
          <button class="btn ${confirmClass}" id="_mOk">${esc(confirmLabel)}</button>`
       );
+      let settled = false;
       const cleanup = (val) => {
-        closeModal();
+        if (settled) return;
+        settled = true;
+        state.activeModalResolver = null;
+        $('modalBackdrop').classList.add('hidden');
         resolve(val);
       };
+      state.activeModalResolver = cleanup;
       $('_mCancel').onclick = () => cleanup(false);
       $('_mOk').onclick = () => cleanup(true);
     });
@@ -1000,8 +1015,13 @@
 
     es.addEventListener('chat_done', async (e) => {
       const d = JSON.parse(e.data);
-      delete state.directChatStreaming[d.chat_id];
-      if ($('btnStopDirectChat')) $('btnStopDirectChat').classList.add('hidden');
+      const cur = state.directChatStreaming[d.chat_id];
+      if (!cur || cur.askId === 'pending' || !d.ask_id || cur.askId === d.ask_id) {
+        delete state.directChatStreaming[d.chat_id];
+      }
+      if (d.chat_id === state.activeChatId && $('btnStopDirectChat')) {
+        $('btnStopDirectChat').classList.toggle('hidden', !Boolean(state.directChatStreaming[d.chat_id] || state.agentStreaming[d.chat_id]));
+      }
       if (d.project === state.project) {
         if (d.chat_id === state.activeChatId && d.chat) {
           state.activeChat = d.chat;
@@ -1014,10 +1034,16 @@
 
     es.addEventListener('chat_error', (e) => {
       const d = JSON.parse(e.data);
+      const cur = state.directChatStreaming[d.chat_id];
+      if (cur && cur.askId !== 'pending' && d.ask_id && cur.askId !== d.ask_id) return;
       delete state.directChatStreaming[d.chat_id];
-      if ($('btnStopDirectChat')) $('btnStopDirectChat').classList.add('hidden');
+      if (d.chat_id === state.activeChatId && $('btnStopDirectChat')) $('btnStopDirectChat').classList.add('hidden');
       toast(`Sohbet hatası: ${d.error}`, 'err', 6000);
       if (d.chat_id === state.activeChatId) renderChatThread();
+    });
+
+    es.addEventListener('job_stopping', () => {
+      toast('Ekip görevi durduruluyor…', 'warn', 3000);
     });
 
     es.addEventListener('agent_step', (e) => {
@@ -1043,8 +1069,13 @@
 
     es.addEventListener('agent_done', async (e) => {
       const d = JSON.parse(e.data);
-      delete state.agentStreaming[d.chat_id];
-      if ($('btnStopDirectChat')) $('btnStopDirectChat').classList.add('hidden');
+      const cur = state.agentStreaming[d.chat_id];
+      if (!cur || cur.runId === 'pending' || !d.run_id || cur.runId === d.run_id) {
+        delete state.agentStreaming[d.chat_id];
+      }
+      if (d.chat_id === state.activeChatId && $('btnStopDirectChat')) {
+        $('btnStopDirectChat').classList.toggle('hidden', !Boolean(state.directChatStreaming[d.chat_id] || state.agentStreaming[d.chat_id]));
+      }
       if (d.project === state.project) {
         if (d.chat_id === state.activeChatId && d.chat) {
           state.activeChat = d.chat;
@@ -1060,8 +1091,10 @@
 
     es.addEventListener('agent_error', (e) => {
       const d = JSON.parse(e.data);
+      const cur = state.agentStreaming[d.chat_id];
+      if (cur && cur.runId !== 'pending' && d.run_id && cur.runId !== d.run_id) return;
       delete state.agentStreaming[d.chat_id];
-      if ($('btnStopDirectChat')) $('btnStopDirectChat').classList.add('hidden');
+      if (d.chat_id === state.activeChatId && $('btnStopDirectChat')) $('btnStopDirectChat').classList.add('hidden');
       toast(`Agent hatası: ${d.error}`, 'err', 6500);
       if (d.chat_id === state.activeChatId) renderChatThread();
     });
@@ -1112,6 +1145,75 @@
     updateTopbarQuotaAndCounts();
   }
 
+  function patchLiveStreamCards() {
+    const cid = state.activeChatId;
+    const stream = cid ? state.directChatStreaming[cid] : null;
+    const agentStream = cid ? state.agentStreaming[cid] : null;
+    if (stream) {
+      const card = $('liveDirectStreamCard');
+      if (!card) return false;
+      const bodyEl = card.querySelector('.chat-turn-body');
+      if (bodyEl) bodyEl.innerHTML = formatRichText(stream.text || 'Model yanıt üretiyor…');
+      const thinkEl = card.querySelector('details.thinking-details pre');
+      if (stream.thinking) {
+        if (thinkEl) {
+          thinkEl.textContent = stream.thinking;
+        } else {
+          const det = document.createElement('details');
+          det.className = 'thinking-details';
+          det.style.margin = '10px 16px 0';
+          det.open = true;
+          det.innerHTML = `<summary>Düşünüyor…</summary><pre>${esc(stream.thinking)}</pre>`;
+          if (bodyEl) card.insertBefore(det, bodyEl);
+        }
+      }
+      return true;
+    }
+    if (agentStream) {
+      const card = $('liveAgentStreamCard');
+      if (!card) return false;
+      const bodyEl = card.querySelector('.chat-turn-body');
+      if (bodyEl) bodyEl.innerHTML = formatRichText(agentStream.text || 'Agent araçları inceliyor ve yürütüyor…');
+      const stepsWrap = card.querySelector('.live-agent-steps-slot');
+      if (stepsWrap) {
+        stepsWrap.innerHTML = agentStream.steps.length
+          ? `<div class="agent-steps-box" style="margin-bottom:4px;">
+               <div style="font-size:12px;font-weight:700;color:#6ee7b7;margin-bottom:6px;">🤖 Canlı Agent Adımları (${agentStream.steps.length})</div>
+               <div class="agent-step-list">
+                 ${agentStream.steps
+                   .map(
+                     (st) => `
+                     <div class="agent-step-row">
+                       <div>
+                         <span class="pill ${st.running ? 'pill-sky' : st.ok ? 'pill-emerald' : 'pill-red'}">${st.running ? '⟳' : st.ok ? '✓' : '✕'} ${esc(st.tool)}</span>
+                         <span style="margin-left:6px;color:var(--text-primary);">${esc(st.summary || st.args_summary || '')}</span>
+                       </div>
+                       <span class="muted-sm mono">#${st.step}</span>
+                     </div>`
+                   )
+                   .join('')}
+               </div>
+             </div>`
+          : '';
+      }
+      const thinkEl = card.querySelector('details.thinking-details pre');
+      if (agentStream.thinking) {
+        if (thinkEl) {
+          thinkEl.textContent = agentStream.thinking;
+        } else {
+          const det = document.createElement('details');
+          det.className = 'thinking-details';
+          det.style.margin = '10px 16px 0';
+          det.open = true;
+          det.innerHTML = `<summary>Düşünüyor…</summary><pre>${esc(agentStream.thinking)}</pre>`;
+          if (bodyEl) card.insertBefore(det, bodyEl);
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
   function scheduleLiveOutputRender() {
     if (state.rafPending) return;
     if (state.view !== 'live' && state.view !== 'planner') return;
@@ -1120,7 +1222,9 @@
       state.rafPending = false;
       if (state.view === 'live') renderTheaterOutput();
       if (state.view === 'planner') {
-        renderChatThread();
+        if (!patchLiveStreamCards()) {
+          renderChatThread();
+        }
         scrollChatToBottom(false);
       }
     });
@@ -2056,6 +2160,9 @@
       renderChatThread();
       renderActiveChatSkills();
       renderInlinePlanReadyCard();
+      if ($('btnStopDirectChat')) {
+        $('btnStopDirectChat').classList.toggle('hidden', !Boolean(state.directChatStreaming[chat.id] || state.agentStreaming[chat.id]));
+      }
       scrollChatToBottom(true);
       if (!silent) setView('planner');
     } catch (err) {
@@ -2072,7 +2179,7 @@
     $('rcTitle').focus();
     $('rcTitle').select();
     $('_rcCancel').onclick = closeModal;
-    $('_rcSave').onclick = async () => {
+    const submitRename = async () => {
       const t = $('rcTitle').value.trim();
       if (!t) return;
       try {
@@ -2091,12 +2198,37 @@
         toast(err.message, 'err');
       }
     };
+    $('_rcSave').onclick = submitRename;
+    $('rcTitle').onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitRename();
+      }
+    };
+  }
+
+  function autoSizeGoalInput() {
+    const el = $('goalInput');
+    if (!el) return;
+    if (!el.value) {
+      el.style.height = '';
+      el.style.overflowY = 'hidden';
+      return;
+    }
+    el.style.height = '44px';
+    const next = Math.max(44, Math.min(150, el.scrollHeight));
+    el.style.height = `${next}px`;
+    el.style.overflowY = el.scrollHeight > 150 ? 'auto' : 'hidden';
   }
 
   async function sendDirectChat() {
     const text = $('goalInput').value.trim();
     if (!text) return toast('Önce mesajını yaz.', 'warn');
     if (!state.activeChatId) await createNewChat('chat');
+    const cidCheck = state.activeChatId;
+    if (state.directChatStreaming[cidCheck] || state.agentStreaming[cidCheck]) {
+      return toast('Bu sohbette zaten yanıt üretiliyor; bitmesini bekleyin veya Durdur butonunu kullanın.', 'warn');
+    }
     const mc = selectedManagerChoice();
     const acc = accountById(mc.account_id);
     if (!acc) return toast('Seçilen sağlayıcı hesabı bulunamadı.', 'err');
@@ -2112,10 +2244,12 @@
     }
 
     $('goalInput').value = '';
+    autoSizeGoalInput();
     const cid = state.activeChatId;
+    const tmpId = `tmp-u-${Date.now()}`;
     if (state.activeChat && state.activeChat.id === cid) {
       state.activeChat.messages.push({
-        id: `tmp-u-${Date.now()}`,
+        id: tmpId,
         role: 'user',
         content: text,
         mode: 'chat',
@@ -2150,6 +2284,9 @@
           confirmed: true,
         },
       });
+      if (state.directChatStreaming[cid] && res.ask_id) {
+        state.directChatStreaming[cid].askId = res.ask_id;
+      }
       if ((res.skipped_skills || []).length) {
         const whyMap = {
           skill_size: '5.5 KB boyut sınırını aşıyor',
@@ -2163,6 +2300,13 @@
       }
     } catch (err) {
       delete state.directChatStreaming[cid];
+      if (state.activeChat && state.activeChat.id === cid) {
+        state.activeChat.messages = (state.activeChat.messages || []).filter((m) => m.id !== tmpId);
+      }
+      if (!$('goalInput').value.trim()) {
+        $('goalInput').value = text;
+        autoSizeGoalInput();
+      }
       if ($('btnStopDirectChat')) $('btnStopDirectChat').classList.add('hidden');
       toast(err.message, 'err', 6000);
       renderChatThread();
@@ -2173,6 +2317,10 @@
     const text = $('goalInput').value.trim();
     if (!text) return toast('Önce Agent görevini yaz.', 'warn');
     if (!state.activeChatId) await createNewChat('agent');
+    const cidCheck = state.activeChatId;
+    if (state.directChatStreaming[cidCheck] || state.agentStreaming[cidCheck]) {
+      return toast('Bu sohbette zaten yanıt üretiliyor; bitmesini bekleyin veya Durdur butonunu kullanın.', 'warn');
+    }
     const mc = selectedManagerChoice();
     const acc = accountById(mc.account_id);
     if (!acc) return toast('Seçilen sağlayıcı hesabı bulunamadı.', 'err');
@@ -2188,10 +2336,12 @@
     }
 
     $('goalInput').value = '';
+    autoSizeGoalInput();
     const cid = state.activeChatId;
+    const tmpId = `tmp-a-${Date.now()}`;
     if (state.activeChat && state.activeChat.id === cid) {
       state.activeChat.messages.push({
-        id: `tmp-a-${Date.now()}`,
+        id: tmpId,
         role: 'user',
         content: text,
         mode: 'agent',
@@ -2213,7 +2363,7 @@
     scrollChatToBottom(true);
 
     try {
-      await api(`/api/chats/${encodeURIComponent(cid)}/agent`, {
+      const res = await api(`/api/chats/${encodeURIComponent(cid)}/agent`, {
         method: 'POST',
         body: {
           project: state.project,
@@ -2228,8 +2378,18 @@
           confirmed: true,
         },
       });
+      if (state.agentStreaming[cid] && res.run_id) {
+        state.agentStreaming[cid].runId = res.run_id;
+      }
     } catch (err) {
       delete state.agentStreaming[cid];
+      if (state.activeChat && state.activeChat.id === cid) {
+        state.activeChat.messages = (state.activeChat.messages || []).filter((m) => m.id !== tmpId);
+      }
+      if (!$('goalInput').value.trim()) {
+        $('goalInput').value = text;
+        autoSizeGoalInput();
+      }
       if ($('btnStopDirectChat')) $('btnStopDirectChat').classList.add('hidden');
       toast(err.message, 'err', 6000);
       renderChatThread();
@@ -2438,7 +2598,7 @@
       const fam = inferModelFamily(stream.model, 'gemini');
       const { base } = stripTierSuffix(stream.model || '');
       html += `
-        <article class="chat-turn-assistant is-live">
+        <article id="liveDirectStreamCard" class="chat-turn-assistant is-live">
           <div class="chat-turn-head">
             <div class="chat-turn-id">
               <span class="home-answer-dot running"></span>
@@ -2475,7 +2635,7 @@
            </div>`
         : '';
       html += `
-        <article class="chat-turn-assistant is-live">
+        <article id="liveAgentStreamCard" class="chat-turn-assistant is-live">
           <div class="chat-turn-head">
             <div class="chat-turn-id">
               <span class="home-answer-dot running"></span>
@@ -2484,7 +2644,7 @@
               <span class="chat-mode-tag mode-agent">🤖 Agent Çalışıyor…</span>
             </div>
           </div>
-          ${liveStepsHtml}
+          <div class="live-agent-steps-slot">${liveStepsHtml}</div>
           ${agentStream.thinking ? `<details class="thinking-details" style="margin:10px 16px 0;" open><summary>Düşünüyor…</summary><pre>${esc(agentStream.thinking)}</pre></details>` : ''}
           <div class="chat-turn-body output-block-body">${formatRichText(agentStream.text || 'Agent araçları inceliyor ve yürütüyor…')}</div>
         </article>`;
@@ -3282,12 +3442,18 @@
       }
     );
 
-    const parts = withFoldedFiles.split(/(```[\s\S]*?```)/g);
+    // Gracefully close an in-flight unclosed code fence during live streaming so code never flickers
+    const fenceCount = (withFoldedFiles.match(/```/g) || []).length;
+    const balancedSource = fenceCount % 2 === 1 ? `${withFoldedFiles}\n\`\`\`` : withFoldedFiles;
+
+    const parts = balancedSource.split(/(```[\s\S]*?```)/g);
     const rendered = parts
       .map((part) => {
         if (part.startsWith('```') && part.endsWith('```')) {
-          const inner = part.slice(3, -3).replace(/^[a-zA-Z0-9_+-]*\r?\n/, '');
-          return `<pre><code>${esc(inner)}</code></pre>`;
+          const langMatch = part.slice(3, -3).match(/^([a-zA-Z0-9_+-]*)\r?\n/);
+          const lang = langMatch ? langMatch[1] : '';
+          const inner = langMatch ? part.slice(3 + langMatch[0].length, -3) : part.slice(3, -3);
+          return `<div class="code-block-wrap"><div class="code-copy-bar"><span class="code-lang-tag">${esc(lang || 'kod')}</span><button type="button" class="code-copy-btn" data-copy-code="1">Kopyala</button></div><pre><code>${esc(inner)}</code></pre></div>`;
         }
         return renderMarkdownSegment(part);
       })
@@ -3492,6 +3658,15 @@
   }
 
   async function openWorkspaceFile(relPath) {
+    if (state.openFile?.dirty && state.openFile.path !== relPath) {
+      const ok = await confirmModal(
+        'Kaydedilmemiş Değişiklikler',
+        `<p><strong>${esc(state.openFile.path)}</strong> dosyasında kaydedilmemiş değişiklikler var. Kaydetmeden geçilsin mi?</p>`,
+        'Kaydetmeden Geç',
+        'btn-danger'
+      );
+      if (!ok) return;
+    }
     try {
       const data = await api(`/api/files/read?project=${encodeURIComponent(state.project)}&path=${encodeURIComponent(relPath)}`);
       state.openFile = { path: data.path, content: data.content, sha256: data.sha256, dirty: false };
@@ -3562,7 +3737,7 @@
     );
     $('newEntryPath').focus();
     $('_cCancel').onclick = closeModal;
-    $('_cOk').onclick = async () => {
+    const submitCreate = async () => {
       const rel = $('newEntryPath').value.trim();
       if (!rel) return;
       try {
@@ -3573,6 +3748,13 @@
         toast(`Oluşturuldu: ${rel}`, 'ok');
       } catch (err) {
         toast(err.message, 'err');
+      }
+    };
+    $('_cOk').onclick = submitCreate;
+    $('newEntryPath').onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitCreate();
       }
     };
   }
@@ -4932,6 +5114,8 @@
         if (res.note) {
           state.brainPara = '';
           state.brainScope = '';
+          document.querySelectorAll('#brainScopeToggle .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.bscope === ''));
+          document.querySelectorAll('#brainParaToggle .sb-tab').forEach((b) => b.classList.toggle('active', b.dataset.bpara === ''));
           await loadBrain(res.note.id);
         }
       } catch {
@@ -4955,7 +5139,13 @@
   async function renderBrainGraph() {
     const pane = $('brainGraphPane');
     if (!pane) return;
-    const res = await api(`/api/brain/graph?project=${encodeURIComponent(state.project || '')}`);
+    let res;
+    try {
+      res = await api(`/api/brain/graph?project=${encodeURIComponent(state.project || '')}`);
+    } catch (err) {
+      pane.innerHTML = `<div class="empty-inline">Bilgi grafiği yüklenemedi: ${esc(err.message)}</div>`;
+      return;
+    }
     const nodes = res.nodes || [];
     const edges = res.edges || [];
     if (!nodes.length) {
@@ -5452,22 +5642,42 @@
           <div class="obs-msg-body">${formatRichText(state.observerStreamingText || '…')}</div>
         </div>`;
     }
+    const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 90;
     box.innerHTML = html;
-    box.scrollTop = box.scrollHeight;
+    if (nearBottom || !state.observerStreamingId) {
+      box.scrollTop = box.scrollHeight;
+    }
   }
 
   async function sendObserverPrompt() {
     const prompt = $('observerInput').value.trim();
     if (!prompt) return;
+    if (state.observerStreamingId) {
+      return toast('Danışman zaten yanıt üretiyor; lütfen bekleyin.', 'warn');
+    }
     const raw = $('observerModelSelect').value || 'mock-local::mock-coder::medium';
     const [account_id, model, effort] = raw.split('::');
     const acc = accountById(account_id);
+    let allowPaid = false;
+    if (acc?.is_paid_api) {
+      const ok = await confirmModal(
+        'Ücretli API Danışman Onayı',
+        `<p><strong>${esc(acc.label)}</strong> · <span class="mono">${esc(model)}</span> ücretli API üzerinden Danışman sorusu gönderilecek.</p>`,
+        'Gönder',
+        'btn-primary'
+      );
+      if (!ok) return;
+      allowPaid = true;
+    }
 
     $('observerInput').value = '';
-    state.observerMessages.push({ id: `tmp-${Date.now()}`, role: 'user', text: prompt });
+    const tmpId = `tmp-${Date.now()}`;
+    state.observerMessages.push({ id: tmpId, role: 'user', text: prompt });
     state.observerStreamingId = 'pending';
     state.observerStreamingText = '';
     renderObserverMessages();
+    const obsBox = $('observerMessages');
+    if (obsBox) obsBox.scrollTop = obsBox.scrollHeight;
 
     try {
       await api('/api/observer/ask', {
@@ -5479,12 +5689,14 @@
           model,
           effort: effort || 'default',
           include_files: $('chkObserverFiles').checked,
-          allow_paid_api: Boolean(acc?.is_paid_api && $('chkAllowPaid').checked),
+          allow_paid_api: allowPaid,
           confirmed: true,
         },
       });
     } catch (err) {
       state.observerStreamingId = null;
+      state.observerMessages = state.observerMessages.filter((m) => m.id !== tmpId);
+      if (!$('observerInput').value.trim()) $('observerInput').value = prompt;
       toast(err.message, 'err', 5000);
       renderObserverMessages();
     }
@@ -5536,12 +5748,25 @@
 
     // Project picker & new project
     $('projectSelect').onchange = async () => {
+      const targetProj = $('projectSelect').value;
+      if (state.openFile?.dirty) {
+        const ok = await confirmModal(
+          'Kaydedilmemiş Değişiklikler',
+          `<p><strong>${esc(state.openFile.path)}</strong> dosyasında kaydedilmemiş değişiklikler var. Proje değiştirilsin mi?</p>`,
+          'Kaydetmeden Değiştir',
+          'btn-danger'
+        );
+        if (!ok) {
+          $('projectSelect').value = state.project;
+          return;
+        }
+      }
       state.draft = null;
       state.openFile = null;
       state.currentJobId = null;
       state.activeChatId = null;
       state.activeChat = null;
-      await loadBootstrap($('projectSelect').value);
+      await loadBootstrap(targetProj);
       renderDraft();
       renderWorkspaceEditor();
     };
@@ -5553,7 +5778,7 @@
       );
       $('npName').focus();
       $('_npCancel').onclick = closeModal;
-      $('_npSave').onclick = async () => {
+      const submitNewProject = async () => {
         const name = $('npName').value.trim();
         if (!name) return;
         try {
@@ -5567,6 +5792,13 @@
           toast(err.message, 'err');
         }
       };
+      $('_npSave').onclick = submitNewProject;
+      $('npName').onkeydown = (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          submitNewProject();
+        }
+      };
     };
 
     // Left sidebar tabs (Sohbetler | Hafıza | Dosyalar)
@@ -5574,14 +5806,12 @@
       b.onclick = () => setLeftPanel(b.dataset.lpanel);
     });
     if ($('btnNewChat')) $('btnNewChat').onclick = () => createNewChat();
-    if ($('btnQuickNewChat')) $('btnQuickNewChat').onclick = () => createNewChat();
     if ($('btnRenameActiveChat')) {
       $('btnRenameActiveChat').onclick = () => {
         if (state.activeChat) openRenameChatModal(state.activeChat);
       };
     }
     if ($('btnAddMemory')) $('btnAddMemory').onclick = () => openMemoryModal({}, false);
-    if ($('btnPinNoteFromThread')) $('btnPinNoteFromThread').onclick = () => openMemoryModal({}, false);
     if ($('btnOpenMemoryQuick')) {
       $('btnOpenMemoryQuick').onclick = () => {
         $('explorerPane').classList.remove('hidden');
@@ -5661,6 +5891,7 @@
     $('btnAddTask').onclick = addDraftTask;
     $('btnOpenPolicyQuick').onclick = openPolicyDrawer;
     $('btnLoadSamplesQuick').onclick = loadSampleSkills;
+    $('goalInput').addEventListener('input', autoSizeGoalInput);
     $('goalInput').addEventListener('keydown', (e) => {
       if ((state.workMode === 'chat' || state.workMode === 'agent') && e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
@@ -5675,6 +5906,14 @@
         else if (state.draft && !state.draftStarted) startPlan();
         else runLocalPlan();
       }
+    });
+
+    // Delegated per-code-block Kopyala handler across chat, live theater, observer & 2. Beyin
+    document.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-copy-code]');
+      if (!btn) return;
+      const code = btn.closest('.code-block-wrap')?.querySelector('pre code')?.textContent || '';
+      copyPlainText(code, btn);
     });
 
     // Live view controls
@@ -6127,6 +6366,12 @@
     connectSSE();
     try {
       await loadBootstrap();
+      // Strip one-time ?token=... from address bar once HttpOnly po_session cookie is established
+      if (window.location.search && window.location.search.includes('token=')) {
+        try {
+          window.history.replaceState({}, '', window.location.pathname);
+        } catch {}
+      }
     } catch (err) {
       toast(`Başlatma hatası: ${err.message}`, 'err', 8000);
     }

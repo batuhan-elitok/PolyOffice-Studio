@@ -583,9 +583,14 @@ def best_candidate_for_role(
         key=lambda c: (-score_candidate(c, role, avoid_families=avoid_families, target_effort=target_effort), c.account_label, c.model),
     )
     top = scored[0]
-    # Calibrate non-tiered model effort (e.g. gpt-6.2-sol) to target_effort while respecting policy
+    # Calibrate non-tiered model effort (e.g. gpt-6.2-sol) to target_effort while respecting policy.
+    # Keep OLLAMA_LOCAL and OPENAI_COMPAT at their native/default effort to avoid HTTP 400 on non-reasoning endpoints.
     chosen_effort = top.effort
-    if target_effort and top.kind is not ProviderKind.MOCK and not any(top.model.lower().endswith(s) for s in ("-low", "-medium", "-high", "-xhigh")):
+    if (
+        target_effort
+        and top.kind not in (ProviderKind.MOCK, ProviderKind.OLLAMA_LOCAL, ProviderKind.OPENAI_COMPAT)
+        and not any(top.model.lower().endswith(s) for s in ("-low", "-medium", "-high", "-xhigh"))
+    ):
         chosen_effort = policy.clamp_effort(target_effort, family=top.family, model_id=top.model) if policy else target_effort
         top = ModelCandidate(
             account_id=top.account_id,

@@ -284,7 +284,7 @@ class MemoryStore:
         existing = self.list_chats(proj)
         if existing:
             return self.get_chat(existing[0]["id"], project=proj)
-        return self.create_chat(proj, title="Genel Mimari & Sohbet", mode="team")
+        return self.create_chat(proj, title="Genel Sohbet", mode="chat")
 
     def get_chat(self, chat_id: str, *, project: str | None = None) -> dict:
         cid = str(chat_id or "").strip()

@@ -475,8 +475,12 @@ class StudioBackend:
             cached = [e for e in spec_efforts.get((c.account_id, c.model), []) if e]
             if len(cached) > 1:
                 return cached
-            if c.kind in (ProviderKind.CODEX_CLI, ProviderKind.OPENAI_API, ProviderKind.ANTHROPIC_API, ProviderKind.CLAUDE_CLI, ProviderKind.GEMINI_CLI):
+            if cached == ["default"]:
+                return ["default"]
+            if c.kind in (ProviderKind.CODEX_CLI, ProviderKind.OPENAI_API, ProviderKind.ANTHROPIC_API, ProviderKind.GEMINI_CLI):
                 return ["low", "medium", "high", "xhigh"]
+            if c.kind is ProviderKind.CLAUDE_CLI:
+                return ["low", "medium", "high", "max"]
             if c.kind is ProviderKind.ANTIGRAVITY_CLI:
                 return cached or ([c.effort] if c.effort else ["medium"])
             return cached or ([c.effort] if c.effort else ["default"])
@@ -1041,6 +1045,11 @@ class StudioBackend:
     def delete_chat(self, chat_id: str, project: str | None = None) -> dict:
         proj = self._ensure_project_exists(project) if project else None
         chat = self.memory.get_chat(chat_id, project=proj)
+        # Cancel any live Chat/Agent worker bound to this thread before deleting it
+        with self._lock:
+            ev = self.chat_cancels.pop(chat["id"], None)
+        if ev:
+            ev.set()
         self.memory.delete_chat(chat["id"], project=chat["project"])
         remaining = self.memory.list_chats(chat["project"])
         if not remaining:
@@ -1438,22 +1447,29 @@ class StudioBackend:
         }
 
     def pick_pc_folder_dialog(self) -> dict:
-        """Open native Windows folder picker dialog so the operator can choose an allowed PC folder."""
+        """Open native Windows folder picker dialog (UTF-8, TopMost, no console flash)."""
         if not self.enabled:
             raise ValueError("İzole test modunda sistem klasör seçici kapalıdır; klasör yolunu metin olarak girin.")
         if os.name != "nt":
             raise ValueError("Yerel klasör seçici şu an Windows üzerinde destekleniyor; klasör yolunu yazabilirsiniz.")
         ps_script = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
             "Add-Type -AssemblyName System.Windows.Forms; "
+            "$owner = New-Object System.Windows.Forms.Form; "
+            "$owner.TopMost = $true; $owner.StartPosition = 'CenterScreen'; "
             "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
             "$d.Description = 'PolyOffice Agent için izinli PC klasörü seçin'; "
             "$d.ShowNewFolderButton = $true; "
-            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }"
+            "if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }; "
+            "$owner.Dispose()"
         )
         proc = subprocess.run(
             ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             timeout=120,
             check=False,
         )
@@ -1514,10 +1530,15 @@ class StudioBackend:
                 kwargs[k] = body[k]
         if "pinned" in body:
             kwargs["pinned"] = bool(body["pinned"])
-        if "scope" in body or "project" in body:
+        if "scope" in body:
             sc = str(body.get("scope") or "global").strip().lower()
             kwargs["scope"] = sc
             kwargs["project"] = self._ensure_project_exists(body.get("project") or "") if sc == "project" else ""
+        elif "project" in body:
+            existing = self.brain.get_note(note_id)
+            sc = existing.get("scope", "global")
+            if sc == "project":
+                kwargs["project"] = self._ensure_project_exists(body.get("project") or "")
         note = self.brain.update_note(note_id, **kwargs)
         self.sse.publish("brain_updated", {"note_id": note["id"], "scope": note["scope"], "project": note["project"]})
         return {"note": note, "stats": self.brain.stats(project=note["project"] or None)}
@@ -1609,9 +1630,6 @@ class StudioBackend:
         return {"deleted": mem_id}
 
     def start_job(self, body: dict) -> dict:
-        with self._lock:
-            if self.job_cancels:
-                raise ValueError("Başka bir ekip görevi şu an çalışıyor; tamamlanmasını bekleyin veya durdurun.")
         project = self._ensure_project_exists(body.get("project") or "")
         draft_raw = body.get("draft")
         if not isinstance(draft_raw, dict):
@@ -1622,78 +1640,97 @@ class StudioBackend:
         confirmed = bool(body.get("confirmed", False))
         chat_id = str(body.get("chat_id") or "").strip()
 
-        user_msg_id = ""
-        if chat_id:
-            try:
-                self.memory.get_chat(chat_id, project=project)
-            except LookupError:
-                chat_id = ""
-        if chat_id:
-            self.memory.update_chat(
-                chat_id,
-                project=project,
-                mode="team",
-                model_choice={
-                    "account_id": draft.manager.account_id,
-                    "model": draft.manager.model,
-                    "effort": draft.manager.effort,
-                },
-                draft=draft_raw,
-            )
-            um = self.memory.add_message(
-                chat_id,
-                project=project,
-                role="user",
-                content=draft.goal,
-                mode="team",
-                account_id=draft.manager.account_id,
-                account_label=draft.manager.account_label,
-                model=draft.manager.model,
-                effort=draft.manager.effort,
-            )
-            user_msg_id = um["id"]
+        # Reserve active job slot atomically before mutating chat/orchestrator state (prevents TOCTOU double-start)
+        reserve_key = "__starting_" + str(uuid4())[:8]
+        with self._lock:
+            if self.job_cancels:
+                raise ValueError("Başka bir ekip görevi şu an çalışıyor; tamamlanmasını bekleyin veya durdurun.")
+            self.job_cancels[reserve_key] = threading.Event()
 
-        mem_block, _ = self.memory.build_context_block(
-            project,
-            chat_id or None,
-            exclude_message_id=user_msg_id,
-        )
-        brain_block, _ = self.brain.retrieve_context(draft.goal, project=project)
-        ref_pieces = [p for p in (brain_block, mem_block, draft.reference or "") if p]
-        combined_ref = "\n\n".join(ref_pieces)
+        try:
+            # Validate team bindings and execution consent BEFORE writing user message to chat history
+            bindings, prebuilt_tasks = self.office_actor.call(lambda office: materialize_plan(office, project, draft))
+            consent = self._build_consent(bindings, allow_paid_api=allow_paid, confirmed=confirmed)
 
-        bindings, prebuilt_tasks = self.office_actor.call(lambda office: materialize_plan(office, project, draft))
-        consent = self._build_consent(bindings, allow_paid_api=allow_paid, confirmed=confirmed)
-        ref_cap = 26_000 if (draft.reference or "").strip() else 12_000
-        job_id = self.orchestrator.create_job(
-            project,
-            draft.goal,
-            bindings,
-            reference=combined_ref[:ref_cap],
-            autonomy=autonomy,
-            max_revisions=draft.max_revisions,
-            prebuilt_tasks=prebuilt_tasks,
-        )
-        if chat_id:
-            self.memory.add_message(
-                chat_id,
-                project=project,
-                role="assistant",
-                content="Ekip paralel DAG görevine başladı…",
-                mode="team",
-                account_id=draft.manager.account_id,
-                account_label=draft.manager.account_label,
-                model=draft.manager.model,
-                effort=draft.manager.effort,
-                job_id=job_id,
-                meta={"state": "running"},
-                auto_title=False,
+            user_msg_id = ""
+            if chat_id:
+                try:
+                    self.memory.get_chat(chat_id, project=project)
+                except LookupError:
+                    chat_id = ""
+            if chat_id:
+                self.memory.update_chat(
+                    chat_id,
+                    project=project,
+                    mode="team",
+                    model_choice={
+                        "account_id": draft.manager.account_id,
+                        "model": draft.manager.model,
+                        "effort": draft.manager.effort,
+                    },
+                    draft=draft_raw,
+                )
+                um = self.memory.add_message(
+                    chat_id,
+                    project=project,
+                    role="user",
+                    content=draft.goal,
+                    mode="team",
+                    account_id=draft.manager.account_id,
+                    account_label=draft.manager.account_label,
+                    model=draft.manager.model,
+                    effort=draft.manager.effort,
+                )
+                user_msg_id = um["id"]
+
+            mem_block, _ = self.memory.build_context_block(
+                project,
+                chat_id or None,
+                exclude_message_id=user_msg_id,
             )
-            self.sse.publish("chats_updated", {"project": project, "chat_id": chat_id, "job_id": job_id})
-        self._spawn_job_thread(job_id, consent)
-        return {"job_id": job_id, "chat_id": chat_id, "job": self.serialize_job_detail(job_id)}
+            brain_block, _ = self.brain.retrieve_context(draft.goal, project=project)
+            ref_pieces = [p for p in (brain_block, mem_block, draft.reference or "") if p]
+            combined_ref = "\n\n".join(ref_pieces)
+
+            ref_cap = 26_000 if (draft.reference or "").strip() else 12_000
+            job_id = self.orchestrator.create_job(
+                project,
+                draft.goal,
+                bindings,
+                reference=combined_ref[:ref_cap],
+                autonomy=autonomy,
+                max_revisions=draft.max_revisions,
+                prebuilt_tasks=prebuilt_tasks,
+            )
+            if chat_id:
+                self.memory.add_message(
+                    chat_id,
+                    project=project,
+                    role="assistant",
+                    content="Ekip paralel DAG görevine başladı…",
+                    mode="team",
+                    account_id=draft.manager.account_id,
+                    account_label=draft.manager.account_label,
+                    model=draft.manager.model,
+                    effort=draft.manager.effort,
+                    job_id=job_id,
+                    meta={"state": "running"},
+                    auto_title=False,
+                )
+                self.sse.publish("chats_updated", {"project": project, "chat_id": chat_id, "job_id": job_id})
+            with self._lock:
+                self.job_cancels.pop(reserve_key, None)
+            self._spawn_job_thread(job_id, consent)
+            return {"job_id": job_id, "chat_id": chat_id, "job": self.serialize_job_detail(job_id)}
+        except BaseException:
+            with self._lock:
+                self.job_cancels.pop(reserve_key, None)
+            raise
 
     def resume_job(self, job_id: str, body: dict) -> dict:
+        with self._lock:
+            if self.job_cancels:
+                raise ValueError("Başka bir ekip görevi şu an çalışıyor; tamamlanmasını bekleyin veya durdurun.")
         job = self.orchestrator.get_job(job_id)
         bindings = [AgentBinding.from_dict(a) for a in json.loads(job["agents"])]
         consent = self._build_consent(
@@ -2192,7 +2229,7 @@ class StudioBackend:
                     try:
                         listing = self.pc_fs.list_dir(r["path"], max_entries=12)
                         items = [
-                            f"{it['name']}{'/' if it.get('type') == 'dir' else ''}"
+                            f"{it['name']}{'/' if it.get('is_dir') else ''}"
                             for it in (listing.get("entries") or [])[:12]
                         ]
                         if items:
@@ -2207,7 +2244,7 @@ class StudioBackend:
             backups = []
         if backups:
             bak_lines = [
-                f"- [{b['operation']}] {b['path']} ({'geri alındı' if b.get('restored_at') else 'aktif'})"
+                f"- [{b.get('op') or 'edit'}] {b.get('path') or ''} ({'geri alındı' if b.get('undone') else 'aktif'})"
                 for b in backups
             ]
             sections.append("#### Son Agent Dosya İşlemleri\n" + "\n".join(bak_lines))
@@ -2247,6 +2284,8 @@ class StudioBackend:
                 raise ValueError("İzole test modunda dış Danışman çağrısı kapalı (Mock seçin).")
             if not confirmed:
                 raise ValueError("Canlı Danışman çağrısı için onay gerekli.")
+            if acc.is_paid_api and not bool(body.get("allow_paid_api", False)):
+                raise ValueError(f"Seçilen Danışman hesabı ({acc.label}) ücretli API kullanıyor; 'API İzni' seçeneğini onaylayın.")
 
         ask_id = "obs-" + str(uuid4())[:8]
         ref = self.collect_reference_context(project, include_files)
@@ -3108,7 +3147,7 @@ def launch_desktop_window(url: str, data_dir: Path) -> subprocess.Popen | None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="PolyOffice Studio — Çoklu AI Ofis Masaüstü Uygulaması")
     parser.add_argument("--data-dir", type=Path, help="İzole veri klasörü (test modu)")
-    parser.add_argument("--port", type=int, default=0, help="Yerel 127.0.0.1 portu (0 = otomatik)")
+    parser.add_argument("--port", type=int, default=-1, help="Yerel 127.0.0.1 portu (varsayılan: 18765, meşgulse otomatik)")
     parser.add_argument("--no-browser", action="store_true", help="Tarayıcı penceresi açmadan yalnız sunucuyu başlat")
     args = parser.parse_args(argv)
 
@@ -3119,8 +3158,26 @@ def main(argv: list[str] | None = None) -> int:
     )
     enabled = args.data_dir is None
     base = _directory(base, create=True)
-    with maintenance_lock(base):
-        server = StudioServer(base, port=args.port, enabled=enabled)
+    try:
+        lock_ctx = maintenance_lock(base)
+        lock_ctx.__enter__()
+    except Exception as exc:
+        print(
+            f"PolyOffice Studio bu veri klasöründe zaten açık görünüyor ({exc}).\n"
+            "Açık olan PolyOffice Studio penceresini kullanın veya kapatıp yeniden başlatın.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+
+    try:
+        if args.port < 0:
+            try:
+                server = StudioServer(base, port=18765, enabled=enabled)
+            except OSError:
+                server = StudioServer(base, port=0, enabled=enabled)
+        else:
+            server = StudioServer(base, port=args.port, enabled=enabled)
         server.start(background_discovery=enabled)
         print(f"PolyOffice Studio v{__version__} hazır: {server.url}", flush=True)
         proc = None
@@ -3130,8 +3187,6 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if proc is not None:
                 proc.wait()
-                # If Edge/Chrome handed off the window to an existing browser process immediately,
-                # keep the local server alive until user closes the console / Ctrl+C.
                 if time.monotonic() - t0 < 3.0:
                     while not server.backend.closed:
                         time.sleep(0.5)
@@ -3142,6 +3197,8 @@ def main(argv: list[str] | None = None) -> int:
             pass
         finally:
             server.stop()
+    finally:
+        lock_ctx.__exit__(None, None, None)
     return 0
 
 

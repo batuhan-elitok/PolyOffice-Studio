@@ -23,7 +23,7 @@ from .budget_guard import AccountProfile, ExecutionConsent
 from .data_guard import reject_credentials
 from .memory_store import MEMORY_FENCE_NOTICE
 from .pc_fs_tool import PCFilesystemGuard
-from .providers.base import TurnEvent, TurnRequest
+from .providers.base import ProviderCancelledError, TurnEvent, TurnRequest
 from .providers.registry import ProviderRegistry
 from .second_brain import BRAIN_FENCE_NOTICE, SecondBrain
 
@@ -41,6 +41,21 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     if len(raw) <= max_bytes:
         return text or ""
     return raw[:max_bytes].decode("utf-8", "ignore").rstrip() + "\n…[kırpıldı]"
+
+
+_WIN_PATH_STRING_RE = re.compile(r'"([A-Za-z]:\\[^"\r\n]*)"')
+
+
+def _escape_windows_drive_paths(cand: str) -> str:
+    """Safely double single backslashes inside JSON string values starting with a Windows drive letter."""
+
+    def _fix_match(m: re.Match) -> str:
+        inner = m.group(1)
+        # Preserve already-escaped backslashes while escaping raw single ones (even before n/t/r/u/b/f!)
+        fixed_inner = re.sub(r'(?<!\\)\\(?!\\|")', r"\\\\", inner)
+        return f'"{fixed_inner}"'
+
+    return _WIN_PATH_STRING_RE.sub(_fix_match, cand)
 
 
 def parse_tool_call(text: str) -> dict | None:
@@ -62,15 +77,19 @@ def parse_tool_call(text: str) -> dict | None:
 
     for cand in candidates:
         obj = None
-        try:
-            obj = json.loads(cand)
-        except ValueError:
-            # Tolerate unescaped Windows backslashes (e.g. C:\Users\...) from smaller local models
+        # First normalize unescaped Windows drive paths (e.g. C:\new_proj, D:\test, C:\users)
+        pre_fixed = _escape_windows_drive_paths(cand)
+        for attempt_str in (pre_fixed, cand):
             try:
-                fixed = re.sub(r'\\(?![\\"/bfnrtu])', r"\\\\", cand)
-                obj = json.loads(fixed)
+                obj = json.loads(attempt_str)
+                break
             except ValueError:
-                continue
+                try:
+                    fixed = re.sub(r'\\(?![\\"/bfnrtu])', r"\\\\", attempt_str)
+                    obj = json.loads(fixed)
+                    break
+                except ValueError:
+                    continue
         if isinstance(obj, dict) and isinstance(obj.get("tool"), str) and obj["tool"].strip():
             args = obj.get("args")
             if args is None:
@@ -305,6 +324,8 @@ class UniversalAgentRunner:
         actual_model = model
         final_text = ""
         stopped_reason = "completed"
+        last_failed_sig: tuple[str, str] | None = None
+        repeat_fail_count = 0
 
         for step_idx in range(1, limit + 1):
             if cancel_ev.is_set():
@@ -353,14 +374,25 @@ class UniversalAgentRunner:
                 allow_native_tools=False,
                 metadata={"kind": "universal_agent", "project": project, "run_id": rid, "step": step_idx},
             )
-            res = self.registry.execute_turn(
-                req,
-                consent,
-                job_id=rid,
-                step_id=f"s{step_idx}",
-                on_event=on_turn_ev,
-                cancel_event=cancel_ev,
-            )
+            try:
+                res = self.registry.execute_turn(
+                    req,
+                    consent,
+                    job_id=rid,
+                    step_id=f"s{step_idx}",
+                    on_event=on_turn_ev,
+                    cancel_event=cancel_ev,
+                )
+            except ProviderCancelledError:
+                stopped_reason = "cancelled"
+                if steps_trace:
+                    final_text = (
+                        "Agent çalışması kullanıcı tarafından durduruldu. Durdurulana kadar tamamlanan adımlar:\n\n"
+                        + "\n".join(f"- **Adım {s['step']} (`{s['tool']}`):** {s['summary']}" for s in steps_trace)
+                    )
+                else:
+                    final_text = "Agent çalışması kullanıcı tarafından durduruldu."
+                break
             actual_model = res.model or actual_model
             if res.thinking:
                 thinking_chunks.append(f"[Adım {step_idx}]\n{res.thinking}")
@@ -421,11 +453,35 @@ class UniversalAgentRunner:
             emit({"kind": "tool_done", **step_record})
 
             serialized_res = _truncate_utf8(json.dumps(tool_res, ensure_ascii=False), MAX_TOOL_RESULT_BYTES)
+            nudge = ""
+            if not ok:
+                fail_sig = (tool_name.lower(), args_preview)
+                if fail_sig == last_failed_sig:
+                    repeat_fail_count += 1
+                    nudge = (
+                        "\n⚠ UYARI: Aynı başarısız araç çağrısını tekrarladın. "
+                        "Aynı girdiyi tekrar deneme — farklı bir yol/araç dene veya durumu kullanıcıya açıkça raporlayıp bitir."
+                    )
+                else:
+                    last_failed_sig = fail_sig
+                    repeat_fail_count = 1
+            else:
+                last_failed_sig = None
+                repeat_fail_count = 0
+
             scratchpad.append(
                 f"#### Adım {step_idx} — `{tool_name}` ({'BAŞARILI' if ok else 'HATA'})\n"
                 f"Girdi: `{args_preview}`\n"
-                f"Çıktı:\n```json\n{serialized_res}\n```"
+                f"Çıktı:\n```json\n{serialized_res}\n```{nudge}"
             )
+            if repeat_fail_count >= 3:
+                stopped_reason = "repeated_failure"
+                final_text = (
+                    f"Agent aynı araç hatasını 3 kez tekrarladığı için döngü güvenle durduruldu ({tool_name}: {human_summary}).\n\n"
+                    "Tamamlanan adımlar:\n"
+                    + "\n".join(f"- **Adım {s['step']} (`{s['tool']}`):** {s['summary']}" for s in steps_trace)
+                )
+                break
             if step_idx == limit:
                 stopped_reason = "max_steps"
                 final_text = (

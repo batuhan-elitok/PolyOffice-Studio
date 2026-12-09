@@ -1,2 +1,0 @@
-PASS: real v0.9.0 SQLite -> v0.9.5; old project, plan, quota, usage and paused task preserved; only two remaining turns dispatched to fixture.
-PASS: new tool workflow works in migrated database; no changes to prior job.

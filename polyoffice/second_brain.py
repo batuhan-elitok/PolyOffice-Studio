@@ -383,7 +383,17 @@ class SecondBrain:
                 tmp_path.unlink(missing_ok=True)
                 raise
         try:
-            os.replace(tmp_path, target)
+            last_err: OSError | None = None
+            for attempt in range(4):
+                try:
+                    os.replace(tmp_path, target)
+                    last_err = None
+                    break
+                except PermissionError as exc:
+                    last_err = exc
+                    time.sleep(0.04 * (attempt + 1))
+            if last_err is not None:
+                raise last_err
         finally:
             tmp_path.unlink(missing_ok=True)
         return target
@@ -729,18 +739,28 @@ class SecondBrain:
                     params.extend([like, like])
 
             where_sql = " AND ".join(clauses) if clauses else "1=1"
+            cap = max(1, min(500, int(limit)))
+            if tag_filter:
+                rows = self.db.execute(
+                    f"""SELECT * FROM brain_note
+                        WHERE {where_sql}
+                        ORDER BY pinned DESC, updated_at DESC, rowid DESC""",
+                    params,
+                ).fetchall()
+                notes = [
+                    self._serialize_note(r, include_links=True, conn=self.db, visible_project=project)
+                    for r in rows
+                ]
+                return [n for n in notes if tag_filter in (n.get("tags") or [])][:cap]
+
             rows = self.db.execute(
                 f"""SELECT * FROM brain_note
                     WHERE {where_sql}
                     ORDER BY pinned DESC, updated_at DESC, rowid DESC
                     LIMIT ?""",
-                (*params, max(1, min(500, int(limit)))),
+                (*params, cap),
             ).fetchall()
-
-            notes = [self._serialize_note(r, include_links=True, conn=self.db, visible_project=project) for r in rows]
-            if tag_filter:
-                notes = [n for n in notes if tag_filter in (n.get("tags") or [])]
-            return notes
+            return [self._serialize_note(r, include_links=True, conn=self.db, visible_project=project) for r in rows]
 
     def stats(self, *, project: str | None = None) -> dict:
         with self._lock:
@@ -808,14 +828,17 @@ class SecondBrain:
         }
 
     def sync_from_vault(self) -> dict:
-        """Import or refresh external .md edits made directly in Obsidian / VS Code."""
+        """Import, refresh, relocate, or prune external .md changes made directly in Obsidian / VS Code."""
         imported = 0
         updated = 0
         skipped = 0
+        removed = 0
         with self._tx() as conn:
-            existing_by_rel = {
-                r["file_rel"]: dict(r) for r in conn.execute("SELECT * FROM brain_note").fetchall()
-            }
+            all_existing = [dict(r) for r in conn.execute("SELECT * FROM brain_note").fetchall()]
+            existing_by_rel = {r["file_rel"]: r for r in all_existing}
+            existing_by_id = {r["id"]: r for r in all_existing}
+            seen_ids: set[str] = set()
+
             for para_key, folder in PARA_FOLDERS.items():
                 dir_path = self.vault_dir / folder
                 if not dir_path.is_dir():
@@ -824,6 +847,7 @@ class SecondBrain:
                     if md_file.is_symlink():
                         skipped += 1
                         continue
+                    rel = f"{folder}/{md_file.name}"
                     try:
                         raw_bytes = md_file.read_bytes()
                     except OSError:
@@ -839,10 +863,10 @@ class SecondBrain:
                         skipped += 1
                         continue
 
-                    rel = f"{folder}/{md_file.name}"
                     digest_hex = _sha(raw_text)
                     prev = existing_by_rel.get(rel)
                     if prev and prev["sha256"] == digest_hex:
+                        seen_ids.add(prev["id"])
                         continue
                     try:
                         parsed = parse_obsidian_markdown(
@@ -855,13 +879,18 @@ class SecondBrain:
                         skipped += 1
                         continue
 
+                    # Detect notes moved between PARA folders externally (same frontmatter ID)
+                    if not prev and parsed["id"] in existing_by_id and parsed["id"] not in seen_ids:
+                        prev = existing_by_id[parsed["id"]]
+
                     if prev:
                         nid = prev["id"]
                         slug = prev["slug"]
+                        seen_ids.add(nid)
                         conn.execute(
                             """UPDATE brain_note
                                SET title=?, para=?, scope=?, project=?, tags_json=?, content=?,
-                                   pinned=?, sha256=?, updated_at=?
+                                   pinned=?, file_rel=?, sha256=?, updated_at=?
                                WHERE id=?""",
                             (
                                 parsed["title"],
@@ -871,6 +900,7 @@ class SecondBrain:
                                 json.dumps(parsed["tags"], ensure_ascii=False),
                                 parsed["content"],
                                 int(parsed["pinned"]),
+                                rel,
                                 digest_hex,
                                 int(time.time()),
                                 nid,
@@ -885,6 +915,7 @@ class SecondBrain:
                         if conn.execute("SELECT 1 FROM brain_note WHERE id=?", (nid,)).fetchone():
                             nid = "note-" + str(uuid4())[:12]
                         slug = self._unique_slug(conn, parsed["slug"])
+                        seen_ids.add(nid)
                         conn.execute(
                             """INSERT INTO brain_note(
                                    id, slug, title, para, scope, project, tags_json, content, pinned,
@@ -912,7 +943,21 @@ class SecondBrain:
                         parsed["slug"] = slug
                         self._upsert_index(conn, parsed)
                         imported += 1
-        return {"imported": imported, "updated": updated, "skipped": skipped}
+
+            # Prune DB rows whose backing .md files were deleted externally from disk
+            for row in all_existing:
+                if row["id"] in seen_ids:
+                    continue
+                try:
+                    fp = self._safe_vault_path(row["file_rel"])
+                except ValueError:
+                    fp = None
+                if fp is None or not fp.exists():
+                    conn.execute("DELETE FROM brain_fts WHERE note_id=?", (row["id"],))
+                    conn.execute("DELETE FROM brain_link WHERE source_id=?", (row["id"],))
+                    conn.execute("DELETE FROM brain_note WHERE id=?", (row["id"],))
+                    removed += 1
+        return {"imported": imported, "updated": updated, "skipped": skipped, "removed": removed}
 
     # ------------------------------------------------------------------
     # MODEL-AGNOSTIC RETRIEVAL (Local Ollama, GPT, Gemini, Claude, APIs)
