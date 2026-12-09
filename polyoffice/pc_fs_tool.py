@@ -76,6 +76,7 @@ SCHEMA = (
         new_sha256 TEXT NOT NULL DEFAULT '',
         diff_text TEXT NOT NULL DEFAULT '',
         undone INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'applied',
         model TEXT NOT NULL DEFAULT '',
         account_label TEXT NOT NULL DEFAULT '',
         created_at INTEGER NOT NULL,
@@ -169,6 +170,14 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
         tmp_path.unlink(missing_ok=True)
 
 
+class UndoConflictError(Exception):
+    """Raised when undoing a backup would overwrite newer user edits or unexpected file state."""
+
+    def __init__(self, message: str, *, details: dict | None = None):
+        super().__init__(message)
+        self.details = dict(details or {})
+
+
 class PCFilesystemGuard:
     """Allowlisted PC file access with automatic Undo backups and immutable Audit Log."""
 
@@ -186,6 +195,7 @@ class PCFilesystemGuard:
         self.workspace_base = Path(workspace_base).resolve() if workspace_base is not None else None
         self.db_path = self.base_dir / "agent-fs.sqlite"
         self._lock = threading.RLock()
+        self._path_locks: dict[str, threading.RLock] = {}
         self.db = sqlite3.connect(self.db_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
 
@@ -235,7 +245,54 @@ class PCFilesystemGuard:
             self.db.execute("PRAGMA synchronous=NORMAL")
             for stmt in SCHEMA:
                 self.db.execute(stmt)
+            cols = {r[1] for r in self.db.execute("PRAGMA table_info(fs_backup)").fetchall()}
+            if "status" not in cols:
+                self.db.execute("ALTER TABLE fs_backup ADD COLUMN status TEXT NOT NULL DEFAULT 'applied'")
             self.db.commit()
+        self._reconcile_pending_backups()
+
+    def _path_lock(self, target: Path) -> threading.RLock:
+        key = _norm_case(target)
+        with self._lock:
+            lk = self._path_locks.get(key)
+            if lk is None:
+                lk = threading.RLock()
+                self._path_locks[key] = lk
+            return lk
+
+    def _reconcile_pending_backups(self) -> None:
+        """Resolve any crash-interrupted 'pending' fs_backup rows against the current file on disk."""
+        with self._lock:
+            rows = self.db.execute("SELECT * FROM fs_backup WHERE status='pending'").fetchall()
+        if not rows:
+            return
+        updates: list[tuple[str, str]] = []
+        for r in rows:
+            p = Path(r["path"])
+            is_delete = "delete" in str(r["op"] or "") and not str(r["new_sha256"] or "")
+            try:
+                exists = p.exists() and p.is_file()
+                cur_sha = _sha_bytes(p.read_bytes()) if exists else ""
+            except OSError:
+                updates.append(("uncertain", r["id"]))
+                continue
+            if is_delete:
+                if not exists:
+                    updates.append(("applied", r["id"]))
+                elif r["old_sha256"] and cur_sha == r["old_sha256"]:
+                    updates.append(("aborted", r["id"]))
+                else:
+                    updates.append(("uncertain", r["id"]))
+            else:
+                if exists and r["new_sha256"] and cur_sha == r["new_sha256"]:
+                    updates.append(("applied", r["id"]))
+                elif (not r["existed_before"] and not exists) or (r["existed_before"] and exists and r["old_sha256"] and cur_sha == r["old_sha256"]):
+                    updates.append(("aborted", r["id"]))
+                else:
+                    updates.append(("uncertain", r["id"]))
+        if updates:
+            with self._tx() as conn:
+                conn.executemany("UPDATE fs_backup SET status=? WHERE id=?", updates)
 
     def close(self) -> None:
         with self._lock:
@@ -324,9 +381,10 @@ class PCFilesystemGuard:
                 )
             return out
 
-    def add_root(self, raw_path: str, *, label: str = "", read_only: bool = False) -> dict:
+    def add_root(self, raw_path: str, *, label: str = "", read_only: bool = True) -> dict:
         resolved = self._validate_root_candidate(raw_path)
-        lbl = " ".join(str(label or resolved.name).split()).strip()[:80] or resolved.name
+        raw_lbl = " ".join(str(label or "").split()).strip()[:80]
+        lbl = raw_lbl or resolved.name
         rid = "root-" + str(uuid4())[:10]
         now = int(time.time())
         with self._tx() as conn:
@@ -337,9 +395,11 @@ class PCFilesystemGuard:
             existing = conn.execute("SELECT * FROM allowed_root").fetchall()
             for ex in existing:
                 if _norm_case(Path(ex["path"])) == _norm_case(resolved):
+                    # Preserve existing permission on re-add; never silently escalate read-only to read-write.
+                    new_lbl = raw_lbl or ex["label"]
                     conn.execute(
-                        "UPDATE allowed_root SET label=?, read_only=? WHERE id=?",
-                        (lbl, int(bool(read_only)), ex["id"]),
+                        "UPDATE allowed_root SET label=? WHERE id=?",
+                        (new_lbl, ex["id"]),
                     )
                     row = conn.execute("SELECT * FROM allowed_root WHERE id=?", (ex["id"],)).fetchone()
                     return {**dict(row), "read_only": bool(row["read_only"]), "exists": True}
@@ -596,60 +656,69 @@ class PCFilesystemGuard:
             raise ValueError(f"Yazılacak içerik {MAX_WRITE_BYTES // 1000} KB sınırını aşıyor.")
         reject_credentials(new_text)
 
-        existed = target.exists() and target.is_file()
-        old_bytes = b""
-        old_text = ""
-        backup_name = ""
-        bid = "bak-" + str(uuid4())[:12]
+        with self._path_lock(target):
+            existed = target.exists() and target.is_file()
+            old_bytes = b""
+            old_text = ""
+            backup_name = ""
+            bid = "bak-" + str(uuid4())[:12]
 
-        if existed:
-            if target.stat().st_size > MAX_WRITE_BYTES * 2:
-                raise ValueError("Hedef dosya yedekleme sınırını aşıyor.")
-            old_bytes = target.read_bytes()
-            if b"\x00" in old_bytes[:4096]:
-                raise ValueError("İkili (binary) dosya düzenlenemez.")
-            old_text = old_bytes.decode("utf-8", errors="replace")
-            backup_name = f"{bid}.bak"
-            _atomic_write_bytes(self.backup_dir / backup_name, old_bytes)
+            if existed:
+                if target.stat().st_size > MAX_WRITE_BYTES * 2:
+                    raise ValueError("Hedef dosya yedekleme sınırını aşıyor.")
+                old_bytes = target.read_bytes()
+                if b"\x00" in old_bytes[:4096]:
+                    raise ValueError("İkili (binary) dosya düzenlenemez.")
+                old_text = old_bytes.decode("utf-8", errors="replace")
+                backup_name = f"{bid}.bak"
+                _atomic_write_bytes(self.backup_dir / backup_name, old_bytes)
 
-        _atomic_write_bytes(target, new_bytes)
-
-        diff_lines = list(
-            difflib.unified_diff(
-                old_text.splitlines(),
-                new_text.splitlines(),
-                fromfile=f"a/{target.name}" if existed else "/dev/null",
-                tofile=f"b/{target.name}",
-                lineterm="",
-                n=2,
+            diff_lines = list(
+                difflib.unified_diff(
+                    old_text.splitlines(),
+                    new_text.splitlines(),
+                    fromfile=f"a/{target.name}" if existed else "/dev/null",
+                    tofile=f"b/{target.name}",
+                    lineterm="",
+                    n=2,
+                )
             )
-        )
-        diff_text = "\n".join(diff_lines)[:MAX_DIFF_CHARS]
-        old_sha = _sha_bytes(old_bytes) if existed else ""
-        new_sha = _sha_bytes(new_bytes)
-        now = int(time.time())
+            diff_text = "\n".join(diff_lines)[:MAX_DIFF_CHARS]
+            old_sha = _sha_bytes(old_bytes) if existed else ""
+            new_sha = _sha_bytes(new_bytes)
+            now = int(time.time())
 
-        with self._tx() as conn:
-            conn.execute(
-                """INSERT INTO fs_backup(
-                       id, run_id, path, op, existed_before, backup_file, old_sha256, new_sha256,
-                       diff_text, undone, model, account_label, created_at, undone_at
-                   ) VALUES(?,?,?,?,?,?,?,?,?,0,?,?,?,0)""",
-                (
-                    bid,
-                    run_id[:60],
-                    str(target),
-                    op,
-                    int(existed),
-                    backup_name,
-                    old_sha,
-                    new_sha,
-                    diff_text,
-                    str(model)[:120],
-                    str(account_label)[:120],
-                    now,
-                ),
-            )
+            # Persist pending backup intent BEFORE modifying target so a crash never hides recovery data.
+            with self._tx() as conn:
+                conn.execute(
+                    """INSERT INTO fs_backup(
+                           id, run_id, path, op, existed_before, backup_file, old_sha256, new_sha256,
+                           diff_text, undone, status, model, account_label, created_at, undone_at
+                       ) VALUES(?,?,?,?,?,?,?,?,?,0,'pending',?,?,?,0)""",
+                    (
+                        bid,
+                        run_id[:60],
+                        str(target),
+                        op,
+                        int(existed),
+                        backup_name,
+                        old_sha,
+                        new_sha,
+                        diff_text,
+                        str(model)[:120],
+                        str(account_label)[:120],
+                        now,
+                    ),
+                )
+            try:
+                _atomic_write_bytes(target, new_bytes)
+            except Exception:
+                with self._tx() as conn:
+                    conn.execute("UPDATE fs_backup SET status='failed' WHERE id=?", (bid,))
+                raise
+            with self._tx() as conn:
+                conn.execute("UPDATE fs_backup SET status='applied' WHERE id=?", (bid,))
+
         self._log_audit(op, str(target), "ok", f"backup={bid} bytes={len(new_bytes)}", run_id=run_id, model=model)
         return {
             "backup_id": bid,
@@ -670,52 +739,60 @@ class PCFilesystemGuard:
         model: str = "",
         account_label: str = "",
     ) -> dict:
-        if not target.exists() or not target.is_file():
-            raise FileNotFoundError(f"Silinecek dosya bulunamadı: {target}")
-        if target.stat().st_size > MAX_WRITE_BYTES * 2:
-            raise ValueError("Silinecek dosya yedekleme sınırını aşıyor.")
-        old_bytes = target.read_bytes()
-        if b"\x00" in old_bytes[:4096]:
-            raise ValueError("İkili (binary) dosya bu araçla silinemez.")
-        old_text = old_bytes.decode("utf-8", errors="replace")
-        bid = "bak-" + str(uuid4())[:12]
-        backup_name = f"{bid}.bak"
-        _atomic_write_bytes(self.backup_dir / backup_name, old_bytes)
-        target.unlink()
+        with self._path_lock(target):
+            if not target.exists() or not target.is_file():
+                raise FileNotFoundError(f"Silinecek dosya bulunamadı: {target}")
+            if target.stat().st_size > MAX_WRITE_BYTES * 2:
+                raise ValueError("Silinecek dosya yedekleme sınırını aşıyor.")
+            old_bytes = target.read_bytes()
+            if b"\x00" in old_bytes[:4096]:
+                raise ValueError("İkili (binary) dosya bu araçla silinemez.")
+            old_text = old_bytes.decode("utf-8", errors="replace")
+            bid = "bak-" + str(uuid4())[:12]
+            backup_name = f"{bid}.bak"
+            _atomic_write_bytes(self.backup_dir / backup_name, old_bytes)
 
-        diff_lines = list(
-            difflib.unified_diff(
-                old_text.splitlines(),
-                [],
-                fromfile=f"a/{target.name}",
-                tofile="/dev/null",
-                lineterm="",
-                n=2,
+            diff_lines = list(
+                difflib.unified_diff(
+                    old_text.splitlines(),
+                    [],
+                    fromfile=f"a/{target.name}",
+                    tofile="/dev/null",
+                    lineterm="",
+                    n=2,
+                )
             )
-        )
-        diff_text = "\n".join(diff_lines)[:MAX_DIFF_CHARS]
-        old_sha = _sha_bytes(old_bytes)
-        now = int(time.time())
-        with self._tx() as conn:
-            conn.execute(
-                """INSERT INTO fs_backup(
-                       id, run_id, path, op, existed_before, backup_file, old_sha256, new_sha256,
-                       diff_text, undone, model, account_label, created_at, undone_at
-                   ) VALUES(?,?,?,?,1,?,?,?,?,0,?,?,?,0)""",
-                (
-                    bid,
-                    run_id[:60],
-                    str(target),
-                    op,
-                    backup_name,
-                    old_sha,
-                    "",
-                    diff_text,
-                    str(model)[:120],
-                    str(account_label)[:120],
-                    now,
-                ),
-            )
+            diff_text = "\n".join(diff_lines)[:MAX_DIFF_CHARS]
+            old_sha = _sha_bytes(old_bytes)
+            now = int(time.time())
+            with self._tx() as conn:
+                conn.execute(
+                    """INSERT INTO fs_backup(
+                           id, run_id, path, op, existed_before, backup_file, old_sha256, new_sha256,
+                           diff_text, undone, status, model, account_label, created_at, undone_at
+                       ) VALUES(?,?,?,?,1,?,?,?,?,0,'pending',?,?,?,0)""",
+                    (
+                        bid,
+                        run_id[:60],
+                        str(target),
+                        op,
+                        backup_name,
+                        old_sha,
+                        "",
+                        diff_text,
+                        str(model)[:120],
+                        str(account_label)[:120],
+                        now,
+                    ),
+                )
+            try:
+                target.unlink()
+            except Exception:
+                with self._tx() as conn:
+                    conn.execute("UPDATE fs_backup SET status='failed' WHERE id=?", (bid,))
+                raise
+            with self._tx() as conn:
+                conn.execute("UPDATE fs_backup SET status='applied' WHERE id=?", (bid,))
         self._log_audit(op, str(target), "ok", f"backup={bid} deleted", run_id=run_id, model=model)
         return {
             "backup_id": bid,
@@ -810,12 +887,12 @@ class PCFilesystemGuard:
         with self._lock:
             if run_id:
                 rows = self.db.execute(
-                    "SELECT * FROM fs_backup WHERE run_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    "SELECT * FROM fs_backup WHERE run_id=? AND status NOT IN ('failed','aborted') ORDER BY created_at DESC, rowid DESC LIMIT ?",
                     (run_id, max(1, min(200, int(limit)))),
                 ).fetchall()
             else:
                 rows = self.db.execute(
-                    "SELECT * FROM fs_backup ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    "SELECT * FROM fs_backup WHERE status NOT IN ('failed','aborted') ORDER BY created_at DESC, rowid DESC LIMIT ?",
                     (max(1, min(200, int(limit))),),
                 ).fetchall()
             return [
@@ -827,6 +904,7 @@ class PCFilesystemGuard:
                     "existed_before": bool(r["existed_before"]),
                     "diff_text": r["diff_text"],
                     "undone": bool(r["undone"]),
+                    "status": r["status"] if "status" in r.keys() else "applied",
                     "model": r["model"],
                     "account_label": r["account_label"],
                     "created_at": r["created_at"],
@@ -835,7 +913,7 @@ class PCFilesystemGuard:
                 for r in rows
             ]
 
-    def undo_backup(self, backup_id: str) -> dict:
+    def undo_backup(self, backup_id: str, *, force: bool = False, save_copy: bool = False) -> dict:
         bid = str(backup_id or "").strip()
         with self._lock:
             row = self.db.execute("SELECT * FROM fs_backup WHERE id=?", (bid,)).fetchone()
@@ -843,6 +921,9 @@ class PCFilesystemGuard:
                 raise LookupError("Yedek kaydı bulunamadı.")
             if row["undone"]:
                 raise ValueError("Bu değişiklik zaten geri alındı.")
+            row_status = row["status"] if "status" in row.keys() else "applied"
+            if row_status in ("failed", "aborted"):
+                raise ValueError("Bu işlem dosya üzerinde tamamlanmadığı için geri alınacak değişiklik yok.")
 
         if str(row["op"] or "").startswith("ws_") and self.workspace_base is not None:
             cand = Path(row["path"]).resolve()
@@ -851,24 +932,95 @@ class PCFilesystemGuard:
             target = cand
         else:
             target, _ = self.resolve_allowed_path(row["path"], write=True)
-        if row["existed_before"]:
-            bak_path = (self.backup_dir / Path(row["backup_file"]).name).resolve()
-            if self.backup_dir not in bak_path.parents or not bak_path.is_file():
-                raise FileNotFoundError("Yedek dosyası diskte bulunamadı.")
-            orig_bytes = bak_path.read_bytes()
-            if row["old_sha256"] and _sha_bytes(orig_bytes) != row["old_sha256"]:
-                raise ValueError("Yedek dosyası bütünlük doğrulamasından geçmedi.")
-            _atomic_write_bytes(target, orig_bytes)
-            action = "restored"
-        else:
-            if target.exists() and target.is_file():
-                target.unlink()
-            action = "deleted_new_file"
 
-        now = int(time.time())
-        with self._tx() as conn:
-            conn.execute("UPDATE fs_backup SET undone=1, undone_at=? WHERE id=?", (now, bid))
-        self._log_audit("fs_undo", str(target), "ok", f"backup={bid} action={action}", run_id=row["run_id"])
+        with self._path_lock(target):
+            # Re-verify undone inside per-path lock against concurrent Undo calls
+            with self._lock:
+                fresh = self.db.execute("SELECT undone FROM fs_backup WHERE id=?", (bid,)).fetchone()
+                if fresh and fresh["undone"]:
+                    raise ValueError("Bu değişiklik zaten geri alındı.")
+
+            orig_bytes: bytes | None = None
+            if row["existed_before"]:
+                bak_path = (self.backup_dir / Path(row["backup_file"]).name).resolve()
+                if self.backup_dir not in bak_path.parents or not bak_path.is_file():
+                    raise FileNotFoundError("Yedek dosyası diskte bulunamadı.")
+                orig_bytes = bak_path.read_bytes()
+                if row["old_sha256"] and _sha_bytes(orig_bytes) != row["old_sha256"]:
+                    raise ValueError("Yedek dosyası bütünlük doğrulamasından geçmedi.")
+
+            if save_copy:
+                if not row["existed_before"] or orig_bytes is None:
+                    raise ValueError("Bu işlemde dosya daha önce mevcut olmadığı için ayrı kaydedilecek yedek içeriği yok.")
+                short = re.sub(r"[^a-zA-Z0-9_-]", "", bid)[-8:] or "bak"
+                copy_path = target.with_name(f"{target.stem}.backup_{short}{target.suffix}")
+                counter = 1
+                while copy_path.exists():
+                    copy_path = target.with_name(f"{target.stem}.backup_{short}_{counter}{target.suffix}")
+                    counter += 1
+                _atomic_write_bytes(copy_path, orig_bytes)
+                self._log_audit("fs_undo_copy", str(copy_path), "ok", f"backup={bid}", run_id=row["run_id"])
+                return {
+                    "backup_id": bid,
+                    "path": str(target),
+                    "copy_path": str(copy_path),
+                    "action": "saved_copy",
+                    "undone": False,
+                }
+
+            # Verify target has not been modified since this Agent edit before overwriting or deleting!
+            if not force:
+                is_delete_op = ("delete" in str(row["op"] or "")) and not str(row["new_sha256"] or "")
+                exists_now = target.exists() and target.is_file()
+                cur_sha = _sha_bytes(target.read_bytes()) if exists_now else ""
+                conflict_reason = ""
+                if is_delete_op:
+                    if exists_now:
+                        conflict_reason = "recreated_after_delete"
+                else:
+                    expected_sha = str(row["new_sha256"] or "")
+                    if not exists_now:
+                        conflict_reason = "target_missing"
+                    elif expected_sha and cur_sha != expected_sha:
+                        conflict_reason = "modified_since_agent"
+                if conflict_reason:
+                    msg = (
+                        "Hedef dosya bu Agent işleminden sonra değiştirilmiş (veya yeniden oluşturulmuş). "
+                        "Güncel değişikliklerini kaybetmemek için Geri Al durduruldu."
+                    )
+                    self._log_audit(
+                        "fs_undo",
+                        str(target),
+                        "conflict",
+                        f"backup={bid} reason={conflict_reason}",
+                        run_id=row["run_id"],
+                    )
+                    raise UndoConflictError(
+                        msg,
+                        details={
+                            "backup_id": bid,
+                            "path": str(target),
+                            "op": row["op"],
+                            "reason": conflict_reason,
+                            "existed_before": bool(row["existed_before"]),
+                            "expected_sha256": str(row["new_sha256"] or "")[:16],
+                            "current_sha256": cur_sha[:16],
+                        },
+                    )
+
+            if row["existed_before"]:
+                assert orig_bytes is not None
+                _atomic_write_bytes(target, orig_bytes)
+                action = "restored"
+            else:
+                if target.exists() and target.is_file():
+                    target.unlink()
+                action = "deleted_new_file"
+
+            now = int(time.time())
+            with self._tx() as conn:
+                conn.execute("UPDATE fs_backup SET undone=1, undone_at=? WHERE id=?", (now, bid))
+        self._log_audit("fs_undo", str(target), "ok", f"backup={bid} action={action} force={bool(force)}", run_id=row["run_id"])
         return {"backup_id": bid, "path": str(target), "action": action, "undone": True}
 
     def list_audit(self, *, limit: int = 80) -> list[dict]:

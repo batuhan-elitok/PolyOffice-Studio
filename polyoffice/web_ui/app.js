@@ -168,7 +168,10 @@
       data = {};
     }
     if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
+      const err = new Error(data.error || `HTTP ${res.status}`);
+      err.status = res.status;
+      err.data = data;
+      throw err;
     }
     return data;
   }
@@ -195,11 +198,16 @@
       state.activeModalResolver = null;
       prev(false);
     }
+    state.lastFocusedBeforeModal = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     $('modalTitle').textContent = title;
     $('modalBody').innerHTML = bodyHtml;
     $('modalBody').scrollTop = 0;
     $('modalFooter').innerHTML = footerHtml;
     $('modalBackdrop').classList.remove('hidden');
+    requestAnimationFrame(() => {
+      const firstFocusable = $('modalBackdrop').querySelector('input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled])');
+      if (firstFocusable instanceof HTMLElement) firstFocusable.focus();
+    });
   }
 
   function closeModal() {
@@ -208,6 +216,11 @@
       const resolve = state.activeModalResolver;
       state.activeModalResolver = null;
       resolve(false);
+    }
+    const prevFocus = state.lastFocusedBeforeModal;
+    state.lastFocusedBeforeModal = null;
+    if (prevFocus && document.contains(prevFocus)) {
+      try { prevFocus.focus(); } catch {}
     }
   }
 
@@ -498,17 +511,30 @@
     const found = findPickerEntryForValue(sel.value);
     if (!found) return;
     const { entry, effort } = found;
+    const isLocal =
+      entry.kind === 'mock' ||
+      entry.kind === 'ollama_local' ||
+      (entry.kind === 'openai_compat' && entry.billing_mode === 'local_zero_cost');
     const famCls =
       entry.kind === 'mock'
         ? 'fam-mock'
-        : entry.kind === 'ollama_local' || (entry.kind === 'openai_compat' && entry.billing_mode === 'local_zero_cost')
+        : isLocal
         ? 'fam-local'
         : `fam-${entry.family}`;
     const effLabel = effortLabel(effort);
+    const scopeTag =
+      target === 'manager'
+        ? `<span class="mp-scope-tag ${isLocal ? 'is-local' : 'is-cloud'}" title="${esc(
+            isLocal
+              ? (curLang() === 'en' ? 'Runs locally on your PC' : 'Bilgisayarında yerel çalışır')
+              : (curLang() === 'en' ? 'Sends prompt to cloud provider' : 'Bulut sağlayıcıya bağlanır')
+          )}">${isLocal ? (curLang() === 'en' ? 'Local' : 'Yerel') : (curLang() === 'en' ? 'Cloud' : 'Bulut')}</span>`
+        : '';
     btn.innerHTML = `
       <span class="mp-dot ${esc(famCls)}"></span>
       <span class="mp-name">${esc(entry.title)}</span>
       ${effort && effort !== 'default' ? `<span class="mp-effort-tag">${esc(effLabel)}</span>` : ''}
+      ${scopeTag}
       <span class="mp-caret">▾</span>
     `;
     btn.title = `${entry.account_label} · ${entry.title} (${effLabel})`;
@@ -1095,6 +1121,13 @@
       const d = JSON.parse(e.data);
       if (d.project !== state.project) return;
       const st = (state.directChatStreaming[d.chat_id] ||= { askId: d.ask_id, text: '', thinking: '' });
+      if (d.kind === 'attempt_reset') {
+        st.askId = d.ask_id;
+        st.text = '';
+        st.thinking = '';
+        if (d.chat_id === state.activeChatId) scheduleLiveOutputRender();
+        return;
+      }
       st.askId = d.ask_id;
       if (d.kind === 'text_delta' && d.text) st.text += d.text;
       if (d.kind === 'thinking_delta' && d.text) st.thinking += d.text;
@@ -6120,15 +6153,73 @@
     }
   }
 
-  async function undoAgentBackup(backupId) {
+  async function undoAgentBackup(backupId, opts = {}) {
     if (!backupId) return;
+    const isEn = curLang() === 'en';
     try {
-      const res = await api(`/api/agent/backups/${encodeURIComponent(backupId)}/undo`, { method: 'POST', body: {} });
-      state.undoneBackupIds[backupId] = true;
-      toast(`Değişiklik geri alındı: ${res.result?.path || backupId}`, 'ok', 4200);
+      const res = await api(`/api/agent/backups/${encodeURIComponent(backupId)}/undo`, {
+        method: 'POST',
+        body: { force: Boolean(opts.force), save_copy: Boolean(opts.save_copy) },
+      });
+      if (res.result?.action === 'saved_copy') {
+        toast(
+          isEn
+            ? `Backup saved separately without overwriting your file: ${res.result.copy_path}`
+            : `Yedek, güncel dosyanı ezmeden ayrı kaydedildi: ${res.result.copy_path}`,
+          'ok',
+          5500
+        );
+      } else {
+        state.undoneBackupIds[backupId] = true;
+        toast(
+          isEn
+            ? `Change undone: ${res.result?.path || backupId}`
+            : `Değişiklik geri alındı: ${res.result?.path || backupId}`,
+          'ok',
+          4200
+        );
+      }
       renderChatThread();
       if (state.view === 'agent') await loadAgentScreen();
+      if (state.view === 'files') await loadFiles();
     } catch (err) {
+      if (err.status === 409 && err.data?.conflict) {
+        const d = err.data;
+        const canSaveCopy = Boolean(d.existed_before);
+        openModal(
+          isEn ? 'Undo Conflict — Newer Edits Detected' : 'Geri Al Çakışması — Daha Yeni Değişiklik Var',
+          `
+            <p style="margin:0 0 10px;">
+              ${isEn
+                ? 'This file was modified (or recreated) after the Agent action. Undoing directly would erase your newer edits.'
+                : 'Bu dosya Agent işleminden sonra değiştirilmiş (veya yeniden oluşturulmuş). Doğrudan geri almak sonradan yaptığın düzenlemeleri silebilir.'}
+            </p>
+            <div class="mono" style="padding:8px 10px;border-radius:8px;background:var(--bg-void);border:1px solid var(--border-subtle);font-size:11.5px;word-break:break-all;margin-bottom:10px;">${esc(d.path || '')}</div>
+            <p class="muted-sm" style="margin:0;">
+              ${canSaveCopy
+                ? (isEn ? 'You can safely save the backup as a separate sibling file, or force-restore the old version.' : 'Mevcut dosyanı koruyarak yedeği ayrı dosya olarak kaydedebilir ya da yine de eski sürüme dönebilirsin.')
+                : (isEn ? 'Since this file was newly created by the Agent and later edited by you, forcing Undo will delete your edited file.' : 'Bu dosya Agent tarafından sıfırdan oluşturulup sonradan düzenlendiği için zorla Geri Al yapmak güncel dosyanı silecektir.')}
+            </p>
+          `,
+          `
+            <button type="button" class="btn btn-ghost" id="_ucCancel">${esc(t('turn.cancel_btn'))}</button>
+            ${canSaveCopy ? `<button type="button" class="btn btn-emerald" id="_ucCopy">${isEn ? 'Save Backup Copy (Safe)' : 'Yedeği Ayrı Kaydet (Güvenli)'}</button>` : ''}
+            <button type="button" class="btn btn-danger" id="_ucForce">${isEn ? 'Force Undo Anyway' : 'Yine de Geri Al'}</button>
+          `
+        );
+        $('_ucCancel').onclick = closeModal;
+        if ($('_ucCopy')) {
+          $('_ucCopy').onclick = async () => {
+            closeModal();
+            await undoAgentBackup(backupId, { save_copy: true });
+          };
+        }
+        $('_ucForce').onclick = async () => {
+          closeModal();
+          await undoAgentBackup(backupId, { force: true });
+        };
+        return;
+      }
       toast(err.message, 'err', 5500);
     }
   }
@@ -6191,6 +6282,21 @@
       btn.onclick = async () => {
         const r = state.agentRoots.find((x) => x.id === btn.dataset.arToggle);
         if (!r) return;
+        const willEnableWrite = Boolean(r.read_only);
+        if (willEnableWrite) {
+          const isEn = curLang() === 'en';
+          const ok = await confirmModal(
+            isEn ? 'Enable Write Access for Folder' : 'Klasör İçin Yazma İzni Ver',
+            `<p style="margin:0 0 8px;">${isEn ? 'Grant the Universal Agent write permission (with automatic backups) for:' : 'Evrensel Agent’a bu klasörde yazma/düzenleme izni (otomatik yedekli) verilsin mi?'}</p>
+             <div style="padding:8px 10px;border-radius:8px;background:var(--bg-void);border:1px solid var(--border-subtle);margin-bottom:6px;">
+               <strong>${esc(r.label)}</strong>
+               <div class="mono muted-sm" style="margin-top:3px;word-break:break-all;">${esc(r.path)}</div>
+             </div>`,
+            isEn ? 'Enable Write' : 'Yazmaya Aç',
+            'btn-primary'
+          );
+          if (!ok) return;
+        }
         await api(`/api/agent/roots/${encodeURIComponent(r.id)}/update`, {
           method: 'POST',
           body: { read_only: !r.read_only },

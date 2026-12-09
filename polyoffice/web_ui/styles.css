@@ -3043,7 +3043,20 @@ select option {
     border-right: none;
     border-bottom: 1px solid var(--border-subtle);
   }
-  .composer-actions { width: 100%; justify-content: flex-end; }
+  .composer-input-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .composer-input-row .dock-textarea {
+    width: 100%;
+    min-width: 0;
+  }
+  .composer-actions,
+  .composer-input-row .dock-actions {
+    width: 100%;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
   #managerSelect { width: 100%; min-width: 0; }
 }
 
@@ -4913,4 +4926,23 @@ select option {
   color: var(--text-primary);
   background: rgba(255, 255, 255, 0.08);
   border-color: var(--border-default);
+}
+.mp-scope-tag {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  padding: 1px 5px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+.mp-scope-tag.is-local {
+  background: rgba(52, 211, 153, 0.14);
+  color: #6ee7b7;
+  border: 1px solid rgba(52, 211, 153, 0.3);
+}
+.mp-scope-tag.is-cloud {
+  background: rgba(56, 189, 248, 0.12);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.28);
 }

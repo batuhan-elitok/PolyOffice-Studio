@@ -43,10 +43,12 @@ class ProviderRegistry:
         *,
         adapters: dict[ProviderKind, ProviderAdapter] | None = None,
         auto_failover_fn=None,
+        policy_check_fn=None,
     ):
         self.vault = vault
         self.budget = budget
         self.auto_failover_fn = auto_failover_fn
+        self.policy_check_fn = policy_check_fn
         self._adapters: dict[ProviderKind, ProviderAdapter] = {
             ProviderKind.ANTIGRAVITY_CLI: AntigravityCliAdapter(),
             ProviderKind.CODEX_CLI: CodexCliAdapter(),
@@ -255,6 +257,14 @@ class ProviderRegistry:
         """Reserve budget/consent, run the bound provider adapter, and optionally auto-failover
         to a healthy sibling account (e.g. Gemini #1 -> Gemini #2) on quota exhaustion."""
         primary_profile, primary_secret = self.resolve_account(request.account_id)
+        emitted_visible_text = False
+
+        def tracked_on_event(ev: TurnEvent):
+            nonlocal emitted_visible_text
+            if ev.kind == "text_delta" and ev.text:
+                emitted_visible_text = True
+            safe_emit(on_event, ev)
+
         try:
             return self._run_single_account(
                 primary_profile,
@@ -264,19 +274,28 @@ class ProviderRegistry:
                 job_id=job_id,
                 step_id=step_id,
                 estimated_usd=estimated_usd,
-                on_event=on_event,
+                on_event=tracked_on_event if on_event is not None else None,
                 cancel_event=cancel_event,
             )
         except (ProviderQuotaError, PoolPausedError) as first_exc:
             allow_fo = bool(auto_failover) if auto_failover is not None else bool(
                 self.auto_failover_fn() if callable(self.auto_failover_fn) else False
             )
-            if not allow_fo:
+            # Never auto-failover mid-answer after visible text has already streamed to the user
+            if not allow_fo or emitted_visible_text:
                 raise
             tried = {primary_profile.id}
             last_exc: Exception = first_exc
             for backup in self._find_failover_candidates(primary_profile, consent, tried, model=request.model):
                 tried.add(backup.id)
+                backup_model = self._resolve_failover_model(primary_profile, backup, request.model)
+                if callable(self.policy_check_fn):
+                    try:
+                        if not self.policy_check_fn(backup, backup_model, request.effort):
+                            continue
+                    except Exception:
+                        continue
+                safe_emit(on_event, TurnEvent("attempt_reset", detail=f"failover:{backup.id}"))
                 safe_emit(
                     on_event,
                     TurnEvent(
@@ -285,12 +304,19 @@ class ProviderRegistry:
                     ),
                 )
                 backup_secret = self.vault.get_secret(backup.id) if self.vault is not None else None
-                backup_model = self._resolve_failover_model(primary_profile, backup, request.model)
                 backup_req = dc_replace(request, account_id=backup.id, model=backup_model)
                 backup_consent = dc_replace(
                     consent,
                     allowed_accounts=frozenset({*consent.allowed_accounts, backup.id}),
                 )
+                backup_emitted = False
+
+                def backup_on_event(ev: TurnEvent):
+                    nonlocal backup_emitted
+                    if ev.kind == "text_delta" and ev.text:
+                        backup_emitted = True
+                    safe_emit(on_event, ev)
+
                 try:
                     res = self._run_single_account(
                         backup,
@@ -300,7 +326,7 @@ class ProviderRegistry:
                         job_id=job_id,
                         step_id=step_id,
                         estimated_usd=estimated_usd,
-                        on_event=on_event,
+                        on_event=backup_on_event if on_event is not None else None,
                         cancel_event=cancel_event,
                     )
                     diag = dict(res.diagnostics or {})
@@ -310,5 +336,7 @@ class ProviderRegistry:
                     return dc_replace(res, diagnostics=diag)
                 except (ProviderQuotaError, PoolPausedError) as next_exc:
                     last_exc = next_exc
+                    if backup_emitted:
+                        raise
                     continue
             raise last_exc

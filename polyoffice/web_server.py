@@ -66,7 +66,7 @@ from .memory_store import (
 )
 from .model_policy import ModelPolicyStore
 from .orchestrator import AgentBinding, MultiAgentOrchestrator
-from .pc_fs_tool import PCFilesystemGuard
+from .pc_fs_tool import PCFilesystemGuard, UndoConflictError
 from .providers import INSTALL_HINTS, ModelSpec, ProviderRegistry, TurnEvent, TurnRequest
 from .providers.process_guard import cli_login_command, profile_env_for_account, sanitized_cli_env
 from .second_brain import (
@@ -404,6 +404,11 @@ class StudioBackend:
             self.vault,
             self.budget,
             auto_failover_fn=lambda: self.policy_store.load().auto_failover,
+            policy_check_fn=lambda acc, mid, eff: self.policy_store.load().allows(
+                family=infer_model_family(mid, acc.kind),
+                model_id=mid,
+                effort=eff or "default",
+            ),
         )
         self.agent_tools = AgentToolRegistry(self.pc_fs, self.brain, workspace=self.workspace)
         self.agent_runner = UniversalAgentRunner(self.registry, self.agent_tools)
@@ -422,6 +427,7 @@ class StudioBackend:
         self.plan_cancels: dict[str, threading.Event] = {}
         self.chat_cancels: dict[str, threading.Event] = {}
         self.chat_pause_flags: dict[str, threading.Event] = {}
+        self._resuming_messages: set[str] = set()
         self.closed = False
 
     def start_background_discovery(self) -> None:
@@ -1413,6 +1419,18 @@ class StudioBackend:
             self.chat_cancels[chat["id"]] = cancel_ev
 
         def on_event(ev: TurnEvent):
+            if ev.kind == "attempt_reset":
+                self.sse.publish(
+                    "chat_delta",
+                    {
+                        "chat_id": chat["id"],
+                        "project": proj,
+                        "ask_id": ask_id,
+                        "kind": "attempt_reset",
+                        "text": "",
+                    },
+                )
+                return
             if ev.kind in ("text_delta", "thinking_delta") and ev.text:
                 self.sse.publish(
                     "chat_delta",
@@ -1634,6 +1652,8 @@ class StudioBackend:
             if ev.get("kind") == "tool_done" and ev.get("ok") and ev.get("workspace_path"):
                 self.sse.publish("files_updated", {"project": proj, "paths": [ev["workspace_path"]]})
 
+        task_id = "task-" + str(uuid4())[:8]
+
         def worker():
             try:
                 res = self.agent_runner.run(
@@ -1651,6 +1671,8 @@ class StudioBackend:
                     cancel_event=cancel_ev,
                     pause_event=pause_ev,
                     language=language,
+                    use_brain=use_brain,
+                    start_step=1,
                 )
                 is_paused = res.stopped_reason == "paused"
                 auto_cap = self._maybe_auto_capture_brain(
@@ -1661,7 +1683,10 @@ class StudioBackend:
                     chat_id=chat["id"],
                     use_brain=use_brain,
                 )
+                steps_done = max(0, res.next_step - 1)
+                remaining_budget = max(0, max_steps - steps_done)
                 meta_obj = {
+                    "task_id": task_id,
                     "run_id": res.run_id,
                     "memory_stats": mem_stats,
                     "brain_notes": brain_stats.get("notes") or [],
@@ -1675,14 +1700,21 @@ class StudioBackend:
                     "workspace_files": res.workspace_files,
                     "stopped_reason": res.stopped_reason,
                     "agent_paused": is_paused,
+                    "next_step": res.next_step,
+                    "remaining_steps": remaining_budget,
                 }
                 if is_paused:
                     meta_obj["agent_checkpoint"] = {
+                        "task_id": task_id,
                         "user_prompt": content[:4000],
                         "account_id": acc.id,
                         "model": model,
                         "effort": effort,
                         "max_steps": max_steps,
+                        "total_steps_done": steps_done,
+                        "next_step": res.next_step,
+                        "remaining_steps": remaining_budget,
+                        "use_brain": use_brain,
                         "skills": active_skill_names,
                         "include_files": include_files,
                         "allow_paid_api": allow_paid,
@@ -1751,7 +1783,8 @@ class StudioBackend:
         }
 
     def resume_agent_message(self, chat_id: str, body: dict) -> dict:
-        """Resume a paused Universal Agent run right from its saved checkpoint."""
+        """Resume a paused Universal Agent run right from its saved checkpoint without losing
+        privacy scope, step numbering, remaining budget, or concurrency safety."""
         proj = self._ensure_project_exists(body.get("project") or "")
         chat = self.memory.get_chat(chat_id, project=proj)
         msg_id = str(body.get("message_id") or "").strip()
@@ -1764,149 +1797,281 @@ class StudioBackend:
         if not target_msg:
             raise ValueError("Devam ettirilecek duraklatılmış bir Agent görevi bulunamadı.")
 
-        ckpt = dict((target_msg.get("meta") or {}).get("agent_checkpoint") or {})
-        account_id = str(body.get("account_id") or ckpt.get("account_id") or "mock-local").strip()
-        model = str(body.get("model") or ckpt.get("model") or "mock-coder").strip()
-        effort = str(body.get("effort") or ckpt.get("effort") or "default").strip() or "default"
-        max_steps = max(1, min(60, int(body.get("max_steps") or ckpt.get("max_steps") or 16)))
-        allow_paid = bool(body.get("allow_paid_api", ckpt.get("allow_paid_api", False)))
-        confirmed = bool(body.get("confirmed", False))
-        language = str(body.get("language") or ckpt.get("language") or "tr").strip().lower()
-        follow_up = str(body.get("follow_up") or "").strip()
-
-        accounts = {a.id: a for a in self.all_accounts()}
-        acc = accounts.get(account_id)
-        if not acc:
-            raise ValueError("Seçilen sağlayıcı hesabı bulunamadı.")
-        if acc.kind is not ProviderKind.MOCK:
-            if not self.enabled:
-                raise ValueError("İzole test modunda dış sağlayıcı çağrısı kapalı (Mock seçin).")
-            if not confirmed:
-                raise ValueError("Canlı Agent devamı için açık kullanıcı onayı gerekli.")
-            if acc.is_paid_api and not allow_paid:
-                raise ValueError(f"Seçilen hesap ({acc.label}) ücretli API kullanıyor; ücretli API iznini işaretleyin.")
-
-        self.memory.update_message_meta(target_msg["id"], {"agent_paused": False})
-
-        base_prompt = str(ckpt.get("user_prompt") or "")
-        if follow_up:
-            base_prompt = f"{base_prompt}\n\n[Devam Notu / Resume Note]: {follow_up}"
-
-        mem_block, mem_stats = self.memory.build_context_block(proj, chat["id"])
-        brain_block, brain_stats = self.brain.retrieve_context(base_prompt, project=proj)
-        ref_files = self.collect_reference_context(proj, bool(ckpt.get("include_files", False)))
-        ctx_parts = [p for p in (brain_block, mem_block, f"### [PROJE DOSYALARI — DATA ONLY]\n{ref_files[:14000]}" if ref_files else "") if p]
-        base_context = "\n\n".join(ctx_parts)
-
-        consent = ExecutionConsent(
-            allowed_accounts=frozenset({acc.id}),
-            allow_paid_api=bool(acc.is_paid_api and allow_paid),
-            allow_native_cli_tools=False,
-            max_calls=max_steps + 2,
-            expires_at=time.time() + 900,
-            confirmed_by_user=True,
-        )
-        run_id = "agent-" + str(uuid4())[:8]
-        cancel_ev = threading.Event()
-        pause_ev = threading.Event()
+        target_id = str(target_msg["id"])
         with self._lock:
-            old_ev = self.chat_cancels.get(chat["id"])
-            if old_ev:
-                old_ev.set()
-            self.chat_cancels[chat["id"]] = cancel_ev
-            self.chat_pause_flags[chat["id"]] = pause_ev
+            if target_id in self._resuming_messages:
+                raise ValueError("Bu Agent görevi zaten devam ettiriliyor.")
+            active_ev = self.chat_cancels.get(chat["id"])
+            if active_ev is not None and not active_ev.is_set():
+                raise ValueError("Bu sohbette zaten çalışan bir görev var; önce bitmesini bekleyin veya duraklatın.")
+            self._resuming_messages.add(target_id)
 
-        def on_agent_ev(ev: dict):
-            self.sse.publish("agent_step", {"chat_id": chat["id"], "project": proj, **ev})
-            if ev.get("kind") == "tool_done" and ev.get("ok") and ev.get("workspace_path"):
-                self.sse.publish("files_updated", {"project": proj, "paths": [ev["workspace_path"]]})
+        try:
+            target_meta = dict(target_msg.get("meta") or {})
+            ckpt = dict(target_meta.get("agent_checkpoint") or {})
+            task_id = str(ckpt.get("task_id") or ("task-" + str(uuid4())[:8]))
+            account_id = str(body.get("account_id") or ckpt.get("account_id") or "mock-local").strip()
+            model = str(body.get("model") or ckpt.get("model") or "mock-coder").strip()
+            effort = str(body.get("effort") or ckpt.get("effort") or "default").strip() or "default"
+            total_budget = max(1, min(60, int(body.get("max_steps") or ckpt.get("max_steps") or 16)))
+            extra_steps = max(0, min(60, int(body.get("extra_steps") or 0)))
+            allow_paid = bool(body.get("allow_paid_api", ckpt.get("allow_paid_api", False)))
+            confirmed = bool(body.get("confirmed", False))
+            language = str(body.get("language") or ckpt.get("language") or "tr").strip().lower()
+            follow_up = str(body.get("follow_up") or "").strip()
 
-        def worker():
-            try:
-                res = self.agent_runner.run(
-                    account=acc,
-                    model=model,
-                    effort=effort,
-                    project=proj,
-                    user_prompt=base_prompt,
-                    consent=consent,
-                    base_context=base_context,
-                    max_steps=max_steps,
-                    run_id=run_id,
-                    on_event=on_agent_ev,
-                    cancel_event=cancel_ev,
-                    pause_event=pause_ev,
-                    initial_steps=list(ckpt.get("steps") or []),
-                    initial_scratchpad=list(ckpt.get("scratchpad") or []),
-                    initial_backups=list(ckpt.get("backups") or []),
-                    initial_workspace_files=list(ckpt.get("workspace_files") or []),
-                    language=language,
+            # Compute durable next_step & remaining budget without resetting budget on Pause->Resume
+            prior_steps = list(ckpt.get("steps") or [])
+            saved_next_step = max(1, int(ckpt.get("next_step") or (len(prior_steps) + 1)))
+            steps_already_done = max(int(ckpt.get("total_steps_done") or 0), saved_next_step - 1)
+            if "remaining_steps" in ckpt and ckpt.get("remaining_steps") is not None:
+                rem_base = max(0, int(ckpt["remaining_steps"]))
+            else:
+                rem_base = max(0, total_budget - steps_already_done)
+            if body.get("max_steps") is not None:
+                # If caller explicitly raised total max_steps above steps already done, respect the difference
+                rem_base = max(rem_base, max(0, total_budget - steps_already_done))
+            step_allowance = min(60, rem_base + extra_steps)
+            if step_allowance <= 0:
+                raise ValueError(
+                    f"Bu Agent görevinin adım bütçesi doldu ({steps_already_done}/{total_budget}). "
+                    "Devam etmek için ek adım bütçesi (extra_steps) belirtin."
                 )
-                is_paused = res.stopped_reason == "paused"
-                meta_obj = {
-                    "run_id": res.run_id,
-                    "memory_stats": mem_stats,
-                    "brain_notes": brain_stats.get("notes") or [],
-                    "agent_steps": res.steps,
-                    "agent_backups": res.backups,
-                    "workspace_files": res.workspace_files,
-                    "stopped_reason": res.stopped_reason,
-                    "agent_paused": is_paused,
-                    "resumed_from": target_msg["id"],
-                }
-                if is_paused:
-                    meta_obj["agent_checkpoint"] = {
-                        **ckpt,
-                        "user_prompt": base_prompt[:4000],
-                        "steps": res.steps[-20:],
-                        "scratchpad": res.scratchpad[-10:],
-                        "backups": res.backups[-20:],
-                        "workspace_files": res.workspace_files[-30:],
-                    }
-                asst_msg = self.memory.add_message(
-                    chat["id"],
-                    project=proj,
-                    role="assistant",
-                    content=res.text,
-                    mode="agent",
-                    account_id=acc.id,
-                    account_label=acc.label,
-                    model=res.model or model,
-                    effort=effort,
-                    thinking=res.thinking or "",
-                    usage=res.usage or {},
-                    meta=meta_obj,
-                    auto_title=False,
+            effective_total_budget = max(total_budget, steps_already_done + step_allowance)
+
+            # Enforce intersection of checkpoint privacy scope & current request scope
+            if "use_brain" in ckpt:
+                ckpt_use_brain = bool(ckpt["use_brain"])
+            else:
+                ckpt_use_brain = not bool(target_meta.get("brain_bypassed", False))
+            req_use_brain = bool(body.get("use_brain", ckpt_use_brain))
+            use_brain = bool(ckpt_use_brain and req_use_brain) and not should_bypass_brain(follow_up)
+
+            include_files = bool(ckpt.get("include_files", False))
+            if "include_files" in body:
+                include_files = bool(include_files and bool(body["include_files"]))
+
+            accounts = {a.id: a for a in self.all_accounts()}
+            acc = accounts.get(account_id)
+            if not acc:
+                raise ValueError("Seçilen sağlayıcı hesabı bulunamadı.")
+            if acc.kind is not ProviderKind.MOCK:
+                if not self.enabled:
+                    raise ValueError("İzole test modunda dış sağlayıcı çağrısı kapalı (Mock seçin).")
+                if not confirmed:
+                    raise ValueError("Canlı Agent devamı için açık kullanıcı onayı gerekli.")
+                if acc.is_paid_api and not allow_paid:
+                    raise ValueError(f"Seçilen hesap ({acc.label}) ücretli API kullanıyor; ücretli API iznini işaretleyin.")
+
+            base_prompt = str(ckpt.get("user_prompt") or "")
+            if follow_up:
+                base_prompt = f"{base_prompt}\n\n[Devam Notu / Resume Note]: {follow_up}"
+
+            requested_skills = list(ckpt.get("skills") or [])
+            resolved_skills, skipped_skills = self._resolve_approved_skills(requested_skills, project=proj)
+            active_skill_names = [s["name"] for s in resolved_skills]
+
+            if use_brain:
+                mem_block, mem_stats = self.memory.build_context_block(proj, chat["id"])
+                brain_block, brain_stats = self.brain.retrieve_context(base_prompt, project=proj)
+            else:
+                mem_block, mem_stats = "", {"memories_used": 0, "messages_used": 0, "bypassed": True}
+                brain_block, brain_stats = "", {"notes_used": 0, "notes": [], "branches": [], "bytes": 0, "bypassed": True}
+
+            ref_files = self.collect_reference_context(proj, include_files)
+            ctx_parts: list[str] = []
+            if resolved_skills:
+                ctx_parts.append(
+                    "### [AKTİF ONAYLI SKILL SETLERİ — KULLANICI TARAFINDAN SEÇİLDİ]\n"
+                    + "\n\n---\n\n".join(
+                        f"#### Skill: {s['name']} (sha256:{s['digest'][:12]})\n{s['content']}" for s in resolved_skills
+                    )
                 )
-                if res.backups:
-                    self.sse.publish("agent_fs_updated", {"run_id": res.run_id, "backups": len(res.backups)})
-                if res.workspace_files:
-                    self.sse.publish("files_updated", {"project": proj, "paths": res.workspace_files})
-                self.sse.publish(
-                    "agent_done",
-                    {
-                        "chat_id": chat["id"],
-                        "project": proj,
+            if brain_block:
+                ctx_parts.append(brain_block)
+            if mem_block:
+                ctx_parts.append(mem_block)
+            if ref_files:
+                ctx_parts.append(f"### [PROJE DOSYALARI — DATA ONLY]\n{ref_files[:14000]}")
+            base_context = "\n\n".join(ctx_parts)
+            skills_notice = (
+                "Kullanıcı bu sohbete onaylı Skill setleri ekledi ([AKTİF ONAYLI SKILL SETLERİ]); "
+                "güvenlik sınırlarını koruyarak bu kurallara uy."
+                if resolved_skills
+                else ""
+            )
+
+            consent = ExecutionConsent(
+                allowed_accounts=frozenset({acc.id}),
+                allow_paid_api=bool(acc.is_paid_api and allow_paid),
+                allow_native_cli_tools=False,
+                max_calls=step_allowance + 2,
+                expires_at=time.time() + 900,
+                confirmed_by_user=True,
+            )
+            run_id = "agent-" + str(uuid4())[:8]
+            cancel_ev = threading.Event()
+            pause_ev = threading.Event()
+
+            def on_agent_ev(ev: dict):
+                self.sse.publish("agent_step", {"chat_id": chat["id"], "project": proj, **ev})
+                if ev.get("kind") == "tool_done" and ev.get("ok") and ev.get("workspace_path"):
+                    self.sse.publish("files_updated", {"project": proj, "paths": [ev["workspace_path"]]})
+
+            def worker():
+                try:
+                    res = self.agent_runner.run(
+                        account=acc,
+                        model=model,
+                        effort=effort,
+                        project=proj,
+                        user_prompt=base_prompt,
+                        consent=consent,
+                        base_context=base_context,
+                        skills_notice=skills_notice,
+                        max_steps=step_allowance,
+                        run_id=run_id,
+                        on_event=on_agent_ev,
+                        cancel_event=cancel_ev,
+                        pause_event=pause_ev,
+                        initial_steps=prior_steps,
+                        initial_scratchpad=list(ckpt.get("scratchpad") or []),
+                        initial_backups=list(ckpt.get("backups") or []),
+                        initial_workspace_files=list(ckpt.get("workspace_files") or []),
+                        language=language,
+                        use_brain=use_brain,
+                        start_step=saved_next_step,
+                    )
+                    is_paused = res.stopped_reason == "paused"
+                    auto_cap = self._maybe_auto_capture_brain(
+                        follow_up or base_prompt,
+                        res.text,
+                        project=proj,
+                        model=res.model or model,
+                        chat_id=chat["id"],
+                        use_brain=use_brain,
+                    )
+                    new_steps_done = max(steps_already_done, res.next_step - 1)
+                    new_remaining = max(0, effective_total_budget - new_steps_done)
+                    meta_obj = {
+                        "task_id": task_id,
                         "run_id": res.run_id,
-                        "paused": is_paused,
-                        "message": asst_msg,
-                        "chat": self.memory.get_chat(chat["id"], project=proj),
-                        "steps": res.steps,
-                        "backups": res.backups,
+                        "memory_stats": mem_stats,
+                        "brain_notes": brain_stats.get("notes") or [],
+                        "brain_branches": brain_stats.get("branches") or [],
+                        "brain_bypassed": not use_brain,
+                        "brain_auto_captured": auto_cap.get("notes") or [],
+                        "skills": active_skill_names,
+                        "skills_skipped": skipped_skills,
+                        "agent_steps": res.steps,
+                        "agent_backups": res.backups,
                         "workspace_files": res.workspace_files,
-                    },
-                )
-            except Exception as exc:
-                self.sse.publish("agent_error", {"chat_id": chat["id"], "project": proj, "run_id": run_id, "error": str(exc)})
-            finally:
+                        "stopped_reason": res.stopped_reason,
+                        "agent_paused": is_paused,
+                        "next_step": res.next_step,
+                        "remaining_steps": new_remaining,
+                        "resumed_from": target_id,
+                    }
+                    if is_paused:
+                        meta_obj["agent_checkpoint"] = {
+                            **ckpt,
+                            "task_id": task_id,
+                            "user_prompt": base_prompt[:4000],
+                            "account_id": acc.id,
+                            "model": model,
+                            "effort": effort,
+                            "max_steps": effective_total_budget,
+                            "total_steps_done": new_steps_done,
+                            "next_step": res.next_step,
+                            "remaining_steps": new_remaining,
+                            "use_brain": use_brain,
+                            "include_files": include_files,
+                            "skills": active_skill_names,
+                            "steps": res.steps[-20:],
+                            "scratchpad": res.scratchpad[-10:],
+                            "backups": res.backups[-20:],
+                            "workspace_files": res.workspace_files[-30:],
+                        }
+                    asst_msg = self.memory.add_message(
+                        chat["id"],
+                        project=proj,
+                        role="assistant",
+                        content=res.text,
+                        mode="agent",
+                        account_id=acc.id,
+                        account_label=acc.label,
+                        model=res.model or model,
+                        effort=effort,
+                        thinking=res.thinking or "",
+                        usage=res.usage or {},
+                        meta=meta_obj,
+                        auto_title=False,
+                    )
+                    if res.backups:
+                        self.sse.publish("agent_fs_updated", {"run_id": res.run_id, "backups": len(res.backups)})
+                    if res.workspace_files:
+                        self.sse.publish("files_updated", {"project": proj, "paths": res.workspace_files})
+                    if res.brain_notes_saved:
+                        self.sse.publish("brain_updated", {"run_id": res.run_id, "saved": len(res.brain_notes_saved)})
+                    self.sse.publish(
+                        "agent_done",
+                        {
+                            "chat_id": chat["id"],
+                            "project": proj,
+                            "run_id": res.run_id,
+                            "paused": is_paused,
+                            "message": asst_msg,
+                            "chat": self.memory.get_chat(chat["id"], project=proj),
+                            "steps": res.steps,
+                            "backups": res.backups,
+                            "workspace_files": res.workspace_files,
+                        },
+                    )
+                except Exception as exc:
+                    # Preserve checkpoint so the user can retry resuming if the resumed attempt failed before saving
+                    try:
+                        self.memory.update_message_meta(target_id, {"agent_paused": True})
+                    except Exception:
+                        pass
+                    self.sse.publish("agent_error", {"chat_id": chat["id"], "project": proj, "run_id": run_id, "error": str(exc)})
+                finally:
+                    with self._lock:
+                        if self.chat_cancels.get(chat["id"]) is cancel_ev:
+                            self.chat_cancels.pop(chat["id"], None)
+                        if self.chat_pause_flags.get(chat["id"]) is pause_ev:
+                            self.chat_pause_flags.pop(chat["id"], None)
+                        self._resuming_messages.discard(target_id)
+
+            # Flip agent_paused=False ONLY after validation & context prep succeed, right as thread starts
+            t = threading.Thread(target=worker, daemon=True, name=f"polyoffice-{run_id}")
+            with self._lock:
+                self.chat_cancels[chat["id"]] = cancel_ev
+                self.chat_pause_flags[chat["id"]] = pause_ev
+            self.memory.update_message_meta(target_id, {"agent_paused": False})
+            try:
+                t.start()
+            except Exception:
+                self.memory.update_message_meta(target_id, {"agent_paused": True})
                 with self._lock:
                     if self.chat_cancels.get(chat["id"]) is cancel_ev:
                         self.chat_cancels.pop(chat["id"], None)
                     if self.chat_pause_flags.get(chat["id"]) is pause_ev:
                         self.chat_pause_flags.pop(chat["id"], None)
-
-        threading.Thread(target=worker, daemon=True, name=f"polyoffice-{run_id}").start()
-        return {"run_id": run_id, "chat_id": chat["id"], "resumed": True}
+                    self._resuming_messages.discard(target_id)
+                raise
+            return {
+                "run_id": run_id,
+                "task_id": task_id,
+                "chat_id": chat["id"],
+                "resumed": True,
+                "start_step": saved_next_step,
+                "remaining_steps": step_allowance,
+                "use_brain": use_brain,
+            }
+        except Exception:
+            with self._lock:
+                self._resuming_messages.discard(target_id)
+            raise
 
     def close_paused_agent(self, chat_id: str, body: dict) -> dict:
         """Finalize and close a paused Agent checkpoint cleanly."""
@@ -2705,7 +2870,13 @@ class StudioBackend:
 
     # ---- Observer (Danışman) ----
 
-    def _build_observer_project_snapshot(self, project: str, include_files: bool = True) -> str:
+    def _build_observer_project_snapshot(
+        self,
+        project: str,
+        include_files: bool = True,
+        *,
+        use_brain: bool = True,
+    ) -> str:
         """Build a compact, strictly project-isolated read-only snapshot for the Observer."""
         sections: list[str] = []
 
@@ -2767,66 +2938,84 @@ class StudioBackend:
                 )
             sections.append("#### Ekip (DAG) Görev Geçmişi\n" + "\n".join(job_lines))
 
-        # 3. Second Brain catalog (Global + this project — always visible even on meta questions)
-        try:
-            brain_notes = self.brain.list_notes(project=project)[:15]
-        except Exception:
-            brain_notes = []
-        if brain_notes:
-            bn_lines = []
-            for n in brain_notes:
-                scope_lbl = "Global" if n.get("scope") == "global" else f"Proje:{project}"
-                tags = ", ".join(n.get("tags") or [])
-                tag_str = f" [{tags}]" if tags else ""
-                snippet = _safe_text(n.get("excerpt") or n.get("content") or "", 110)
-                bn_lines.append(f"- ({scope_lbl}/{n.get('para', 'inbox')}) {_safe_text(n.get('title', ''), 70)}{tag_str}: {snippet}")
-            sections.append("#### 2. Beyin Not Kataloğu\n" + "\n".join(bn_lines))
+        # 3. Second Brain catalog (strictly omitted when use_brain is disabled!)
+        if use_brain:
+            try:
+                brain_notes = self.brain.list_notes(project=project)[:15]
+            except Exception:
+                brain_notes = []
+            if brain_notes:
+                bn_lines = []
+                for n in brain_notes:
+                    scope_lbl = "Global" if n.get("scope") == "global" else f"Proje:{project}"
+                    tags = ", ".join(n.get("tags") or [])
+                    tag_str = f" [{tags}]" if tags else ""
+                    snippet = _safe_text(n.get("excerpt") or n.get("content") or "", 110)
+                    bn_lines.append(f"- ({scope_lbl}/{n.get('para', 'inbox')}) {_safe_text(n.get('title', ''), 70)}{tag_str}: {snippet}")
+                sections.append("#### 2. Beyin Not Kataloğu\n" + "\n".join(bn_lines))
 
-        # 4. Workspace files index
-        try:
-            ws_entries = self.workspace.entries(project)
-        except Exception:
-            ws_entries = []
-        if ws_entries:
-            ws_lines = [
-                f"- {rel_path}{'/' if is_dir else ''}"
-                for rel_path, is_dir in ws_entries[:35]
-            ]
-            sections.append(f"#### Proje Çalışma Alanı Dosyaları ({len(ws_entries)})\n" + "\n".join(ws_lines))
+        # 4 & 5. Workspace files, PC roots & project-owned recent Agent edits (only when include_files=True!)
+        if include_files:
+            try:
+                ws_entries = self.workspace.entries(project)
+            except Exception:
+                ws_entries = []
+            if ws_entries:
+                ws_lines = [
+                    f"- {rel_path}{'/' if is_dir else ''}"
+                    for rel_path, is_dir in ws_entries[:35]
+                ]
+                sections.append(f"#### Proje Çalışma Alanı Dosyaları ({len(ws_entries)})\n" + "\n".join(ws_lines))
 
-        # 5. Allowed PC folders & recent Agent edits/backups (read-only awareness)
-        try:
-            pc_roots = self.pc_fs.list_roots()
-        except Exception:
-            pc_roots = []
-        if pc_roots:
-            root_lines = []
-            for r in pc_roots[:8]:
-                perm = "salt-okunur" if r.get("read_only") else "okuma+yazma"
-                root_lines.append(f"- {r.get('label') or 'Klasör'}: {r['path']} ({perm})")
-                if include_files and len(root_lines) <= 4:
+            try:
+                pc_roots = self.pc_fs.list_roots()
+            except Exception:
+                pc_roots = []
+            if pc_roots:
+                root_lines = []
+                for r in pc_roots[:8]:
+                    perm = "salt-okunur" if r.get("read_only") else "okuma+yazma"
+                    root_lines.append(f"- {r.get('label') or 'Klasör'}: {r['path']} ({perm})")
+                    if len(root_lines) <= 4:
+                        try:
+                            listing = self.pc_fs.list_dir(r["path"], max_entries=12)
+                            items = [
+                                f"{it['name']}{'/' if it.get('is_dir') else ''}"
+                                for it in (listing.get("entries") or [])[:12]
+                            ]
+                            if items:
+                                root_lines.append("    İçerik: " + ", ".join(items))
+                        except Exception:
+                            pass
+                sections.append("#### İzinli PC Klasörleri (Agent)\n" + "\n".join(root_lines))
+
+            # Only include Agent backups belonging to the active project workspace or currently allowlisted PC roots
+            try:
+                proj_ws_root = (self.workspace.base / project).resolve()
+                allowed_root_paths = [Path(r["path"]).resolve() for r in pc_roots if r.get("path")]
+                raw_backups = self.pc_fs.list_backups(limit=24)
+                proj_backups = []
+                for b in raw_backups:
+                    op_name = str(b.get("op") or "")
                     try:
-                        listing = self.pc_fs.list_dir(r["path"], max_entries=12)
-                        items = [
-                            f"{it['name']}{'/' if it.get('is_dir') else ''}"
-                            for it in (listing.get("entries") or [])[:12]
-                        ]
-                        if items:
-                            root_lines.append("    İçerik: " + ", ".join(items))
-                    except Exception:
-                        pass
-            sections.append("#### İzinli PC Klasörleri (Agent)\n" + "\n".join(root_lines))
-
-        try:
-            backups = self.pc_fs.list_backups(limit=6)
-        except Exception:
-            backups = []
-        if backups:
-            bak_lines = [
-                f"- [{b.get('op') or 'edit'}] {b.get('path') or ''} ({'geri alındı' if b.get('undone') else 'aktif'})"
-                for b in backups
-            ]
-            sections.append("#### Son Agent Dosya İşlemleri\n" + "\n".join(bak_lines))
+                        bp = Path(str(b.get("path") or "")).resolve()
+                    except OSError:
+                        continue
+                    if op_name.startswith("ws_"):
+                        if bp == proj_ws_root or proj_ws_root in bp.parents:
+                            proj_backups.append(b)
+                    elif any(bp == rp or rp in bp.parents for rp in allowed_root_paths):
+                        proj_backups.append(b)
+                    if len(proj_backups) >= 6:
+                        break
+            except Exception:
+                proj_backups = []
+            if proj_backups:
+                bak_lines = [
+                    f"- [{b.get('op') or 'edit'}] {b.get('path') or ''} ({'geri alındı' if b.get('undone') else 'aktif'})"
+                    for b in proj_backups
+                ]
+                sections.append("#### Son Agent Dosya İşlemleri (Bu Proje)\n" + "\n".join(bak_lines))
 
         # 6. Approved Skills catalog (names only — ultra compact)
         try:
@@ -2867,15 +3056,15 @@ class StudioBackend:
                 raise ValueError(f"Seçilen Danışman hesabı ({acc.label}) ücretli API kullanıyor; 'API İzni' seçeneğini onaylayın.")
 
         ask_id = "obs-" + str(uuid4())[:8]
+        use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(prompt)
         ref = self.collect_reference_context(project, include_files)
-        snapshot = self._build_observer_project_snapshot(project, include_files=include_files)
+        snapshot = self._build_observer_project_snapshot(project, include_files=include_files, use_brain=use_brain)
         with self._lock:
             hist = self.observer_history.setdefault(project, [])
             hist.append({"id": ask_id + "-u", "role": "user", "text": prompt, "at": int(time.time())})
             recent = hist[-6:]
 
         transcript = "\n".join(f"{'Kullanıcı' if m['role'] == 'user' else 'Danışman'}: {m['text'][:900]}" for m in recent)
-        use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(prompt)
         if use_brain:
             mem_block, _ = self.memory.build_context_block(project, None)
             brain_block, _ = self.brain.retrieve_context(prompt, project=project)
@@ -3635,7 +3824,7 @@ def make_handler(backend: StudioBackend):
                     root_item = backend.pc_fs.add_root(
                         str(body.get("path") or ""),
                         label=str(body.get("label") or ""),
-                        read_only=bool(body.get("read_only", False)),
+                        read_only=bool(body.get("read_only", True)),
                     )
                     backend.sse.publish("agent_fs_updated", {"root_id": root_item["id"]})
                     self._send_json({"root": root_item, "roots": backend.pc_fs.list_roots()})
@@ -3659,8 +3848,16 @@ def make_handler(backend: StudioBackend):
 
                 if path.startswith("/api/agent/backups/") and path.endswith("/undo"):
                     bid = urllib.parse.unquote(path[len("/api/agent/backups/") : -len("/undo")])
-                    undone = backend.pc_fs.undo_backup(bid)
-                    backend.sse.publish("agent_fs_updated", {"undone": bid})
+                    try:
+                        undone = backend.pc_fs.undo_backup(
+                            bid,
+                            force=bool(body.get("force", False)),
+                            save_copy=bool(body.get("save_copy", False)),
+                        )
+                    except UndoConflictError as c_exc:
+                        self._send_json({"error": str(c_exc), "conflict": True, **c_exc.details}, 409)
+                        return
+                    backend.sse.publish("agent_fs_updated", {"undone": bid, "action": undone.get("action")})
                     self._send_json({"result": undone, "backups": backend.pc_fs.list_backups()})
                     return
 

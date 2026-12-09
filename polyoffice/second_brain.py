@@ -1122,7 +1122,13 @@ class SecondBrain:
                 related = self._find_related_slugs(self.db, sentence, project=project, exclude_slug=hub_slug, limit=3)
 
             link_suffix = (" · " + " ".join(f"[[{sl}]]" for sl in related)) if related else ""
-            bullet = f"- {sentence}{link_suffix}"
+            stamp = time.strftime("%Y-%m-%d", time.localtime())
+            prov_parts = [stamp, kind]
+            if project:
+                prov_parts.append(f"proje:{project}")
+            if chat_id:
+                prov_parts.append(f"sohbet:{chat_id[:8]}")
+            bullet = f"- {sentence}{link_suffix} _({' · '.join(prov_parts)})_"
 
             try:
                 if existing:

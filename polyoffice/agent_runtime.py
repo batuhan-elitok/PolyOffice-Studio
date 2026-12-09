@@ -112,6 +112,8 @@ class AgentRunResult:
     workspace_files: list[str] = field(default_factory=list)
     scratchpad: list[str] = field(default_factory=list)
     stopped_reason: str = "completed"
+    next_step: int = 1
+    steps_executed: int = 0
 
 
 class AgentToolRegistry:
@@ -142,7 +144,7 @@ class AgentToolRegistry:
         target = self.workspace.path(project, clean)
         return clean, target
 
-    def catalog_prompt(self, *, project: str, language: str = "tr") -> str:
+    def catalog_prompt(self, *, project: str, language: str = "tr", use_brain: bool = True) -> str:
         roots = self.pc_fs.list_roots()
         is_en = (language or "tr").lower().startswith("en")
         if roots:
@@ -190,6 +192,13 @@ class AgentToolRegistry:
                 )
 
         if is_en:
+            brain_lines = (
+                '14. `brain_search` — args: `{"query":"<query>"}` — Search Second Brain (Global + project) notes.\n'
+                '15. `brain_read` — args: `{"slug":"<note-slug>"}` — Read full Second Brain note.\n'
+                '16. `brain_save` — args: `{"title":"<title>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","tags":["tag"]}` — Save note to Second Brain.\n\n'
+                if use_brain
+                else "(Second Brain is DISABLED for this task — do not attempt to read or write Second Brain memory notes.)\n\n"
+            )
             return (
                 "## AVAILABLE TOOLS (PolyOffice Universal Agent Protocol)\n"
                 "To invoke a tool, output ONLY the following block (one tool per step):\n"
@@ -197,26 +206,31 @@ class AgentToolRegistry:
                 '{"tool":"tool_name","args":{...}}\n'
                 "<<<END_TOOL_CALL>>>\n"
                 + ws_block
-                + "\nExternal PC & Second Brain Tools:\n"
-                '7. `fs_roots` — args: `{}` — List allowlisted external PC folders.\n'
+                + ("\nExternal PC & Second Brain Tools:\n" if use_brain else "\nExternal PC Tools:\n")
+                + '7. `fs_roots` — args: `{}` — List allowlisted external PC folders.\n'
                 '8. `fs_list` — args: `{"path":"<folder>","max_entries":80}` — List external folder contents.\n'
                 '9. `fs_search` — args: `{"path":"<folder>","query":"<text>","glob":"*"}` — Search files & text.\n'
                 '10. `fs_read` — args: `{"path":"<file>","start_line":1,"end_line":220}` — Read external file lines.\n'
                 '11. `fs_edit` — args: `{"path":"<file>","target":"<old>","replacement":"<new>","replace_all":false}` — Edit external file (auto Undo backup).\n'
                 '12. `fs_write` — args: `{"path":"<file>","content":"<full content>"}` — Write external file (auto Undo backup).\n'
                 '13. `fs_mkdir` — args: `{"path":"<folder>"}` — Create external subfolder.\n'
-                '14. `brain_search` — args: `{"query":"<query>"}` — Search Second Brain (Global + project) notes.\n'
-                '15. `brain_read` — args: `{"slug":"<note-slug>"}` — Read full Second Brain note.\n'
-                '16. `brain_save` — args: `{"title":"<title>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","tags":["tag"]}` — Save note to Second Brain.\n\n'
-                f"Allowlisted External PC Folders:\n{roots_lines}\n"
-                f"Active Project: {project}\n\n"
-                "Rules:\n"
+                + brain_lines
+                + f"Allowlisted External PC Folders:\n{roots_lines}\n"
+                + f"Active Project: {project}\n\n"
+                + "Rules:\n"
                 "- When asked to create/edit/build files in the project, use `ws_write`/`ws_edit`/`ws_read` directly!\n"
                 "- Always read an existing file (`ws_read`/`fs_read`) before editing it.\n"
                 "- Never touch credentials or system files.\n"
                 "- When finished, reply WITHOUT `<<<TOOL_CALL>>>` in crisp, clear English Markdown summarizing what you built or changed."
             )
 
+        brain_lines_tr = (
+            '14. `brain_search` — args: `{"query":"<sorgu>"}` — 2. Beyin (Global + proje) notlarında ara.\n'
+            '15. `brain_read` — args: `{"slug":"<not-slug>"}` — 2. Beyin notunun tam içeriğini oku.\n'
+            '16. `brain_save` — args: `{"title":"<başlık>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","tags":["etiket"]}` — 2. Beyin\'e kalıcı not ekle.\n\n'
+            if use_brain
+            else "(Bu görev için 2. Beyin KAPALI — hafıza notlarını okuma veya kaydetme araçları devre dışıdır.)\n\n"
+        )
         return (
             "## KULLANABİLECEĞİN ARAÇLAR (PolyOffice Evrensel Agent Protokolü)\n"
             "Bir araç çalıştırmak istediğinde YALNIZCA aşağıdaki bloğu döndür (tek adımda tek araç):\n"
@@ -224,20 +238,18 @@ class AgentToolRegistry:
             '{"tool":"arac_adi","args":{...}}\n'
             "<<<END_TOOL_CALL>>>\n"
             + ws_block
-            + "\nHarici PC & 2. Beyin Araçları:\n"
-            '7. `fs_roots` — args: `{}` — İzinli harici PC klasörlerini listele.\n'
+            + ("\nHarici PC & 2. Beyin Araçları:\n" if use_brain else "\nHarici PC Araçları:\n")
+            + '7. `fs_roots` — args: `{}` — İzinli harici PC klasörlerini listele.\n'
             '8. `fs_list` — args: `{"path":"<klasör>","max_entries":80}` — Harici klasör içeriğini listele.\n'
             '9. `fs_search` — args: `{"path":"<klasör>","query":"<metin>","glob":"*"}` — Dosya adı ve içerik ara.\n'
             '10. `fs_read` — args: `{"path":"<dosya>","start_line":1,"end_line":220}` — Harici dosyadan satır oku.\n'
             '11. `fs_edit` — args: `{"path":"<dosya>","target":"<eski metin>","replacement":"<yeni metin>","replace_all":false}` — Harici dosyada hedefli düzenleme yap (otomatik Geri Al yedeği).\n'
             '12. `fs_write` — args: `{"path":"<dosya>","content":"<tam içerik>"}` — Harici dosya oluştur/yaz (otomatik Geri Al yedeği).\n'
             '13. `fs_mkdir` — args: `{"path":"<klasör>"}` — Harici alt klasör oluştur.\n'
-            '14. `brain_search` — args: `{"query":"<sorgu>"}` — 2. Beyin (Global + proje) notlarında ara.\n'
-            '15. `brain_read` — args: `{"slug":"<not-slug>"}` — 2. Beyin notunun tam içeriğini oku.\n'
-            '16. `brain_save` — args: `{"title":"<başlık>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","tags":["etiket"]}` — 2. Beyin\'e kalıcı not ekle.\n\n'
-            f"İzinli Harici PC Klasörleri:\n{roots_lines}\n"
-            f"Aktif Proje: {project}\n\n"
-            "Kurallar:\n"
+            + brain_lines_tr
+            + f"İzinli Harici PC Klasörleri:\n{roots_lines}\n"
+            + f"Aktif Proje: {project}\n\n"
+            + "Kurallar:\n"
             "- Kullanıcı aktif projede dosya oluşturmanı veya geliştirme yapmanı istediğinde doğrudan `ws_write`, `ws_edit`, `ws_read`, `ws_list` araçlarını kullan.\n"
             "- Mevcut bir dosyayı düzenlemeden önce mutlaka `ws_read` veya `fs_read` ile güncel içeriğini oku.\n"
             "- Yalnızca proje çalışma alanı ve izinli klasörler içinde çalış; sistem/şifre dosyalarına dokunma.\n"
@@ -253,6 +265,7 @@ class AgentToolRegistry:
         run_id: str,
         model: str,
         account_label: str,
+        use_brain: bool = True,
     ) -> tuple[bool, dict, str]:
         """Run one validated tool call. Returns `(ok, result_dict, short_human_summary)`."""
         t = (tool or "").strip().lower()
@@ -411,6 +424,13 @@ class AgentToolRegistry:
                 res = self.pc_fs.make_dir(str(a.get("path") or ""), run_id=run_id, model=model)
                 return True, res, f"Klasör oluşturuldu: {res['path']}"
 
+            if t in ("brain_search", "brain_read", "brain_save") and not use_brain:
+                return (
+                    False,
+                    {"error": "2. Beyin bu görev için kapalı; hafıza araçları kullanılamaz."},
+                    "Engellendi: 2. Beyin bu görevde kapalı.",
+                )
+
             if t == "brain_search":
                 q = str(a.get("query") or "").strip()
                 notes = self.brain.list_notes(project=project, query=q, limit=8)
@@ -479,6 +499,8 @@ class UniversalAgentRunner:
         initial_backups: list[dict] | None = None,
         initial_workspace_files: list[str] | None = None,
         language: str = "tr",
+        use_brain: bool = True,
+        start_step: int | None = None,
     ) -> AgentRunResult:
         rid = run_id or ("agent-" + str(uuid4())[:8])
         limit = max(1, min(HARD_MAX_STEPS, int(max_steps or DEFAULT_MAX_STEPS)))
@@ -497,24 +519,23 @@ class UniversalAgentRunner:
             lead_inst = (
                 "You are PolyOffice Studio's autonomous Universal Agent. "
                 "Analyze the task step-by-step, develop files directly inside the active project workspace (`ws_*`) "
-                "or allowlisted PC folders (`fs_*`) and use Second Brain (`brain_*`) as needed. "
-                "Verify every step and reply with clear English Markdown.\n\n"
+                + ("or allowlisted PC folders (`fs_*`) and use Second Brain (`brain_*`) as needed. " if use_brain else "or allowlisted PC folders (`fs_*`). ")
+                + "Verify every step and reply with clear English Markdown.\n\n"
             )
         else:
             lead_inst = (
                 "Sen PolyOffice Studio'nun otonom Evrensel Agent'ısın. "
                 "Verilen görevi adım adım analiz et, gerektiğinde aktif proje çalışma alanında (`ws_*`) doğrudan dosya "
-                "oluşturup düzenle, izinli harici PC klasörlerini (`fs_*`) veya 2. Beyin'i (`brain_*`) kullan ve "
-                "her işlemin sonucunu doğrulayarak net Türkçe Markdown yanıt ver.\n\n"
+                + ("oluşturup düzenle, izinli harici PC klasörlerini (`fs_*`) veya 2. Beyin'i (`brain_*`) kullan ve " if use_brain else "oluşturup düzenle, izinli harici PC klasörlerini (`fs_*`) kullan ve ")
+                + "her işlemin sonucunu doğrulayarak net Türkçe Markdown yanıt ver.\n\n"
             )
         instruction = (
             lead_inst
-            + self.tools.catalog_prompt(project=project, language=language)
+            + self.tools.catalog_prompt(project=project, language=language, use_brain=use_brain)
             + (f"\n\n{skills_notice}" if skills_notice else "")
             + "\n\n"
             + MEMORY_FENCE_NOTICE
-            + "\n"
-            + BRAIN_FENCE_NOTICE
+            + (f"\n{BRAIN_FENCE_NOTICE}" if use_brain else "")
         )
 
         scratchpad: list[str] = list(initial_scratchpad or [])
@@ -529,10 +550,12 @@ class UniversalAgentRunner:
         stopped_reason = "completed"
         last_failed_sig: tuple[str, str] | None = None
         repeat_fail_count = 0
-        start_step = len(steps_trace) + 1
-        end_step = start_step + limit - 1
+        eff_start_step = max(1, int(start_step)) if start_step is not None else (len(steps_trace) + 1)
+        end_step = eff_start_step + limit - 1
+        last_completed_step = eff_start_step - 1
+        steps_executed = 0
 
-        for step_idx in range(start_step, end_step + 1):
+        for step_idx in range(eff_start_step, end_step + 1):
             if pause_ev.is_set() or cancel_ev.is_set():
                 stopped_reason = "paused" if pause_ev.is_set() else "cancelled"
                 if steps_trace:
@@ -647,6 +670,7 @@ class UniversalAgentRunner:
                 run_id=rid,
                 model=actual_model,
                 account_label=account.label,
+                use_brain=use_brain,
             )
 
             step_record = {
@@ -661,6 +685,8 @@ class UniversalAgentRunner:
                 "diff": (tool_res.get("diff") or "")[:3000],
             }
             steps_trace.append(step_record)
+            last_completed_step = step_idx
+            steps_executed += 1
 
             if ok and tool_res.get("workspace_path"):
                 wp = str(tool_res["workspace_path"])
@@ -734,4 +760,6 @@ class UniversalAgentRunner:
             workspace_files=workspace_files,
             scratchpad=scratchpad[-12:],
             stopped_reason=stopped_reason,
+            next_step=last_completed_step + 1,
+            steps_executed=steps_executed,
         )

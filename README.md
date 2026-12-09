@@ -41,9 +41,9 @@ Most people jump between separate browser tabs for ChatGPT, Gemini, Claude, and 
 #### 4. Full Control Mid-Task: Pause, Resume & Finish
 - Never feel trapped watching a long task run. You can **⏸ Pause** an Agent or Multi-Agent Team at any moment, review progress, and **▶ Resume** right where it stopped — or **⏹ Finish & Close** cleanly while keeping all results produced so far.
 
-#### 5. 29 Ready-to-Use Skills & Unlimited Skill Stacking
+#### 5. 29 Ready-to-Use Skills & Flexible Skill Stacking
 - Includes **29 curated Skill modules** (covering structured *Superpowers* workflows like brainstorming, systematic debugging, TDD, security audits, Unity game dev, API design, UI/UX, and friendly everyday assistant styles) organized into **6 clear categories**.
-- Attach **as many Skills as you want** to any chat or Agent task, or create your own reusable Skills inside the studio.
+- Attach up to **200 Skills per chat** (automatically packed within the 48 KB active prompt context budget, with a clear UI notice if any Skill is skipped), or create your own reusable Skills inside the studio.
 
 #### 6. Project Organization, Built-in Advisor & Bilingual UI
 - **Multiple chats inside every project:** Keep separate threads for architecture, backend, UI, or experiments inside the same project — all sharing the same workspace files and project memory.
@@ -131,9 +131,9 @@ Günümüzde çoğu kişi ChatGPT, Gemini, Claude ve yerel yapay zeka modelleri 
 #### 4. Görev Ortada İken Tam Kontrol: Duraklat, Devam Et & Bitir
 - Uzun süren bir Agent veya Ekip görevini istediğin anda **⏸ Duraklat** ile kesebilir, yapılanları inceleyip **▶ Devam Et** diyerek tam kaldığı adımdan sürdürebilir veya **⏹ Bitir & Kapat** ile o ana kadar üretilen sonuçları koruyarak kapatabilirsin.
 
-#### 5. 29 Hazır Skill Kütüphanesi & Sınırsız Skill Ekleme
+#### 5. 29 Hazır Skill Kütüphanesi & Esnek Skill Birleştirme
 - Beyin fırtınası, sistematik hata ayıklama, test odaklı geliştirme, güvenlik denetimi, Unity oyun geliştirme, arayüz tasarımı ve samimi günlük asistan gibi **6 kategoriye ayrılmış 29 hazır Skill** uygulamayla birlikte gelir.
-- Bir sohbete veya Agent görevine **sınırsız sayıda Skill** bağlayabilir, kendi özel Skill'lerini de oluşturup onaylayabilirsin.
+- Bir sohbete veya Agent görevine **200'e kadar Skill** bağlayabilir (doğrudan sohbette 48 KB aktif bağlam bütçesine göre sıralanır, bütçe aşılırsa arayüz hangi Skill'in atlandığını açıkça bildirir), kendi özel Skill'lerini de oluşturup onaylayabilirsin.
 
 #### 6. Proje İçi Çoklu Sohbet, Salt-Okunur Danışman & Çift Dil (`TR | EN`)
 - **Her projede ayrı sohbet başlıkları:** Aynı proje içinde mimari, arayüz, hata ayıklama gibi ayrı sohbetler aç; hepsi ortak proje dosyalarını ve ortak hafızayı paylaşsın.
