@@ -1,3 +1,0 @@
-# Yeniden üretme
-
-Özgün v0.9.0 ve v0.9.5 paketlerini ayrı klasörlere çıkar. Aşağıdaki scriptleri güvenilir eski sürüm kökünden `python -B -c "exec(open(r'<...>/create_old.py', encoding='utf-8').read())" <yeni-geçici-klasör>/v090` ve ikinci sürüm için `v095` ile çalıştır. Sonra yeni sürüm kökünde `python -B -c "exec(open(r'<...>/upgrade.py', encoding='utf-8').read())" <yeni-geçici-klasör>` çalıştır. Eski sürümler sentetik sağlayıcıyla veritabanı üretir; yeni sürüm kopyalar üzerinde çalışır. Üretim verisi, gerçek OAuth veya model çağrısı kullanılmaz. Eski paketleri kullanıcıdan temin et; bu yeni pakette eski kaynak kod yoktur.

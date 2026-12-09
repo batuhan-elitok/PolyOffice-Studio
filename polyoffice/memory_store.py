@@ -533,6 +533,34 @@ class MemoryStore:
             updated = conn.execute("SELECT * FROM chat_message WHERE id=?", (row["id"],)).fetchone()
             return self._serialize_message(updated)
 
+    def update_message_meta(self, message_id: str, meta_patch: dict, *, content: str | None = None) -> dict | None:
+        mid = str(message_id or "").strip()
+        if not mid:
+            return None
+        with self._tx() as conn:
+            row = conn.execute("SELECT * FROM chat_message WHERE id=?", (mid,)).fetchone()
+            if not row:
+                return None
+            try:
+                cur_meta = json.loads(row["meta_json"] or "{}")
+            except ValueError:
+                cur_meta = {}
+            if not isinstance(cur_meta, dict):
+                cur_meta = {}
+            cur_meta.update(meta_patch or {})
+            meta_json = json.dumps(cur_meta, ensure_ascii=False)
+            reject_credentials(meta_json)
+            new_content = row["content"] if content is None else str(content)[:MAX_MESSAGE_CONTENT_LEN]
+            if content is not None:
+                reject_credentials(new_content)
+            conn.execute(
+                "UPDATE chat_message SET content=?, meta_json=? WHERE id=?",
+                (new_content, meta_json, mid),
+            )
+            conn.execute("UPDATE chat_thread SET updated_at=? WHERE id=?", (int(time.time()), row["chat_id"]))
+            updated = conn.execute("SELECT * FROM chat_message WHERE id=?", (mid,)).fetchone()
+            return self._serialize_message(updated)
+
     def find_chat_by_job(self, job_id: str) -> str | None:
         jid = str(job_id or "").strip()
         if not jid:

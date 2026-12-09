@@ -172,11 +172,18 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
 class PCFilesystemGuard:
     """Allowlisted PC file access with automatic Undo backups and immutable Audit Log."""
 
-    def __init__(self, base_dir: Path | str, *, extra_forbidden: tuple[Path, ...] = ()):
+    def __init__(
+        self,
+        base_dir: Path | str,
+        *,
+        extra_forbidden: tuple[Path, ...] = (),
+        workspace_base: Path | str | None = None,
+    ):
         self.base_dir = Path(base_dir).resolve()
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self.backup_dir = self.base_dir / "agent_backups"
         self.backup_dir.mkdir(parents=True, exist_ok=True)
+        self.workspace_base = Path(workspace_base).resolve() if workspace_base is not None else None
         self.db_path = self.base_dir / "agent-fs.sqlite"
         self._lock = threading.RLock()
         self.db = sqlite3.connect(self.db_path, check_same_thread=False)
@@ -654,6 +661,72 @@ class PCFilesystemGuard:
             "can_undo": True,
         }
 
+    def _record_backup_and_delete(
+        self,
+        target: Path,
+        *,
+        op: str = "ws_delete",
+        run_id: str = "",
+        model: str = "",
+        account_label: str = "",
+    ) -> dict:
+        if not target.exists() or not target.is_file():
+            raise FileNotFoundError(f"Silinecek dosya bulunamadı: {target}")
+        if target.stat().st_size > MAX_WRITE_BYTES * 2:
+            raise ValueError("Silinecek dosya yedekleme sınırını aşıyor.")
+        old_bytes = target.read_bytes()
+        if b"\x00" in old_bytes[:4096]:
+            raise ValueError("İkili (binary) dosya bu araçla silinemez.")
+        old_text = old_bytes.decode("utf-8", errors="replace")
+        bid = "bak-" + str(uuid4())[:12]
+        backup_name = f"{bid}.bak"
+        _atomic_write_bytes(self.backup_dir / backup_name, old_bytes)
+        target.unlink()
+
+        diff_lines = list(
+            difflib.unified_diff(
+                old_text.splitlines(),
+                [],
+                fromfile=f"a/{target.name}",
+                tofile="/dev/null",
+                lineterm="",
+                n=2,
+            )
+        )
+        diff_text = "\n".join(diff_lines)[:MAX_DIFF_CHARS]
+        old_sha = _sha_bytes(old_bytes)
+        now = int(time.time())
+        with self._tx() as conn:
+            conn.execute(
+                """INSERT INTO fs_backup(
+                       id, run_id, path, op, existed_before, backup_file, old_sha256, new_sha256,
+                       diff_text, undone, model, account_label, created_at, undone_at
+                   ) VALUES(?,?,?,?,1,?,?,?,?,0,?,?,?,0)""",
+                (
+                    bid,
+                    run_id[:60],
+                    str(target),
+                    op,
+                    backup_name,
+                    old_sha,
+                    "",
+                    diff_text,
+                    str(model)[:120],
+                    str(account_label)[:120],
+                    now,
+                ),
+            )
+        self._log_audit(op, str(target), "ok", f"backup={bid} deleted", run_id=run_id, model=model)
+        return {
+            "backup_id": bid,
+            "path": str(target),
+            "op": op,
+            "existed_before": True,
+            "deleted": True,
+            "diff": diff_text,
+            "can_undo": True,
+        }
+
     def edit_file(
         self,
         raw_path: str,
@@ -771,7 +844,13 @@ class PCFilesystemGuard:
             if row["undone"]:
                 raise ValueError("Bu değişiklik zaten geri alındı.")
 
-        target, _ = self.resolve_allowed_path(row["path"], write=True)
+        if str(row["op"] or "").startswith("ws_") and self.workspace_base is not None:
+            cand = Path(row["path"]).resolve()
+            if not _path_within(cand, self.workspace_base) or _is_reparse_or_symlink(cand):
+                raise PermissionError("Proje çalışma alanı yedeği güvenli dizin dışında.")
+            target = cand
+        else:
+            target, _ = self.resolve_allowed_path(row["path"], write=True)
         if row["existed_before"]:
             bak_path = (self.backup_dir / Path(row["backup_file"]).name).resolve()
             if self.backup_dir not in bak_path.parents or not bak_path.is_file():

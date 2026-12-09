@@ -109,48 +109,138 @@ class AgentRunResult:
     steps: list[dict] = field(default_factory=list)
     backups: list[dict] = field(default_factory=list)
     brain_notes_saved: list[dict] = field(default_factory=list)
+    workspace_files: list[str] = field(default_factory=list)
+    scratchpad: list[str] = field(default_factory=list)
     stopped_reason: str = "completed"
 
 
 class AgentToolRegistry:
-    """Extensible tool catalog shared across all AI models (PC FS, Second Brain, future Mail & MCP)."""
+    """Extensible tool catalog shared across all AI models (Project Workspace, PC FS, Second Brain)."""
 
-    def __init__(self, pc_fs: PCFilesystemGuard, brain: SecondBrain):
+    def __init__(self, pc_fs: PCFilesystemGuard, brain: SecondBrain, workspace=None):
         self.pc_fs = pc_fs
         self.brain = brain
+        self.workspace = workspace
 
-    def catalog_prompt(self, *, project: str) -> str:
+    def _ws_prepare_target(self, project: str, rel: str, *, create_parents: bool = False) -> tuple[str, Path]:
+        if self.workspace is None:
+            raise ValueError("Proje çalışma alanı (workspace) bağlı değil.")
+        clean = str(rel or "").strip().replace("\\", "/").lstrip("/")
+        if not clean:
+            raise ValueError("Göreli dosya yolu boş olamaz (ör: src/main.py).")
+        from .workspace import components, _check
+        parts = components(clean)
+        root = self.workspace.root(project)
+        cur = root
+        for part in parts[:-1]:
+            cur = cur / part
+            info = _check(cur)
+            if info is None:
+                if not create_parents:
+                    raise ValueError(f"Üst klasör bulunamadı: {'/'.join(parts[:-1])}")
+                cur.mkdir(exist_ok=False)
+        target = self.workspace.path(project, clean)
+        return clean, target
+
+    def catalog_prompt(self, *, project: str, language: str = "tr") -> str:
         roots = self.pc_fs.list_roots()
+        is_en = (language or "tr").lower().startswith("en")
         if roots:
             roots_lines = "\n".join(
-                f"  - {r['label']}: {r['path']} ({'SALT-OKUNUR' if r['read_only'] else 'OKU+YAZ · Otomatik Yedekli'})"
+                f"  - {r['label']}: {r['path']} ({'READ-ONLY' if r['read_only'] else 'READ+WRITE · Auto-Backup'})"
+                if is_en
+                else f"  - {r['label']}: {r['path']} ({'SALT-OKUNUR' if r['read_only'] else 'OKU+YAZ · Otomatik Yedekli'})"
                 for r in roots
             )
         else:
-            roots_lines = "  - (Henüz izinli PC klasörü eklenmedi; dosya işlemi gerekiyorsa kullanıcıya 'Agent & PC' ekranından klasör eklemesini söyle.)"
+            roots_lines = (
+                "  - (No external PC folders added yet; for project development use `ws_*` tools directly!)"
+                if is_en
+                else "  - (Henüz harici PC klasörü eklenmedi; aktif proje içinde geliştirme yapmak için doğrudan `ws_*` araçlarını kullan!)"
+            )
+
+        ws_block = ""
+        if self.workspace is not None:
+            try:
+                ws_entries = self.workspace.entries(project)
+                ws_preview = ", ".join(p + ("/" if d else "") for p, d in ws_entries[:25]) or ("(empty)" if is_en else "(boş)")
+            except Exception:
+                ws_preview = ""
+            if is_en:
+                ws_block = (
+                    "\nProject Workspace Tools (develop directly inside the active project — 1-click Undo enabled):\n"
+                    '1. `ws_list` — args: `{}` — List all files & folders inside the active project workspace.\n'
+                    '2. `ws_read` — args: `{"path":"src/main.py","start_line":1,"end_line":220}` — Read a project file.\n'
+                    '3. `ws_write` — args: `{"path":"src/main.py","content":"<full content>"}` — Create or update a project file (auto-creates parent dirs & Undo backup).\n'
+                    '4. `ws_edit` — args: `{"path":"src/main.py","target":"<old text>","replacement":"<new text>","replace_all":false}` — Targeted edit inside a project file (Undo backup).\n'
+                    '5. `ws_mkdir` — args: `{"path":"src/utils"}` — Create a folder inside the project workspace.\n'
+                    '6. `ws_delete` — args: `{"path":"old.py"}` — Delete a project file (creates Undo backup first).\n'
+                    f"Active Project Workspace Files: {ws_preview}\n"
+                )
+            else:
+                ws_block = (
+                    "\nProje İçi Geliştirme Araçları (aktif proje içinde doğrudan dosya oluştur/düzenle — 1-tık Geri Al destekli):\n"
+                    '1. `ws_list` — args: `{}` — Aktif projedeki tüm dosya ve klasörleri listele.\n'
+                    '2. `ws_read` — args: `{"path":"src/main.py","start_line":1,"end_line":220}` — Proje dosyasından satır oku.\n'
+                    '3. `ws_write` — args: `{"path":"src/main.py","content":"<tam içerik>"}` — Proje içinde yeni dosya oluştur veya üzerine yaz (üst klasörleri otomatik açar ve Geri Al yedeği alır).\n'
+                    '4. `ws_edit` — args: `{"path":"src/main.py","target":"<eski metin>","replacement":"<yeni metin>","replace_all":false}` — Proje dosyasında hedefli düzenleme yap (Geri Al yedeği alır).\n'
+                    '5. `ws_mkdir` — args: `{"path":"src/utils"}` — Proje içinde klasör oluştur.\n'
+                    '6. `ws_delete` — args: `{"path":"old.py"}` — Proje dosyasını yedekleyip sil.\n'
+                    f"Aktif Proje Çalışma Alanı Dosyaları: {ws_preview}\n"
+                )
+
+        if is_en:
+            return (
+                "## AVAILABLE TOOLS (PolyOffice Universal Agent Protocol)\n"
+                "To invoke a tool, output ONLY the following block (one tool per step):\n"
+                "<<<TOOL_CALL>>>\n"
+                '{"tool":"tool_name","args":{...}}\n'
+                "<<<END_TOOL_CALL>>>\n"
+                + ws_block
+                + "\nExternal PC & Second Brain Tools:\n"
+                '7. `fs_roots` — args: `{}` — List allowlisted external PC folders.\n'
+                '8. `fs_list` — args: `{"path":"<folder>","max_entries":80}` — List external folder contents.\n'
+                '9. `fs_search` — args: `{"path":"<folder>","query":"<text>","glob":"*"}` — Search files & text.\n'
+                '10. `fs_read` — args: `{"path":"<file>","start_line":1,"end_line":220}` — Read external file lines.\n'
+                '11. `fs_edit` — args: `{"path":"<file>","target":"<old>","replacement":"<new>","replace_all":false}` — Edit external file (auto Undo backup).\n'
+                '12. `fs_write` — args: `{"path":"<file>","content":"<full content>"}` — Write external file (auto Undo backup).\n'
+                '13. `fs_mkdir` — args: `{"path":"<folder>"}` — Create external subfolder.\n'
+                '14. `brain_search` — args: `{"query":"<query>"}` — Search Second Brain (Global + project) notes.\n'
+                '15. `brain_read` — args: `{"slug":"<note-slug>"}` — Read full Second Brain note.\n'
+                '16. `brain_save` — args: `{"title":"<title>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","tags":["tag"]}` — Save note to Second Brain.\n\n'
+                f"Allowlisted External PC Folders:\n{roots_lines}\n"
+                f"Active Project: {project}\n\n"
+                "Rules:\n"
+                "- When asked to create/edit/build files in the project, use `ws_write`/`ws_edit`/`ws_read` directly!\n"
+                "- Always read an existing file (`ws_read`/`fs_read`) before editing it.\n"
+                "- Never touch credentials or system files.\n"
+                "- When finished, reply WITHOUT `<<<TOOL_CALL>>>` in crisp, clear English Markdown summarizing what you built or changed."
+            )
 
         return (
             "## KULLANABİLECEĞİN ARAÇLAR (PolyOffice Evrensel Agent Protokolü)\n"
             "Bir araç çalıştırmak istediğinde YALNIZCA aşağıdaki bloğu döndür (tek adımda tek araç):\n"
             "<<<TOOL_CALL>>>\n"
             '{"tool":"arac_adi","args":{...}}\n'
-            "<<<END_TOOL_CALL>>>\n\n"
-            "Araç listesi:\n"
-            '1. `fs_roots` — args: `{}` — İzinli PC klasörlerini listele.\n'
-            '2. `fs_list` — args: `{"path":"<klasör>","max_entries":80}` — Klasör içeriğini listele.\n'
-            '3. `fs_search` — args: `{"path":"<klasör>","query":"<metin>","glob":"*"}` — Dosya adı ve içerik ara.\n'
-            '4. `fs_read` — args: `{"path":"<dosya>","start_line":1,"end_line":220}` — Dosyadan satır oku.\n'
-            '5. `fs_edit` — args: `{"path":"<dosya>","target":"<eski metin>","replacement":"<yeni metin>","replace_all":false}` — Hedefli düzenleme yap (otomatik Geri Al yedeği alır).\n'
-            '6. `fs_write` — args: `{"path":"<dosya>","content":"<tam içerik>"}` — Yeni dosya oluştur veya üzerine yaz (otomatik Geri Al yedeği alır).\n'
-            '7. `fs_mkdir` — args: `{"path":"<klasör>"}` — Alt klasör oluştur.\n'
-            '8. `brain_search` — args: `{"query":"<sorgu>"}` — 2. Beyin (Global + proje) notlarında ara.\n'
-            '9. `brain_read` — args: `{"slug":"<not-slug>"}` — 2. Beyin notunun tam içeriğini oku.\n'
-            '10. `brain_save` — args: `{"title":"<başlık>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","tags":["etiket"]}` — 2. Beyin\'e kalıcı not ekle.\n\n'
-            f"İzinli PC Klasörleri:\n{roots_lines}\n"
+            "<<<END_TOOL_CALL>>>\n"
+            + ws_block
+            + "\nHarici PC & 2. Beyin Araçları:\n"
+            '7. `fs_roots` — args: `{}` — İzinli harici PC klasörlerini listele.\n'
+            '8. `fs_list` — args: `{"path":"<klasör>","max_entries":80}` — Harici klasör içeriğini listele.\n'
+            '9. `fs_search` — args: `{"path":"<klasör>","query":"<metin>","glob":"*"}` — Dosya adı ve içerik ara.\n'
+            '10. `fs_read` — args: `{"path":"<dosya>","start_line":1,"end_line":220}` — Harici dosyadan satır oku.\n'
+            '11. `fs_edit` — args: `{"path":"<dosya>","target":"<eski metin>","replacement":"<yeni metin>","replace_all":false}` — Harici dosyada hedefli düzenleme yap (otomatik Geri Al yedeği).\n'
+            '12. `fs_write` — args: `{"path":"<dosya>","content":"<tam içerik>"}` — Harici dosya oluştur/yaz (otomatik Geri Al yedeği).\n'
+            '13. `fs_mkdir` — args: `{"path":"<klasör>"}` — Harici alt klasör oluştur.\n'
+            '14. `brain_search` — args: `{"query":"<sorgu>"}` — 2. Beyin (Global + proje) notlarında ara.\n'
+            '15. `brain_read` — args: `{"slug":"<not-slug>"}` — 2. Beyin notunun tam içeriğini oku.\n'
+            '16. `brain_save` — args: `{"title":"<başlık>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","tags":["etiket"]}` — 2. Beyin\'e kalıcı not ekle.\n\n'
+            f"İzinli Harici PC Klasörleri:\n{roots_lines}\n"
             f"Aktif Proje: {project}\n\n"
             "Kurallar:\n"
-            "- Bir dosyayı düzenlemeden önce mutlaka `fs_read` ile güncel içeriğini oku.\n"
-            "- Yalnızca izinli klasörler içinde çalış; sistem/şifre dosyalarına dokunma.\n"
+            "- Kullanıcı aktif projede dosya oluşturmanı veya geliştirme yapmanı istediğinde doğrudan `ws_write`, `ws_edit`, `ws_read`, `ws_list` araçlarını kullan.\n"
+            "- Mevcut bir dosyayı düzenlemeden önce mutlaka `ws_read` veya `fs_read` ile güncel içeriğini oku.\n"
+            "- Yalnızca proje çalışma alanı ve izinli klasörler içinde çalış; sistem/şifre dosyalarına dokunma.\n"
             "- Görev tamamlandığında `<<<TOOL_CALL>>>` bloğu OLMADAN, yaptığın değişiklikleri ve sonucu net Türkçe Markdown ile raporla."
         )
 
@@ -168,6 +258,98 @@ class AgentToolRegistry:
         t = (tool or "").strip().lower()
         a = args if isinstance(args, dict) else {}
         try:
+            # --- Active Project Workspace Tools (in-project AI development) ---
+            if t == "ws_list":
+                if self.workspace is None:
+                    raise ValueError("Proje çalışma alanı kullanılamıyor.")
+                entries = [
+                    {"path": rel, "is_dir": is_dir}
+                    for rel, is_dir in self.workspace.entries(project)[:200]
+                ]
+                return True, {"project": project, "entries": entries}, f"Proje dosyaları listelendi ({len(entries)} öğe)"
+
+            if t == "ws_read":
+                clean, _ = self._ws_prepare_target(project, str(a.get("path") or ""), create_parents=False)
+                text, digest_sha = self.workspace.read(project, clean)
+                lines = text.splitlines()
+                total = len(lines)
+                s_ln = max(1, int(a.get("start_line") or 1))
+                e_ln = min(total, max(s_ln, int(a.get("end_line") or (s_ln + 219))))
+                if e_ln - s_ln > 300:
+                    e_ln = s_ln + 300
+                excerpt = "\n".join(f"{i}: {lines[i - 1]}" for i in range(s_ln, e_ln + 1)) if total else ""
+                if excerpt:
+                    reject_credentials(excerpt)
+                return (
+                    True,
+                    {
+                        "workspace_path": clean,
+                        "total_lines": total,
+                        "start_line": s_ln,
+                        "end_line": e_ln,
+                        "sha256": digest_sha[:12],
+                        "content": excerpt,
+                    },
+                    f"Proje dosyası okundu: {clean} ({s_ln}-{e_ln}/{total})",
+                )
+
+            if t == "ws_write":
+                clean, target = self._ws_prepare_target(project, str(a.get("path") or ""), create_parents=True)
+                content = str(a.get("content") or "")
+                res = self.pc_fs._record_backup_and_write(
+                    target, content, op="ws_write", run_id=run_id, model=model, account_label=account_label
+                )
+                res["workspace_path"] = clean
+                verb = "Güncellendi" if res["existed_before"] else "Oluşturuldu"
+                return True, res, f"Proje dosyası {verb.lower()}: {clean} ({res['bytes']} B · yedek {res['backup_id']})"
+
+            if t == "ws_edit":
+                clean, target = self._ws_prepare_target(project, str(a.get("path") or ""), create_parents=False)
+                if not target.exists() or not target.is_file():
+                    raise FileNotFoundError(f"Proje dosyası bulunamadı: {clean}")
+                target_text = str(a.get("target") or "")
+                replacement = str(a.get("replacement") or "")
+                replace_all = bool(a.get("replace_all", False))
+                if not target_text:
+                    raise ValueError("Değiştirilecek hedef metin (target) boş olamaz.")
+                raw = target.read_bytes()
+                if b"\x00" in raw[:4096]:
+                    raise ValueError("İkili dosya düzenlenemez.")
+                has_bom = raw.startswith(b"\xef\xbb\xbf")
+                orig_raw = (raw[3:] if has_bom else raw).decode("utf-8", errors="replace")
+                uses_crlf = "\r\n" in orig_raw
+                norm_orig = orig_raw.replace("\r\n", "\n")
+                norm_target = target_text.replace("\r\n", "\n")
+                norm_repl = replacement.replace("\r\n", "\n")
+                count = norm_orig.count(norm_target)
+                if count == 0:
+                    raise ValueError("Hedef metin proje dosyasında bulunamadı; önce ws_read ile güncel içeriği okuyun.")
+                if count > 1 and not replace_all:
+                    raise ValueError(f"Hedef metin {count} kez geçiyor; daha geniş bağlam verin veya replace_all=true kullanın.")
+                updated_norm = norm_orig.replace(norm_target, norm_repl) if replace_all else norm_orig.replace(norm_target, norm_repl, 1)
+                updated = updated_norm.replace("\n", "\r\n") if uses_crlf else updated_norm
+                if has_bom:
+                    updated = "\ufeff" + updated
+                res = self.pc_fs._record_backup_and_write(
+                    target, updated, op="ws_edit", run_id=run_id, model=model, account_label=account_label
+                )
+                res["workspace_path"] = clean
+                res["replacements"] = count if replace_all else 1
+                return True, res, f"Proje dosyası düzenlendi: {clean} ({res['replacements']} değişiklik · yedek {res['backup_id']})"
+
+            if t == "ws_mkdir":
+                clean, target = self._ws_prepare_target(project, str(a.get("path") or ""), create_parents=True)
+                target.mkdir(exist_ok=True)
+                return True, {"workspace_path": clean, "created": True}, f"Proje klasörü oluşturuldu: {clean}"
+
+            if t == "ws_delete":
+                clean, target = self._ws_prepare_target(project, str(a.get("path") or ""), create_parents=False)
+                res = self.pc_fs._record_backup_and_delete(
+                    target, op="ws_delete", run_id=run_id, model=model, account_label=account_label
+                )
+                res["workspace_path"] = clean
+                return True, res, f"Proje dosyası silindi (yedekli): {clean} ({res['backup_id']})"
+
             if t == "fs_roots":
                 roots = self.pc_fs.list_roots()
                 return True, {"roots": roots}, f"{len(roots)} izinli klasör listelendi"
@@ -291,10 +473,18 @@ class UniversalAgentRunner:
         run_id: str | None = None,
         on_event: Callable[[dict], None] | None = None,
         cancel_event: threading.Event | None = None,
+        pause_event: threading.Event | None = None,
+        initial_steps: list[dict] | None = None,
+        initial_scratchpad: list[str] | None = None,
+        initial_backups: list[dict] | None = None,
+        initial_workspace_files: list[str] | None = None,
+        language: str = "tr",
     ) -> AgentRunResult:
         rid = run_id or ("agent-" + str(uuid4())[:8])
         limit = max(1, min(HARD_MAX_STEPS, int(max_steps or DEFAULT_MAX_STEPS)))
         cancel_ev = cancel_event or threading.Event()
+        pause_ev = pause_event or threading.Event()
+        is_en = (language or "tr").lower().startswith("en")
 
         def emit(payload: dict) -> None:
             if on_event is not None:
@@ -303,11 +493,23 @@ class UniversalAgentRunner:
                 except Exception:
                     pass
 
+        if is_en:
+            lead_inst = (
+                "You are PolyOffice Studio's autonomous Universal Agent. "
+                "Analyze the task step-by-step, develop files directly inside the active project workspace (`ws_*`) "
+                "or allowlisted PC folders (`fs_*`) and use Second Brain (`brain_*`) as needed. "
+                "Verify every step and reply with clear English Markdown.\n\n"
+            )
+        else:
+            lead_inst = (
+                "Sen PolyOffice Studio'nun otonom Evrensel Agent'ısın. "
+                "Verilen görevi adım adım analiz et, gerektiğinde aktif proje çalışma alanında (`ws_*`) doğrudan dosya "
+                "oluşturup düzenle, izinli harici PC klasörlerini (`fs_*`) veya 2. Beyin'i (`brain_*`) kullan ve "
+                "her işlemin sonucunu doğrulayarak net Türkçe Markdown yanıt ver.\n\n"
+            )
         instruction = (
-            "Sen PolyOffice Studio'nun otonom Evrensel Agent'ısın. "
-            "Verilen görevi adım adım analiz et, gerektiğinde izinli PC klasörlerindeki dosyaları okuyup düzenle "
-            "veya 2. Beyin'i kullan, her işlemin sonucunu doğrulayarak kullanıcıya net Türkçe Markdown yanıt ver.\n\n"
-            + self.tools.catalog_prompt(project=project)
+            lead_inst
+            + self.tools.catalog_prompt(project=project, language=language)
             + (f"\n\n{skills_notice}" if skills_notice else "")
             + "\n\n"
             + MEMORY_FENCE_NOTICE
@@ -315,9 +517,10 @@ class UniversalAgentRunner:
             + BRAIN_FENCE_NOTICE
         )
 
-        scratchpad: list[str] = []
-        steps_trace: list[dict] = []
-        backups_created: list[dict] = []
+        scratchpad: list[str] = list(initial_scratchpad or [])
+        steps_trace: list[dict] = list(initial_steps or [])
+        backups_created: list[dict] = list(initial_backups or [])
+        workspace_files: list[str] = list(initial_workspace_files or [])
         brain_saved: list[dict] = []
         thinking_chunks: list[str] = []
         total_usage = {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0}
@@ -326,11 +529,25 @@ class UniversalAgentRunner:
         stopped_reason = "completed"
         last_failed_sig: tuple[str, str] | None = None
         repeat_fail_count = 0
+        start_step = len(steps_trace) + 1
+        end_step = start_step + limit - 1
 
-        for step_idx in range(1, limit + 1):
-            if cancel_ev.is_set():
-                stopped_reason = "cancelled"
-                final_text = final_text or "Agent çalışması kullanıcı tarafından durduruldu."
+        for step_idx in range(start_step, end_step + 1):
+            if pause_ev.is_set() or cancel_ev.is_set():
+                stopped_reason = "paused" if pause_ev.is_set() else "cancelled"
+                if steps_trace:
+                    hdr = (
+                        ("Agent paused. You can resume right from here or close the task." if stopped_reason == "paused" else "Agent stopped and closed by user.")
+                        if is_en
+                        else ("Agent duraklatıldı. Kaldığı yerden devam edebilir veya görevi kapatabilirsin." if stopped_reason == "paused" else "Agent kullanıcı tarafından bitirilip kapatıldı.")
+                    )
+                    final_text = hdr + "\n\n" + "\n".join(f"- **#{s['step']} (`{s['tool']}`):** {s['summary']}" for s in steps_trace)
+                else:
+                    final_text = (
+                        ("Agent paused." if stopped_reason == "paused" else "Agent stopped.")
+                        if is_en
+                        else ("Agent duraklatıldı." if stopped_reason == "paused" else "Agent kullanıcı tarafından durduruldu.")
+                    )
                 break
 
             prompt_parts = [f"Proje: {project}"]
@@ -384,14 +601,20 @@ class UniversalAgentRunner:
                     cancel_event=cancel_ev,
                 )
             except ProviderCancelledError:
-                stopped_reason = "cancelled"
+                stopped_reason = "paused" if pause_ev.is_set() else "cancelled"
                 if steps_trace:
-                    final_text = (
-                        "Agent çalışması kullanıcı tarafından durduruldu. Durdurulana kadar tamamlanan adımlar:\n\n"
-                        + "\n".join(f"- **Adım {s['step']} (`{s['tool']}`):** {s['summary']}" for s in steps_trace)
+                    hdr = (
+                        ("Agent paused. Click **Resume** to continue right from this step or **Close** to finish." if stopped_reason == "paused" else "Agent stopped and closed by user. Completed steps:")
+                        if is_en
+                        else ("Agent duraklatıldı. Kaldığı yerden **Devam Et** veya görevi **Kapat** butonlarını kullanabilirsin. Tamamlanan adımlar:" if stopped_reason == "paused" else "Agent kullanıcı tarafından bitirilip kapatıldı. Tamamlanan adımlar:")
                     )
+                    final_text = hdr + "\n\n" + "\n".join(f"- **#{s['step']} (`{s['tool']}`):** {s['summary']}" for s in steps_trace)
                 else:
-                    final_text = "Agent çalışması kullanıcı tarafından durduruldu."
+                    final_text = (
+                        ("Agent paused before completing a step." if stopped_reason == "paused" else "Agent stopped by user.")
+                        if is_en
+                        else ("Agent henüz adım tamamlanmadan duraklatıldı." if stopped_reason == "paused" else "Agent çalışması kullanıcı tarafından durduruldu.")
+                    )
                 break
             actual_model = res.model or actual_model
             if res.thinking:
@@ -434,15 +657,22 @@ class UniversalAgentRunner:
                 "summary": human_summary,
                 "backup_id": tool_res.get("backup_id", ""),
                 "path": tool_res.get("path", ""),
+                "workspace_path": tool_res.get("workspace_path", ""),
                 "diff": (tool_res.get("diff") or "")[:3000],
             }
             steps_trace.append(step_record)
+
+            if ok and tool_res.get("workspace_path"):
+                wp = str(tool_res["workspace_path"])
+                if wp not in workspace_files:
+                    workspace_files.append(wp)
 
             if ok and tool_res.get("backup_id"):
                 backups_created.append(
                     {
                         "backup_id": tool_res["backup_id"],
-                        "path": tool_res.get("path", ""),
+                        "path": tool_res.get("workspace_path") or tool_res.get("path", ""),
+                        "workspace_path": tool_res.get("workspace_path", ""),
                         "op": tool_res.get("op", tool_name),
                         "diff": (tool_res.get("diff") or "")[:4000],
                     }
@@ -482,7 +712,7 @@ class UniversalAgentRunner:
                     + "\n".join(f"- **Adım {s['step']} (`{s['tool']}`):** {s['summary']}" for s in steps_trace)
                 )
                 break
-            if step_idx == limit:
+            if step_idx == end_step:
                 stopped_reason = "max_steps"
                 final_text = (
                     f"Agent maksimum adım sınırına ({limit}) ulaştı. Yapılan işlemler:\n\n"
@@ -494,12 +724,14 @@ class UniversalAgentRunner:
 
         return AgentRunResult(
             run_id=rid,
-            text=final_text or "Agent görevi tamamladı.",
+            text=final_text or ("Agent completed the task." if is_en else "Agent görevi tamamladı."),
             thinking="\n\n".join(thinking_chunks),
             model=actual_model,
             usage=total_usage,
             steps=steps_trace,
             backups=backups_created,
             brain_notes_saved=brain_saved,
+            workspace_files=workspace_files,
+            scratchpad=scratchpad[-12:],
             stopped_reason=stopped_reason,
         )

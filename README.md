@@ -1,6 +1,6 @@
 # PolyOffice Studio
 
-> **Local-first, multi-provider AI workspace for Windows** — uniting subscription CLIs, local LLMs, and budget-guarded APIs with a persistent **Second Brain**, an allowlisted **Universal PC Agent (with 1-click Undo)**, and a **Parallel Multi-Agent DAG Engine**.
+> **Local-first, multi-provider AI workstation for Windows** — uniting subscription CLIs, local LLMs, and budget-guarded APIs with **in-project AI coding**, **Pause / Resume / Close task control**, a persistent **Second Brain**, an allowlisted **Universal PC Agent (1-click Undo)**, a **Parallel Multi-Agent DAG Engine**, and full **EN / TR bilingual UI**.
 
 **[🇬🇧 English](#-english) · [🇹🇷 Türkçe](#-türkçe)**
 
@@ -13,45 +13,55 @@
 
 PolyOffice Studio is a desktop AI workstation that runs **100% locally on `127.0.0.1`** using **only the Python 3.11+ standard library** (zero required `pip` dependencies) and opens in a clean native Edge/Chrome app window.
 
-Instead of locking you into a single AI vendor or losing context whenever you switch models or accounts, PolyOffice Studio keeps your **project chats, shared memory, and Obsidian-compatible Second Brain** locally on your machine and lets any model pick up seamlessly right where another left off.
+Instead of locking you into a single AI vendor or losing context whenever you switch models or accounts, PolyOffice Studio keeps your **project files, multi-chat history, shared memory, and Obsidian-compatible Second Brain** locally on your machine — letting any model develop your project directly or pick up right where another model left off.
 
-### Key Features
+### Key Features (`v1.3.0`)
 
-1. **Three Seamless Work Modes (One Bottom Composer)**
-   - **💬 Direct Chat (`Sohbet`)**: Fast, low-token single-model chat with any connected provider (Gemini 4, Codex GPT, Claude 5.5, local Ollama, LM Studio, DeepSeek, OpenRouter, etc.). Switch models mid-thread without losing memory.
-   - **🤖 Universal PC Agent (`Agent`)**: A model-agnostic ReAct tool loop (`polyoffice/agent_runtime.py`, `polyoffice/pc_fs_tool.py`) that works even with local Ollama / LM Studio models. Reads, searches, creates, and edits files **only inside PC folders you explicitly allowlist** — with CRLF / UTF-8 BOM preservation, **automatic pre-edit backups, 1-click Undo**, and an append-only audit log.
-   - **⚡ Multi-Agent Team (`Ekip` — Parallel DAG)**: Automatic complexity-scaled planner + full manual team/task editor (`polyoffice/auto_planner.py`, `polyoffice/orchestrator.py`). Runs independent specialists in parallel across different AI providers, supports cross-model QA review, skips redundant synthesis on single-worker tasks, and stages multi-file outputs (up to 256 KB per file) with unified diffs before publishing.
+1. **Three Clear Work Modes (With Interactive Welcome Guide & Mode Tips)**
+   - **💬 Direct Chat (`Sohbet`)**: Fast, lowest-token single-model chat with any connected provider (Gemini, Codex GPT, Claude, local Ollama, LM Studio, DeepSeek, OpenRouter, etc.). Switch models mid-thread without losing memory.
+   - **🤖 Universal Agent (`Agent` — In-Project & PC)**: A model-agnostic ReAct tool loop (`polyoffice/agent_runtime.py`) that works even with local Ollama / LM Studio models:
+     - **Direct In-Project Development (`ws_*`)**: Ask the Agent to create, read, edit, organize, or delete files **directly inside the active PolyOffice project** — updates the File Explorer & built-in Code Editor live, shows clickable "Open in Editor" chips, and records **automatic 1-click Undo backups**.
+     - **Allowlisted External PC Folders (`fs_*`)**: Optionally allowlist external folders on your PC (with CRLF / UTF-8 BOM preservation, automatic pre-edit backups, 1-click Undo, and immutable audit logs).
+   - **⚡ Multi-Agent Team (`Ekip` — Parallel DAG)**: Automatic complexity-scaled planner + full manual team/task editor (`polyoffice/auto_planner.py`, `polyoffice/orchestrator.py`). Runs specialists in parallel across different providers, supports cross-model QA review, and lets you preview diffs or apply all generated files to your project in **1 click**.
 
-2. **App-Wide Second Brain (`2. Beyin`)**
-   - Stores notes as clean, portable **Obsidian-compatible Markdown (`.md`)** files organized in PARA folders (`00_Inbox`, `10_Projects`, `20_Areas`, `30_Resources`, `40_Archives`) with YAML frontmatter and `[[wikilink]]` support (`polyoffice/second_brain.py`).
-   - Powered by a local **SQLite FTS5 (BM25)** search index + 1-hop knowledge graph — requiring zero internet and zero extra API calls for retrieval.
-   - Supports strict `Global` vs `Project` scope isolation and two-way sync with external edits/moves/deletes made in Obsidian or VS Code.
+2. **Full Task Control — Pause, Resume & Finish/Close**
+   - **⏸ Pause (`Duraklat`)**: Safely interrupt an active **Agent** or **Multi-Agent Team** run without losing completed work — saves a durable checkpoint.
+   - **▶ Resume (`Devam Et`)**: Continue right from the paused step without redoing completed nodes or tool calls.
+   - **⏹ Finish & Close (`Bitir & Kapat`)**: Cleanly terminate any running or paused task and deliver all partial results to chat.
 
-3. **Multi-Provider Engine (Subscriptions · Local · API)**
-   - **Local Subscription CLIs (No extra API billing)**: Antigravity CLI (`agy` — Gemini 4 Neon/Carbon/Hydrogen & partner Claude 5.5), Codex CLI (`codex`), Gemini CLI (`gemini`), Claude Code CLI (`claude`).
-   - **Local & Universal OpenAI-Compatible Servers**: Local **Ollama** (`127.0.0.1`, 5-minute VRAM keep-alive), **LM Studio**, **vLLM**, **llama.cpp**, **DeepSeek**, **OpenRouter**, **Groq**, **Mistral**, or any custom OpenAI-compatible `/v1` endpoint.
-   - **Official Budget-Guarded APIs**: OpenAI, Anthropic, and Gemini REST/SSE APIs with explicit user confirmation and daily USD spending limits.
-   - **Model & Effort Policy Rules**: Block or allow specific model families, individual models, or reasoning effort tiers (`low`, `medium`, `high`, `xhigh`).
+3. **Seamless Bilingual Interface (`TR | EN`)**
+   - Switch instantly between **English** and **Turkish** from the topbar `TR | EN` switcher (zero reload, persisted locally).
+   - The active language is passed to Direct Chat, Universal Agent, and the Read-Only Observer so AI responses match your chosen UI language.
+   - Built-in **`?` Quick Start Guide** modal explains all modes, task controls, and keyboard shortcuts for first-time users.
 
-4. **Read-Only Project Observer (`Danışman`)**
-   - Always-available right sidebar where you can ask any model about your current project's chat history, past DAG jobs, 2. Beyin catalog, workspace files, allowed PC folders, recent Agent edits, and approved Skills — strictly read-only and strictly isolated per project.
+4. **App-Wide Second Brain (`2. Beyin`) & Shared Memory**
+   - Stores notes as portable **Obsidian-compatible Markdown (`.md`)** files organized in PARA folders (`00_Inbox`, `10_Projects`, `20_Areas`, `30_Resources`, `40_Archives`) with YAML frontmatter and `[[wikilink]]` support (`polyoffice/second_brain.py`).
+   - Local **SQLite FTS5 (BM25)** search index + 1-hop knowledge graph (zero internet, zero extra API calls).
+   - Strict `Global` vs `Project` scope isolation and two-way sync with external edits/moves/deletes in Obsidian or VS Code.
 
-5. **Security & Privacy First**
-   - Strict `127.0.0.1` loopback binding, per-launch random session token + `HttpOnly; SameSite=Strict` cookie (stripped from the URL bar automatically), Origin CSRF checks, and CSP headers.
-   - **Windows DPAPI** encrypted account/secret vault (`providers.dpapi`) — API keys are never written to SQLite, logs, or UI responses.
-   - Credential/secret leak blocker (`polyoffice/data_guard.py`) on prompts, outputs, Second Brain notes, and PC file reads/writes.
-   - Windows **Job Object** process-tree guard (`ProcessTreeGuard`) so stopped CLI processes never leave orphan tasks behind.
-   - Symlink/junction traversal protection and hardcoded system-folder blocks (`Windows`, `Program Files`, `.ssh`, browser profiles, etc.) for the PC Agent.
+5. **Multi-Provider Engine (Subscriptions · Local · API)**
+   - **Local Subscription CLIs (No extra API billing)**: Antigravity CLI (`agy`), Codex CLI (`codex`), Gemini CLI (`gemini`), Claude Code CLI (`claude`).
+   - **Local & Universal OpenAI-Compatible Servers**: Local **Ollama** (`127.0.0.1`), **LM Studio**, **vLLM**, **llama.cpp**, **DeepSeek**, **OpenRouter**, **Groq**, **Mistral**, or any OpenAI-compatible `/v1` endpoint.
+   - **Budget-Guarded Official APIs**: OpenAI, Anthropic, and Gemini APIs with explicit confirmation and daily USD caps.
+   - **Model & Effort Policy Rules**: Block or allow specific model families, individual models, or reasoning effort levels (`low`, `medium`, `high`, `xhigh`).
+
+6. **Read-Only Project Observer (`Danışman`)**
+   - Always-available right sidebar with full read-only visibility into the active project's chats, DAG jobs, Second Brain catalog, workspace files, PC roots, recent Agent edits, and approved Skills. Never modifies files.
+
+7. **Security & Privacy First**
+   - Strict `127.0.0.1` loopback binding, per-launch session token + `HttpOnly; SameSite=Strict` cookie (auto-stripped from URL), Origin CSRF checks, and CSP headers.
+   - **Windows DPAPI** encrypted secret vault (`providers.dpapi`) — API keys never touch SQLite, logs, or UI responses.
+   - Credential leak blocker (`polyoffice/data_guard.py`), Windows Job Object process-tree guard, and hardcoded system-folder + symlink/junction containment for the Agent.
 
 ### Requirements
 
 | Requirement | Details |
 | :--- | :--- |
-| **Operating System** | **Windows 10 / 11 (64-bit)** *(required for Windows DPAPI secret vault & Job Object process guard)* |
+| **Operating System** | **Windows 10 / 11 (64-bit)** *(for Windows DPAPI secret vault & Job Object process guard)* |
 | **Python** | **Python 3.11 or newer** |
-| **Python Dependencies** | **None required to run Studio** (100% Python standard library) |
+| **Python Dependencies** | **None required** (100% Python standard library) |
 | **Browser** | Microsoft Edge or Google Chrome (auto-opens in native app window; any modern browser works via the local URL) |
-| **AI Providers** | Optional — works offline immediately with built-in Mock mode, or connect Ollama / LM Studio / local CLIs / API keys |
+| **AI Providers** | Optional — works offline out of the box in Mock mode, or connect Ollama / LM Studio / local CLIs / API keys |
 
 ### Quick Start
 
@@ -68,49 +78,54 @@ Instead of locking you into a single AI vendor or losing context whenever you sw
      python -m polyoffice
      ```
    - **Isolated Sandbox / Test Mode** *(separate data directory, external AI calls disabled)*:
-     Double-click **`BASLAT_TEST.bat`** (or run `BASLAT_TEST.bat fresh` for a brand-new temp profile).
+     Double-click **`BASLAT_TEST.bat`** (or run `BASLAT_TEST.bat fresh` for a clean temporary profile).
 
 3. **Connect Your AI Models**
-   - Open the **Model** tab in the left sidebar.
-   - Click **Scan Local CLIs** to auto-detect installed `agy`, `codex`, `gemini`, `claude`, or local `Ollama` / `LM Studio` servers, or add an API / OpenAI-compatible provider manually.
+   - Open the **Models (`Model`)** tab and click **Scan Local CLIs** to detect installed CLIs or local `Ollama` / `LM Studio` servers, or add any custom API / OpenAI-compatible provider.
 
-4. **Enable PC Agent Folders (Optional)**
-   - Open the **Agent** tab and add only the specific folders you want the Agent to read or edit.
-   - Every file edit creates an automatic backup with a **1-click Undo (`Geri Al`)** button right in chat and in the Agent panel.
+4. **Start Developing Inside Your Project**
+   - Pick **🤖 Agent** on the Welcome screen and tell the AI to create or edit files inside your project (e.g., *"Create `src/app.py` and `tests/test_app.py`"*). Files appear live in the Explorer and Code Editor with **1-click Undo**.
 
 ### Running Tests
 
-All 910+ unit and integration tests run completely offline (loopback + synthetic mocks):
+All unit and integration tests run completely offline (loopback + synthetic mocks):
 
 ```powershell
 python -B -m unittest discover -s tests -p "test_*.py"
 ```
 
-Optional JavaScript syntax check (if Node.js is installed):
+Optional JavaScript syntax verification (requires Node.js):
 
 ```powershell
+node --check polyoffice/web_ui/i18n.js
 node --check polyoffice/web_ui/app.js
 ```
 
-> **Note on `requirements.txt`:** You do **not** need to run `pip install` to use PolyOffice Studio. `PyJWT[crypto]` in `requirements.txt` is only needed if you want to run the optional legacy OAuth test suite (`polyoffice/oauth.py`).
+> **Note on `requirements.txt`:** No `pip install` is required to run PolyOffice Studio. `PyJWT[crypto]` is only optional for running legacy OAuth unit tests.
 
 ### Project Layout
 
 ```text
-polyoffice/
-  web_server.py       # Local loopback HTTP + SSE server & desktop window launcher
-  __main__.py         # Entrypoint for `python -m polyoffice`
-  agent_runtime.py    # Model-agnostic ReAct Agent loop
-  pc_fs_tool.py       # Allowlisted PC filesystem guard, atomic undo & audit log
-  second_brain.py     # Obsidian-compatible Markdown vault + SQLite FTS5 + graph
-  memory_store.py     # Multi-chat threads & provider-independent project memory
-  auto_planner.py     # Complexity-scaled team planner & ModelPolicy engine
-  orchestrator.py     # Parallel multi-model DAG orchestrator & artifact staging
-  providers/          # Adapters: Antigravity, Codex, Gemini, Claude, Ollama, OpenAI-Compat, APIs
-  web_ui/             # Zero-build frontend (index.html, app.js, styles.css)
-tests/                # 910+ offline unit & integration tests
-samples/skills/       # Bundled sample SKILL.md modules
-docs/                 # Architecture specs & historical release reports
+PolyOffice-Studio/
+├── BASLAT.bat              # Windows 1-click launcher
+├── BASLAT_TEST.bat         # Isolated offline test launcher
+├── TEST.bat                # Unit test runner script
+├── requirements.txt        # Zero mandatory runtime dependencies
+├── docs/
+│   └── ARCHITECTURE.md     # System architecture & security specification
+├── polyoffice/
+│   ├── __main__.py         # Entrypoint for `python -m polyoffice`
+│   ├── web_server.py       # Loopback HTTP + SSE server & app window launcher
+│   ├── agent_runtime.py    # Universal ReAct Agent loop (ws_* + fs_* + brain + pause/resume)
+│   ├── pc_fs_tool.py       # Allowlisted filesystem guard, atomic 1-click Undo & audit log
+│   ├── orchestrator.py     # Parallel multi-model DAG engine (pause/resume/terminate)
+│   ├── auto_planner.py     # Complexity-scaled team planner & ModelPolicy
+│   ├── memory_store.py     # Per-project multi-chat threads & shared memory (SQLite)
+│   ├── second_brain.py     # Obsidian-compatible Markdown vault + SQLite FTS5 + graph
+│   ├── providers/          # Antigravity, Codex, Gemini, Claude, Ollama, OpenAI-Compat, APIs
+│   └── web_ui/             # Zero-build frontend (index.html, i18n.js, app.js, styles.css)
+├── samples/skills/         # 15 curated SKILL.md modules
+└── tests/                  # 920+ offline unit & integration tests
 ```
 
 ---
@@ -120,104 +135,55 @@ docs/                 # Architecture specs & historical release reports
 
 ### PolyOffice Studio Nedir?
 
-PolyOffice Studio, **yalnızca Python 3.11+ standart kütüphanesiyle** (sıfır zorunlu `pip` bağımlılığı) tamamen yerel `127.0.0.1` üzerinde çalışan ve Edge/Chrome masaüstü penceresinde açılan çok-sağlayıcılı yapay zeka çalışma ortamıdır.
+PolyOffice Studio, **yalnızca Python 3.11+ standart kütüphanesiyle** (hiçbir zorunlu `pip` paketi olmadan) **%100 yerel (`127.0.0.1`)** çalışan ve Windows'ta doğrudan temiz bir Edge/Chrome uygulama penceresinde açılan çoklu yapay zeka çalışma istasyonudur.
 
-Tek bir yapay zeka sağlayıcısına bağlı kalmak veya model/hesap değiştirdiğinde tüm konuşma hafızasını kaybetmek yerine; **proje sohbetlerini, ortak hafızayı ve Obsidian uyumlu 2. Beyin notlarını** kendi bilgisayarında tutar ve hangi modele geçersen geç kaldığın yerden kesintisiz devam etmeni sağlar.
+Tek bir yapay zeka sağlayıcısına bağımlı kalmadan veya model/hesap değiştirdiğinizde konuşma bağlamını kaybetmeden; **proje dosyalarınız, sohbet geçmişiniz, ortak proje hafızanız ve Obsidian uyumlu 2. Beyin bilginiz** tamamen bilgisayarınızda saklanır.
 
-### Temel Yetenekler
+### Temel Özellikler (`v1.3.0`)
 
-1. **Üç Çalışma Modu (Tek Alt Çubuktan Anında Geçiş)**
-   - **💬 Doğrudan Sohbet (`Sohbet`)**: Bağlı herhangi bir modelle (Gemini 4, Codex GPT, Claude 5.5, yerel Ollama, LM Studio, DeepSeek, OpenRouter vb.) hızlı ve düşük tokenlı sohbet. Sohbet ortasında model değiştirsen bile hafıza korunur.
-   - **🤖 Evrensel PC Agent (`Agent`)**: Yerel Ollama / LM Studio dahil tüm modellerle çalışan evrensel ReAct araç döngüsü (`polyoffice/agent_runtime.py`, `polyoffice/pc_fs_tool.py`). Yalnızca **senin izin listene eklediğin PC klasörlerinde** dosya okuma, arama, oluşturma ve düzenleme (CRLF / UTF-8 BOM uyumlu) yapar; her değişiklikte **otomatik yedek + 1 tıkla Geri Al (Undo)** ve denetim günlüğü tutar.
-   - **⚡ Çoklu Ajan Ekibi (`Ekip` — Paralel DAG)**: Görev zorluğuna göre model/efor ölçekleyen otomatik planlayıcı + tam manuel ekip/görev editörü (`polyoffice/auto_planner.py`, `polyoffice/orchestrator.py`). Bağımsız uzmanları farklı sağlayıcılarda paralel çalıştırır, çapraz-model QA denetimi yapar, tek uzmanlı işlerde gereksiz sentez turlarını atlar ve üretilen dosyaları (dosya başı 256 KB'a kadar) unified diff önizlemesiyle aşamalandırır.
+1. **Üç Net Çalışma Modu (Başlangıç Kartları & Canlı Mod İpuçları)**
+   - **💬 Doğrudan Sohbet (`Sohbet`)**: Tek modelle hızlı ve en az tokenlı konuşma (Gemini, Codex GPT, Claude, yerel Ollama, LM Studio, DeepSeek, OpenRouter vb.). Sohbet ortasında model değiştirseniz bile bağlam korunur.
+   - **🤖 Evrensel Agent (`Agent` — Proje İçi & PC)**: Yerel Ollama / LM Studio modelleriyle bile çalışan model-bağımsız araç döngüsü:
+     - **Proje İçinde Doğrudan Geliştirme (`ws_*`)**: AI'a doğrudan *"bu projede dosya oluştur / düzenle / test yaz"* diyerek aktif projeyi içeriden geliştirebilirsiniz. Dosyalar Gezgin ve Kod Editörü'nde anlık güncellenir, sohbet içinde tek tıkla **"Editörde Aç"** kartları ve **1-tık Geri Al (Undo)** yedekleri oluşur.
+     - **İzinli Harici PC Klasörleri (`fs_*`)**: İsteğe bağlı olarak bilgisayarınızdaki belirli klasörlere okuma/yazma izni verebilirsiniz (CRLF / UTF-8 BOM korumalı, otomatik yedekli ve denetim günlükli).
+   - **⚡ Çoklu Ajan Ekibi (`Ekip` — Paralel DAG)**: Görev zorluğuna göre model ve efor ölçekleyen planlayıcı + tam manuel ekip/görev editörü. Farklı modelleri eşzamanlı çalıştırır, çapraz-model QA denetimi yapar ve üretilen dosyaları diff önizlemesiyle veya **tek tıkla tümünü projeye uygula** butonuyla aktarır.
 
-2. **Uygulama Geneli 2. Beyin (`2. Beyin`)**
-   - Notları PARA klasörlerinde (`00_Inbox`, `10_Projects`, `20_Areas`, `30_Resources`, `40_Archives`) YAML başlıkları ve `[[wikilink]]` bağlantılarıyla taşınabilir **Obsidian uyumlu Markdown (`.md`)** dosyaları olarak saklar (`polyoffice/second_brain.py`).
-   - Yerel **SQLite FTS5 (BM25)** arama indeksi + 1-hop bilgi grafiği ile sıfır internet ve sıfır ek token maliyetiyle bağlam getirir.
-   - Kesin `Global` / `Proje` izolasyonu ve Obsidian veya VS Code üzerinden yapılan harici düzenleme/taşıma/silmelerle çift yönlü senkronizasyon sunar.
+2. **Görev İlerlerken Tam Kontrol — Duraklat, Devam Et & Bitir/Kapat**
+   - **⏸ Duraklat**: Çalışan **Agent** veya **Çoklu Ajan Ekibi** görevine güvenle kesme gönderip tamamlanan adımları kaybetmeden duraklatır.
+   - **▶ Kaldığı Yerden Devam Et**: Tamamlanmış adımları tekrar çalıştırmadan tam kaldığı adımdan devam eder.
+   - **⏹ Bitir & Kapat**: Çalışan veya duraklatılmış görevi tamamen sonlandırır ve o ana kadar üretilen çıktıları sohbete işler.
 
-3. **Çoklu Sağlayıcı Motoru (Abonelik CLI · Yerel · API)**
-   - **Abonelik / Yerel CLI (Ek API ücreti yok)**: Antigravity CLI (`agy` — Gemini 4 Neon/Carbon/Hydrogen & Claude 5.5), Codex CLI (`codex`), Gemini CLI (`gemini`), Claude Code CLI (`claude`).
-   - **Yerel ve OpenAI-Uyumlu Evrensel Sunucular**: Yerel **Ollama** (`127.0.0.1`, 5 dk VRAM sıcak tutma), **LM Studio**, **vLLM**, **llama.cpp**, **DeepSeek**, **OpenRouter**, **Groq**, **Mistral** veya özel `/v1` uç noktaları.
-   - **Bütçe Korumalı Resmî API'ler**: Açık kullanıcı onayı ve günlük USD harcama limitli OpenAI, Anthropic ve Gemini API'leri.
-   - **Model & Efor Kuralları**: İstediğin model ailesini, tekil modeli veya düşünme seviyesini (`low`, `medium`, `high`, `xhigh`) kapatabilir ya da sınırlayabilirsin.
+3. **Kusursuz Türkçe / İngilizce Dil Desteği (`TR | EN`)**
+   - Üst çubuktaki **`TR | EN`** düğmesiyle sayfa yenilemeden tüm arayüzü anında İngilizce veya Türkçe yapabilirsiniz.
+   - Seçilen dil doğrudan sohbet, Agent ve Danışman isteklerine iletilir; yapay zeka yanıtları arayüz dilinizle uyumlu gelir.
+   - Üst çubuktaki **`?` Hızlı Başlangıç Rehberi** uygulamayı ilk kez kullananlar için 3 modu, görev kontrollerini ve kısayolları özetler.
 
-4. **Salt-Okunur Proje Danışmanı (`Danışman`)**
-   - Sağ panelden istediğin modelle aktif projenin tüm sohbet geçmişini, geçmiş ekip görevlerini, 2. Beyin kataloğunu, çalışma alanı dosyalarını, izinli PC klasörlerini, son Agent dosya düzenlemelerini ve onaylı Skill'leri — yalnızca salt-okunur ve projeye izole biçimde — sorgulayabilirsin.
+4. **Uygulama Geneli 2. Beyin (`2. Beyin`) & Ortak Proje Hafızası**
+   - Notlar **Obsidian uyumlu yerel `.md` dosyaları** olarak PARA klasörlerinde (`00_Inbox`, `10_Projects`, `20_Areas`, `30_Resources`, `40_Archives`) saklanır; yerel **SQLite FTS5** araması ve `[[wikilink]]` bilgi grafiğiyle sıfır internetle çalışır.
 
-5. **Önce Güvenlik ve Gizlilik**
-   - Sadece `127.0.0.1` yerel bağlantı, her açılışta rastgele oturum belirteci + `HttpOnly; SameSite=Strict` çerez (adres çubuğundaki `?token=` otomatik temizlenir), Origin CSRF ve CSP koruması.
-   - **Windows DPAPI** şifreli hesap kasası (`providers.dpapi`) — API anahtarları asla SQLite veritabanına, günlüklere veya arayüze yazılmaz.
-   - İstemlerde, çıktılarda, 2. Beyin notlarında ve PC dosya okuma/yazmalarında otomatik hassas bilgi / anahtar engelleyici (`polyoffice/data_guard.py`).
-   - Windows **Job Object** süreç ağacı koruması (`ProcessTreeGuard`) ile durdurulan CLI görevleri arkada yetim süreç bırakmaz.
-   - PC Agent için symlink/junction koruması ve kritik sistem klasörü engelleri (`Windows`, `Program Files`, `.ssh`, tarayıcı profilleri vb.).
+5. **Çoklu Sağlayıcı Motoru (Abonelik CLI · Yerel · API)**
+   - **Yerel Abonelik CLI'ları (0 TL ek API):** Antigravity (`agy`), Codex (`codex`), Gemini CLI (`gemini`), Claude Code (`claude`).
+   - **Yerel ve OpenAI-Uyumlu Sunucular:** Yerel **Ollama**, **LM Studio**, **vLLM**, **llama.cpp**, **DeepSeek**, **OpenRouter**, **Groq**, **Mistral**.
+   - **Bütçe Korumalı Resmi API'ler** ve **Model / Efor Kullanım Kuralları**.
 
-### Sistem Gereksinimleri
-
-| Gereksinim | Açıklama |
-| :--- | :--- |
-| **İşletim Sistemi** | **Windows 10 / 11 (64-bit)** *(Windows DPAPI kasa ve Job Object süreç koruması için gerekli)* |
-| **Python** | **Python 3.11 veya üzeri** |
-| **Harici Python Paketi** | **Gerekmez** (%100 Python standart kütüphanesiyle çalışır) |
-| **Tarayıcı** | Microsoft Edge veya Google Chrome (otomatik masaüstü penceresinde açılır; yerel URL ile her modern tarayıcıda çalışır) |
-| **AI Sağlayıcıları** | İsteğe bağlı — dahili çevrimdışı Mock modu ile hemen çalışır; dilersen Ollama / LM Studio / CLI / API bağlayabilirsin |
+6. **Salt-Okunur Proje Danışmanı (`Danışman`) & Üst Düzey Güvenlik**
+   - Sağ paneldeki Danışman projenin tüm geçmişini, ekip görevlerini, 2. Beyin notlarını ve proje dosyalarını salt-okunur inceler; dosya değiştirmez.
+   - Yalnızca `127.0.0.1` bağlantısı, `HttpOnly` oturum çerezi, CSRF/CSP koruması, **Windows DPAPI** şifreli anahtar kasası, sır/anahtar sızıntı engeli ve sistem klasörü / symlink güvenlik duvarı her zaman aktiftir.
 
 ### Hızlı Başlangıç
 
-1. **Repoyu indir**
+1. **Projeyi indirin:**
    ```powershell
    git clone https://github.com/batuhan-elitok/PolyOffice-Studio.git
    cd PolyOffice-Studio
    ```
 
-2. **PolyOffice Studio'yu başlat**
-   - **En kolay yol (Windows):** **`BASLAT.bat`** dosyasına çift tıkla.
-   - **Komut satırından:**
-     ```powershell
-     python -m polyoffice
-     ```
-   - **İzole Test / Deneme Modu** *(ayrı veri klasörü, dış AI çağrıları kapalı)*:
-     **`BASLAT_TEST.bat`** çalıştır (sıfırdan temiz klasör için `BASLAT_TEST.bat fresh`).
+2. **Uygulamayı başlatın:**
+   - **En kolay yol (Windows):** **`BASLAT.bat`** dosyasına çift tıklayın.
+   - **Komut satırından:** `python -m polyoffice`
+   - **İzole test / demo modu:** **`BASLAT_TEST.bat`**
 
-3. **Yapay Zeka Modellerini Bağla**
-   - Sol menüden **Model** ekranını aç.
-   - Kurulu `agy`, `codex`, `gemini`, `claude` veya yerel `Ollama` / `LM Studio` sunucularını otomatik bulmak için **Yerel CLI'ları Tara** butonuna tıkla ya da API / OpenAI-Uyumlu hesap ekle.
-
-4. **PC Agent Klasör İzni Ver (İsteğe Bağlı)**
-   - Sol menüden **Agent** ekranına girip yalnızca erişmesini istediğin klasörleri ekle.
-   - Her dosya düzenlemesi otomatik yedeklenir; hem sohbet içinde hem Agent panelinde **1 tıkla Geri Al (Undo)** butonu görünür.
-
-### Testleri Çalıştırma
-
-910+ birim ve entegrasyon testinin tamamı tamamen çevrimdışı çalışır:
-
-```powershell
-python -B -m unittest discover -s tests -p "test_*.py"
-```
-
-JavaScript sözdizimi kontrolü (Node.js kuruluysa):
-
-```powershell
-node --check polyoffice/web_ui/app.js
-```
-
-> **`requirements.txt` Notu:** PolyOffice Studio'yu çalıştırmak için `pip install` yapmana **gerek yoktur**. `requirements.txt` içindeki `PyJWT[crypto]` yalnızca isteğe bağlı eski OAuth birim testleri (`polyoffice/oauth.py`) içindir.
-
-### Proje Yapısı
-
-```text
-polyoffice/
-  web_server.py       # Yerel 127.0.0.1 HTTP + SSE sunucusu ve masaüstü pencere başlatıcı
-  __main__.py         # `python -m polyoffice` giriş noktası
-  agent_runtime.py    # Modelden bağımsız evrensel ReAct Agent döngüsü
-  pc_fs_tool.py       # İzinli PC dosya koruyucu, atomik Geri Al ve denetim günlüğü
-  second_brain.py     # Obsidian uyumlu Markdown kasası + SQLite FTS5 + bilgi grafiği
-  memory_store.py     # Çoklu sohbet ve sağlayıcıdan bağımsız proje hafızası
-  auto_planner.py     # Zorluk ölçekli ekip planlayıcı ve ModelPolicy motoru
-  orchestrator.py     # Paralel çok-modelli DAG orkestratörü ve dosya aşamalandırma
-  providers/          # Adaptörler: Antigravity, Codex, Gemini, Claude, Ollama, OpenAI-Compat, API'ler
-  web_ui/             # Derleme gerektirmeyen modern arayüz (index.html, app.js, styles.css)
-tests/                # 910+ çevrimdışı birim ve entegrasyon testi
-samples/skills/       # Dahili örnek SKILL.md paketleri
-docs/                 # Mimari belgeler ve tarihsel sürüm raporları
-```
+3. **Testleri çalıştırın (tamamen çevrimdışı):**
+   ```powershell
+   python -B -m unittest discover -s tests -p "test_*.py"
+   ```

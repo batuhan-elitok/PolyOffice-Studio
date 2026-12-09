@@ -59,6 +59,14 @@
   };
 
   const $ = (id) => document.getElementById(id);
+  const I18N = window.PO_I18N;
+  const t = (key, vars) => (I18N ? I18N.t(key, vars) : key);
+  const curLang = () => (I18N ? I18N.getLang() : 'tr');
+  const effortLabel = (ef) => {
+    const k = `eff.${ef || 'default'}`;
+    const v = t(k);
+    return v !== k ? v : (ef || 'default');
+  };
 
   function esc(str) {
     return String(str ?? '')
@@ -108,27 +116,16 @@
   function statePillClass(st) {
     if (st === 'completed' || st === 'approved') return 'pill-emerald';
     if (st === 'running' || st === 'dispatching') return 'pill-sky';
-    if (st === 'quota_paused' || st === 'needs_review' || st === 'lab') return 'pill-amber';
+    if (st === 'paused' || st === 'quota_paused' || st === 'needs_review' || st === 'lab') return 'pill-amber';
     if (st === 'failed' || st === 'uncertain' || st === 'cancelled' || st === 'rejected') return 'pill-red';
     return 'pill-muted';
   }
 
   function stateLabel(st) {
-    const map = {
-      ready: 'Hazır',
-      running: 'Çalışıyor',
-      completed: 'Tamamlandı',
-      skipped: 'Atlandı',
-      quota_paused: 'Kota Bekliyor',
-      needs_review: 'İnceleme Gerekli',
-      uncertain: 'Belirsiz',
-      failed: 'Başarısız',
-      cancelled: 'İptal',
-      approved: 'Onaylı',
-      lab: 'Lab',
-      rejected: 'Reddedildi',
-    };
-    return map[st] || st || '—';
+    if (!st) return '—';
+    const k = `st.${st}`;
+    const v = t(k);
+    return v !== k ? v : st;
   }
 
   function toast(msg, tone = 'info', duration = 3800) {
@@ -202,13 +199,14 @@
     }
   }
 
-  function confirmModal(title, bodyHtml, confirmLabel = 'Onayla', confirmClass = 'btn-primary') {
+  function confirmModal(title, bodyHtml, confirmLabel = null, confirmClass = 'btn-primary') {
+    const okLbl = confirmLabel || t('turn.confirm_btn');
     return new Promise((resolve) => {
       openModal(
         title,
         bodyHtml,
-        `<button class="btn btn-ghost" id="_mCancel">Vazgeç</button>
-         <button class="btn ${confirmClass}" id="_mOk">${esc(confirmLabel)}</button>`
+        `<button class="btn btn-ghost" id="_mCancel">${esc(t('turn.cancel_btn'))}</button>
+         <button class="btn ${confirmClass}" id="_mOk">${esc(okLbl)}</button>`
       );
       let settled = false;
       const cleanup = (val) => {
@@ -282,7 +280,7 @@
     if ($('chatProjectLabel')) $('chatProjectLabel').textContent = state.project || 'Proje Yok';
     $('sbProject').textContent = state.project || '—';
     $('sbVersion').textContent = `v${data.version}`;
-    $('sbMode').textContent = data.enabled ? 'CANLI MOD' : 'İZOLASYON TEST MODU';
+    $('sbMode').textContent = data.enabled ? t('sb.live_mode') : t('sb.test_mode');
 
     state.chats = data.chats || [];
     state.memories = data.memories || [];
@@ -359,8 +357,8 @@
       'gpt-5.4': 'GPT-5.4',
       'gpt-5.4-mini': 'GPT-5.4 Mini',
       'gpt-5.3-codex': 'GPT-5.3 Codex',
-      'mock-manager': 'Mock Yönetici',
-      'mock-coder': 'Mock Geliştirici',
+      'mock-manager': curLang() === 'en' ? 'Mock Manager' : 'Mock Yönetici',
+      'mock-coder': curLang() === 'en' ? 'Mock Developer' : 'Mock Geliştirici',
       'mock-qa': 'Mock QA',
     };
     if (known[low]) return known[low];
@@ -492,7 +490,7 @@
         : entry.kind === 'ollama_local' || (entry.kind === 'openai_compat' && entry.billing_mode === 'local_zero_cost')
         ? 'fam-local'
         : `fam-${entry.family}`;
-    const effLabel = EFFORT_LABELS_TR[effort] || effort;
+    const effLabel = effortLabel(effort);
     btn.innerHTML = `
       <span class="mp-dot ${esc(famCls)}"></span>
       <span class="mp-name">${esc(entry.title)}</span>
@@ -517,7 +515,7 @@
       .map((ef) => {
         const supported = Boolean(entry.variants[ef]) || !stripTierSuffix(entry.variants[entry.defaultEffort]?.model || '').tier;
         const isAct = ef === activeEffort;
-        return `<button type="button" class="eff-chip ${isAct ? 'active' : ''}" data-ieff="${esc(ef)}" ${supported ? '' : 'disabled title="Bu model sürümünde bu seviye yok"'}>${esc(EFFORT_LABELS_TR[ef] || ef)}</button>`;
+        return `<button type="button" class="eff-chip ${isAct ? 'active' : ''}" data-ieff="${esc(ef)}" ${supported ? '' : 'disabled'}>${esc(effortLabel(ef))}</button>`;
       })
       .join('');
     bar.querySelectorAll('.eff-chip').forEach((b) => {
@@ -629,12 +627,12 @@
       const effortHtml =
         displayEffs.length > 0
           ? `<div class="mp-effort-row">
-               <span>Düşünme Seviyesi</span>
+               <span>${esc(t('mp.effort_title'))}</span>
                <div class="mp-effort-pills">
                  ${displayEffs
                    .map((ef) => {
                      const ok = Boolean(curEntry?.variants[ef]) || !stripTierSuffix(curEntry?.variants[curEntry.defaultEffort]?.model || '').tier;
-                     return `<button type="button" class="mp-eff-pill ${ef === activeEffort ? 'active' : ''}" data-mpeff="${esc(ef)}" ${ok ? '' : 'disabled'}>${esc(EFFORT_LABELS_TR[ef] || ef)}</button>`;
+                     return `<button type="button" class="mp-eff-pill ${ef === activeEffort ? 'active' : ''}" data-mpeff="${esc(ef)}" ${ok ? '' : 'disabled'}>${esc(effortLabel(ef))}</button>`;
                    })
                    .join('')}
                </div>
@@ -671,16 +669,16 @@
             `
             )
             .join('')
-        : '<div class="empty-inline" style="margin:12px;">Aramanla eşleşen model bulunamadı.</div>';
+        : `<div class="empty-inline" style="margin:12px;">${esc(t('mp.no_match'))}</div>`;
 
       pop.innerHTML = `
         <div class="mp-pop-head">
-          <input id="mpSearchInput" type="search" class="mp-search" placeholder="Model, sağlayıcı veya GPT / Gemini / Claude ara…" value="${esc(searchTerm)}" />
+          <input id="mpSearchInput" type="search" class="mp-search" placeholder="${esc(t('mp.search_ph'))}" value="${esc(searchTerm)}" />
           ${effortHtml}
         </div>
         <div class="mp-list">${listHtml}</div>
         <div class="mp-pop-footer">
-          <span>Abonelik CLI: ek API token faturası 0 TL</span>
+          <span>${esc(t('mp.footer_note'))}</span>
         </div>
       `;
 
@@ -786,8 +784,8 @@
     syncModelPickerTrigger('observer');
 
     const nonMockCount = accounts.filter((a) => a.kind !== 'mock').length;
-    $('sbProviders').textContent = `${nonMockCount} Sağlayıcı`;
-    $('sbSkills').textContent = `${(state.bootstrap?.approved_skills || []).length} Onaylı Skill`;
+    $('sbProviders').textContent = t('sb.providers_n', { n: nonMockCount });
+    $('sbSkills').textContent = t('sb.skills_n', { n: (state.bootstrap?.approved_skills || []).length });
   }
 
   function updateTopbarQuotaAndCounts() {
@@ -822,11 +820,11 @@
     if (activeJobs.length > 0) {
       $('badgeLive').textContent = String(activeJobs.length);
       $('badgeLive').classList.remove('hidden');
-      setGlobalStatus(`Paralel DAG Çalışıyor (${activeJobs.length} aktif)`, 'running');
+      setGlobalStatus(t('sb.dag_running', { n: activeJobs.length }), 'running');
     } else {
       $('badgeLive').classList.add('hidden');
       const names = realAccs.map((a) => a.kind_short).slice(0, 3).join(' · ');
-      setGlobalStatus(realAccs.length ? `Hazır · ${names}` : 'Hazır · Sağlayıcı ekle veya Mock kullan', 'ready');
+      setGlobalStatus(realAccs.length ? t('sb.ready_with', { names }) : t('sb.ready_empty'), 'ready');
     }
   }
 
@@ -834,13 +832,14 @@
     const accounts = (state.bootstrap?.accounts || []).filter((a) => a.kind !== 'mock');
     const modelsCount = (state.bootstrap?.model_pool || []).filter((m) => m.kind !== 'mock').length;
     const skillsCount = (state.bootstrap?.approved_skills || []).length;
-    const polSummary = state.policy?.summary || 'Hepsi Açık';
-    const polRestricted = polSummary !== 'Hepsi Açık';
+    const rawPol = state.policy?.summary || 'Hepsi Açık';
+    const polSummary = rawPol === 'Hepsi Açık' ? t('sb.policy_all') : rawPol;
+    const polRestricted = rawPol !== 'Hepsi Açık';
     $('plannerQuickStats').innerHTML = `
-      <span class="pill ${accounts.length ? 'pill-emerald' : 'pill-muted'}">${accounts.length} Canlı Sağlayıcı</span>
-      <span class="pill pill-sky">${modelsCount || (state.bootstrap?.model_pool || []).length} Model</span>
-      <span class="pill pill-violet">${skillsCount} Onaylı Skill</span>
-      <button type="button" id="btnPolicyPill" class="pill ${polRestricted ? 'pill-amber' : 'pill-muted'}" style="cursor:pointer;" title="Model & Seviye Kullanım Kurallarını Düzenle">⚙ ${esc(polSummary)}</button>
+      <span class="pill ${accounts.length ? 'pill-emerald' : 'pill-muted'}">${esc(t('sb.live_providers_n', { n: accounts.length }))}</span>
+      <span class="pill pill-sky">${esc(t('sb.models_n', { n: modelsCount || (state.bootstrap?.model_pool || []).length }))}</span>
+      <span class="pill pill-violet">${esc(t('sb.skills_n', { n: skillsCount }))}</span>
+      <button type="button" id="btnPolicyPill" class="pill ${polRestricted ? 'pill-amber' : 'pill-muted'}" style="cursor:pointer;">⚙ ${esc(polSummary)}</button>
     `;
     if ($('btnPolicyPill')) $('btnPolicyPill').onclick = openPolicyDrawer;
   }
@@ -854,12 +853,12 @@
 
     es.addEventListener('hello', () => {
       $('sseStatus').className = 'sb-item sb-ok';
-      $('sseStatus').innerHTML = '<span class="sb-dot"></span> Canlı Bağlantı';
+      $('sseStatus').innerHTML = `<span class="sb-dot"></span> ${esc(t('sb.live_conn'))}`;
     });
 
     es.onerror = () => {
       $('sseStatus').className = 'sb-item sb-err';
-      $('sseStatus').innerHTML = '<span class="sb-dot"></span> Yeniden Bağlanıyor…';
+      $('sseStatus').innerHTML = `<span class="sb-dot"></span> ${esc(t('sb.reconnecting'))}`;
     };
 
     es.addEventListener('providers_updated', async () => {
@@ -880,8 +879,15 @@
       }
     });
 
-    es.addEventListener('files_updated', () => {
-      loadFiles();
+    es.addEventListener('files_updated', async () => {
+      await loadFiles();
+      if (state.openFile && !state.openFile.dirty && state.project) {
+        try {
+          const data = await api(`/api/files/read?project=${encodeURIComponent(state.project)}&path=${encodeURIComponent(state.openFile.path)}`);
+          state.openFile = { path: data.path, content: data.content, sha256: data.sha256, dirty: false };
+          renderWorkspaceEditor();
+        } catch {}
+      }
     });
 
     es.addEventListener('plan_delta', (e) => {
@@ -956,10 +962,10 @@
       }
       await loadJobs(state.currentJobId || d.job_id);
       if (state.activeChatId) await selectChat(state.activeChatId, { silent: true, keepDraft: true });
-      const tone = d.state === 'completed' ? 'ok' : d.state === 'quota_paused' ? 'warn' : 'err';
-      toast(`Görev tamamlandı: ${stateLabel(d.state)} (${d.job_id.slice(0, 8)})`, tone, 5000);
+      const tone = d.state === 'completed' ? 'ok' : d.state === 'quota_paused' || d.state === 'paused' ? 'warn' : 'err';
+      toast(`${stateLabel(d.state)} (${d.job_id.slice(0, 8)})`, tone, 5000);
       if ((d.job?.artifacts || []).length > 0) {
-        toast(`${d.job.artifacts.length} aday dosya üretildi — Dosyalar & Diff sekmesinden inceleyebilirsin.`, 'ok', 6000);
+        toast(`${d.job.artifacts.length} ${t('live.k_artifacts')}`, 'ok', 6000);
       }
     });
 
@@ -1019,9 +1025,7 @@
       if (!cur || cur.askId === 'pending' || !d.ask_id || cur.askId === d.ask_id) {
         delete state.directChatStreaming[d.chat_id];
       }
-      if (d.chat_id === state.activeChatId && $('btnStopDirectChat')) {
-        $('btnStopDirectChat').classList.toggle('hidden', !Boolean(state.directChatStreaming[d.chat_id] || state.agentStreaming[d.chat_id]));
-      }
+      if (d.chat_id === state.activeChatId) syncStreamingStopButtons(d.chat_id);
       if (d.project === state.project) {
         if (d.chat_id === state.activeChatId && d.chat) {
           state.activeChat = d.chat;
@@ -1037,13 +1041,17 @@
       const cur = state.directChatStreaming[d.chat_id];
       if (cur && cur.askId !== 'pending' && d.ask_id && cur.askId !== d.ask_id) return;
       delete state.directChatStreaming[d.chat_id];
-      if (d.chat_id === state.activeChatId && $('btnStopDirectChat')) $('btnStopDirectChat').classList.add('hidden');
-      toast(`Sohbet hatası: ${d.error}`, 'err', 6000);
+      if (d.chat_id === state.activeChatId) syncStreamingStopButtons(d.chat_id);
+      toast(`${d.error}`, 'err', 6000);
       if (d.chat_id === state.activeChatId) renderChatThread();
     });
 
+    es.addEventListener('job_pausing', () => {
+      toast(t('turn.pausing_toast'), 'warn', 3600);
+    });
+
     es.addEventListener('job_stopping', () => {
-      toast('Ekip görevi durduruluyor…', 'warn', 3000);
+      toast(t('turn.closed_toast'), 'warn', 3000);
     });
 
     es.addEventListener('agent_step', (e) => {
@@ -1073,9 +1081,7 @@
       if (!cur || cur.runId === 'pending' || !d.run_id || cur.runId === d.run_id) {
         delete state.agentStreaming[d.chat_id];
       }
-      if (d.chat_id === state.activeChatId && $('btnStopDirectChat')) {
-        $('btnStopDirectChat').classList.toggle('hidden', !Boolean(state.directChatStreaming[d.chat_id] || state.agentStreaming[d.chat_id]));
-      }
+      if (d.chat_id === state.activeChatId) syncStreamingStopButtons(d.chat_id);
       if (d.project === state.project) {
         if (d.chat_id === state.activeChatId && d.chat) {
           state.activeChat = d.chat;
@@ -1083,9 +1089,14 @@
           scrollChatToBottom(true);
         }
         await loadChats(state.activeChatId);
+        if ((d.workspace_files || []).length) await loadFiles();
       }
-      if ((d.backups || []).length) {
-        toast(`Agent ${d.backups.length} PC dosyasını düzenledi (otomatik Geri Al yedekli).`, 'ok', 4500);
+      if (d.paused) {
+        toast(t('turn.paused_agent_desc'), 'warn', 5000);
+      } else if ((d.workspace_files || []).length) {
+        toast(`${d.workspace_files.length} ${t('turn.ws_files_title')}`, 'ok', 4500);
+      } else if ((d.backups || []).length) {
+        toast(`${d.backups.length} ${t('turn.pc_files_title')}`, 'ok', 4500);
       }
     });
 
@@ -1094,8 +1105,8 @@
       const cur = state.agentStreaming[d.chat_id];
       if (cur && cur.runId !== 'pending' && d.run_id && cur.runId !== d.run_id) return;
       delete state.agentStreaming[d.chat_id];
-      if (d.chat_id === state.activeChatId && $('btnStopDirectChat')) $('btnStopDirectChat').classList.add('hidden');
-      toast(`Agent hatası: ${d.error}`, 'err', 6500);
+      if (d.chat_id === state.activeChatId) syncStreamingStopButtons(d.chat_id);
+      toast(`Agent: ${d.error}`, 'err', 6500);
       if (d.chat_id === state.activeChatId) renderChatThread();
     });
 
@@ -1986,6 +1997,17 @@
     });
   }
 
+  function syncStreamingStopButtons(cid = state.activeChatId) {
+    const hasChat = Boolean(cid && state.directChatStreaming[cid]);
+    const hasAgent = Boolean(cid && state.agentStreaming[cid]);
+    if ($('btnPauseDirectChat')) {
+      $('btnPauseDirectChat').classList.toggle('hidden', !hasAgent);
+    }
+    if ($('btnStopDirectChat')) {
+      $('btnStopDirectChat').classList.toggle('hidden', !(hasChat || hasAgent));
+    }
+  }
+
   function applyWorkModeUI() {
     const isChat = state.workMode === 'chat';
     const isAgent = state.workMode === 'agent';
@@ -1993,17 +2015,19 @@
     document.querySelectorAll('#workModeToggle .seg-btn').forEach((b) => {
       b.classList.toggle('active', b.dataset.wmode === state.workMode);
     });
+    document.querySelectorAll('.welcome-mode-card[data-pick-mode]').forEach((c) => {
+      c.classList.toggle('is-picked', c.dataset.pickMode === state.workMode);
+    });
     document.querySelectorAll('.team-only-ctrl').forEach((el) => el.classList.toggle('hidden', !isTeam));
     document.querySelectorAll('.chat-only-ctrl').forEach((el) => el.classList.toggle('hidden', !isChat));
     document.querySelectorAll('.agent-only-ctrl').forEach((el) => el.classList.toggle('hidden', !isAgent));
     if (!isTeam && state.officeSubTab === 'team') setOfficeSubTab('chat');
     renderInlinePlanReadyCard();
+    if ($('composerModeTip')) {
+      $('composerModeTip').textContent = t(`mode.tip_${state.workMode}`);
+    }
     if ($('goalInput')) {
-      $('goalInput').placeholder = isAgent
-        ? 'Evrensel Agent görevi yaz (ör. "D:\\Projem\\Player.cs dosyasını oku ve zıplama hatasını düzelt")… Enter ile çalıştır'
-        : isChat
-        ? 'Doğrudan sor (Codex CLI · Gemini · Claude · Ollama · LM Studio)… Enter ile gönder, Shift+Enter yeni satır'
-        : 'Ekip görevini yaz… AI Planla / Hızlı Plan ile ekip kur veya Ctrl+Enter ile başlat';
+      $('goalInput').placeholder = t(`composer.ph_${state.workMode}`);
     }
   }
 
@@ -2046,16 +2070,16 @@
   function renderChatList() {
     const list = $('chatList');
     if (!list) return;
-    if ($('chatCountLabel')) $('chatCountLabel').textContent = `${state.chats.length} sohbet`;
+    if ($('chatCountLabel')) $('chatCountLabel').textContent = t('sb.chats_count', { n: state.chats.length });
     if (!state.chats.length) {
-      list.innerHTML = '<div class="muted-sm" style="padding:10px;">Henüz sohbet yok. "+ Yeni Sohbet" ile başla.</div>';
+      list.innerHTML = `<div class="muted-sm" style="padding:10px;">${esc(t('sb.no_chats'))}</div>`;
       return;
     }
     list.innerHTML = state.chats
       .map((c) => {
         const isActive = c.id === state.activeChatId;
         const modeCls = c.mode === 'chat' ? 'mode-chat' : c.mode === 'agent' ? 'mode-agent' : 'mode-team';
-        const modeTxt = c.mode === 'chat' ? '💬 Sohbet' : c.mode === 'agent' ? '🤖 Agent' : '⚡ Ekip';
+        const modeTxt = c.mode === 'chat' ? t('mode.chat') : c.mode === 'agent' ? t('mode.agent') : t('mode.team');
         return `
           <div class="chat-item ${isActive ? 'active' : ''}" data-cid="${esc(c.id)}">
             <div class="chat-item-top">
@@ -2067,7 +2091,7 @@
             </div>
             <div class="chat-item-meta">
               <span class="chat-mode-tag ${modeCls}">${modeTxt}</span>
-              <span>${c.message_count || 0} mesaj${c.has_draft ? ' · Planlı' : ''}${(c.skills || []).length ? ` · ✦ ${c.skills.length}` : ''}</span>
+              <span>${esc(t('sb.msgs_n', { n: c.message_count || 0 }))}${c.has_draft ? ` · ${esc(t('sb.planned'))}` : ''}${(c.skills || []).length ? ` · ✦ ${c.skills.length}` : ''}</span>
             </div>
           </div>`;
       })
@@ -2160,9 +2184,7 @@
       renderChatThread();
       renderActiveChatSkills();
       renderInlinePlanReadyCard();
-      if ($('btnStopDirectChat')) {
-        $('btnStopDirectChat').classList.toggle('hidden', !Boolean(state.directChatStreaming[chat.id] || state.agentStreaming[chat.id]));
-      }
+      syncStreamingStopButtons(chat.id);
       scrollChatToBottom(true);
       if (!silent) setView('planner');
     } catch (err) {
@@ -2264,7 +2286,7 @@
       effort: mc.effort,
       accountLabel: acc.label,
     };
-    if ($('btnStopDirectChat')) $('btnStopDirectChat').classList.remove('hidden');
+    syncStreamingStopButtons(cid);
     setOfficeSubTab('chat');
     renderChatThread();
     scrollChatToBottom(true);
@@ -2281,6 +2303,7 @@
           skills: state.activeChat?.skills || [],
           include_files: $('chkIncludeFiles').checked,
           allow_paid_api: Boolean(acc.is_paid_api),
+          language: curLang(),
           confirmed: true,
         },
       });
@@ -2307,7 +2330,7 @@
         $('goalInput').value = text;
         autoSizeGoalInput();
       }
-      if ($('btnStopDirectChat')) $('btnStopDirectChat').classList.add('hidden');
+      syncStreamingStopButtons(cid);
       toast(err.message, 'err', 6000);
       renderChatThread();
     }
@@ -2357,7 +2380,7 @@
       effort: mc.effort,
       accountLabel: acc.label,
     };
-    if ($('btnStopDirectChat')) $('btnStopDirectChat').classList.remove('hidden');
+    syncStreamingStopButtons(cid);
     setOfficeSubTab('chat');
     renderChatThread();
     scrollChatToBottom(true);
@@ -2375,6 +2398,7 @@
           skills: state.activeChat?.skills || [],
           include_files: $('chkIncludeFiles').checked,
           allow_paid_api: Boolean(acc.is_paid_api),
+          language: curLang(),
           confirmed: true,
         },
       });
@@ -2390,9 +2414,141 @@
         $('goalInput').value = text;
         autoSizeGoalInput();
       }
-      if ($('btnStopDirectChat')) $('btnStopDirectChat').classList.add('hidden');
+      syncStreamingStopButtons(cid);
       toast(err.message, 'err', 6000);
       renderChatThread();
+    }
+  }
+
+  async function pauseAgentTurn() {
+    if (!state.activeChatId) return;
+    try {
+      await api(`/api/chats/${encodeURIComponent(state.activeChatId)}/pause`, { method: 'POST', body: {} });
+      toast(t('turn.pausing_toast'), 'warn', 3600);
+    } catch (err) {
+      toast(err.message, 'err', 5000);
+    }
+  }
+
+  async function resumePausedAgent(messageId) {
+    if (!state.activeChatId || !state.project || !messageId) return;
+    const cid = state.activeChatId;
+    if (state.directChatStreaming[cid] || state.agentStreaming[cid]) {
+      return toast(t('turn.agent_running'), 'warn');
+    }
+    const msg = (state.activeChat?.messages || []).find((m) => m.id === messageId);
+    const ckpt = msg?.meta?.agent_checkpoint || {};
+    state.agentStreaming[cid] = {
+      runId: 'pending',
+      steps: Array.isArray(ckpt.steps) ? [...ckpt.steps] : [],
+      text: '',
+      thinking: '',
+      model: ckpt.model || msg?.model || 'Agent',
+      effort: ckpt.effort || 'medium',
+      accountLabel: msg?.account_label || '',
+    };
+    syncStreamingStopButtons(cid);
+    renderChatThread();
+    scrollChatToBottom(true);
+    try {
+      const res = await api(`/api/chats/${encodeURIComponent(cid)}/agent/resume`, {
+        method: 'POST',
+        body: {
+          project: state.project,
+          message_id: messageId,
+          allow_paid_api: $('chkAllowPaid').checked,
+          language: curLang(),
+          confirmed: true,
+        },
+      });
+      if (state.agentStreaming[cid] && res.run_id) {
+        state.agentStreaming[cid].runId = res.run_id;
+      }
+      toast(t('turn.resumed_toast'), 'ok', 3000);
+    } catch (err) {
+      delete state.agentStreaming[cid];
+      syncStreamingStopButtons(cid);
+      toast(err.message, 'err', 6000);
+      renderChatThread();
+    }
+  }
+
+  async function closePausedAgent(messageId) {
+    if (!state.activeChatId || !state.project || !messageId) return;
+    try {
+      const res = await api(`/api/chats/${encodeURIComponent(state.activeChatId)}/agent/close`, {
+        method: 'POST',
+        body: { project: state.project, message_id: messageId },
+      });
+      if (res.chat) {
+        state.activeChat = res.chat;
+        renderChatThread();
+      }
+      toast(t('turn.closed_toast'), 'ok', 3000);
+    } catch (err) {
+      toast(err.message, 'err', 5000);
+    }
+  }
+
+  async function pauseJob(jobId) {
+    if (!jobId) return;
+    try {
+      await api(`/api/jobs/${encodeURIComponent(jobId)}/pause`, { method: 'POST', body: {} });
+      toast(t('turn.pausing_toast'), 'warn', 3600);
+    } catch (err) {
+      toast(err.message, 'err', 5000);
+    }
+  }
+
+  async function resumeJob(jobId) {
+    if (!jobId) return;
+    try {
+      await api(`/api/jobs/${encodeURIComponent(jobId)}/resume`, {
+        method: 'POST',
+        body: { allow_paid_api: $('chkAllowPaid').checked, confirmed: true },
+      });
+      toast(t('turn.resumed_toast'), 'ok', 3200);
+      await loadJobs(jobId);
+    } catch (err) {
+      toast(err.message, 'err', 5500);
+    }
+  }
+
+  async function terminateJob(jobId) {
+    if (!jobId) return;
+    try {
+      await api(`/api/jobs/${encodeURIComponent(jobId)}/terminate`, { method: 'POST', body: {} });
+      toast(t('turn.closed_toast'), 'ok', 3200);
+      await loadJobs(jobId);
+      if (state.activeChatId) await selectChat(state.activeChatId, { silent: true, keepDraft: true });
+    } catch (err) {
+      toast(err.message, 'err', 5000);
+    }
+  }
+
+  async function quickApplyAllArtifacts(jobId) {
+    if (!jobId || !state.project) return;
+    try {
+      const detail = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
+      const paths = (detail.artifacts || []).map((a) => a.path);
+      if (!paths.length) return;
+      const ok = await confirmModal(
+        t('turn.apply_all_ws'),
+        `<p><strong>${paths.length}</strong> → <span class="mono">${esc(state.project)}</span></p>
+         <div class="confirm-team-list mono">${paths.map((p) => `<div>• ${esc(p)}</div>`).join('')}</div>`,
+        t('turn.confirm_btn'),
+        'btn-emerald'
+      );
+      if (!ok) return;
+      const res = await api(`/api/jobs/${encodeURIComponent(jobId)}/artifacts/publish`, {
+        method: 'POST',
+        body: { project: state.project, paths, confirmed: true },
+      });
+      toast(t('turn.apply_all_ok', { n: (res.written || []).length }), 'ok', 4200);
+      await loadFiles();
+      await loadJobs(jobId);
+    } catch (err) {
+      toast(err.message, 'err', 5500);
     }
   }
 
@@ -2423,11 +2579,11 @@
     let html = msgs
       .map((m, idx) => {
         if (m.role === 'user') {
-          const uMode = m.mode === 'team' ? '⚡ Ekip Görevi' : m.mode === 'agent' ? '🤖 Evrensel Agent' : '💬 Doğrudan Sohbet';
+          const uMode = m.mode === 'team' ? t('turn.mode_team_u') : m.mode === 'agent' ? t('turn.mode_agent_u') : t('turn.mode_chat_u');
           return `
             <div class="chat-turn-user">
               <div class="chat-turn-user-meta">
-                <span>Sen · ${uMode}</span>
+                <span>${esc(t('turn.you'))} · ${esc(uMode)}</span>
                 <span>${fmtTime(m.created_at)}</span>
               </div>
               <div>${esc(m.content).replace(/\n/g, '<br>')}</div>
@@ -2459,11 +2615,13 @@
           : '';
         const agentSteps = Array.isArray(m.meta?.agent_steps) ? m.meta.agent_steps : [];
         const agentBackups = Array.isArray(m.meta?.agent_backups) ? m.meta.agent_backups : [];
+        const wsFiles = Array.isArray(m.meta?.workspace_files) ? m.meta.workspace_files : [];
+        const agentPaused = Boolean(m.meta?.agent_paused);
         let agentStepsHtml = '';
         if (agentSteps.length) {
           agentStepsHtml = `
             <details class="agent-steps-box">
-              <summary>🤖 Agent Adımları (${agentSteps.length} adım${agentBackups.length ? ` · ${agentBackups.length} dosya düzenlendi` : ''})</summary>
+              <summary>${esc(t('turn.agent_steps_lbl', { n: agentSteps.length }))}</summary>
               <div class="agent-step-list">
                 ${agentSteps
                   .map(
@@ -2480,27 +2638,68 @@
               </div>
             </details>`;
         }
+        let wsFilesHtml = '';
+        if (wsFiles.length) {
+          wsFilesHtml = `
+            <div class="ws-files-bar">
+              <span class="muted-sm" style="font-weight:700;color:#6ee7b7;width:100%;">${esc(t('turn.ws_files_title'))}</span>
+              ${wsFiles
+                .map(
+                  (p) =>
+                    `<button type="button" class="ws-file-chip" data-open-ws-file="${esc(p)}" title="${esc(t('turn.open_editor'))}">📄 ${esc(p)} <span class="muted-sm">→</span></button>`
+                )
+                .join('')}
+            </div>`;
+        }
+        let agentPausedHtml = '';
+        if (agentPaused) {
+          agentPausedHtml = `
+            <div class="paused-task-banner">
+              <span class="paused-task-msg"><strong>${esc(t('turn.agent_paused_badge'))}</strong> — ${esc(t('turn.paused_agent_desc'))}</span>
+              <div class="paused-task-actions">
+                <button type="button" class="btn btn-sm btn-emerald" data-resume-agent="${esc(m.id)}">${esc(t('turn.resume_btn'))}</button>
+                <button type="button" class="btn btn-sm btn-danger" data-close-agent="${esc(m.id)}">${esc(t('turn.close_btn'))}</button>
+              </div>
+            </div>`;
+        }
         let agentBackupsHtml = '';
         if (agentBackups.length) {
           agentBackupsHtml = `
             <div class="agent-chat-backups">
-              <span class="muted-sm" style="font-weight:700;color:#6ee7b7;">Değiştirilen PC Dosyaları (Otomatik Yedekli):</span>
+              <span class="muted-sm" style="font-weight:700;color:#6ee7b7;">${esc(t('turn.pc_files_title'))}</span>
               ${agentBackups
                 .map((b) => {
                   const isUndone = Boolean(state.undoneBackupIds[b.backup_id]);
                   return `
                     <div class="agent-chat-bak-row">
                       <span class="mono" style="color:var(--text-primary);word-break:break-all;">📄 ${esc(b.path)}</span>
-                      <button type="button" class="btn btn-sm ${isUndone ? 'btn-ghost' : 'btn-secondary'}" data-undo-bak="${esc(b.backup_id)}" ${isUndone ? 'disabled' : ''}>${isUndone ? '✓ Geri Alındı' : '↶ Geri Al (Undo)'}</button>
+                      <button type="button" class="btn btn-sm ${isUndone ? 'btn-ghost' : 'btn-secondary'}" data-undo-bak="${esc(b.backup_id)}" ${isUndone ? 'disabled' : ''}>${esc(isUndone ? t('turn.undone') : t('turn.undo'))}</button>
                     </div>`;
                 })
                 .join('')}
             </div>`;
         }
 
+        let jobCtrlHeaderHtml = '';
+        let jobPausedBannerHtml = '';
         if (isCurrentJob) {
           const j = state.currentJob;
-          if (j.is_active) liveClass = 'is-live';
+          if (j.is_active) {
+            liveClass = 'is-live';
+            jobCtrlHeaderHtml = `
+              <button type="button" class="copy-out-btn" style="color:#fcd34d;border-color:rgba(245,158,11,0.45);" data-pause-job="${esc(j.id)}">${esc(t('live.pause'))}</button>
+              <button type="button" class="copy-out-btn" style="color:#fda4af;border-color:rgba(244,63,94,0.45);" data-terminate-job="${esc(j.id)}">${esc(t('live.terminate'))}</button>`;
+          } else if (j.state === 'paused' || j.state === 'quota_paused') {
+            const pDesc = j.state === 'quota_paused' ? t('turn.quota_job_desc') : t('turn.paused_job_desc');
+            jobPausedBannerHtml = `
+              <div class="paused-task-banner">
+                <span class="paused-task-msg"><strong>${esc(stateLabel(j.state))}</strong> — ${esc(pDesc)}</span>
+                <div class="paused-task-actions">
+                  <button type="button" class="btn btn-sm btn-emerald" data-resume-job="${esc(j.id)}">${esc(t('turn.resume_btn'))}</button>
+                  <button type="button" class="btn btn-sm btn-danger" data-terminate-job="${esc(j.id)}">${esc(t('turn.close_btn'))}</button>
+                </div>
+              </div>`;
+          }
           const primary = extractPrimaryAnswer(j);
           if (primary.text) displayContent = primary.text;
           const tb = tokenBreakdownForJob(j);
@@ -2511,7 +2710,7 @@
           const liveMap = state.liveStreamByNode[j.id] || {};
           const qaRejectBanner =
             !j.is_active && j.state === 'needs_review'
-              ? `<div class="output-note-banner" style="margin:8px 16px 0;"><strong>⚠ QA İnceleme Uyarısıyla Tamamlandı:</strong> ${esc(j.detail || 'QA revizyon limiti doldu; en güncel uzman yanıtı aşağıda sunuldu.')}</div>`
+              ? `<div class="output-note-banner" style="margin:8px 16px 0;"><strong>⚠ ${esc(stateLabel('needs_review'))}:</strong> ${esc(j.detail || '')}</div>`
               : '';
           stepsHtml =
             qaRejectBanner +
@@ -2519,14 +2718,14 @@
             <details class="home-steps-drawer" ${j.is_active ? 'open' : ''}>
               <summary class="home-steps-summary">
                 <span class="home-steps-caret" aria-hidden="true">▸</span>
-                <span>${j.is_active ? `⚡ Ekip çalışıyor (${doneN}/${activeNodes.length})` : `Ekip çalışma aşamaları (${doneN}/${activeNodes.length} adım · ${fmtNum(tb.total)} tok)`}</span>
+                <span>${esc(j.is_active ? t('turn.team_running', { done: doneN, total: activeNodes.length }) : t('turn.team_steps', { done: doneN, total: activeNodes.length, tok: fmtNum(tb.total) }))}</span>
               </summary>
               <div class="home-steps-list">
                 ${nodes
                   .map((n) => {
                     const nTok = n.usage?.total_tokens ? `${fmtNum(n.usage.total_tokens)} tok` : '';
                     const qa = n.verdict ? `<span class="pill ${n.verdict === 'approve' ? 'pill-emerald' : 'pill-red'}">${esc(n.verdict.toUpperCase())}</span>` : '';
-                    const nText = n.answer || liveMap[n.node_id] || (n.state === 'running' ? 'Yanıt üretiliyor…' : n.state === 'skipped' ? 'Tek uzman veya QA sınırı nedeniyle ek sentez atlandı.' : 'Henüz çıktı yok.');
+                    const nText = n.answer || liveMap[n.node_id] || (n.state === 'running' ? t('turn.model_replying') : '—');
                     return `
                       <details class="home-step-item">
                         <summary>
@@ -2541,27 +2740,31 @@
             </details>`;
           const arts = j.artifacts || [];
           if (arts.length) {
-            filesHtml = `<div class="home-answer-files"><span class="muted-sm" style="font-weight:600;">Üretilen Dosyalar:</span>${arts
-              .map(
-                (a) =>
-                  `<button type="button" class="home-file-chip" data-art-job="${esc(j.id)}" data-art-open="${esc(a.path)}">📄 ${esc(a.path)} <span class="muted-sm">(${(a.bytes / 1024).toFixed(1)} KB)</span></button>`
-              )
-              .join('')}</div>`;
+            filesHtml = `<div class="home-answer-files">
+              <span class="muted-sm" style="font-weight:600;">${esc(t('turn.generated_files'))}</span>
+              ${arts
+                .map(
+                  (a) =>
+                    `<button type="button" class="home-file-chip" data-art-job="${esc(j.id)}" data-art-open="${esc(a.path)}">📄 ${esc(a.path)} <span class="muted-sm">(${(a.bytes / 1024).toFixed(1)} KB)</span></button>`
+                )
+                .join('')}
+              <button type="button" class="btn btn-sm btn-emerald" data-apply-all-job="${esc(j.id)}">${esc(t('turn.apply_all_ws'))}</button>
+            </div>`;
           }
         }
 
         rawByMsg[m.id] = displayContent;
         const fam = inferModelFamily(m.model, 'gemini');
         const { base } = stripTierSuffix(m.model || '');
-        const modelTitle = base ? prettyModelName(base) : m.mode === 'team' ? 'Çoklu AI Ekibi' : 'Asistan';
+        const modelTitle = base ? prettyModelName(base) : m.mode === 'team' ? t('turn.mode_team') : 'AI';
         const thinkHtml = m.thinking
-          ? `<details class="thinking-details" style="margin:10px 16px 0;"><summary>Düşünce Süreci (Thinking)</summary><pre>${esc(m.thinking)}</pre></details>`
+          ? `<details class="thinking-details" style="margin:10px 16px 0;"><summary>${esc(t('turn.thinking'))}</summary><pre>${esc(m.thinking)}</pre></details>`
           : '';
 
         // Fold very long OLDER messages neatly so the latest reply is always immediately clear
         const isOlderLong = idx < lastIdx && !stream && displayContent.length > 1400 && !state.expandedMsgIds[m.id];
         const expandBar = isOlderLong
-          ? `<div class="chat-expand-bar"><button type="button" class="btn btn-sm btn-ghost" data-expand-msg="${esc(m.id)}">Önceki uzun yanıtı genişlet (${(displayContent.length / 1024).toFixed(1)} KB)</button></div>`
+          ? `<div class="chat-expand-bar"><button type="button" class="btn btn-sm btn-ghost" data-expand-msg="${esc(m.id)}">${esc(t('turn.expand_older'))} (${(displayContent.length / 1024).toFixed(1)} KB)</button></div>`
           : '';
 
         return `
@@ -2570,17 +2773,19 @@
               <div class="chat-turn-id">
                 <span class="chat-model-badge"><span class="mp-dot fam-${esc(fam)}"></span>${esc(modelTitle)}</span>
                 ${m.account_label ? `<span class="muted-sm">· ${esc(m.account_label)}</span>` : ''}
-                <span class="chat-mode-tag ${m.mode === 'chat' ? 'mode-chat' : m.mode === 'agent' ? 'mode-agent' : 'mode-team'}">${m.mode === 'chat' ? 'Doğrudan Sohbet' : m.mode === 'agent' ? '🤖 Evrensel Agent' : 'Çoklu Ajan Ekibi'}</span>
+                <span class="chat-mode-tag ${m.mode === 'chat' ? 'mode-chat' : m.mode === 'agent' ? 'mode-agent' : 'mode-team'}">${esc(m.mode === 'chat' ? t('turn.mode_chat') : m.mode === 'agent' ? t('turn.mode_agent') : t('turn.mode_team'))}</span>
+                ${agentPaused ? `<span class="pill pill-amber">${esc(t('turn.agent_paused_badge'))}</span>` : ''}
                 ${msgSkillsHtml}
                 ${brainBadgeHtml}
                 ${billingTag ? `<span class="muted-sm">· ${esc(billingTag)}</span>` : ''}
                 ${tokText ? `<span class="muted-sm">· ${esc(tokText)}</span>` : ''}
               </div>
               <div class="chat-turn-actions">
-                <button type="button" class="copy-out-btn" data-brain-msg="${esc(m.id)}" title="Bu yanıtı 2. Beyin (Obsidian .md + Graf) kasasına damıt">◈ 2. Beyin'e Damıt</button>
-                <button type="button" class="copy-out-btn" data-pin-msg="${esc(m.id)}" title="Bu yanıttan proje hafızasına kalıcı not sabitle">📌 Hafızaya Sabitle</button>
-                <button type="button" class="copy-out-btn" data-copy-msg="${esc(m.id)}">Kopyala</button>
-                ${m.job_id ? `<button type="button" class="copy-out-btn" data-open-job="${esc(m.job_id)}">Canlı Akış →</button>` : ''}
+                ${jobCtrlHeaderHtml}
+                <button type="button" class="copy-out-btn" data-brain-msg="${esc(m.id)}">${esc(t('turn.distill'))}</button>
+                <button type="button" class="copy-out-btn" data-pin-msg="${esc(m.id)}">${esc(t('turn.pin'))}</button>
+                <button type="button" class="copy-out-btn" data-copy-msg="${esc(m.id)}">${esc(t('turn.copy'))}</button>
+                ${m.job_id ? `<button type="button" class="copy-out-btn" data-open-job="${esc(m.job_id)}">${esc(t('turn.live_flow'))}</button>` : ''}
               </div>
             </div>
             ${stepsHtml}
@@ -2588,6 +2793,9 @@
             ${thinkHtml}
             <div class="chat-turn-body output-block-body">${formatRichText(displayContent)}</div>
             ${expandBar}
+            ${agentPausedHtml}
+            ${jobPausedBannerHtml}
+            ${wsFilesHtml}
             ${agentBackupsHtml}
             ${filesHtml}
           </article>`;
@@ -2604,11 +2812,11 @@
               <span class="home-answer-dot running"></span>
               <span class="chat-model-badge"><span class="mp-dot fam-${esc(fam)}"></span>${esc(prettyModelName(base || stream.model || 'AI'))}</span>
               ${stream.accountLabel ? `<span class="muted-sm">· ${esc(stream.accountLabel)}</span>` : ''}
-              <span class="pill pill-sky">Yanıtlanıyor…</span>
+              <span class="pill pill-sky">${esc(t('turn.replying'))}</span>
             </div>
           </div>
-          ${stream.thinking ? `<details class="thinking-details" style="margin:10px 16px 0;" open><summary>Düşünüyor…</summary><pre>${esc(stream.thinking)}</pre></details>` : ''}
-          <div class="chat-turn-body output-block-body">${formatRichText(stream.text || 'Model yanıt üretiyor…')}</div>
+          ${stream.thinking ? `<details class="thinking-details" style="margin:10px 16px 0;" open><summary>${esc(t('turn.thinking_live'))}</summary><pre>${esc(stream.thinking)}</pre></details>` : ''}
+          <div class="chat-turn-body output-block-body">${formatRichText(stream.text || t('turn.model_replying'))}</div>
         </article>`;
     }
 
@@ -2617,7 +2825,7 @@
       const { base } = stripTierSuffix(agentStream.model || '');
       const liveStepsHtml = agentStream.steps.length
         ? `<div class="agent-steps-box" style="margin-bottom:4px;">
-             <div style="font-size:12px;font-weight:700;color:#6ee7b7;margin-bottom:6px;">🤖 Canlı Agent Adımları (${agentStream.steps.length})</div>
+             <div style="font-size:12px;font-weight:700;color:#6ee7b7;margin-bottom:6px;">${esc(t('turn.agent_live_steps', { n: agentStream.steps.length }))}</div>
              <div class="agent-step-list">
                ${agentStream.steps
                  .map(
@@ -2641,18 +2849,39 @@
               <span class="home-answer-dot running"></span>
               <span class="chat-model-badge"><span class="mp-dot fam-${esc(fam)}"></span>${esc(prettyModelName(base || agentStream.model || 'Agent'))}</span>
               ${agentStream.accountLabel ? `<span class="muted-sm">· ${esc(agentStream.accountLabel)}</span>` : ''}
-              <span class="chat-mode-tag mode-agent">🤖 Agent Çalışıyor…</span>
+              <span class="chat-mode-tag mode-agent">${esc(t('turn.agent_running'))}</span>
             </div>
           </div>
           <div class="live-agent-steps-slot">${liveStepsHtml}</div>
-          ${agentStream.thinking ? `<details class="thinking-details" style="margin:10px 16px 0;" open><summary>Düşünüyor…</summary><pre>${esc(agentStream.thinking)}</pre></details>` : ''}
-          <div class="chat-turn-body output-block-body">${formatRichText(agentStream.text || 'Agent araçları inceliyor ve yürütüyor…')}</div>
+          ${agentStream.thinking ? `<details class="thinking-details" style="margin:10px 16px 0;" open><summary>${esc(t('turn.thinking_live'))}</summary><pre>${esc(agentStream.thinking)}</pre></details>` : ''}
+          <div class="chat-turn-body output-block-body">${formatRichText(agentStream.text || t('turn.agent_working'))}</div>
         </article>`;
     }
 
     list.innerHTML = html;
     list.querySelectorAll('[data-undo-bak]').forEach((btn) => {
       btn.onclick = () => undoAgentBackup(btn.dataset.undoBak);
+    });
+    list.querySelectorAll('[data-open-ws-file]').forEach((btn) => {
+      btn.onclick = () => openWorkspaceFile(btn.dataset.openWsFile);
+    });
+    list.querySelectorAll('[data-resume-agent]').forEach((btn) => {
+      btn.onclick = () => resumePausedAgent(btn.dataset.resumeAgent);
+    });
+    list.querySelectorAll('[data-close-agent]').forEach((btn) => {
+      btn.onclick = () => closePausedAgent(btn.dataset.closeAgent);
+    });
+    list.querySelectorAll('[data-pause-job]').forEach((btn) => {
+      btn.onclick = () => pauseJob(btn.dataset.pauseJob);
+    });
+    list.querySelectorAll('[data-resume-job]').forEach((btn) => {
+      btn.onclick = () => resumeJob(btn.dataset.resumeJob);
+    });
+    list.querySelectorAll('[data-terminate-job]').forEach((btn) => {
+      btn.onclick = () => terminateJob(btn.dataset.terminateJob);
+    });
+    list.querySelectorAll('[data-apply-all-job]').forEach((btn) => {
+      btn.onclick = () => quickApplyAllArtifacts(btn.dataset.applyAllJob);
     });
     list.querySelectorAll('[data-expand-msg]').forEach((btn) => {
       btn.onclick = () => {
@@ -2916,7 +3145,7 @@
   function renderMemoryList() {
     const count = state.memories.length;
     if ($('memoryCountBadge')) $('memoryCountBadge').textContent = String(count);
-    if ($('memoryPillLabel')) $('memoryPillLabel').textContent = `Ortak Hafıza (${count})`;
+    if ($('memoryPillLabel')) $('memoryPillLabel').textContent = t('sb.memory_pill', { n: count });
 
     const list = $('memoryList');
     if (!list) return;
@@ -3190,9 +3419,10 @@
       $('lkNodes').textContent = '0 / 0';
       $('lkTokens').textContent = '0';
       $('lkArtifacts').textContent = '0';
+      if ($('btnLivePause')) $('btnLivePause').classList.add('hidden');
       $('btnLiveStop').classList.add('hidden');
       $('btnLiveResume').classList.add('hidden');
-      $('btnLiveArtifacts').textContent = 'Üretilen Dosyalar (0)';
+      $('btnLiveArtifacts').textContent = `${t('live.artifacts')} (0)`;
       $('liveDagStrip').innerHTML = '<div class="empty-inline">Henüz çalışan veya tamamlanmış görev yok. Ofis sekmesinden plan başlatabilirsin.</div>';
       $('theaterGoalBanner').classList.add('hidden');
       $('theaterOutput').innerHTML = '<div class="empty-inline">Canlı ajan çıktıları burada anlık olarak akacak.</div>';
@@ -3211,9 +3441,11 @@
     $('lkTokens').title = tokBreak.label;
     $('lkArtifacts').textContent = String((j.artifacts || []).length);
 
-    $('btnLiveStop').classList.toggle('hidden', !j.is_active);
-    $('btnLiveResume').classList.toggle('hidden', j.state !== 'quota_paused' || j.is_active);
-    $('btnLiveArtifacts').textContent = `Üretilen Dosyalar (${(j.artifacts || []).length})`;
+    const isPausedJob = !j.is_active && (j.state === 'paused' || j.state === 'quota_paused');
+    if ($('btnLivePause')) $('btnLivePause').classList.toggle('hidden', !j.is_active);
+    $('btnLiveResume').classList.toggle('hidden', !isPausedJob);
+    $('btnLiveStop').classList.toggle('hidden', !(j.is_active || isPausedJob));
+    $('btnLiveArtifacts').textContent = `${t('live.artifacts')} (${(j.artifacts || []).length})`;
 
     // Visual Live DAG Nodes
     $('liveDagStrip').innerHTML = (j.nodes || [])
@@ -3607,7 +3839,7 @@
   function renderExplorerTree() {
     const tree = $('explorerTree');
     if (!state.files.length) {
-      tree.innerHTML = '<div class="muted-sm" style="padding:8px;">Klasör boş · "+" ile dosya ekle</div>';
+      tree.innerHTML = `<div class="muted-sm" style="padding:8px;">${esc(t('sb.folder_empty'))}</div>`;
       return;
     }
     tree.innerHTML = state.files
@@ -4923,7 +5155,7 @@
   function updateBrainCounters() {
     const st = state.brainStats || { active: 0, total: 0, global_count: 0, project_count: 0, links_count: 0 };
     const active = Number(st.active || 0);
-    if ($('brainPillLabel')) $('brainPillLabel').textContent = `2. Beyin (${active})`;
+    if ($('brainPillLabel')) $('brainPillLabel').textContent = t('sb.brain_pill', { n: active });
     if ($('badgeBrain')) {
       $('badgeBrain').textContent = String(active);
       $('badgeBrain').classList.toggle('hidden', active === 0);
@@ -5359,7 +5591,7 @@
       $('badgeAgentRoots').classList.toggle('hidden', cnt === 0);
     }
     if ($('agentRootsDockLabel')) {
-      $('agentRootsDockLabel').textContent = cnt ? `PC Klasörü (${cnt})` : 'PC Klasörü Ekle';
+      $('agentRootsDockLabel').textContent = t('sb.pc_folders_pill', { n: cnt });
     }
     if ($('btnAgentRootsDock')) {
       $('btnAgentRootsDock').classList.toggle('needs-root', cnt === 0);
@@ -5621,8 +5853,8 @@
       box.innerHTML = `
         <div class="obs-welcome">
           <div class="obs-welcome-icon">✦</div>
-          <div class="obs-welcome-title">Bağımsız Proje Danışmanı</div>
-          <p>İstediğin modeli (Gemini 4 Neon, Claude 5.5, GPT-5.4…) seçip projen hakkında mimari, hata ayıklama veya görev fikri sorabilirsin. Dosya yazmaz, güvenli ve salt okunurdur.</p>
+          <div class="obs-welcome-title">${esc(t('obs.empty_t'))}</div>
+          <p>${esc(t('obs.empty_d'))}</p>
         </div>`;
       return;
     }
@@ -5690,6 +5922,7 @@
           effort: effort || 'default',
           include_files: $('chkObserverFiles').checked,
           allow_paid_api: allowPaid,
+          language: curLang(),
           confirmed: true,
         },
       });
@@ -5850,13 +6083,65 @@
     }
     document.addEventListener('click', () => closeModelPicker());
 
-    // Direct single-model chat actions
+    // Bilingual TR | EN Language Switcher & Quick Help Guide Modal
+    document.querySelectorAll('#langToggle [data-lang]').forEach((btn) => {
+      btn.onclick = () => {
+        if (I18N) I18N.setLang(btn.dataset.lang);
+      };
+    });
+    if ($('btnOpenHelp')) {
+      $('btnOpenHelp').onclick = () => {
+        openModal(
+          t('help.title'),
+          t('help.body'),
+          `<button class="btn btn-primary" id="_helpOk">${esc(t('help.close'))}</button>`
+        );
+        if ($('_helpOk')) $('_helpOk').onclick = closeModal;
+      };
+    }
+    if (I18N) {
+      I18N.onChange(() => {
+        applyWorkModeUI();
+        syncModelPickerTrigger('manager');
+        syncModelPickerTrigger('observer');
+        updateTopbarQuotaAndCounts();
+        renderPlannerQuickStats();
+        renderChatList();
+        renderMemoryList();
+        renderExplorerTree();
+        renderChatThread();
+        renderLiveJob();
+        renderObserverMessages();
+        updateBrainCounters();
+        updateAgentCounters();
+        if (state.bootstrap) {
+          const nonMock = (state.bootstrap.accounts || []).filter((a) => a.kind !== 'mock').length;
+          $('sbProviders').textContent = t('sb.providers_n', { n: nonMock });
+          $('sbSkills').textContent = t('sb.skills_n', { n: (state.bootstrap.approved_skills || []).length });
+          $('sbMode').textContent = state.bootstrap.enabled ? t('sb.live_mode') : t('sb.test_mode');
+        }
+        if ($('sseStatus')?.classList.contains('sb-ok')) {
+          $('sseStatus').innerHTML = `<span class="sb-dot"></span> ${esc(t('sb.live_conn'))}`;
+        }
+      });
+    }
+
+    // Interactive 3-Card Welcome Mode Selector
+    document.querySelectorAll('.welcome-mode-card[data-pick-mode]').forEach((card) => {
+      card.onclick = () => {
+        setWorkMode(card.dataset.pickMode, { persist: true });
+        $('goalInput')?.focus();
+      };
+    });
+
+    // Direct single-model chat & Agent pause/stop actions
     if ($('btnSendDirectChat')) $('btnSendDirectChat').onclick = sendDirectChat;
+    if ($('btnPauseDirectChat')) $('btnPauseDirectChat').onclick = pauseAgentTurn;
     if ($('btnStopDirectChat')) {
       $('btnStopDirectChat').onclick = async () => {
         if (!state.activeChatId) return;
         await api(`/api/chats/${encodeURIComponent(state.activeChatId)}/stop`, { method: 'POST', body: {} });
-        toast('Sohbet durdurma sinyali gönderildi.', 'warn');
+        toast(t('turn.closed_toast'), 'warn');
       };
     }
 
@@ -5869,7 +6154,9 @@
     });
     document.querySelectorAll('.starter-chip').forEach((c) => {
       c.onclick = () => {
-        $('goalInput').value = c.dataset.prompt;
+        if (c.dataset.starterMode) setWorkMode(c.dataset.starterMode, { persist: true });
+        $('goalInput').value = curLang() === 'en' && c.dataset.promptEn ? c.dataset.promptEn : c.dataset.prompt;
+        autoSizeGoalInput();
         $('goalInput').focus();
       };
     });
@@ -5916,26 +6203,18 @@
       copyPlainText(code, btn);
     });
 
-    // Live view controls
+    // Live view controls (Pause / Resume / Finish & Close)
     $('jobSelect').onchange = () => loadJobs($('jobSelect').value);
-    $('btnLiveStop').onclick = async () => {
-      if (!state.currentJobId) return;
-      await api(`/api/jobs/${encodeURIComponent(state.currentJobId)}/stop`, { method: 'POST', body: {} });
-      toast('Görev durdurma sinyali gönderildi.', 'warn');
+    if ($('btnLivePause')) {
+      $('btnLivePause').onclick = () => {
+        if (state.currentJobId) pauseJob(state.currentJobId);
+      };
+    }
+    $('btnLiveStop').onclick = () => {
+      if (state.currentJobId) terminateJob(state.currentJobId);
     };
-    $('btnLiveResume').onclick = async () => {
-      if (!state.currentJobId) return;
-      const ok = await confirmModal('Kotayı Devam Ettir', '<p>Kota bekleyen düğümler yeniden başlatılsın mı?</p>', 'Devam Ettir', 'btn-primary');
-      if (!ok) return;
-      try {
-        await api(`/api/jobs/${encodeURIComponent(state.currentJobId)}/resume`, {
-          method: 'POST',
-          body: { allow_paid_api: $('chkAllowPaid').checked, confirmed: true },
-        });
-        toast('Görev devam ettirildi.', 'ok');
-      } catch (err) {
-        toast(err.message, 'err');
-      }
+    $('btnLiveResume').onclick = () => {
+      if (state.currentJobId) resumeJob(state.currentJobId);
     };
     $('btnLiveArtifacts').onclick = () => {
       if (state.currentJobId) state.artJobId = state.currentJobId;
@@ -6362,6 +6641,7 @@
   }
 
   async function init() {
+    if (I18N) I18N.applyDomTranslations();
     bindEvents();
     connectSSE();
     try {

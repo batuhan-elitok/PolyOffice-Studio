@@ -572,12 +572,12 @@ class MultiAgentOrchestrator:
                 self.db.execute("DELETE FROM dag_claim")
                 return len(claims)
 
-    def resume_quota_paused(self, job_id: str, account_id: str | None = None) -> int:
-        """Re-queue quota_paused nodes (optionally for a single account) after quota clears."""
+    def resume_paused(self, job_id: str, account_id: str | None = None) -> int:
+        """Re-queue user-paused or quota-paused nodes without re-running completed nodes."""
         with self.tx():
             if account_id:
                 cur = self.db.execute(
-                    "UPDATE dag_node SET state='ready' WHERE job_id=? AND account_id=? AND state='quota_paused'",
+                    "UPDATE dag_node SET state='ready' WHERE job_id=? AND account_id=? AND state IN ('paused', 'quota_paused')",
                     (job_id, account_id),
                 )
                 if self.registry.budget is not None:
@@ -590,18 +590,43 @@ class MultiAgentOrchestrator:
                     )
                 ]
                 cur = self.db.execute(
-                    "UPDATE dag_node SET state='ready' WHERE job_id=? AND state='quota_paused'", (job_id,)
+                    "UPDATE dag_node SET state='ready' WHERE job_id=? AND state IN ('paused', 'quota_paused')",
+                    (job_id,),
                 )
                 if self.registry.budget is not None:
                     for aid in paused_accounts:
                         self.registry.budget.clear_quota_pause(aid)
-            if cur.rowcount > 0:
+            ready_cnt = self.db.execute(
+                "SELECT COUNT(*) FROM dag_node WHERE job_id=? AND state='ready'", (job_id,)
+            ).fetchone()[0]
+            if cur.rowcount > 0 or ready_cnt > 0:
                 self.db.execute(
-                    "UPDATE dag_job SET state='ready', detail='Kota beklemesi açıldı; kaldığı yerden devam ediyor.', updated_at=? WHERE id=?",
+                    "UPDATE dag_job SET state='ready', detail='Görev kaldığı yerden devam ediyor.', updated_at=? WHERE id=?",
                     (int(time.time()), job_id),
                 )
-                self._event(job_id, "quota_resumed", f"{cur.rowcount} düğüm tekrar hazırlandı.")
-            return cur.rowcount
+                requeued = cur.rowcount if cur.rowcount > 0 else ready_cnt
+                self._event(job_id, "job_resumed", f"{requeued} bekleyen düğüm devam ettiriliyor.")
+            return cur.rowcount if cur.rowcount > 0 else ready_cnt
+
+    def resume_quota_paused(self, job_id: str, account_id: str | None = None) -> int:
+        """Backward-compatible alias for resuming quota-paused and user-paused nodes."""
+        return self.resume_paused(job_id, account_id=account_id)
+
+    def terminate_job(self, job_id: str) -> str:
+        """Force-close a paused, quota_paused, or waiting job cleanly without running remaining steps."""
+        with self.tx():
+            now = int(time.time())
+            cur = self.db.execute(
+                "UPDATE dag_node SET state='skipped', finished_at=? WHERE job_id=? AND state IN ('ready', 'paused', 'quota_paused')",
+                (now, job_id),
+            )
+            detail = "Görev kullanıcı tarafından sonlandırılıp kapatıldı."
+            self.db.execute(
+                "UPDATE dag_job SET state='cancelled', detail=?, updated_at=? WHERE id=?",
+                (detail, now, job_id),
+            )
+            self._event(job_id, "job_terminated", f"{detail} ({cur.rowcount} bekleyen adım kapatıldı).")
+        return "cancelled"
 
     def _build_context(self, job: dict, node: dict, team: list[AgentBinding], all_nodes: list[dict]) -> tuple[str, str]:
         agent = next(a for a in team if a.id == node["agent_id"])
@@ -923,12 +948,14 @@ class MultiAgentOrchestrator:
         consent: ExecutionConsent,
         *,
         cancel_event: threading.Event | None = None,
+        pause_event: threading.Event | None = None,
         on_stream: StreamCallback | None = None,
         max_workers: int = 4,
     ) -> str:
         """Execute ready DAG nodes in parallel across heterogeneous provider accounts."""
         self.recover()
         cancel_event = cancel_event or threading.Event()
+        pause_event = pause_event or threading.Event()
         job = self.get_job(job_id)
         if job["state"] not in ("ready", "running"):
             return job["state"]
@@ -956,11 +983,13 @@ class MultiAgentOrchestrator:
                 agent = agent_map[node["agent_id"]]
                 sem = account_sems[node["account_id"]]
                 with sem:
-                    if cancel_event.is_set():
+                    if cancel_event.is_set() or pause_event.is_set():
+                        is_pause = pause_event.is_set()
+                        st_lbl = "paused" if is_pause else "cancelled"
                         with self.tx():
-                            self.db.execute("UPDATE dag_node SET state='cancelled' WHERE job_id=? AND node_id=?", (job_id, nid))
+                            self.db.execute("UPDATE dag_node SET state=? WHERE job_id=? AND node_id=?", (st_lbl, job_id, nid))
                             self.db.execute("DELETE FROM dag_claim WHERE job_id=? AND node_id=?", (job_id, nid))
-                        return nid, "cancelled", "Kullanıcı durdurdu."
+                        return nid, st_lbl, "Kullanıcı duraklattı." if is_pause else "Kullanıcı durdurdu."
 
                     try:
                         cur_job = self.get_job(job_id)
@@ -994,11 +1023,13 @@ class MultiAgentOrchestrator:
                             self._event(job_id, "quota_paused", f"{agent.name}: {exc}", nid)
                         return nid, "quota_paused", str(exc)
                     except ProviderCancelledError as exc:
+                        is_pause = pause_event.is_set()
+                        st_lbl = "paused" if is_pause else "cancelled"
                         with self.tx():
-                            self.db.execute("UPDATE dag_node SET state='cancelled' WHERE job_id=? AND node_id=?", (job_id, nid))
+                            self.db.execute("UPDATE dag_node SET state=? WHERE job_id=? AND node_id=?", (st_lbl, job_id, nid))
                             self.db.execute("DELETE FROM dag_claim WHERE job_id=? AND node_id=?", (job_id, nid))
-                            self._event(job_id, "cancelled", str(exc), nid)
-                        return nid, "cancelled", str(exc)
+                            self._event(job_id, st_lbl, "Kullanıcı duraklattı (devam edilebilir)." if is_pause else str(exc), nid)
+                        return nid, st_lbl, "Kullanıcı duraklattı." if is_pause else str(exc)
                     except (BudgetExceededError, PolicyDeniedError, GuardError, ValueError) as exc:
                         with self.tx():
                             self.db.execute("UPDATE dag_node SET state='failed', answer=? WHERE job_id=? AND node_id=?", (str(exc), job_id, nid))
@@ -1112,8 +1143,10 @@ class MultiAgentOrchestrator:
             states = {n["state"] for n in final_nodes}
             if terminal_override is not None:
                 job_state, job_detail = terminal_override
+            elif pause_event.is_set() or "paused" in states:
+                job_state, job_detail = "paused", "Görev duraklatıldı; kaldığı yerden devam edebilir veya kapatabilirsin."
             elif cancel_event.is_set() or "cancelled" in states:
-                job_state, job_detail = "cancelled", "Görev kullanıcı tarafından durduruldu."
+                job_state, job_detail = "cancelled", "Görev kullanıcı tarafından bitirilip kapatıldı."
             elif "uncertain" in states:
                 job_state, job_detail = "uncertain", "Belirsiz adım var; otomatik tekrar yapılmadı."
             elif "failed" in states:

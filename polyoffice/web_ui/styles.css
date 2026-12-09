@@ -107,6 +107,198 @@ html, body {
   color: var(--text-primary);
 }
 
+/* v1.3.0: Language Switcher, Novice Onboarding, Pause/Resume & Help Modal */
+.lang-toggle {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: 7px;
+  padding: 2px;
+  gap: 2px;
+}
+.lang-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  letter-spacing: 0.03em;
+  transition: background var(--ease), color var(--ease);
+}
+.lang-btn:hover {
+  color: var(--text-primary);
+}
+.lang-btn.active {
+  background: var(--accent-sky-bg);
+  color: var(--accent-sky);
+}
+
+.btn-amber {
+  background: rgba(251, 191, 36, 0.16);
+  border: 1px solid rgba(251, 191, 36, 0.42);
+  color: #fde68a;
+}
+.btn-amber:hover {
+  background: rgba(251, 191, 36, 0.26);
+  color: #fffbeb;
+}
+
+.welcome-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 16px;
+  text-align: left;
+  width: 100%;
+  max-width: 760px;
+}
+@media (max-width: 820px) {
+  .welcome-mode-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.welcome-mode-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 13px 14px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  color: var(--text-primary);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color var(--ease), transform var(--ease), background var(--ease);
+}
+.welcome-mode-card:hover {
+  border-color: var(--accent-sky);
+  background: var(--bg-elevated);
+  transform: translateY(-1px);
+}
+.welcome-mode-card.card-emerald:hover {
+  border-color: var(--accent-emerald);
+}
+.welcome-mode-card.card-violet:hover {
+  border-color: var(--accent-violet);
+}
+.welcome-mode-card.is-picked {
+  border-color: var(--accent-sky);
+  background: rgba(96, 165, 250, 0.08);
+  box-shadow: 0 0 0 1px rgba(96, 165, 250, 0.25);
+}
+.welcome-mode-card.card-emerald.is-picked {
+  border-color: var(--accent-emerald);
+  background: rgba(52, 211, 153, 0.09);
+  box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.28);
+}
+.welcome-mode-card.card-violet.is-picked {
+  border-color: var(--accent-violet);
+  background: rgba(167, 139, 250, 0.09);
+  box-shadow: 0 0 0 1px rgba(167, 139, 250, 0.28);
+}
+.welcome-mode-card strong {
+  font-size: 13px;
+  font-weight: 700;
+}
+.welcome-mode-card span {
+  font-size: 11.8px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.composer-mode-tip {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 4px 2px 2px;
+  line-height: 1.35;
+}
+
+.paused-task-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 10px 16px 4px;
+  padding: 10px 13px;
+  border-radius: var(--radius-sm);
+  background: rgba(251, 191, 36, 0.11);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  color: #fde68a;
+  font-size: 12.2px;
+}
+.paused-task-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ws-files-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 10px 16px 4px;
+  padding: 8px 12px;
+  background: rgba(52, 211, 153, 0.08);
+  border: 1px solid rgba(52, 211, 153, 0.25);
+  border-radius: var(--radius-sm);
+}
+.ws-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  background: var(--bg-surface);
+  border: 1px solid rgba(52, 211, 153, 0.35);
+  border-radius: 6px;
+  color: #6ee7b7;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.ws-file-chip:hover {
+  background: var(--bg-hover);
+  color: #ecfdf5;
+}
+
+.help-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+@media (max-width: 720px) {
+  .help-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.help-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+}
+.help-card strong {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--text-primary);
+  font-size: 13px;
+}
+.help-card ul {
+  margin: 0;
+  padding-left: 16px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.help-card li {
+  margin-bottom: 4px;
+}
+
 /* Custom ultra-thin dark scrollbars */
 ::-webkit-scrollbar {
   width: 7px;
