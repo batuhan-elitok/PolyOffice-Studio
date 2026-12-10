@@ -288,6 +288,7 @@ SCHEMA = (
         round INTEGER NOT NULL DEFAULT 0,
         state TEXT NOT NULL,
         detail TEXT NOT NULL DEFAULT '',
+        tool_config TEXT NOT NULL DEFAULT '{}',
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
     )""",
@@ -364,6 +365,9 @@ class MultiAgentOrchestrator:
         with self.tx():
             for sql in SCHEMA:
                 self.db.execute(sql)
+            cols = {r[1] for r in self.db.execute("PRAGMA table_info(dag_job)").fetchall()}
+            if "tool_config" not in cols:
+                self.db.execute("ALTER TABLE dag_job ADD COLUMN tool_config TEXT NOT NULL DEFAULT '{}'")
 
     def close(self):
         with self._db_lock:
@@ -396,6 +400,7 @@ class MultiAgentOrchestrator:
         autonomy: int = 2,
         max_revisions: int = 2,
         prebuilt_tasks: list[dict] | None = None,
+        tool_config: dict | None = None,
     ) -> str:
         if not isinstance(project, str) or not project.strip():
             raise ValueError("Proje adı gerekli.")
@@ -430,7 +435,7 @@ class MultiAgentOrchestrator:
         with self.tx():
             self.db.execute(
                 """INSERT INTO dag_job(id, project, goal, reference, agents, autonomy, max_revisions,
-                   round, state, detail, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   round, state, detail, tool_config, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     job_id,
                     project.strip(),
@@ -442,6 +447,7 @@ class MultiAgentOrchestrator:
                     0,
                     "ready",
                     "",
+                    json.dumps(tool_config or {}, ensure_ascii=False),
                     now,
                     now,
                 ),

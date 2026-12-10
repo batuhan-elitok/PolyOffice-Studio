@@ -467,8 +467,9 @@
                 <input type="file" id="chatAttachFileInput" multiple accept="image/png,image/jpeg,image/webp,image/gif,.txt,.md,.py,.js,.ts,.tsx,.jsx,.json,.yaml,.yml,.toml,.html,.css,.sql,.cs,.cpp,.c,.h,.rs,.go,.java,.v,.sv,.csv,.log,.xml,.ini,.bat,.sh" class="hidden" />
                 <div id="pendingAttachmentsStrip" class="pending-att-strip hidden" aria-label="Ekli dosyalar"></div>
 
-                <div class="composer-input-row">
-                  <textarea id="goalInput" class="composer-textarea dock-textarea" rows="2" spellcheck="false" autocomplete="off" data-ms-editor="false" placeholder="Mesajını yaz… (Enter gönder · Shift+Enter alt satır · Ctrl+V görsel yapıştır)"></textarea>
+                <div class="composer-input-row" style="position:relative;">
+                  <div id="composerSuggestPopover" class="composer-suggest-pop hidden" role="listbox" aria-label="Dosya ve Komut Önerileri"></div>
+                  <textarea id="goalInput" class="composer-textarea dock-textarea" rows="2" spellcheck="false" autocomplete="off" data-ms-editor="false" placeholder="Mesajını yaz… (@dosya ekle · /komut · Ctrl+K · Enter gönder · Ctrl+V görsel)"></textarea>
                   <div class="composer-actions dock-actions">
                     <button type="button" id="btnAttachFile" class="btn-attach-icon" title="Görsel veya kod/metin dosyası ekle (veya sürükle-bırak / Ctrl+V)" aria-label="Dosya veya görsel ekle">📎</button>
                     <button id="btnPlanLocal" class="btn btn-sm btn-ghost team-only-ctrl" data-i18n="composer.quick_plan">Hızlı Plan</button>

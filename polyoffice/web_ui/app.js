@@ -3234,16 +3234,24 @@
               <summary>${esc(t('turn.agent_steps_lbl', { n: agentSteps.length }))}</summary>
               <div class="agent-step-list">
                 ${agentSteps
-                  .map(
-                    (st) => `
+                  .map((st) => {
+                    const isCmd = String(st.tool || '').toLowerCase() === 'cmd_run';
+                    const isoBadge = isCmd
+                      ? st.isolation_backend === 'windows_mxc' || st.isolated === true
+                        ? `<span class="iso-badge-mxc" title="Windows MXC dosya+ağ yalıtımı">🛡 MXC</span>`
+                        : st.isolation_backend === 'full_dev_process_guard'
+                        ? `<span class="iso-badge-direct" title="Tam Yetki — Windows yalıtımı olmadan doğrudan ProcessTreeGuard altında çalıştı">⚡ Direkt</span>`
+                        : ''
+                      : '';
+                    return `
                     <div class="agent-step-row">
                       <div>
-                        <span class="pill ${st.ok ? 'pill-emerald' : 'pill-red'}">${st.ok ? '✓' : '✕'} ${esc(st.tool)}</span>
+                        <span class="pill ${st.ok ? 'pill-emerald' : 'pill-red'}">${st.ok ? '✓' : '✕'} ${esc(st.tool)}</span>${isoBadge}
                         <span style="margin-left:6px;color:var(--text-primary);">${esc(st.summary || '')}</span>
                       </div>
                       <span class="muted-sm mono">#${st.step}</span>
-                    </div>`
-                  )
+                    </div>`;
+                  })
                   .join('')}
               </div>
             </details>`;
@@ -6824,6 +6832,52 @@
     }
   }
 
+  function openExportProfileModal() {
+    const isEn = curLang() === 'en';
+    const links = state.projectLinks || {};
+    const linkedEntries = Object.entries(links).filter(([, p]) => Boolean(p));
+    const linkedHtml = linkedEntries.length
+      ? `<div class="notice-banner" style="margin-top:8px;font-size:12px;">
+           <strong>📁 ${isEn ? 'Linked External PC Folders (Links Only — Files NOT Copied):' : 'Bağlı Harici PC Klasörleri (Sadece Bağlantı — Dosyalar Kopyalanmaz):'}</strong>
+           <ul style="margin:6px 0 0;padding-left:18px;">
+             ${linkedEntries.map(([proj, path]) => `<li><strong>${esc(proj)}</strong>: <code>${esc(path)}</code></li>`).join('')}
+           </ul>
+           <div class="muted-sm" style="margin-top:4px;">${isEn ? 'Your real PC repositories stay safely on disk and are excluded from the profile ZIP.' : 'Gerçek PC kod klasörlerin diskte güvenle kalır; profil ZIP’ine yalnızca yol bağlantıları kaydedilir.'}</div>
+         </div>`
+      : '';
+    openModal(
+      isEn ? '📦 Safe Profile Backup Scope' : '📦 Güvenli Profil Yedeği Kapsamı',
+      `<div style="font-size:12.5px;line-height:1.55;">
+         <div style="margin-bottom:8px;">
+           <strong style="color:#6ee7b7;">✓ ${isEn ? 'Included in Backup ZIP (SHA-256 verified):' : 'Yedek ZIP İçine Dahil Edilenler (SHA-256 doğrulamalı):'}</strong>
+           <ul style="margin:5px 0 0;padding-left:18px;">
+             <li>${isEn ? 'Projects, approved Skills, chats, shared project memory & Team DAG jobs' : 'Projeler, onaylı Skill’ler, sohbet geçmişi, ortak hafıza ve Ekip DAG görevleri'}</li>
+             <li>${isEn ? 'Second Brain Markdown notes (credential-screened)' : '2. Beyin Markdown notları (sır/anahtar taramalı)'}</li>
+             <li>${isEn ? 'App-managed workspace files (`workspaces/`) & user attachments' : 'Uygulama içi yönetilen çalışma alanı dosyaları (`workspaces/`) ve dosya ekleri'}</li>
+             <li>${isEn ? 'Model/Token/Internet policy & linked folder metadata (`project_links.json`)' : 'Model/Token/İnternet politikası ve proje klasör bağlantıları (`project_links.json`)'}</li>
+           </ul>
+         </div>
+         <div>
+           <strong style="color:#fde68a;">🛡 ${isEn ? 'Excluded for Security & Size:' : 'Güvenlik ve Boyut İçin Hariç Tutulanlar:'}</strong>
+           <ul style="margin:5px 0 0;padding-left:18px;">
+             <li>${isEn ? 'API keys, Windows DPAPI credential vault, OAuth sessions & LAN PINs' : 'API anahtarları, DPAPI şifre kasası, OAuth oturumları ve LAN PIN kodları'}</li>
+             <li>${isEn ? 'File contents of linked external PC repositories (disk folders stay untouched)' : 'Bağlı harici PC klasörlerinin dosya içerikleri (klasörler diskte kalır)'}</li>
+           </ul>
+         </div>
+         ${linkedHtml}
+       </div>`,
+      `<button type="button" class="btn btn-ghost" id="_expBakCancel">${isEn ? 'Cancel' : 'Vazgeç'}</button>
+       <button type="button" class="btn btn-primary" id="_expBakGo">📦 ${isEn ? 'Download Backup ZIP' : 'Yedeği İndir (.zip)'}</button>`
+    );
+    if ($('_expBakCancel')) $('_expBakCancel').onclick = closeModal;
+    if ($('_expBakGo')) {
+      $('_expBakGo').onclick = async () => {
+        closeModal();
+        await downloadSafeProfileBackup();
+      };
+    }
+  }
+
   async function downloadSafeProfileBackup() {
     try {
       const resp = await fetch('/api/profile/export', { method: 'GET', credentials: 'same-origin' });
@@ -6869,7 +6923,11 @@
         method: 'POST',
         body: { data_b64, profile_name: baseName },
       });
-      toast(`${t('models.restore_backup_ok')} (${res.files_restored} dosya → ${res.destination})`, 'ok', 7500);
+      const extCnt = Object.keys(res.linked_external_folders || {}).length;
+      const extNote = extCnt
+        ? (curLang() === 'en' ? ` · ${extCnt} linked PC folder ref(s) preserved` : ` · ${extCnt} bağlı PC klasörü bağlantısı korundu`)
+        : '';
+      toast(`${t('models.restore_backup_ok')} (${res.files_restored} dosya → ${res.destination}${extNote})`, 'ok', 8000);
     } catch (err) {
       toast(err.message || 'Profil yedeği geri yüklenemedi.', 'err', 7000);
     }
@@ -7769,7 +7827,7 @@
                <ul style="margin:0 0 12px;padding-left:18px;">
                  <li>${isEn ? 'Read, search & edit any user PC folder directly without pre-registering.' : 'Önceden klasör kaydetmeden bilgisayardaki tüm kullanıcı klasörlerini tarama ve düzenleme.'}</li>
                  <li>${isEn ? 'Download files from public URLs (`web_download`).' : 'İnternetten dosya indirme (`web_download`) ve paket/bağımlılık kurma.'}</li>
-                 <li>${isEn ? 'Run full developer commands (`pip`, `npm`, `git`, `python`, `curl`, scripts).' : 'Tam geliştirici komutları çalıştırma (`pip`, `npm`, `git`, `python`, `curl`, betikler).'}</li>
+                 <li>${isEn ? 'Run full developer commands (`pip`, `npm`, `git`, `python`, `curl`, scripts) — runs directly under ProcessTreeGuard WITHOUT Windows MXC OS isolation (for isolated verification commands use Project Dev mode).' : 'Tam geliştirici komutları çalıştırma (`pip`, `npm`, `git`, `python`, `curl`, betikler) — ⚠️ Bu modda komutlar Windows MXC yalıtımı OLMADAN doğrudan ProcessTreeGuard altında çalışır (yalıtımlı test komutları için Proje Geliştirme modunu kullan).'}</li>
                  <li>${isEn ? 'Multi-AI Team specialists actively inspect, edit & test your linked project.' : 'Çoklu Ajan Ekibi (⚡ Ekip) uzmanlarının projeyi canlı tarayıp doğrudan geliştirmesi.'}</li>
                </ul>
                <div class="notice-banner" style="font-size:12px;">
@@ -8019,7 +8077,7 @@
     $('btnStartPlan').onclick = startPlan;
     if ($('btnSendAgent')) $('btnSendAgent').onclick = sendAgentTurn;
     if ($('btnAgentRootsDock')) $('btnAgentRootsDock').onclick = openAgentRootScopeModal;
-    if ($('btnExportProfileBackup')) $('btnExportProfileBackup').onclick = downloadSafeProfileBackup;
+    if ($('btnExportProfileBackup')) $('btnExportProfileBackup').onclick = openExportProfileModal;
     if ($('btnRestoreProfileBackup') && $('profileRestoreFileInput')) {
       $('btnRestoreProfileBackup').onclick = () => $('profileRestoreFileInput').click();
       $('profileRestoreFileInput').onchange = async (e) => {
@@ -8032,7 +8090,245 @@
     $('btnAddTask').onclick = addDraftTask;
     $('btnOpenPolicyQuick').onclick = openPolicyDrawer;
     $('btnLoadSamplesQuick').onclick = loadSampleSkills;
-    $('goalInput').addEventListener('input', autoSizeGoalInput);
+    // =========================================================================
+    // ANTIGRAVITY / CODEX @FILE MENTIONS & /SLASH COMMAND PALETTE (v2.7.0)
+    // =========================================================================
+    const SLASH_COMMANDS = [
+      { cmd: '/agent', icon: '🤖', desc_tr: 'Agent moduna geç (veya hemen çalıştır)', desc_en: 'Switch to Agent mode (or run immediately)' },
+      { cmd: '/team', icon: '⚡', desc_tr: 'Çoklu Ajan Ekibi moduna geç', desc_en: 'Switch to Multi-AI Team mode' },
+      { cmd: '/chat', icon: '💬', desc_tr: 'Doğrudan Sohbet moduna geç', desc_en: 'Switch to Direct Chat mode' },
+      { cmd: '/link', icon: '📁', desc_tr: 'Projeyi gerçek PC klasörüne bağla', desc_en: 'Link project to a real PC folder' },
+      { cmd: '/mode safe', icon: '🛡', desc_tr: 'Korumalı moda geç', desc_en: 'Switch to Safe access mode' },
+      { cmd: '/mode project', icon: '🛠', desc_tr: 'Proje Geliştirme moduna geç', desc_en: 'Switch to Project Dev mode' },
+      { cmd: '/mode full', icon: '⚡', desc_tr: 'Tam Yetki modunu aç (onaylı)', desc_en: 'Enable Full Desktop Access (confirmed)' },
+      { cmd: '/diff', icon: '📄', desc_tr: 'Dosyalar & Diff ekranını aç', desc_en: 'Open Files & Diff workspace' },
+      { cmd: '/undo', icon: '↩', desc_tr: 'Agent & 1-Tık Geri Al yedeklerini aç', desc_en: 'Open Agent & 1-click Undo backups' },
+      { cmd: '/brain', icon: '◈', desc_tr: '2. Beyin bilgi kasasını aç', desc_en: 'Open Second Brain vault' },
+      { cmd: '/clear', icon: '✨', desc_tr: 'Yeni temiz sohbet aç', desc_en: 'Start a fresh chat' },
+      { cmd: '/status', icon: '📊', desc_tr: 'Aktif proje, klasör ve yetki özetini göster', desc_en: 'Show active project, folder & mode status' },
+    ];
+    let suggestItems = [];
+    let suggestIdx = 0;
+    let suggestKind = ''; // 'file' | 'slash' | ''
+    let suggestStart = -1;
+
+    function closeComposerSuggest() {
+      suggestItems = [];
+      suggestIdx = 0;
+      suggestKind = '';
+      suggestStart = -1;
+      if ($('composerSuggestPopover')) $('composerSuggestPopover').classList.add('hidden');
+    }
+
+    function renderComposerSuggest() {
+      const pop = $('composerSuggestPopover');
+      if (!pop) return;
+      if (!suggestItems.length) {
+        pop.classList.add('hidden');
+        return;
+      }
+      const isEn = curLang() === 'en';
+      const headLbl =
+        suggestKind === 'file'
+          ? (isEn ? '📄 Project Files (@mention auto-attaches file)' : '📄 Proje Dosyaları (@dosya içeriği otomatik eklenir)')
+          : (isEn ? '⌘ Quick Commands (Tab/Enter)' : '⌘ Hızlı Komutlar (Tab / Enter)');
+      pop.innerHTML =
+        `<div class="suggest-head"><span>${esc(headLbl)}</span><span class="mono">↑↓ · Enter · Esc</span></div>` +
+        suggestItems
+          .map(
+            (it, idx) => `
+            <button type="button" class="suggest-item ${idx === suggestIdx ? 'is-active' : ''}" data-sug-idx="${idx}" role="option">
+              <span class="suggest-item-main"><span>${esc(it.icon)}</span><span class="mono">${esc(it.label)}</span></span>
+              <span class="suggest-item-desc">${esc(it.desc || '')}</span>
+            </button>`
+          )
+          .join('');
+      pop.classList.remove('hidden');
+      pop.querySelectorAll('[data-sug-idx]').forEach((btn) => {
+        btn.onmousedown = (ev) => {
+          ev.preventDefault();
+          applyComposerSuggest(Number(btn.dataset.sugIdx));
+        };
+      });
+    }
+
+    function updateComposerSuggest() {
+      const inp = $('goalInput');
+      if (!inp) return;
+      const val = inp.value || '';
+      const pos = typeof inp.selectionStart === 'number' ? inp.selectionStart : val.length;
+      const before = val.slice(0, pos);
+      const isEn = curLang() === 'en';
+
+      // 1) Slash command palette when prompt starts with `/`
+      const slashMatch = before.match(/^(\/[a-zA-Z0-9_\- ]*)$/);
+      if (slashMatch) {
+        const q = slashMatch[1].toLowerCase().trim();
+        suggestItems = SLASH_COMMANDS.filter((c) => c.cmd.includes(q) || (isEn ? c.desc_en : c.desc_tr).toLowerCase().includes(q.slice(1)))
+          .slice(0, 10)
+          .map((c) => ({ icon: c.icon, label: c.cmd, value: c.cmd, desc: isEn ? c.desc_en : c.desc_tr }));
+        suggestKind = 'slash';
+        suggestStart = 0;
+        suggestIdx = 0;
+        renderComposerSuggest();
+        return;
+      }
+
+      // 2) @file mention anywhere after whitespace or start of input
+      const atMatch = before.match(/(?:^|[\s(\["'`])@([A-Za-z0-9_.\-/\\]*)$/);
+      if (atMatch) {
+        const q = atMatch[1].toLowerCase();
+        const atPos = before.lastIndexOf('@');
+        const files = (state.files || []).filter((f) => !f.is_dir).map((f) => String(f.path || ''));
+        const matched = files
+          .filter((p) => !q || p.toLowerCase().includes(q))
+          .sort((a, b) => {
+            const aBase = a.split('/').pop().toLowerCase();
+            const bBase = b.split('/').pop().toLowerCase();
+            const aStarts = q && aBase.startsWith(q) ? 0 : 1;
+            const bStarts = q && bBase.startsWith(q) ? 0 : 1;
+            return aStarts - bStarts || a.length - b.length;
+          })
+          .slice(0, 12);
+        suggestItems = matched.map((p) => ({
+          icon: '📄',
+          label: `@${p}`,
+          value: `@${p} `,
+          desc: p.includes('/') ? p.split('/').slice(0, -1).join('/') : (isEn ? 'root' : 'kök'),
+        }));
+        suggestKind = 'file';
+        suggestStart = atPos;
+        suggestIdx = 0;
+        renderComposerSuggest();
+        return;
+      }
+
+      closeComposerSuggest();
+    }
+
+    function applyComposerSuggest(idx) {
+      const inp = $('goalInput');
+      const it = suggestItems[idx];
+      if (!inp || !it) return;
+      const val = inp.value || '';
+      const pos = typeof inp.selectionStart === 'number' ? inp.selectionStart : val.length;
+      if (suggestKind === 'slash') {
+        const needsArg = ['/agent', '/team', '/chat'].includes(it.value);
+        inp.value = needsArg ? `${it.value} ` : it.value;
+        closeComposerSuggest();
+        autoSizeGoalInput();
+        if (!needsArg) {
+          runSlashCommand(it.value);
+          inp.value = '';
+          autoSizeGoalInput();
+        } else {
+          inp.focus();
+        }
+        return;
+      }
+      if (suggestKind === 'file' && suggestStart >= 0) {
+        const nextVal = val.slice(0, suggestStart) + it.value + val.slice(pos);
+        inp.value = nextVal;
+        const newPos = suggestStart + it.value.length;
+        inp.setSelectionRange(newPos, newPos);
+        closeComposerSuggest();
+        autoSizeGoalInput();
+        inp.focus();
+      }
+    }
+
+    async function runSlashCommand(rawLine) {
+      const trimmed = String(rawLine || '').trim();
+      if (!trimmed.startsWith('/')) return false;
+      const parts = trimmed.split(/\s+/);
+      const cmd = parts[0].toLowerCase();
+      const rest = trimmed.slice(parts[0].length).trim();
+      const isEn = curLang() === 'en';
+      if (cmd === '/agent') {
+        setWorkMode('agent', { persist: true });
+        if (rest) {
+          $('goalInput').value = rest;
+          await sendAgentTurn();
+        } else {
+          toast(isEn ? '🤖 Switched to Agent mode' : '🤖 Agent moduna geçildi', 'ok', 2400);
+        }
+        return true;
+      }
+      if (cmd === '/team') {
+        setWorkMode('team', { persist: true });
+        if (rest) {
+          $('goalInput').value = rest;
+          if (state.execMode === 'auto') await runLocalPlan();
+          else await runLocalPlan();
+        } else {
+          toast(isEn ? '⚡ Switched to Multi-AI Team mode' : '⚡ Çoklu Ajan Ekibi moduna geçildi', 'ok', 2400);
+        }
+        return true;
+      }
+      if (cmd === '/chat') {
+        setWorkMode('chat', { persist: true });
+        if (rest) {
+          $('goalInput').value = rest;
+          await sendDirectChat();
+        } else {
+          toast(isEn ? '💬 Switched to Direct Chat mode' : '💬 Sohbet moduna geçildi', 'ok', 2400);
+        }
+        return true;
+      }
+      if (cmd === '/link') {
+        if ($('btnLinkProjectFolder') && !$('btnLinkProjectFolder').classList.contains('hidden')) {
+          $('btnLinkProjectFolder').click();
+        } else {
+          toast(isEn ? 'Folder linking is desktop-only.' : 'Klasör bağlama yalnızca masaüstünde kullanılabilir.', 'warn');
+        }
+        return true;
+      }
+      if (cmd === '/mode') {
+        const target = rest.toLowerCase();
+        if (['safe', 'project', 'full'].includes(target) && $('accessModeSelect')) {
+          $('accessModeSelect').value = target;
+          $('accessModeSelect').onchange();
+        } else {
+          toast('Kullanım: /mode safe | /mode project | /mode full', 'info', 3500);
+        }
+        return true;
+      }
+      if (cmd === '/diff') { setView('files'); return true; }
+      if (cmd === '/undo') { setView('agent'); return true; }
+      if (cmd === '/brain') { setView('brain'); return true; }
+      if (cmd === '/clear') { await createNewChat(); return true; }
+      if (cmd === '/status') {
+        const folder = state.activeProjectFolder || (isEn ? '(managed workspace)' : '(uygulama içi klasör)');
+        const mode = state.policy?.access_mode || 'safe';
+        toast(`📁 ${state.project}: ${folder} · Mod: ${mode} · Token: ${currentTokenMode()} · Net: ${currentNetworkMode()}`, 'info', 6500);
+        return true;
+      }
+      return false;
+    }
+
+    $('goalInput').addEventListener('input', () => {
+      autoSizeGoalInput();
+      updateComposerSuggest();
+    });
+    $('goalInput').addEventListener('blur', () => {
+      setTimeout(closeComposerSuggest, 160);
+    });
+    document.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setView('planner');
+        setOfficeSubTab('chat');
+        const inp = $('goalInput');
+        if (inp) {
+          inp.focus();
+          if (!inp.value.trim().startsWith('/')) {
+            inp.value = '/';
+            inp.setSelectionRange(1, 1);
+          }
+          updateComposerSuggest();
+        }
+      }
+    });
     $('goalInput').addEventListener('paste', (e) => {
       const items = Array.from(e.clipboardData?.items || []);
       const files = items
@@ -8073,6 +8369,39 @@
       });
     }
     $('goalInput').addEventListener('keydown', (e) => {
+      if (suggestItems.length > 0 && !$('composerSuggestPopover')?.classList.contains('hidden')) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          suggestIdx = (suggestIdx + 1) % suggestItems.length;
+          renderComposerSuggest();
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          suggestIdx = (suggestIdx - 1 + suggestItems.length) % suggestItems.length;
+          renderComposerSuggest();
+          return;
+        }
+        if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+          e.preventDefault();
+          applyComposerSuggest(suggestIdx);
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          closeComposerSuggest();
+          return;
+        }
+      }
+      if (e.key === 'Enter' && !e.shiftKey && ($('goalInput').value || '').trim().startsWith('/')) {
+        e.preventDefault();
+        const rawCmd = $('goalInput').value.trim();
+        $('goalInput').value = '';
+        autoSizeGoalInput();
+        closeComposerSuggest();
+        runSlashCommand(rawCmd);
+        return;
+      }
       if ((state.workMode === 'chat' || state.workMode === 'agent') && e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         if (state.workMode === 'agent') sendAgentTurn();
@@ -8641,10 +8970,19 @@
                 ? 'By default PolyOffice runs strictly on 127.0.0.1. Turn this on whenever you want to track tasks, check model limits, and send replies from your phone over private Wi-Fi using a revocable token + QR code.'
                 : 'PolyOffice varsayılan olarak yalnızca 127.0.0.1’de kapalı çalışır. İstediğinde tek tıkla açıp aynı Wi-Fi’daki telefonundan limitleri, canlı akışı ve gelen yanıtları takip edebilir, telefondan yeni mesaj gönderebilirsin. İstediğin an tek tıkla kapatırsın.'}
             </p>
-            <label class="chip-toggle" style="margin-bottom:10px;display:inline-flex;">
-              <input type="checkbox" id="_remUseTls" ${rem.tls_available ? '' : 'disabled'} />
-              <span>🔐 ${isEn ? 'Encrypt LAN with local HTTPS (TLS 1.2+)' : 'LAN trafiğini yerel HTTPS (TLS 1.2+) ile şifrele'}</span>
+            <label class="chip-toggle" style="margin-bottom:6px;display:inline-flex;">
+              <input type="checkbox" id="_remUseTls" ${rem.tls_available ? 'checked' : 'disabled'} />
+              <span>🔐 ${isEn ? 'Encrypt LAN with local HTTPS (TLS 1.2+ · Recommended ON)' : 'LAN trafiğini yerel HTTPS (TLS 1.2+ · Varsayılan Açık) ile şifrele'}</span>
             </label>
+            <div class="muted-sm" style="margin:0 0 10px;line-height:1.4;">
+              ${rem.tls_available
+                ? (isEn
+                  ? 'Encrypted by default. First phone connection asks once to accept the local certificate (verify via the SHA-256 fingerprint shown after enabling).'
+                  : 'Varsayılan olarak şifrelidir. Telefondan ilk açılışta yerel sertifika onayı ister (açıldığında gösterilen SHA-256 parmak iziyle doğrulayabilirsin).')
+                : (isEn
+                  ? 'OpenSSL was not found on this PC; connection will use local Wi-Fi HTTP.'
+                  : 'Bu PC’de OpenSSL bulunamadığı için yalnızca yerel Wi-Fi HTTP kullanılabilir.')}
+            </div>
             <button type="button" class="btn btn-emerald" id="_remEnable" style="width:100%;">▶ ${isEn ? 'Enable Phone Access & Generate QR' : 'Telefon Erişimini Aç & QR Kod Üret'}</button>
           </div>`;
 

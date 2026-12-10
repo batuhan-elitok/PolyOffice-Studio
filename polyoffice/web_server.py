@@ -478,7 +478,7 @@ _STUDIO_PROFILE_MAX_TOTAL_BYTES = 45 * 1024 * 1024
 _STUDIO_PROFILE_MAX_MEMBER_BYTES = 16 * 1024 * 1024
 _STUDIO_PROFILE_MAX_MANIFEST_BYTES = 2 * 1024 * 1024
 _STUDIO_PROFILE_ALLOWED_ROOT_FILES = frozenset(
-    {"demo.sqlite", "studio-memory.sqlite", "multimodel-office.sqlite", "model_policy.json"}
+    {"demo.sqlite", "studio-memory.sqlite", "multimodel-office.sqlite", "model_policy.json", "project_links.json"}
 )
 _STUDIO_PROFILE_ALLOWED_DIRS = frozenset({"second_brain", "workspaces", "attachments"})
 
@@ -637,6 +637,10 @@ def restore_safe_profile_zip(archive: bytes | Path, destination_dir: Path) -> di
         "schema_version": STUDIO_PROFILE_SCHEMA_VERSION,
         "app_version": str(manifest.get("version") or ""),
         "included_sections": list(manifest.get("included_sections") or []),
+        "excluded_for_security": list(manifest.get("excluded_for_security") or []),
+        "linked_external_folders": dict(manifest.get("linked_external_folders") or {}),
+        "external_linked_files_included": bool(manifest.get("external_linked_files_included", False)),
+        "excluded_scope_notes": list(manifest.get("excluded_scope_notes") or []),
         "files_restored": len(extracted),
         "bytes_restored": total_bytes,
     }
@@ -893,13 +897,22 @@ class StudioBackend:
                 except Exception:
                     pass
 
-            # 2) Model / Token / Internet policy (contains zero credentials)
+            # 2) Model / Token / Internet policy & project folder link metadata (zero credentials)
             pol_path = self.base_dir / "model_policy.json"
             if pol_path.is_file():
                 pol_raw = pol_path.read_bytes()
                 try:
                     reject_credentials(pol_raw.decode("utf-8", errors="replace"))
                     _add_bytes(zf, "model_policy.json", pol_raw)
+                except ValueError:
+                    pass
+            linked_folders = self.workspace.list_links()
+            links_path = self.base_dir / "project_links.json"
+            if links_path.is_file():
+                links_raw = links_path.read_bytes()
+                try:
+                    reject_credentials(links_raw.decode("utf-8", errors="replace"))
+                    _add_bytes(zf, "project_links.json", links_raw)
                 except ValueError:
                     pass
 
@@ -987,9 +1000,16 @@ class StudioBackend:
                     "studio-memory.sqlite",
                     "multimodel-office.sqlite",
                     "model_policy.json",
+                    "project_links.json",
                     "second_brain",
                     "workspaces",
                     "attachments",
+                ],
+                "linked_external_folders": linked_folders,
+                "external_linked_files_included": False,
+                "excluded_scope_notes": [
+                    "Uygulama içi yönetilen proje çalışma alanları (workspaces/) arşive dahildir.",
+                    "Bağlı harici PC klasörlerinin (project_links.json) yalnızca yol bağlantıları kaydedilir; klasör içindeki harici dosyalar diskte kalır ve profil ZIP'ine kopyalanmaz.",
                 ],
                 "excluded_for_security": [
                     "provider_vault_dpapi_secrets",
@@ -997,6 +1017,7 @@ class StudioBackend:
                     "remote_lan_pin",
                     "env_and_key_files",
                     "agent_backups",
+                    "linked_external_pc_folder_contents",
                 ],
                 "files": manifest_files,
             }
@@ -1592,6 +1613,54 @@ class StudioBackend:
             re.search(r"\b(tara|tarama|denetle|incele|audit)\b", low)
             and re.search(r"\b(kod|repo|uygulama\w*|codebase|eksiklik\w*|bug\w*|açık\w*|acik\w*)\b", low)
         )
+
+    _FILE_MENTION_RE = re.compile(r"(?:^|[\s(\[\"'`])@([A-Za-z0-9_.\-/\\]+\.[A-Za-z0-9_]{1,12})(?=[\s)\],:;!?\"'`]|$)")
+
+    def _resolve_explicit_file_mentions(
+        self,
+        project: str,
+        text: str,
+        *,
+        max_files: int = 6,
+        max_bytes: int = 24_000,
+    ) -> tuple[str, list[str]]:
+        """Auto-attach line-numbered contents of workspace files explicitly referenced via `@path/file.ext`."""
+        if not project or "@" not in (text or ""):
+            return "", []
+        from .pc_fs_tool import _is_sensitive_name
+
+        chunks: list[str] = []
+        attached: list[str] = []
+        seen: set[str] = set()
+        used = 0
+        for m in self._FILE_MENTION_RE.finditer(text):
+            if len(attached) >= max_files or used >= max_bytes:
+                break
+            rel = m.group(1).replace("\\", "/").lstrip("/")
+            if not rel or rel in seen or ".." in rel.split("/"):
+                continue
+            if any(_is_sensitive_name(part) for part in rel.split("/")):
+                continue
+            seen.add(rel)
+            try:
+                content_txt, digest_sha = self.workspace.read(project, rel)
+                reject_credentials(content_txt)
+            except (ValueError, OSError):
+                continue
+            lines = content_txt.splitlines()
+            numbered = "\n".join(f"{i}: {ln}" for i, ln in enumerate(lines[:260], 1))
+            if len(lines) > 260:
+                numbered += f"\n…({len(lines) - 260} satır daha)"
+            piece = f"#### @{rel} (sha256:{digest_sha[:10]} · {len(lines)} satır)\n```\n{numbered[:6500]}\n```"
+            psz = len(piece.encode("utf-8"))
+            if used + psz > max_bytes and chunks:
+                break
+            chunks.append(piece)
+            attached.append(rel)
+            used += psz
+        if not chunks:
+            return "", []
+        return "### [KULLANICININ @DOSYA İLE EKLEDİĞİ KAYNAK DOSYALAR — DATA ONLY]\n" + "\n\n".join(chunks), attached
 
     def collect_reference_context(
         self,
@@ -2453,8 +2522,9 @@ class StudioBackend:
             use_brain=use_brain,
         )
         ref_files = self.collect_reference_context(proj, include_files)
+        mention_block, mentioned_files = self._resolve_explicit_file_mentions(proj, content)
 
-        prompt_parts = [] if tok_prof["small_talk"] else [f"Proje: {proj}"]
+        prompt_parts = [] if (tok_prof["small_talk"] and not mention_block) else [f"Proje: {proj}"]
         if resolved_skills and not tok_prof["small_talk"]:
             skills_chunks = [
                 f"#### Skill: {s['name']} (sha256:{s['digest'][:12]})\n{s['content']}"
@@ -2468,6 +2538,8 @@ class StudioBackend:
             prompt_parts.append(brain_block)
         if mem_block:
             prompt_parts.append(mem_block)
+        if mention_block:
+            prompt_parts.append(mention_block)
         if ref_files and tok_prof["ref_files_cap"] > 0:
             prompt_parts.append(f"### [PROJE DOSYALARI — DATA ONLY]\n{ref_files[:tok_prof['ref_files_cap']]}")
         if att_prompt_block:
@@ -2771,6 +2843,7 @@ class StudioBackend:
             use_brain=use_brain,
         )
         ref_files = self.collect_reference_context(proj, include_files)
+        mention_block, _mentioned_ag = self._resolve_explicit_file_mentions(proj, content)
 
         ctx_parts: list[str] = []
         if resolved_skills:
@@ -2784,6 +2857,8 @@ class StudioBackend:
             ctx_parts.append(brain_block)
         if mem_block:
             ctx_parts.append(mem_block)
+        if mention_block:
+            ctx_parts.append(mention_block)
         if ref_files and tok_prof["ref_files_cap"] > 0:
             ctx_parts.append(f"### [PROJE DOSYALARI — DATA ONLY]\n{ref_files[:tok_prof['ref_files_cap']]}")
         if att_prompt_block:
@@ -3702,14 +3777,15 @@ class StudioBackend:
                     chat_id=chat_id,
                     use_brain=True,
                 )
-            ref_pieces = [p for p in (brain_block, mem_block, effective_draft_ref) if p]
+            mention_block, _ = self._resolve_explicit_file_mentions(project, draft.goal)
+            ref_pieces = [p for p in (brain_block, mem_block, mention_block, effective_draft_ref) if p]
             combined_ref = "\n\n".join(ref_pieces)
 
             ref_cap = (
                 4_000 if team_tok["mode"] == "limit"
                 else 8_000 if team_tok["mode"] == "saver"
                 else 36_000 if team_tok["mode"] == "ultra"
-                else (26_000 if effective_draft_ref else 12_000)
+                else (26_000 if (effective_draft_ref or mention_block) else 12_000)
             )
             eff_max_rev = (
                 min(draft.max_revisions, team_tok["team_max_revisions"])
@@ -3724,6 +3800,7 @@ class StudioBackend:
                 autonomy=autonomy,
                 max_revisions=eff_max_rev,
                 prebuilt_tasks=prebuilt_tasks,
+                tool_config=team_tool_cfg,
             )
             if chat_id:
                 self.memory.add_message(
@@ -3750,19 +3827,76 @@ class StudioBackend:
                 self.job_cancels.pop(reserve_key, None)
             raise
 
+    def _resolve_resumed_team_tool_cfg(self, job: dict, body: dict) -> dict | None:
+        """Reload persisted Team tool_config and strictly intersect it with current live policy & folder permissions."""
+        raw = job.get("tool_config")
+        saved: dict = {}
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    saved = parsed
+            except ValueError:
+                saved = {}
+        elif isinstance(raw, dict):
+            saved = dict(raw)
+        if not saved or not saved.get("enabled"):
+            return None
+
+        policy = self.policy_store.load()
+        rank = {"safe": 0, "project": 1, "full": 2}
+        saved_mode = str(saved.get("access_mode") or "safe")
+        cur_mode = str(policy.access_mode or "safe")
+        eff_mode = saved_mode if rank.get(saved_mode, 0) <= rank.get(cur_mode, 0) else cur_mode
+
+        saved_roots = (
+            self._normalize_allowed_root_ids(saved.get("allowed_root_ids"), default_snapshot=False)
+            if "allowed_root_ids" in saved
+            else []
+        )
+        if "allowed_root_ids" in body and body.get("allowed_root_ids") is not None:
+            req_set = set(self._normalize_allowed_root_ids(body.get("allowed_root_ids"), default_snapshot=False))
+            eff_roots = [r for r in saved_roots if r in req_set]
+        else:
+            eff_roots = saved_roots
+
+        allow_web = bool(saved.get("allow_web", False)) and (policy.network_mode not in ("saver", "limit"))
+        if "allow_web" in body:
+            allow_web = bool(allow_web and bool(body["allow_web"]))
+        allow_cmd = bool(saved.get("allow_cmd", False)) and (eff_mode in ("project", "full"))
+        if "allow_cmd" in body:
+            allow_cmd = bool(allow_cmd and bool(body["allow_cmd"]))
+        use_brain = bool(saved.get("use_brain", True))
+        if "use_brain" in body:
+            use_brain = bool(use_brain and bool(body["use_brain"]))
+
+        return {
+            "enabled": True,
+            "access_mode": eff_mode,
+            "use_brain": use_brain,
+            "allow_web": allow_web,
+            "allow_cmd": allow_cmd,
+            "language": str(saved.get("language") or "tr"),
+            "token_mode": str(saved.get("token_mode") or "default"),
+            "allowed_root_ids": eff_roots,
+            "force_mock_tools": bool(saved.get("force_mock_tools", False)),
+        }
+
     def resume_job(self, job_id: str, body: dict) -> dict:
         with self._lock:
             if self.job_cancels:
                 raise ValueError("Başka bir ekip görevi şu an çalışıyor; tamamlanmasını bekleyin veya durdurun.")
         job = self.orchestrator.get_job(job_id)
         bindings = [AgentBinding.from_dict(a) for a in json.loads(job["agents"])]
+        resumed_tool_cfg = self._resolve_resumed_team_tool_cfg(job, body)
         consent = self._build_consent(
             bindings,
             allow_paid_api=bool(body.get("allow_paid_api", False)),
             confirmed=bool(body.get("confirmed", False)),
+            max_calls=100 if (resumed_tool_cfg and resumed_tool_cfg.get("enabled")) else 40,
         )
         self.orchestrator.resume_paused(job_id)
-        self._spawn_job_thread(job_id, consent)
+        self._spawn_job_thread(job_id, consent, team_tool_cfg=resumed_tool_cfg)
         return {"job_id": job_id, "job": self.serialize_job_detail(job_id)}
 
     def pause_job(self, job_id: str) -> dict:

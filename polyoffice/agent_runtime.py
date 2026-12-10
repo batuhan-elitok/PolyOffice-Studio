@@ -1210,6 +1210,11 @@ class UniversalAgentRunner:
                 "path": tool_res.get("path", ""),
                 "workspace_path": tool_res.get("workspace_path", ""),
                 "diff": (tool_res.get("diff") or "")[:3000],
+                "isolation_backend": str(tool_res.get("isolation_backend") or ""),
+                "isolated": tool_res.get("isolated") if "isolated" in tool_res else None,
+                "returncode": tool_res.get("returncode") if "returncode" in tool_res else None,
+                "duration_ms": tool_res.get("duration_ms") if "duration_ms" in tool_res else None,
+                "stdout_preview": str(tool_res.get("stdout") or "")[:600],
             }
             steps_trace.append(step_record)
             last_completed_step = step_idx

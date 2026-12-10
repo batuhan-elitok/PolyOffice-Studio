@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -24,6 +25,7 @@ from polyoffice.agent_runtime import AgentToolRegistry
 from polyoffice.attachments import AttachmentStore, MAX_IMAGE_BYTES
 from polyoffice.budget_guard import AccountProfile, BillingMode, ProviderKind
 from polyoffice.pc_fs_tool import PCFilesystemGuard
+from polyoffice.providers.process_guard import silent_windows_popen_kwargs
 from polyoffice.providers.api_adapters import (
     AnthropicApiAdapter,
     GeminiApiAdapter,
@@ -188,12 +190,20 @@ class TestSafeCmdAndGit(unittest.TestCase):
             base = Path(td) / "app"
             repo = Path(td) / "sample_repo"
             repo.mkdir(parents=True)
-            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(["git", "config", "user.email", "qa@example.com"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(["git", "config", "user.name", "QA Bot"], cwd=repo, check=True, capture_output=True)
+            git_env = {
+                **os.environ,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_TERMINAL_PROMPT": "0",
+            }
+            win_kw = silent_windows_popen_kwargs() if os.name == "nt" else {}
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, env=git_env, check=True, capture_output=True, **win_kw)
+            subprocess.run(["git", "config", "user.email", "qa@example.com"], cwd=repo, env=git_env, check=True, capture_output=True, **win_kw)
+            subprocess.run(["git", "config", "user.name", "QA Bot"], cwd=repo, env=git_env, check=True, capture_output=True, **win_kw)
+            subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=repo, env=git_env, check=True, capture_output=True, **win_kw)
             (repo / "hello.py").write_text("x = 1\n", encoding="utf-8")
-            subprocess.run(["git", "add", "hello.py"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(["git", "commit", "-m", "initial commit"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "add", "hello.py"], cwd=repo, env=git_env, check=True, capture_output=True, **win_kw)
+            subprocess.run(["git", "commit", "-m", "initial commit"], cwd=repo, env=git_env, check=True, capture_output=True, **win_kw)
             (repo / "hello.py").write_text("x = 2\n", encoding="utf-8")
 
             backend = StudioBackend(base, enabled=False)
