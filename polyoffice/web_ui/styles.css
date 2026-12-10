@@ -43,6 +43,8 @@
 
 html, body {
   margin: 0;
+  max-width: 100%;
+  overflow-x: hidden;
   padding: 0;
   height: 100%;
   background: var(--bg-void);
@@ -5248,6 +5250,19 @@ select option {
   .composer-input-row .dock-actions {
     width: auto !important;
     flex-shrink: 0 !important;
+  }
+  .chat-composer-dock.mode-team .composer-input-row {
+    flex-direction: column !important;
+    align-items: stretch !important;
+  }
+  .chat-composer-dock.mode-team .composer-input-row .dock-textarea {
+    width: 100% !important;
+    min-width: 0 !important;
+  }
+  .chat-composer-dock.mode-team .composer-input-row .dock-actions {
+    width: 100% !important;
+    justify-content: flex-end !important;
+    flex-wrap: wrap !important;
   }
 }
 

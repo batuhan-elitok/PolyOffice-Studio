@@ -887,11 +887,21 @@
 
     renderPopover();
     pop.classList.remove('hidden');
+    pop.style.maxHeight = `${Math.max(220, window.innerHeight - 24)}px`;
     const tr = triggerEl.getBoundingClientRect();
     const pr = pop.getBoundingClientRect();
     const left = Math.max(10, Math.min(tr.left, window.innerWidth - pr.width - 12));
     const spaceBelow = window.innerHeight - tr.bottom - 12;
-    const top = spaceBelow >= Math.min(pr.height, 260) ? tr.bottom + 6 : Math.max(10, tr.top - pr.height - 6);
+    const spaceAbove = tr.top - 12;
+    let top;
+    if (spaceBelow >= pr.height) {
+      top = tr.bottom + 6;
+    } else if (spaceAbove >= pr.height || spaceAbove > spaceBelow) {
+      top = Math.max(10, tr.top - pr.height - 6);
+    } else {
+      top = tr.bottom + 6;
+    }
+    top = Math.max(10, Math.min(top, window.innerHeight - pr.height - 10));
     pop.style.left = `${left}px`;
     pop.style.top = `${top}px`;
     if ($('mpSearchInput')) $('mpSearchInput').focus();
@@ -2273,6 +2283,8 @@
     document.querySelectorAll('.team-only-ctrl').forEach((el) => el.classList.toggle('hidden', !isTeam));
     document.querySelectorAll('.chat-only-ctrl').forEach((el) => el.classList.toggle('hidden', !isChat));
     document.querySelectorAll('.agent-only-ctrl').forEach((el) => el.classList.toggle('hidden', !isAgent));
+    const compDockEl = document.querySelector('.chat-composer-dock');
+    if (compDockEl) compDockEl.classList.toggle('mode-team', isTeam);
     if (!isTeam && state.officeSubTab === 'team') setOfficeSubTab('chat');
     renderInlinePlanReadyCard();
     if ($('composerModeTip')) {
@@ -3124,7 +3136,9 @@
                 ${nodes
                   .map((n) => {
                     const nTok = n.usage?.total_tokens ? `${fmtNum(n.usage.total_tokens)} tok` : '';
-                    const qa = n.verdict ? `<span class="pill ${n.verdict === 'approve' ? 'pill-emerald' : 'pill-red'}">${esc(n.verdict.toUpperCase())}</span>` : '';
+                    const qaCls = n.verdict === 'approve' ? 'pill-emerald' : n.verdict === 'reject' ? 'pill-red' : 'pill-muted';
+        const qaLbl = n.verdict === 'approve' ? (curLang() === 'en' ? 'APPROVED' : 'ONAY') : n.verdict === 'reject' ? (curLang() === 'en' ? 'REVISE' : 'REVİZYON') : (curLang() === 'en' ? 'REVIEWED' : 'İNCELEME');
+        const qa = n.verdict ? `<span class="pill ${qaCls}">${esc(qaLbl)}</span>` : '';
                     const nText = n.answer || liveMap[n.node_id] || (n.state === 'running' ? t('turn.model_replying') : '—');
                     return `
                       <details class="home-step-item">
@@ -3487,7 +3501,7 @@
         wrap.innerHTML = `
           <div class="empty-inline" style="text-align:center;padding:18px;">
             <p style="margin:0 0 10px;">Henüz onaylı Skill yok.</p>
-            <button type="button" id="_csLoadSamples" class="btn btn-sm btn-secondary">15 Örnek Skill'i Yükle</button>
+            <button type="button" id="_csLoadSamples" class="btn btn-sm btn-secondary">${esc(t('skills.load_samples'))}</button>
           </div>`;
         if ($('_csLoadSamples')) {
           $('_csLoadSamples').onclick = async () => {
@@ -3906,7 +3920,9 @@
     $('liveDagStrip').innerHTML = (j.nodes || [])
       .map((n) => {
         const tok = n.usage?.total_tokens ? `${fmtNum(n.usage.total_tokens)} tok` : '—';
-        const qa = n.verdict ? `<span class="pill ${n.verdict === 'approve' ? 'pill-emerald' : 'pill-red'}">${esc(n.verdict.toUpperCase())}</span>` : '';
+        const qaCls = n.verdict === 'approve' ? 'pill-emerald' : n.verdict === 'reject' ? 'pill-red' : 'pill-muted';
+        const qaLbl = n.verdict === 'approve' ? (curLang() === 'en' ? 'APPROVED' : 'ONAY') : n.verdict === 'reject' ? (curLang() === 'en' ? 'REVISE' : 'REVİZYON') : (curLang() === 'en' ? 'REVIEWED' : 'İNCELEME');
+        const qa = n.verdict ? `<span class="pill ${qaCls}">${esc(qaLbl)}</span>` : '';
         return `
           <div class="live-node-card state-${esc(n.state)} ${state.selectedNodeTab === n.node_id ? 'selected' : ''}" data-nid="${esc(n.node_id)}">
             <div class="live-node-top">
@@ -4239,8 +4255,10 @@
             : 'Henüz çıktı yok.';
         const bodyText = rawText || fallback;
         const tokLabel = n.usage?.total_tokens ? `${fmtNum(n.usage.total_tokens)} tok` : '';
+        const qaCls = n.verdict === 'approve' ? 'pill-emerald' : n.verdict === 'reject' ? 'pill-red' : 'pill-muted';
+        const qaLbl = n.verdict === 'approve' ? (curLang() === 'en' ? 'APPROVED' : 'ONAY') : n.verdict === 'reject' ? (curLang() === 'en' ? 'REVISE' : 'REVİZYON') : (curLang() === 'en' ? 'REVIEWED' : 'İNCELEME');
         const qaPill = n.verdict
-          ? `<span class="pill ${n.verdict === 'approve' ? 'pill-emerald' : 'pill-red'}">${esc(n.verdict.toUpperCase())}</span>`
+          ? `<span class="pill ${qaCls}">${esc(qaLbl)}</span>`
           : '';
         const copyBtn = rawText
           ? `<button type="button" class="copy-out-btn" data-copy-node="${esc(n.node_id)}">Kopyala</button>`
@@ -4650,7 +4668,7 @@
         <div class="empty-blueprint">
           <div class="empty-icon">✦</div>
           <div class="empty-title">${curLang() === 'en' ? 'No Skills Found' : 'Gösterilecek Skill bulunamadı'}</div>
-          <div class="empty-desc">${curLang() === 'en' ? 'Click <strong>Load Sample Skills</strong> or <strong>+ New Skill</strong> to add categorized coding, research, management, QA, and UX skills.' : "<strong>15 Örnek Skill'i Yükle</strong> veya <strong>+ Yeni Skill</strong> ile kodlama, araştırma, yönetim, QA ve UX Skill'lerini ekleyebilirsin."}</div>
+          <div class="empty-desc">${curLang() === 'en' ? 'Click <strong>Load 29 Superpowers &amp; Sample Skills</strong> or <strong>+ New Skill</strong> to add categorized coding, research, management, QA, and UX skills.' : "<strong>29 Superpowers &amp; Örnek Skill'i Yükle</strong> veya <strong>+ Yeni Skill</strong> ile kodlama, araştırma, yönetim, QA ve UX Skill'lerini ekleyebilirsin."}</div>
         </div>`;
       return;
     }
@@ -5052,15 +5070,16 @@
     syncAutoFailoverUI();
     syncNetworkModeUI();
     const badge = $('policySummaryBadge');
+    const isEnPol = curLang() === 'en';
     if (badge) {
       const restricted = pol.summary && pol.summary !== 'Hepsi Açık';
       badge.className = `pill ${restricted ? 'pill-amber' : 'pill-emerald'}`;
-      badge.textContent = pol.summary || 'Hepsi Açık';
+      badge.textContent = !restricted ? (isEnPol ? 'All Open' : 'Hepsi Açık') : pol.summary;
     }
 
     const famButtons = POLICY_FAMILIES.map((f) => {
       const off = (pol.disabled_families || []).includes(f.id);
-      return `<button type="button" class="policy-toggle-pill ${off ? 'is-off' : 'is-on'}" data-pfam="${esc(f.id)}" title="${off ? 'Açmak için tıkla' : 'Kapatmak için tıkla'}">
+      return `<button type="button" class="policy-toggle-pill ${off ? 'is-off' : 'is-on'}" data-pfam="${esc(f.id)}" title="${off ? (isEnPol ? 'Click to enable' : 'Açmak için tıkla') : (isEnPol ? 'Click to disable' : 'Kapatmak için tıkla')}">
         <span>${off ? '✕' : '✓'}</span> ${esc(f.label.split(' ')[0])}
       </button>`;
     }).join('');
@@ -5068,16 +5087,16 @@
     box.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
         <div class="policy-fam-row">
-          <span class="muted-sm">Hızlı Aile Anahtarları:</span>
+          <span class="muted-sm">${isEnPol ? 'Quick Family Toggles:' : 'Hızlı Aile Anahtarları:'}</span>
           ${famButtons}
         </div>
         <div class="muted-sm">
-          Mod: <strong>${pol.mode === 'only_allowed' ? 'Sadece Seçili Modeller' : 'Hepsi (Engellenenler Hariç)'}</strong>
-          · Maks. Efor: <strong class="mono">${esc(pol.max_effort || 'xhigh')}</strong>
-          · Zorluğa Göre Ölçekleme: <strong>${pol.auto_scale_complexity !== false ? 'Açık' : 'Kapalı'}</strong>
+          ${isEnPol ? 'Mode:' : 'Mod:'} <strong>${pol.mode === 'only_allowed' ? (isEnPol ? 'Selected Models Only' : 'Sadece Seçili Modeller') : (isEnPol ? 'All (Except Blocked)' : 'Hepsi (Engellenenler Hariç)')}</strong>
+          · ${isEnPol ? 'Max Effort:' : 'Maks. Efor:'} <strong class="mono">${esc(pol.max_effort || 'xhigh')}</strong>
+          · ${isEnPol ? 'Complexity Scaling:' : 'Zorluğa Göre Ölçekleme:'} <strong>${pol.auto_scale_complexity !== false ? (isEnPol ? 'On' : 'Açık') : (isEnPol ? 'Off' : 'Kapalı')}</strong>
         </div>
       </div>
-      <div class="muted-sm">Örnek kullanım: Tek tıkla <strong>Claude</strong>'u komple kapatabilir veya <strong>⚙ Kuralları Düzenle</strong> ile "Claude Sonnet açık ama high seviyesi kapalı" gibi model/seviye bazlı ince kural koyabilirsin.</div>
+      <div class="muted-sm">${isEnPol ? 'Tip: Disable an entire family (like <strong>Claude</strong>) in one click or use <strong>⚙ Edit Rules</strong> for fine-grained model/effort limits.' : 'Örnek kullanım: Tek tıkla <strong>Claude</strong>\'u komple kapatabilir veya <strong>⚙ Kuralları Düzenle</strong> ile "Claude Sonnet açık ama high seviyesi kapalı" gibi model/seviye bazlı ince kural koyabilirsin.'}</div>
     `;
 
     box.querySelectorAll('[data-pfam]').forEach((btn) => {
@@ -5438,7 +5457,7 @@
         const installed = Boolean(info?.installed);
         const pill = info
           ? `<span class="pill ${installed ? 'pill-emerald' : 'pill-muted'}">${installed ? 'KURULU' : 'YOK'}</span>`
-          : '<span class="pill pill-muted">TARANMADI</span>';
+          : `<span class="pill pill-muted">${curLang() === 'en' ? 'NOT SCANNED' : 'TARANMADI'}</span>`;
         const sub = info
           ? installed
             ? `${info.version || 'kurulu'}`
@@ -6426,8 +6445,8 @@
           <div class="form-field">
             <label>Kapsam</label>
             <select id="bnScope" class="select-dark">
-              <option value="global" ${curScope === 'global' ? 'selected' : ''}>🌐 Global (Tüm Uygulama &amp; Tüm Modeller)</option>
-              <option value="project" ${curScope === 'project' ? 'selected' : ''}>📁 Yalnız Bu Proje (${esc(state.project || 'Aktif Proje')})</option>
+              <option value="global" ${curScope === 'global' ? 'selected' : ''}>${curLang() === 'en' ? '🌐 Global (All Projects &amp; Models)' : '🌐 Global (Tüm Uygulama)'}</option>
+              <option value="project" ${curScope === 'project' ? 'selected' : ''}>${curLang() === 'en' ? `📁 This Project (${esc(state.project || 'Active')})` : `📁 Yalnız Bu Proje (${esc(state.project || 'Aktif')})`}</option>
             </select>
           </div>
           <div class="form-field">
@@ -6535,7 +6554,7 @@
       $('btnAgentRootsDock').classList.toggle('needs-root', cnt === 0);
     }
     if ($('agentRootsCountPill')) {
-      $('agentRootsCountPill').textContent = `${cnt} Klasör`;
+      $('agentRootsCountPill').textContent = curLang() === 'en' ? `${cnt} Folders` : `${cnt} Klasör`;
     }
   }
 
@@ -6602,9 +6621,7 @@
 
   async function downloadSafeProfileBackup() {
     try {
-      const headers = {};
-      if (AUTH_TOKEN) headers['X-PolyOffice-Token'] = AUTH_TOKEN;
-      const resp = await fetch('/api/profile/export', { method: 'GET', headers, credentials: 'same-origin' });
+      const resp = await fetch('/api/profile/export', { method: 'GET', credentials: 'same-origin' });
       if (!resp.ok) {
         let msg = `HTTP ${resp.status}`;
         try {
@@ -6797,7 +6814,7 @@
     const grid = $('mcpServersGrid');
     const preRow = $('mcpPresetsRow');
     const pill = $('mcpServersCountPill');
-    if (pill) pill.textContent = `${state.mcpServers.length} Sunucu`;
+    if (pill) pill.textContent = curLang() === 'en' ? `${state.mcpServers.length} Servers` : `${state.mcpServers.length} Sunucu`;
     if (preRow) {
       const presets = state.mcpPresets || [];
       preRow.innerHTML = presets
@@ -6815,11 +6832,12 @@
     }
     if (!grid) return;
     if (!state.mcpServers.length) {
+      const isEnMcp = curLang() === 'en';
       grid.innerHTML = `
         <div class="empty-blueprint" style="grid-column:1/-1;">
           <div class="empty-icon">🔌</div>
-          <div class="empty-title">Henüz MCP Eklenti Sunucusu Eklenmedi</div>
-          <div class="empty-desc">Yukarıdaki hazır şablonlardan birine tıkla veya <strong>+ MCP Sunucusu Ekle</strong> ile kendi yerel Python/Node MCP sunucunu bağla.</div>
+          <div class="empty-title">${isEnMcp ? 'No MCP Plugin Servers Added Yet' : 'Henüz MCP Eklenti Sunucusu Eklenmedi'}</div>
+          <div class="empty-desc">${isEnMcp ? 'Click a preset above or <strong>+ Add MCP Server</strong> to attach a local Python/Node stdio MCP server.' : 'Yukarıdaki hazır şablonlardan birine tıkla veya <strong>+ MCP Sunucusu Ekle</strong> ile kendi yerel Python/Node MCP sunucunu bağla.'}</div>
         </div>`;
       return;
     }
@@ -6928,8 +6946,8 @@
       grid.innerHTML = `
         <div class="empty-blueprint" style="grid-column:1/-1;">
           <div class="empty-icon">📁</div>
-          <div class="empty-title">Henüz İzinli PC Klasörü Eklenmedi</div>
-          <div class="empty-desc">Yukarıdan <strong>📂 Gözat</strong> ile veya tam klasör yolunu yazarak Agent'ın çalışabileceği proje klasörlerini ekle. Sadece buraya eklediğin klasörlere erişebilir.</div>
+          <div class="empty-title">${curLang() === 'en' ? 'No External PC Folders Added Yet' : 'Henüz İzinli PC Klasörü Eklenmedi'}</div>
+          <div class="empty-desc">${curLang() === 'en' ? 'Use <strong>📂 Browse</strong> above or enter a full folder path to grant Agent access to specific project directories.' : "Yukarıdan <strong>📂 Gözat</strong> ile veya tam klasör yolunu yazarak Agent'ın çalışabileceği proje klasörlerini ekle. Sadece buraya eklediğin klasörlere erişebilir."}</div>
         </div>`;
       return;
     }
@@ -7008,11 +7026,13 @@
     const list = $('agentBackupsList');
     if ($('agentBackupsCountPill')) {
       const activeCnt = state.agentBackups.filter((b) => !b.undone).length;
-      $('agentBackupsCountPill').textContent = `${activeCnt} Aktif / ${state.agentBackups.length} Toplam`;
+      $('agentBackupsCountPill').textContent = curLang() === 'en'
+        ? `${activeCnt} Active / ${state.agentBackups.length} Total`
+        : `${activeCnt} Aktif / ${state.agentBackups.length} Toplam`;
     }
     if (!list) return;
     if (!state.agentBackups.length) {
-      list.innerHTML = '<div class="empty-inline">Henüz Agent tarafından düzenlenmiş PC dosyası yok. Her düzenlemede otomatik yedek burada listelenir.</div>';
+      list.innerHTML = `<div class="empty-inline">${curLang() === 'en' ? 'No PC files edited by Agent yet. Automatic Undo backups will appear here.' : 'Henüz Agent tarafından düzenlenmiş PC dosyası yok. Her düzenlemede otomatik yedek burada listelenir.'}</div>`;
       return;
     }
     list.innerHTML = state.agentBackups
@@ -7041,7 +7061,7 @@
     const wrap = $('agentAuditTable');
     if (!wrap) return;
     if (!state.agentAudit.length) {
-      wrap.innerHTML = '<div class="empty-inline">Henüz denetim kaydı yok.</div>';
+      wrap.innerHTML = `<div class="empty-inline">${curLang() === 'en' ? 'No audit log entries yet.' : 'Henüz denetim kaydı yok.'}</div>`;
       return;
     }
     wrap.innerHTML = `
@@ -7279,6 +7299,7 @@
         if (target === 'chats') {
           toggleMobLeftDrawer();
         } else {
+          closeMobileDrawers();
           setView(target);
         }
       };
@@ -7436,6 +7457,13 @@
     document.querySelectorAll('#langToggle [data-lang]').forEach((btn) => {
       btn.onclick = () => {
         if (I18N) I18N.setLang(btn.dataset.lang);
+        try { renderProvidersView(); } catch {}
+        try { renderMcpServers(); } catch {}
+        try { renderAgentRoots(); } catch {}
+        try { renderAgentBackups(); } catch {}
+        try { renderAgentAudit(); } catch {}
+        try { updateAgentCounters(); } catch {}
+        try { renderLiveView(); } catch {}
       };
     });
     if ($('btnOpenHelp')) {
