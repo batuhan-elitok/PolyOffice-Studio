@@ -141,8 +141,8 @@ def resolve_token_profile(raw_mode: str, *, prompt: str = "", effort: str = "def
             "mem_bytes": 0,
             "hist_turns": 2,
             "hist_bytes": 1_200,
-            "brain_notes": 1,
-            "brain_bytes": 550,
+            "brain_notes": 2,
+            "brain_bytes": 900,
             "ref_files_cap": 2_000,
             "team_complexity": "economy",
             "team_max_revisions": 0,
@@ -1282,7 +1282,7 @@ class StudioBackend:
             text=True,
             encoding="utf-8",
             errors="replace",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+            **silent_windows_popen_kwargs(),
             timeout=240,
             check=False,
         )
@@ -2600,7 +2600,7 @@ class StudioBackend:
             text=True,
             encoding="utf-8",
             errors="replace",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            **silent_windows_popen_kwargs(),
             timeout=120,
             check=False,
         )

@@ -123,10 +123,29 @@ def server(exe, cwd, home, codex_home=None):
         yield client
 
 
+def _silent_win_kwargs():
+    if os.name != "nt":
+        return {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 0  # SW_HIDE
+    return {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        "startupinfo": si,
+    }
+
+
 @contextmanager
 def stdio_server(args, cwd, env, client_type, *, stderr=subprocess.DEVNULL):
-    proc = subprocess.Popen(args, env=env, cwd=cwd, stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=stderr)
+    proc = subprocess.Popen(
+        args,
+        env=env,
+        cwd=cwd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=stderr,
+        **_silent_win_kwargs(),
+    )
     client = client_type(proc)
     try:
         client.call("initialize", {"clientInfo": {

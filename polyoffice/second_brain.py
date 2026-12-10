@@ -98,6 +98,8 @@ _QUESTION_OR_REQUEST_RE = re.compile(
     r"(?:\?$"
     r"|\b(?:hangi|nedir|neden|niye|nas[ıi]l|nerede|nereye|ne\s+zaman|ne\s+abi|ne\s+demek|ka[çc]|misin\w*|m[ıi]s[ıi]n\w*|musun\w*|m[üu]s[üu]n\w*)\b"
     r"|\bne\s+(?:yapt[ıi]k|yapt[ıi]n|oldu|var|dedim|sordum|yazd[ıi]k|konu[şs]tuk|biliyorsun)\b"
+    r"|\bne\s*$"
+    r"|^\s*(?:sadece|yaln[ıi]zca|tek)\b.{0,50}\b(?:yaz|s[öo]yle|ver|listele|d[öo]nd[üu]r)\b"
     r"|\b(?:yapsana|yazsana|baksana|ara[şs]t[ıi]rma\s+yap\w*|ara[şs]t[ıi]r\w*|listele\w*|anlat\w*|a[çc][ıi]kla\w*|g[öo]ster\w*|[öo]zetle\w*|hedefliyor)\b"
     r"|\b(?:can\s+you|could\s+you|please\s+(?:find|search|list|explain|research)|tell\s+me|what\s+is|which\s+ones?)\b)",
     re.IGNORECASE,
@@ -1236,8 +1238,8 @@ class SecondBrain:
         if len(raw) < 16 or should_skip_brain_save(raw) or _TRIVIAL_CHAT_RE.match(raw):
             return {"captured": 0, "updated": 0, "notes": []}
 
-        # Split into clean clauses/sentences and classify into human-brain lobes (0 extra LLM tokens)
-        chunks = [c.strip() for c in re.split(r"(?:\r?\n|[.!?]+)\s*", raw) if len(c.strip()) >= 14]
+        # Split into clean sentences while PRESERVING trailing '?' so question clauses are filtered reliably!
+        chunks = [c.strip() for c in re.split(r"(?:\r?\n+|(?<=[.!?])\s+)", raw) if len(c.strip()) >= 14]
         matched: list[tuple[str, str, str, str]] = []  # (kind, para, scope, sentence)
         seen_norm: set[str] = set()
         for ch in chunks:
@@ -1245,19 +1247,29 @@ class SecondBrain:
                 break
             if ch.endswith("?") or should_skip_brain_save(ch) or _TRIVIAL_CHAT_RE.match(ch):
                 continue
+            ch_clean = ch.rstrip(".! ").strip()
+            if len(ch_clean) < 14:
+                continue
             try:
-                reject_credentials(ch)
+                reject_credentials(ch_clean)
             except ValueError:
                 continue
             rule_hit = False
             for kind, para, pref_scope, pat in _AUTO_CAPTURE_RULES:
-                if pat.search(ch):
-                    clean_fact = ch
+                if pat.search(ch_clean):
+                    clean_fact = ch_clean
                     if kind == "profile":
-                        # If a user mixed a question with a personal fact, extract only the clean personal fact
-                        m_fact = _PERSONAL_FACT_EXTRACT_RE.search(ch)
+                        # If a user mixed a question with a personal fact, extract only the clean personal fact;
+                        # if the chunk is a bare question like "Benim adim ve okulum ne", skip it!
+                        m_fact = _PERSONAL_FACT_EXTRACT_RE.search(ch_clean)
                         if m_fact:
                             clean_fact = m_fact.group(1).strip(" ,;:-")
+                        elif _QUESTION_OR_REQUEST_RE.search(ch_clean) or _BARE_QUESTION_RE.match(ch_clean):
+                            rule_hit = True
+                            break
+                    elif _QUESTION_OR_REQUEST_RE.search(ch_clean) and not re.search(r"\b(?:her\s+zaman|bundan\s+sonra|asla|kesinlikle|art[ıi]k|yerine|kullanaca[ğg][ıi]m)\b", ch_clean, re.I):
+                        rule_hit = True
+                        break
                     norm = fold_tr(re.sub(r"\s+", " ", clean_fact))[:120]
                     if norm not in seen_norm:
                         seen_norm.add(norm)
@@ -1268,16 +1280,16 @@ class SecondBrain:
             # Human episodic catch-all: remember declarative user context ONLY — never capture bare questions or research requests
             if (
                 not rule_hit
-                and len(ch) >= 32
-                and len(ch.split()) >= 6
-                and not _BARE_QUESTION_RE.match(ch)
-                and not _QUESTION_OR_REQUEST_RE.search(ch)
+                and len(ch_clean) >= 32
+                and len(ch_clean.split()) >= 6
+                and not _BARE_QUESTION_RE.match(ch_clean)
+                and not _QUESTION_OR_REQUEST_RE.search(ch_clean)
             ):
-                norm = fold_tr(re.sub(r"\s+", " ", ch))[:120]
+                norm = fold_tr(re.sub(r"\s+", " ", ch_clean))[:120]
                 if norm not in seen_norm:
                     seen_norm.add(norm)
                     eff_scope = "project" if project else "global"
-                    matched.append(("knowledge", "resources", eff_scope, _truncate_utf8(ch, 340)))
+                    matched.append(("knowledge", "resources", eff_scope, _truncate_utf8(ch_clean, 340)))
 
         if not matched:
             return {"captured": 0, "updated": 0, "notes": []}
@@ -1532,7 +1544,11 @@ class SecondBrain:
                     seen_ids.add(r["id"])
                     pinned_added.append((r, "pinned"))
 
-            ordered = [*pinned_added[:3], *picked_rows][:max_notes]
+            # Direct FTS5 query matches ALWAYS rank ahead of unqueried pinned notes so tight token budgets
+            # (e.g. `limit` mode) never crowd out the exact answer to the user's question!
+            search_hits = [x for x in picked_rows if x[1] == "search"]
+            graph_hits = [x for x in picked_rows if x[1] != "search"]
+            ordered = [*search_hits, *pinned_added[:3], *graph_hits][:max_notes]
 
         if not ordered:
             return "", {"notes_used": 0, "notes": [], "branches": [], "bytes": 0}

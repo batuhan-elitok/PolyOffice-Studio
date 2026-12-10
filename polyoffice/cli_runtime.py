@@ -239,9 +239,14 @@ def execute(args,prompt,*,progress=None,timeout=180,heartbeat=5):
                 notify({'phase':'cli_process_start','timeout_s':timeout})
                 if worker:worker.start()
                 try:
+                    _win_kw = {}
+                    if os.name == 'nt':
+                        _si = subprocess.STARTUPINFO()
+                        _si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                        _si.wShowWindow = 0
+                        _win_kw = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000), 'startupinfo': _si}
                     proc=subprocess.run([args[0],args[1],'-C',cwd,*args[2:]],input=prompt.encode('utf-8'),stdout=out,stderr=err,cwd=cwd,
-                        env=child_environment(None),timeout=timeout,check=False,
-                        creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                        env=child_environment(None),timeout=timeout,check=False,**_win_kw)
                 except (KeyboardInterrupt,subprocess.TimeoutExpired) as exc:
                     reason='user_interrupted' if isinstance(exc,KeyboardInterrupt) else 'cli_timeout'
                     raise LiveUncertain('CLI turu kesildi veya zaman asimina ugradi; tamamlanma bilinmiyor, otomatik tekrar yok.',reason=reason,cli_diagnostic=reason,**stats()) from None

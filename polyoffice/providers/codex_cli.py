@@ -1,6 +1,7 @@
 """OpenAI Codex CLI (ChatGPT subscription) adapter with live JSONL streaming."""
 import json
 import tempfile
+import time
 from uuid import UUID
 
 from ..budget_guard import AccountProfile, ProviderKind
@@ -83,6 +84,7 @@ class CodexCliAdapter:
     def __init__(self, *, runner=run_streaming_cli, metadata_fn=codex_metadata):
         self._runner = runner
         self._metadata_fn = metadata_fn
+        self._meta_cache: dict[tuple[str, str], tuple[float, dict]] = {}
 
     def _command(self, profile: AccountProfile) -> list[str]:
         cmd = resolve_cli_command(self.kind, profile.cli_path)
@@ -93,8 +95,22 @@ class CodexCliAdapter:
             )
         return cmd
 
-    def _call_metadata(self, exe: str, profile: AccountProfile, *, diagnostic: dict | None = None, include_email: bool = False) -> dict:
+    def _call_metadata(
+        self,
+        exe: str,
+        profile: AccountProfile,
+        *,
+        diagnostic: dict | None = None,
+        include_email: bool = False,
+        use_cache: bool = False,
+    ) -> dict:
         pdir = str(getattr(profile, "profile_dir", "") or "").strip()
+        cache_key = (str(exe), pdir)
+        now = time.monotonic()
+        if use_cache and diagnostic is None and self._metadata_fn is codex_metadata:
+            cached = self._meta_cache.get(cache_key)
+            if cached and (now - cached[0]) < 25.0:
+                return cached[1]
         kwargs: dict = {}
         if diagnostic is not None:
             kwargs["diagnostic"] = diagnostic
@@ -103,14 +119,17 @@ class CodexCliAdapter:
         if include_email:
             kwargs["include_email"] = True
         try:
-            return self._metadata_fn(exe, **kwargs)
+            res = self._metadata_fn(exe, **kwargs)
         except TypeError:
             kwargs.pop("include_email", None)
             try:
-                return self._metadata_fn(exe, **kwargs)
+                res = self._metadata_fn(exe, **kwargs)
             except TypeError:
                 kwargs.pop("codex_home", None)
-                return self._metadata_fn(exe, **kwargs)
+                res = self._metadata_fn(exe, **kwargs)
+        if isinstance(res, dict) and self._metadata_fn is codex_metadata:
+            self._meta_cache[cache_key] = (time.monotonic(), res)
+        return res
 
     def health_check(self, profile: AccountProfile, secret: str | None = None) -> HealthStatus:
         cmd = resolve_cli_command(self.kind, profile.cli_path)
@@ -154,7 +173,7 @@ class CodexCliAdapter:
         cmd = resolve_cli_command(self.kind, profile.cli_path)
         if cmd:
             try:
-                meta = self._call_metadata(cmd[0], profile)
+                meta = self._call_metadata(cmd[0], profile, use_cache=True)
                 catalog = meta.get("catalog") or {}
                 if catalog:
                     pref_order = ("high", "medium", "xhigh", "low", "default")

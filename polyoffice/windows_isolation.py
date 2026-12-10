@@ -129,7 +129,13 @@ def child_probe(exe, workspace, outside, env):
             str(Path(sys.base_prefix) / "python.exe"), "-I", "-S", "-B", "-c", "\n".join(commands),
             str(workspace / "inside.txt"), str(outside), str(shell), str(listener.getsockname()[1]), env["TEMP"],
         ]
-        result = subprocess.run(args, env=env, cwd=workspace, capture_output=True, timeout=20)
+        _win_kw = {}
+        if os.name == "nt":
+            _si = subprocess.STARTUPINFO()
+            _si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            _si.wShowWindow = 0
+            _win_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000), "startupinfo": _si}
+        result = subprocess.run(args, env=env, cwd=workspace, capture_output=True, timeout=20, **_win_kw)
     if result.returncode:
         return {"status": "blocked_or_unavailable", "exit_code": result.returncode}
     try:
