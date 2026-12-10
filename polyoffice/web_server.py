@@ -795,6 +795,7 @@ class StudioBackend:
         self._lock = threading.RLock()
         self.model_cache: dict[str, list[ModelSpec]] = {}
         self.health_cache: dict[str, dict] = {}
+        self._email_cache: dict[str, tuple[float, str]] = {}
         self.detected_cache: dict[str, dict] = {}
         self.job_cancels: dict[str, threading.Event] = {}
         self.job_pause_flags: dict[str, threading.Event] = {}
@@ -1171,13 +1172,97 @@ class StudioBackend:
         )
         return [*self.vault.list_accounts(), mock_acc]
 
+    def _detect_local_bound_email(self, acc: AccountProfile) -> str:
+        """Read the real bound login email for a CLI account strictly from local profile/session state (zero network)."""
+        with self._lock:
+            h = self.health_cache.get(acc.id)
+            if isinstance(h, dict):
+                hem = str(h.get("active_email") or "").strip()
+                if hem:
+                    self._email_cache[acc.id] = (time.monotonic(), hem)
+                    return hem
+            cached = self._email_cache.get(acc.id)
+            if cached and (time.monotonic() - cached[0]) < 45.0:
+                return cached[1]
+
+        if acc.kind not in (
+            ProviderKind.CODEX_CLI,
+            ProviderKind.GEMINI_CLI,
+            ProviderKind.CLAUDE_CLI,
+            ProviderKind.ANTIGRAVITY_CLI,
+        ):
+            return ""
+        # In isolated test mode (`enabled=False`), only read explicit isolated profile_dir (never host home)
+        pdir = str(getattr(acc, "profile_dir", "") or "").strip()
+        if not self.enabled and not pdir:
+            return ""
+
+        email = ""
+        try:
+            if acc.kind is ProviderKind.CODEX_CLI:
+                base = Path(pdir) if pdir else Path.home()
+                for cand in (base / ".codex" / "auth.json", base / "auth.json"):
+                    if not cand.is_file():
+                        continue
+                    data = json.loads(cand.read_text(encoding="utf-8", errors="ignore"))
+                    toks = data.get("tokens") if isinstance(data, dict) else None
+                    id_tok = str((toks or {}).get("id_token") or "")
+                    parts = id_tok.split(".")
+                    if len(parts) >= 2:
+                        pad = "=" * (-len(parts[1]) % 4)
+                        pl = json.loads(base64.urlsafe_b64decode(parts[1] + pad).decode("utf-8", errors="ignore"))
+                        em = str((pl or {}).get("email") or "").strip()
+                        if "@" in em:
+                            email = em
+                            break
+            elif acc.kind is ProviderKind.GEMINI_CLI:
+                from .providers.gemini_cli import GeminiCliAdapter
+
+                base = Path(pdir) if pdir else Path.home()
+                email = GeminiCliAdapter._read_active_email(base)
+            elif acc.kind is ProviderKind.CLAUDE_CLI:
+                base = Path(pdir) if pdir else Path.home()
+                for cand in (base / ".claude.json", base / ".claude" / "credentials.json"):
+                    if not cand.is_file():
+                        continue
+                    data = json.loads(cand.read_text(encoding="utf-8", errors="ignore"))
+                    if isinstance(data, dict):
+                        oa = data.get("oauthAccount") or {}
+                        em = str((oa if isinstance(oa, dict) else {}).get("emailAddress") or data.get("email") or "").strip()
+                        if "@" in em:
+                            email = em
+                            break
+            elif acc.kind is ProviderKind.ANTIGRAVITY_CLI:
+                from .providers.antigravity_cli import parse_agy_login_status_email
+                from .providers.process_guard import resolve_cli_command
+
+                cmd = resolve_cli_command(ProviderKind.ANTIGRAVITY_CLI, acc.cli_path)
+                if cmd:
+                    res = subprocess.run(
+                        [*cmd, "login", "--status"],
+                        capture_output=True,
+                        text=True,
+                        timeout=6,
+                        env=sanitized_cli_env(strip_api_keys=True),
+                        **(silent_windows_popen_kwargs() if os.name == "nt" else {}),
+                    )
+                    email = parse_agy_login_status_email((res.stdout or "") + "\n" + (res.stderr or ""))
+        except Exception:
+            email = ""
+
+        with self._lock:
+            self._email_cache[acc.id] = (time.monotonic(), email)
+        return email
+
     def serialize_account(self, acc: AccountProfile) -> dict:
         with self._lock:
             health = self.health_cache.get(acc.id)
             models = self.model_cache.get(acc.id)
+        bound_email = self._detect_local_bound_email(acc)
         return {
             "id": acc.id,
             "label": acc.label,
+            "bound_email": bound_email,
             "kind": acc.kind.value,
             "kind_short": KIND_SHORT.get(acc.kind, acc.kind.value),
             "kind_label": KIND_LABELS.get(acc.kind, acc.kind.value),
@@ -1355,6 +1440,8 @@ class StudioBackend:
             ProviderKind.CLAUDE_CLI,
         ):
             self._sync_account_label_to_active_email(acc, active_email)
+        with self._lock:
+            self._email_cache[acc_id] = (time.monotonic(), active_email)
         health_dict = {
             "ok": health.ok,
             "detail": health.detail,
@@ -1469,23 +1556,162 @@ class StudioBackend:
             ],
         }
 
-    def collect_reference_context(self, project: str, include_files: bool) -> str:
+    @staticmethod
+    def _goal_requires_codebase_access(goal: str) -> bool:
+        """Detect goals explicitly asking to scan, audit, or review an application's existing codebase."""
+        low = str(goal or "").lower()
+        if not low.strip():
+            return False
+        scan_cues = (
+            "uygulamayı tamamen tara",
+            "uygulamayi tamamen tara",
+            "uygulamayı tara",
+            "uygulamayi tara",
+            "projeyi tara",
+            "projeyi tamamen tara",
+            "kod tabanını tara",
+            "kod tabanini tara",
+            "kod tabanı",
+            "kod tabani",
+            "tüm kodları tara",
+            "tum kodlari tara",
+            "kodu tara",
+            "repo tara",
+            "scan the codebase",
+            "scan the repo",
+            "audit the codebase",
+            "review the codebase",
+            "codebase audit",
+        )
+        if any(c in low for c in scan_cues):
+            return True
+        return bool(
+            re.search(r"\b(tara|tarama|denetle|incele|audit)\b", low)
+            and re.search(r"\b(kod|repo|uygulama\w*|codebase|eksiklik\w*|bug\w*|açık\w*|acik\w*)\b", low)
+        )
+
+    def collect_reference_context(
+        self,
+        project: str,
+        include_files: bool,
+        *,
+        include_pc_roots: bool = False,
+        max_bytes: int = 40_000,
+    ) -> str:
+        """Collect bounded, strictly read-only, credential-scrubbed reference context.
+
+        - When `include_files=False`, returns `""` (strict zero-leak privacy invariant).
+        - When `include_files=True`, collects active workspace file tree + excerpts.
+        - When `include_pc_roots=True` as well (Team mode with Files enabled), also gathers a
+          strictly read-only, credential-screened directory tree + prioritized source digest
+          from registered allowlisted PC folders (`self.pc_fs.list_roots()`).
+        """
         if not include_files or not project:
             return ""
-        chunks = []
+        from .pc_fs_tool import _is_sensitive_name
+
+        chunks: list[str] = []
         total = 0
-        for path, is_dir in self.workspace.entries(project):
-            if is_dir:
-                continue
-            try:
-                text, _ = self.workspace.read(project, path)
-            except (ValueError, OSError):
-                continue
-            piece = f"### {path}\n{text[:4000]}\n"
-            if total + len(piece.encode("utf-8")) > 40_000:
-                break
-            chunks.append(piece)
-            total += len(piece.encode("utf-8"))
+        budget = max(4_000, int(max_bytes or 40_000))
+
+        ws_entries = [p for p, is_dir in self.workspace.entries(project) if not is_dir]
+        if ws_entries:
+            tree_piece = "### [PROJE ÇALIŞMA ALANI DOSYA AĞACI]\n" + "\n".join(f"- {p}" for p in ws_entries[:180]) + "\n"
+            chunks.append(tree_piece)
+            total += len(tree_piece.encode("utf-8"))
+            for path in ws_entries:
+                try:
+                    text, _ = self.workspace.read(project, path)
+                    reject_credentials(text)
+                except (ValueError, OSError):
+                    continue
+                piece = f"### {path}\n{text[:4000]}\n"
+                psz = len(piece.encode("utf-8"))
+                if total + psz > budget:
+                    break
+                chunks.append(piece)
+                total += psz
+
+        if include_pc_roots and total < budget - 1_500:
+            skip_dirs = {
+                ".git",
+                "node_modules",
+                "__pycache__",
+                ".venv",
+                "venv",
+                "dist",
+                "build",
+                "library",
+                "temp",
+                "obj",
+                "bin",
+                ".pytest_cache",
+            }
+            priority_exts = (".py", ".js", ".ts", ".tsx", ".cs", ".go", ".rs", ".json", ".toml", ".md", ".html", ".css")
+            roots = self.pc_fs.list_roots()
+            for r in roots[:4]:
+                rpath = Path(r["path"])
+                if not rpath.is_dir():
+                    continue
+                rel_files: list[tuple[int, str, Path]] = []
+                for cur_root, dirnames, filenames in os.walk(rpath):
+                    dirnames[:] = sorted(
+                        d for d in dirnames if d.lower() not in skip_dirs and not _is_sensitive_name(d)
+                    )
+                    cur_p = Path(cur_root)
+                    for fn in sorted(filenames):
+                        if _is_sensitive_name(fn):
+                            continue
+                        fp = cur_p / fn
+                        if fp.is_symlink():
+                            continue
+                        try:
+                            rel = fp.relative_to(rpath).as_posix()
+                        except ValueError:
+                            continue
+                        low_fn = fn.lower()
+                        prio = 0 if low_fn in ("readme.md", "pyproject.toml", "package.json", "web_server.py", "app.js") else (
+                            1 if low_fn.endswith(priority_exts) else 2
+                        )
+                        rel_files.append((prio, rel, fp))
+                        if len(rel_files) >= 350:
+                            break
+                    if len(rel_files) >= 350:
+                        break
+                if not rel_files:
+                    continue
+                tree_lines = [f"- {rel}" for _, rel, _ in sorted(rel_files, key=lambda x: x[1])[:160]]
+                head_piece = (
+                    f"### [İZİNLİ PC KLASÖRÜ (SALT-OKUNUR): {r['label']}]\n"
+                    + "\n".join(tree_lines)
+                    + "\n"
+                )
+                hsz = len(head_piece.encode("utf-8"))
+                if total + hsz <= budget:
+                    chunks.append(head_piece)
+                    total += hsz
+                # Add prioritized key file excerpts (credential-screened)
+                for _prio, rel, fp in sorted(rel_files, key=lambda x: (x[0], x[1])):
+                    if total >= budget - 800:
+                        break
+                    if not rel.lower().endswith(priority_exts):
+                        continue
+                    try:
+                        if fp.stat().st_size > 256_000:
+                            continue
+                        raw = fp.read_bytes()
+                        if b"\x00" in raw[:4096]:
+                            continue
+                        txt = raw.decode("utf-8", errors="replace")
+                        reject_credentials(txt)
+                    except (OSError, ValueError):
+                        continue
+                    piece = f"### [{r['label']}] {rel}\n{txt[:2600]}\n"
+                    psz = len(piece.encode("utf-8"))
+                    if total + psz > budget:
+                        continue
+                    chunks.append(piece)
+                    total += psz
         return "\n".join(chunks)
 
     def _chat_preferred_skills(self, project: str, body: dict) -> list[str]:
@@ -1735,7 +1961,7 @@ class StudioBackend:
         complexity_mode = str(body.get("complexity_mode") or "auto").strip().lower()
         preferred_skills = self._chat_preferred_skills(project, body)
         policy = self.policy_store.load()
-        ref = self.collect_reference_context(project, include_files)
+        ref = self.collect_reference_context(project, include_files, include_pc_roots=include_files)
         accounts = self.all_accounts()
         if policy.network_mode == "limit":
             accounts = [a for a in accounts if self._is_local_only_account(a)]
@@ -1793,7 +2019,7 @@ class StudioBackend:
         complexity_mode = str(body.get("complexity_mode") or "auto").strip().lower()
         preferred_skills = self._chat_preferred_skills(project, body)
         policy = self.policy_store.load()
-        ref = self.collect_reference_context(project, include_files)
+        ref = self.collect_reference_context(project, include_files, include_pc_roots=include_files)
         plan_id = "plan-" + str(uuid4())[:8]
         cancel_ev = threading.Event()
         with self._lock:
@@ -3302,6 +3528,37 @@ class StudioBackend:
                     self._enforce_network_mode(ba)
             consent = self._build_consent(bindings, allow_paid_api=allow_paid, confirmed=confirmed)
 
+            use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(draft.goal)
+            include_files = bool(body.get("include_files", False))
+            team_tok = resolve_token_profile(str(body.get("token_mode") or "default"), prompt=draft.goal)
+            effective_draft_ref = (draft.reference or "").strip()
+            if include_files and not effective_draft_ref:
+                effective_draft_ref = self.collect_reference_context(
+                    project, True, include_pc_roots=True, max_bytes=max(12_000, team_tok.get("ref_files_cap") or 26_000)
+                ).strip()
+
+            # 0-Token Preflight Guard: prevent burning cloud tokens or polluting chat when user asks Team to scan
+            # an entire codebase/app with zero attached workspace files or allowlisted PC folders!
+            if (
+                self._goal_requires_codebase_access(draft.goal)
+                and not effective_draft_ref
+                and not bool(body.get("allow_without_files", False))
+            ):
+                ws_has_files = any(not is_dir for _, is_dir in self.workspace.entries(project))
+                roots_cnt = len(self.pc_fs.list_roots())
+                if not include_files and (ws_has_files or roots_cnt > 0):
+                    raise ValueError(
+                        "Kod/uygulama taraması istiyorsun ama '📄 Dosyalar' seçeneği kapalı. "
+                        "Ekip ajanlarının proje ve izinli PC klasörlerini salt-okunur okuyabilmesi için "
+                        "sohbet ayarlarından '📄 Dosyalar' kutusunu açıp tekrar başlat (0 token harcandı)."
+                    )
+                raise ValueError(
+                    "Kod/uygulama taraması için henüz bağlı bir proje dosyası veya İzinli PC Klasörü yok! "
+                    "Boşuna token harcamamak için görev başlatılmadı. Çözüm: Sol menüden 'Agent → İzinli PC Klasörleri' "
+                    "bölümüne taramak istediğin klasörü (örn. PolyOffice_v1.0_dev) salt-okunur ekle, sonra '📄 Dosyalar' "
+                    "kutusunu açıp Ekip görevini başlat (veya canlı adım adım kod keşfi için 🤖 Agent modunu kullan)."
+                )
+
             user_msg_id = ""
             if chat_id:
                 try:
@@ -3333,8 +3590,6 @@ class StudioBackend:
                 )
                 user_msg_id = um["id"]
 
-            use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(draft.goal)
-            team_tok = resolve_token_profile(str(body.get("token_mode") or "default"), prompt=draft.goal)
             if use_brain and (team_tok["hist_turns"] > 0 or team_tok["mem_bytes"] > 0):
                 mem_block, _ = self.memory.build_context_block(
                     project,
@@ -3364,14 +3619,14 @@ class StudioBackend:
                     chat_id=chat_id,
                     use_brain=True,
                 )
-            ref_pieces = [p for p in (brain_block, mem_block, draft.reference or "") if p]
+            ref_pieces = [p for p in (brain_block, mem_block, effective_draft_ref) if p]
             combined_ref = "\n\n".join(ref_pieces)
 
             ref_cap = (
                 4_000 if team_tok["mode"] == "limit"
                 else 8_000 if team_tok["mode"] == "saver"
                 else 36_000 if team_tok["mode"] == "ultra"
-                else (26_000 if (draft.reference or "").strip() else 12_000)
+                else (26_000 if effective_draft_ref else 12_000)
             )
             eff_max_rev = (
                 min(draft.max_revisions, team_tok["team_max_revisions"])

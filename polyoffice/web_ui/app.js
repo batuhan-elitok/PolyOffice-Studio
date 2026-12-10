@@ -2172,6 +2172,7 @@
           chat_id: state.activeChatId || '',
           draft: d,
           allow_paid_api: $('chkAllowPaid').checked || paidMembers.length > 0,
+          include_files: Boolean($('chkIncludeFiles')?.checked),
           use_brain: isBrainEnabled(),
           token_mode: currentTokenMode(),
           confirmed: true,
@@ -5696,16 +5697,18 @@
       const isoBadge = a.isolated
         ? `<span class="pill pill-muted" title="${esc(isEn ? 'Isolated browser OAuth profile directory' : 'İzole tarayıcı OAuth profil klasörü')}">${isEn ? 'Isolated' : 'İzole'}</span>`
         : '';
-      const activeEmail = String(a.health?.active_email || '').trim();
+      const boundEmail = String(a.bound_email || a.health?.active_email || '').trim();
       const labelEmail = ((a.label || '').match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/) || [''])[0].toLowerCase();
-      const emailMismatch = Boolean(activeEmail && labelEmail && labelEmail !== activeEmail.toLowerCase());
-      const liveSessionRow = activeEmail
-        ? `<div class="muted-sm" style="margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-             <span class="pill ${emailMismatch ? 'pill-amber' : 'pill-sky'}">👤 ${esc(activeEmail)}</span>
-             ${emailMismatch ? `<button type="button" class="btn btn-xs btn-ghost acc-sync-email-btn" data-aid="${esc(a.id)}" data-email="${esc(activeEmail)}">${isEn ? 'Sync label' : '↻ Adı eşitle'}</button>` : ''}
+      const emailMismatch = Boolean(boundEmail && labelEmail && labelEmail !== boundEmail.toLowerCase());
+      const liveSessionRow = boundEmail
+        ? `<div class="muted-sm" style="margin-top:5px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+             <span class="pill ${emailMismatch ? 'pill-amber' : 'pill-emerald'}" style="font-size:11.5px;font-weight:600;" title="${esc(isEn ? 'Verified local bound account email' : 'Bu profilin bağlı olduğu gerçek e-posta adresi')}">📧 ${esc(boundEmail)}</span>
+             ${emailMismatch ? `<button type="button" class="btn btn-xs btn-ghost acc-sync-email-btn" data-aid="${esc(a.id)}" data-email="${esc(boundEmail)}">${isEn ? 'Sync label' : '↻ Adı eşitle'}</button>` : ''}
            </div>`
-        : a.kind === 'antigravity_cli'
-        ? `<div class="muted-sm" style="margin-top:3px;opacity:0.85;">${isEn ? 'Follows active Antigravity desktop login · click ✎ to update display label after switching accounts.' : 'Aktif Antigravity oturumunu izler · hesap değiştirince ✎ ile görünen adı güncelleyebilirsin.'}</div>`
+        : a.kind.endsWith('_cli')
+        ? `<div class="muted-sm" style="margin-top:5px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+             <span class="pill pill-amber" style="font-size:11px;">⚠ ${isEn ? 'Bound email not detected — click Browser Sign-In' : 'Bağlı e-posta tespit edilemedi — Tarayıcıdan Giriş yap'}</span>
+           </div>`
         : '';
       const renameBtn =
         a.id !== 'mock-local'
