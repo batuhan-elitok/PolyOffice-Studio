@@ -5558,7 +5558,8 @@
         ? `<span class="pill pill-muted" title="${esc(isEn ? 'Isolated browser OAuth profile directory' : 'İzole tarayıcı OAuth profil klasörü')}">${isEn ? 'Isolated' : 'İzole'}</span>`
         : '';
       const activeEmail = String(a.health?.active_email || '').trim();
-      const emailMismatch = Boolean(activeEmail && a.label.includes('@') && a.label.trim().toLowerCase() !== activeEmail.toLowerCase());
+      const labelEmail = ((a.label || '').match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/) || [''])[0].toLowerCase();
+      const emailMismatch = Boolean(activeEmail && labelEmail && labelEmail !== activeEmail.toLowerCase());
       const liveSessionRow = activeEmail
         ? `<div class="muted-sm" style="margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
              <span class="pill ${emailMismatch ? 'pill-amber' : 'pill-sky'}">👤 ${esc(activeEmail)}</span>

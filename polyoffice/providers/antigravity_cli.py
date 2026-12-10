@@ -7,6 +7,7 @@ inside Windows Job Object (`ProcessTreeGuard`).
 """
 import json
 import os
+import re
 import subprocess
 import tempfile
 
@@ -142,7 +143,18 @@ def parse_agy_usage_output(text: str) -> list[dict]:
     return rows
 
 
-def _run_agy_subcommand(cmd_prefix: list[str], subcmd: str, *, timeout: float = 12.0) -> tuple[int, str]:
+_EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+
+
+def parse_agy_login_status_email(text: str) -> str:
+    """Extract the currently signed-in email from `agy login --status` output."""
+    if not text:
+        return ""
+    m = _EMAIL_RE.search(text)
+    return m.group(1).strip() if m else ""
+
+
+def _run_agy_subcommand(cmd_prefix: list[str], *subargs: str, timeout: float = 12.0) -> tuple[int, str]:
     kwargs = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
@@ -153,8 +165,9 @@ def _run_agy_subcommand(cmd_prefix: list[str], subcmd: str, *, timeout: float = 
         **silent_windows_popen_kwargs(),
     }
     try:
-        proc = subprocess.run([*cmd_prefix, subcmd], **kwargs)
-        return proc.returncode, (proc.stdout or b"").decode("utf-8", "replace")
+        proc = subprocess.run([*cmd_prefix, *subargs], **kwargs)
+        combined = (proc.stdout or b"") + (b"\n" + proc.stderr if proc.stderr else b"")
+        return proc.returncode, combined.decode("utf-8", "replace")
     except (OSError, subprocess.TimeoutExpired):
         return -1, ""
 
@@ -201,11 +214,22 @@ class AntigravityCliAdapter:
         live_models = parse_agy_models_output(out_m) if rc_m == 0 else []
         rc_u, out_u = self._subcmd_runner(cmd, "usage")
         usage_rows = parse_agy_usage_output(out_u) if rc_u == 0 else []
+        active_email = ""
+        try:
+            rc_s, out_s = self._subcmd_runner(cmd, "login", "--status")
+            if rc_s == 0:
+                active_email = parse_agy_login_status_email(out_s)
+        except TypeError:
+            # Backward compatibility for 2-arg test stubs `(cmd, subcmd)`
+            active_email = ""
         quota_summary = " · ".join(f"{r['bucket']} ({r['window']}): {r['remaining']}" for r in usage_rows[:2])
         if live_models:
             detail = f"Antigravity CLI {ver} hazır · {len(live_models)} canlı model"
             if quota_summary:
                 detail += f" · {quota_summary}"
+            diag = {"usage": usage_rows}
+            if active_email:
+                diag["active_email"] = active_email
             return HealthStatus(
                 True,
                 self.kind,
@@ -214,8 +238,11 @@ class AntigravityCliAdapter:
                 authenticated=True,
                 binary_path=cmd[-1],
                 models_count=len(live_models),
-                diagnostics={"usage": usage_rows},
+                diagnostics=diag,
             )
+        diag_fail = {"usage": usage_rows}
+        if active_email:
+            diag_fail["active_email"] = active_email
         return HealthStatus(
             bool(ver),
             self.kind,
@@ -224,7 +251,7 @@ class AntigravityCliAdapter:
             authenticated=False if rc_m != 0 else None,
             binary_path=cmd[-1],
             models_count=len(ANTIGRAVITY_CLI_MODELS),
-            diagnostics={"usage": usage_rows},
+            diagnostics=diag_fail,
         )
 
     def list_models(self, profile: AccountProfile, secret: str | None = None) -> list[ModelSpec]:

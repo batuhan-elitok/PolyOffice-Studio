@@ -914,6 +914,52 @@ class StudioBackend:
             "model_pool": self.serialize_model_pool(),
         }
 
+    def _sync_account_label_to_active_email(self, acc: AccountProfile, active_email: str) -> str:
+        """Automatically keep CLI account labels aligned with the currently signed-in email.
+
+        - Preserves custom non-email nicknames chosen by the user (e.g. 'Okul Hesabım').
+        - Updates generic auto-generated labels (e.g. 'Antigravity CLI ...', 'Codex CLI ...')
+          and stale email labels (e.g. '16avatar2525@gmail.com' after switching to
+          'batuhanelitok25@gmail.com') immediately on health check.
+        - Cleanly disambiguates with provider short tag if two different CLIs share the same email.
+        """
+        email = str(active_email or "").strip()
+        if not email or "@" not in email or acc.kind is ProviderKind.MOCK:
+            return acc.label
+        cur_label = str(acc.label or "").strip()
+        m_cur = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", cur_label)
+        cur_email = m_cur.group(0).casefold() if m_cur else ""
+        if cur_email == email.casefold():
+            return cur_label
+
+        generic_prefixes = (
+            "antigravity",
+            "codex cli",
+            "gemini cli",
+            "claude code",
+            "claude cli",
+        )
+        is_generic = any(cur_label.casefold().startswith(p) for p in generic_prefixes)
+        if not cur_email and not is_generic:
+            # Respect intentional custom non-email nicknames (live email pill still shows underneath)
+            return cur_label
+
+        others = {a.label.casefold() for a in self.vault.list_accounts() if a.id != acc.id}
+        short_tag = KIND_SHORT.get(acc.kind, acc.kind.value)
+        candidates = [
+            email,
+            f"{email} ({short_tag})",
+            f"{email} ({short_tag} · {acc.id[:4]})",
+        ]
+        chosen = next((c for c in candidates if c.casefold() not in others), candidates[-1])
+        if chosen.casefold() == cur_label.casefold():
+            return cur_label
+        try:
+            self.vault.update_account(acc.id, label=chosen)
+            return chosen
+        except Exception:
+            return cur_label
+
     def check_account_health(self, acc_id: str, *, publish: bool = True) -> dict:
         if not self.enabled and acc_id != "mock-local":
             raise ValueError("İzole test modunda dış sağlayıcı taraması kapalı.")
@@ -938,6 +984,14 @@ class StudioBackend:
             }
         health = self.registry.health_check(acc_id)
         models = self.registry.list_models(acc_id) if health.ok else []
+        active_email = str((health.diagnostics or {}).get("active_email") or "").strip()
+        if active_email and acc is not None and acc.kind in (
+            ProviderKind.ANTIGRAVITY_CLI,
+            ProviderKind.CODEX_CLI,
+            ProviderKind.GEMINI_CLI,
+            ProviderKind.CLAUDE_CLI,
+        ):
+            self._sync_account_label_to_active_email(acc, active_email)
         health_dict = {
             "ok": health.ok,
             "detail": health.detail,
@@ -947,7 +1001,7 @@ class StudioBackend:
             "models_count": len(models) or health.models_count,
             "usage": (health.diagnostics or {}).get("usage") or [],
             "limits": (health.diagnostics or {}).get("limits") or {},
-            "active_email": str((health.diagnostics or {}).get("active_email") or "").strip(),
+            "active_email": active_email,
             "checked_at": int(time.time()),
         }
         with self._lock:
