@@ -141,7 +141,7 @@ class CoreAuditV213Tests(unittest.TestCase):
                     kind=ProviderKind.GEMINI_CLI,
                     billing_mode=BillingMode.SUBSCRIPTION_CLI,
                 )
-                b.policy_store.save({"network_mode": "limit"})
+                b.policy_store.save({"network_mode": "offline"})
 
                 plan = b.plan_local({
                     "project": "TestProj",

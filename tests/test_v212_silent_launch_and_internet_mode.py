@@ -67,32 +67,40 @@ class TestSilentLaunchAndInternetMode(unittest.TestCase):
                     secret="dummy-key",
                 )
 
-                # Enable 0-internet Limit mode
-                backend.policy_store.save({"network_mode": "limit"})
+                # Enable strict 0-internet Offline mode
+                backend.policy_store.save({"network_mode": "offline"})
 
                 # Local-only providers PASS
-                self.assertEqual(backend._enforce_network_mode(ollama_acc), "limit")
-                self.assertEqual(backend._enforce_network_mode(lmstudio_acc), "limit")
+                self.assertEqual(backend._enforce_network_mode(ollama_acc), "offline")
+                self.assertEqual(backend._enforce_network_mode(lmstudio_acc), "offline")
 
                 # Cloud CLI & remote API providers are HARD-BLOCKED before any network call
                 with self.assertRaises(ValueError) as e1:
                     backend._enforce_network_mode(cloud_acc)
-                self.assertIn("0 Harcama", str(e1.exception))
+                self.assertIn("0 İnternet", str(e1.exception))
 
                 with self.assertRaises(ValueError) as e2:
                     backend._enforce_network_mode(remote_compat)
-                self.assertIn("0 Harcama", str(e2.exception))
+                self.assertIn("0 İnternet", str(e2.exception))
 
-                # Health check in limit mode skips cloud probe without erroring
+                # Health check in offline & limit modes skips cloud probe without erroring
                 backend.enabled = True
-                h = backend.check_account_health(cloud_acc.id, publish=False)
-                self.assertFalse(h["health"]["ok"])
-                self.assertIn("Limit Modu", h["health"]["detail"])
+                h_off = backend.check_account_health(cloud_acc.id, publish=False)
+                self.assertFalse(h_off["health"]["ok"])
+                self.assertIn("Çevrimdışı", h_off["health"]["detail"])
 
-                # UI includes networkModeSelect with all 3 options
+                # Limit mode allows cloud chat (minimal data, 0 downloads) while skipping background probes
+                backend.policy_store.save({"network_mode": "limit"})
+                self.assertEqual(backend._enforce_network_mode(cloud_acc), "limit")
+                h_lim = backend.check_account_health(cloud_acc.id, publish=False)
+                self.assertFalse(h_lim["health"]["ok"])
+                self.assertIn("Limit Modu", h_lim["health"]["detail"])
+
+                # UI includes networkModeSelect with all 4 options
                 html = (REPO_ROOT / "polyoffice" / "web_ui" / "index.html").read_text(encoding="utf-8")
                 self.assertIn('id="networkModeSelect"', html)
                 self.assertIn('value="limit"', html)
+                self.assertIn('value="offline"', html)
                 self.assertIn('value="saver"', html)
             finally:
                 backend.close()

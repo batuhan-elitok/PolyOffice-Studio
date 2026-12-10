@@ -125,14 +125,14 @@ class TestV230ScopingBackupAndI18n(unittest.TestCase):
                         },
                     },
                 )
-                # Switch to 0-Internet Limit mode -> resume MUST block cloud account!
-                b.policy_store.save({"network_mode": "limit"})
+                # Switch to 0-Internet Offline mode -> resume MUST block cloud account!
+                b.policy_store.save({"network_mode": "offline"})
                 with self.assertRaises(ValueError) as exc:
                     b.resume_agent_message(
                         chat["id"],
                         {"project": "SUBÜ ASIC", "message_id": paused_msg["id"], "confirmed": True},
                     )
-                self.assertIn("0 Harcama", str(exc.exception))
+                self.assertIn("0 İnternet", str(exc.exception))
             finally:
                 b.close()
 

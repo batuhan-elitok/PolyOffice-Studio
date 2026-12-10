@@ -20,7 +20,7 @@ import threading
 VALID_MODES = ("all_except_blocked", "only_allowed")
 VALID_FAMILIES = ("gemini", "anthropic", "openai", "ollama", "custom")
 VALID_EFFORTS = ("low", "medium", "high", "xhigh")
-VALID_NETWORK_MODES = ("default", "saver", "limit")
+VALID_NETWORK_MODES = ("default", "saver", "limit", "offline")
 VALID_ACCESS_MODES = ("safe", "project", "full")
 EFFORT_RANK = {"default": 1, "low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 4}
 _TIER_SUFFIXES = ("-low", "-medium", "-high", "-xhigh")
@@ -57,7 +57,7 @@ class ModelPolicy:
     max_effort: str = "xhigh"  # low | medium | high | xhigh
     auto_scale_complexity: bool = True
     auto_failover: bool = True
-    network_mode: str = "default"  # default | saver | limit (0 internet)
+    network_mode: str = "default"  # default | saver (<=2MB dl) | limit (min data, 0 dl) | offline (0 internet)
     access_mode: str = "safe"  # safe | project | full (PC-only developer power)
 
     def normalized(self) -> "ModelPolicy":

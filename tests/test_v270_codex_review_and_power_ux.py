@@ -93,8 +93,8 @@ class TestV270CodexReviewAndPowerUX(unittest.TestCase):
                         "UPDATE dag_node SET state='paused' WHERE job_id=? AND node_id='t1'", (jid,)
                     )
 
-                # A) Policy downgrade intersection BEFORE resume: full -> safe, network -> saver, root removed
-                backend.policy_store.save({"access_mode": "safe", "network_mode": "saver"})
+                # A) Policy downgrade intersection BEFORE resume: full -> safe, network -> limit, root removed
+                backend.policy_store.save({"access_mode": "safe", "network_mode": "limit"})
                 backend.pc_fs.remove_root(r_item["id"])
                 downgraded = backend._resolve_resumed_team_tool_cfg(backend.orchestrator.get_job(jid), {})
                 self.assertIsNotNone(downgraded)

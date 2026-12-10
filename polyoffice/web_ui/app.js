@@ -88,10 +88,50 @@
   const currentAccessMode = () => ($('accessModeSelect')?.value || state.policy?.access_mode || 'safe');
   function syncNetworkModeUI() {
     const nm = state.policy?.network_mode || 'default';
-    if ($('networkModeSelect') && ['default', 'saver', 'limit'].includes(nm)) {
+    if ($('networkModeSelect') && ['default', 'saver', 'limit', 'offline'].includes(nm)) {
       $('networkModeSelect').value = nm;
     }
     syncComposerOptionsSummary();
+  }
+  function extractActiveMentionedFiles(text, trackedPaths) {
+    // Only keep tracked files that STILL have an actual `@` mention boundary in the final text
+    // (deleting `@` while leaving plain filename text MUST drop the attachment!).
+    const raw = String(text || '');
+    if (!raw || !raw.includes('@')) return [];
+    const low = raw.toLowerCase();
+    const out = [];
+    const seen = new Set();
+    for (const item of trackedPaths || []) {
+      const p = String(item || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!p || seen.has(p)) continue;
+      const pLow = p.toLowerCase();
+      const needles = [`@"${pLow}"`, `@\`${pLow}\``, `@${pLow}`];
+      let matched = false;
+      for (const needle of needles) {
+        let from = 0;
+        while (true) {
+          const idx = low.indexOf(needle, from);
+          if (idx === -1) break;
+          const prevOk = idx === 0 || /[\s(\["'`]/.test(raw[idx - 1]);
+          const endIdx = idx + needle.length;
+          const isQuoted = needle.startsWith('@"') || needle.startsWith('@`');
+          const nextOk = isQuoted
+            ? (endIdx >= raw.length || /[\s)\],:;!?"'`]/.test(raw[endIdx]))
+            : (endIdx >= raw.length || /[\s)\],:;!?"'`]/.test(raw[endIdx]));
+          if (prevOk && nextOk) {
+            matched = true;
+            break;
+          }
+          from = idx + 1;
+        }
+        if (matched) break;
+      }
+      if (matched) {
+        seen.add(p);
+        out.push(p);
+      }
+    }
+    return out;
   }
   function syncProjectFolderAndAccessUI({ syncToggles = false } = {}) {
     const isLan = Boolean(state.remote?.client_is_remote);
@@ -2198,6 +2238,12 @@
         renderDraft();
       }
       const d = state.draft;
+      // If user edited the prompt box after creating the draft (e.g. removed an @file mention),
+      // keep d.goal in sync with the live composer text before launching!
+      const liveGoalText = ($('goalInput')?.value || '').trim();
+      if (liveGoalText && liveGoalText !== String(d.goal || '').trim()) {
+        d.goal = liveGoalText;
+      }
       d.max_revisions = Number($('revSelect').value);
 
       const allMembers = [d.manager, ...d.members];
@@ -2228,7 +2274,7 @@
         if (!confirmed) return;
       }
 
-      const teamMentions = (state.composerMentionedFiles || []).filter((p) => (d.goal || '').includes(p));
+      const teamMentions = extractActiveMentionedFiles(d.goal || '', state.composerMentionedFiles);
       const res = await api('/api/jobs/start', {
         method: 'POST',
         body: {
@@ -2839,7 +2885,7 @@
     renderChatThread();
     scrollChatToBottom(true);
 
-    const sentMentions = (state.composerMentionedFiles || []).filter((p) => text.includes(p));
+    const sentMentions = extractActiveMentionedFiles(text, state.composerMentionedFiles);
     state.composerMentionedFiles = [];
     try {
       const res = await api(`/api/chats/${encodeURIComponent(cid)}/send`, {
@@ -2957,7 +3003,7 @@
     renderChatThread();
     scrollChatToBottom(true);
 
-    const sentAgMentions = (state.composerMentionedFiles || []).filter((p) => text.includes(p));
+    const sentAgMentions = extractActiveMentionedFiles(text, state.composerMentionedFiles);
     state.composerMentionedFiles = [];
     try {
       const res = await api(`/api/chats/${encodeURIComponent(cid)}/agent`, {
@@ -8091,10 +8137,11 @@
           await savePolicy({ ...(state.policy || {}), network_mode: nextNm });
           const labels = {
             default: '🌐 İnternet Modu: Varsayılan',
-            saver: '📉 İnternet Tasarrufu AÇIK (arka plan taraması ve web okuma kapalı)',
-            limit: '✈ İnternet Limit Modu (0 Harcama) AÇIK — yalnızca yerel Ollama/LM Studio/Mock',
+            saver: '📉 İnternet Tasarrufu AÇIK (arka plan yok · ufak indirmeler ≤2 MB)',
+            limit: '🪫 İnternet Limit Modu AÇIK (en az veri · 0 indirme · bulut sohbet açık)',
+            offline: '✈ Çevrimdışı Mod (0 İnternet) AÇIK — yalnızca yerel Ollama/LM Studio/Mock',
           };
-          toast(labels[nextNm] || nextNm, nextNm === 'limit' ? 'warn' : 'ok', 4200);
+          toast(labels[nextNm] || nextNm, (nextNm === 'limit' || nextNm === 'offline') ? 'warn' : 'ok', 4500);
         } catch (err) {
           toast(err.message, 'err', 5000);
           syncNetworkModeUI();

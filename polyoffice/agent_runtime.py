@@ -456,11 +456,15 @@ class AgentToolRegistry:
         full_access: bool = False,
         read_only_tools: bool = False,
         offline_mode: bool = False,
+        network_mode: str = "default",
         cancel_event: threading.Event | None = None,
     ) -> tuple[bool, dict, str]:
         """Run one validated tool call. Returns `(ok, result_dict, short_human_summary)`."""
         t = (tool or "").strip().lower()
         a = args if isinstance(args, dict) else {}
+        raw_net = str(network_mode or "default").strip().lower()
+        eff_net = "offline" if (offline_mode and raw_net == "default") else raw_net
+        no_net_tools = bool(offline_mode or eff_net in ("limit", "offline"))
         if read_only_tools and t in _MUTATING_TOOLS:
             self.pc_fs._log_audit(t, str(a.get("path") or ""), "denied", "read_only_tools=True", run_id=run_id, model=model)
             return (
@@ -754,7 +758,7 @@ class AgentToolRegistry:
                     allowed_root_ids=allowed_root_ids,
                     full_access=full_access,
                 )
-                use_dev_unisolated = bool(full_access and not read_only_tools and not offline_mode)
+                use_dev_unisolated = bool(full_access and not read_only_tools and not no_net_tools)
                 if use_dev_unisolated:
                     res = run_developer_command(
                         cmd_raw,
@@ -766,18 +770,19 @@ class AgentToolRegistry:
                     try:
                         argv = validate_safe_command(cmd_raw)
                     except PermissionError as p_exc:
-                        if offline_mode and full_access:
-                            self.pc_fs._log_audit("cmd_run", str(cmd_raw)[:140], "denied", "offline_limit_blocks_dev_cmd", run_id=run_id, model=model)
+                        if no_net_tools and full_access:
+                            mode_lbl = "✈ Çevrimdışı Mod (0 İnternet)" if eff_net == "offline" else "🪫 İnternet Limit Modu (0 İndirme)"
+                            self.pc_fs._log_audit("cmd_run", str(cmd_raw)[:140], "denied", f"{eff_net}_blocks_dev_cmd", run_id=run_id, model=model)
                             return (
                                 False,
                                 {
                                     "error": (
-                                        "✈ İnternet Limit Modu (0 İnternet) açıkken yalıtımsız/ağ erişimli Tam Yetki komutları engellidir. "
+                                        f"{mode_lbl} açıkken yalıtımsız/ağ erişimli Tam Yetki komutları engellidir. "
                                         f"Yalnızca ağsız Windows MXC yalıtımlı doğrulama komutları çalıştırılabilir ({p_exc})."
                                     ),
                                     "offline_blocked": True,
                                 },
-                                "Engellendi: 0 İnternet modunda yalnızca ağsız MXC yalıtımlı doğrulama komutları çalışır.",
+                                f"Engellendi: {mode_lbl} açıkken yalnızca ağsız MXC yalıtımlı doğrulama komutları çalışır.",
                             )
                         raise
                     res = run_bounded_argv(
@@ -863,28 +868,34 @@ class AgentToolRegistry:
 
             if t == "web_fetch":
                 url = str(a.get("url") or "").strip()
-                if offline_mode or not allow_web:
-                    reason = "offline_mode=True" if offline_mode else "allow_web=False"
+                if no_net_tools or not allow_web:
+                    reason = f"network_mode={eff_net}" if no_net_tools else "allow_web=False"
                     self.pc_fs._log_audit("web_fetch", url[:200], "denied", reason, run_id=run_id, model=model)
-                    return (
-                        False,
-                        {"error": "✈ İnternet Limit Modu (0 İnternet) açık; web erişimi engellendi." if offline_mode else "Web erişimi bu görevde kapalı. Composer Ayarları'ndan '🌐 Web' iznini açın."},
-                        "Engellendi: 0 İnternet modunda web kapalı." if offline_mode else "Engellendi: Web okuma bu görevde kapalı.",
+                    err_msg = (
+                        "✈ Çevrimdışı Mod (0 İnternet) açık; web erişimi engellendi."
+                        if eff_net == "offline"
+                        else "🪫 İnternet Limit Modu (0 İndirme) açık; web okuma engellendi."
+                        if no_net_tools
+                        else "Web erişimi bu görevde kapalı. Composer Ayarları'ndan '🌐 Web' iznini açın."
                     )
+                    return False, {"error": err_msg}, f"Engellendi: {err_msg}"
                 res = fetch_web_page(url, timeout=int(a.get("timeout") or 12))
                 self.pc_fs._log_audit("web_fetch", res["url"][:200], "ok", f"{res['bytes']} B", run_id=run_id, model=model)
                 return True, res, f"Web okundu: {res['title'] or res['url'][:60]} ({res['bytes']} B)"
 
             if t == "web_download":
                 url = str(a.get("url") or "").strip()
-                if offline_mode or not allow_web:
-                    reason = "offline_mode=True" if offline_mode else "allow_web=False"
+                if no_net_tools or not allow_web:
+                    reason = f"network_mode={eff_net}" if no_net_tools else "allow_web=False"
                     self.pc_fs._log_audit("web_download", url[:200], "denied", reason, run_id=run_id, model=model)
-                    return (
-                        False,
-                        {"error": "✈ İnternet Limit Modu (0 İnternet) açık; dosya indirme engellendi." if offline_mode else "Web indirme kapalı. '🌐 Web' iznini veya Tam Yetki modunu açın."},
-                        "Engellendi: 0 İnternet modunda indirme kapalı." if offline_mode else "Engellendi: Web indirme bu görevde kapalı.",
+                    err_msg = (
+                        "✈ Çevrimdışı Mod (0 İnternet) açık; dosya indirme engellendi."
+                        if eff_net == "offline"
+                        else "🪫 İnternet Limit Modu (0 İndirme) açık; hiçbir dosya indirilemez."
+                        if no_net_tools
+                        else "Web indirme kapalı. '🌐 Web' iznini veya Tam Yetki modunu açın."
                     )
+                    return False, {"error": err_msg}, f"Engellendi: {err_msg}"
                 raw_dest = str(a.get("path") or a.get("dest") or "").strip()
                 if not raw_dest:
                     raise ValueError("İndirilecek hedef dosya yolu (`path`) belirtilmelidir (ör: downloads/veri.json).")
@@ -896,14 +907,17 @@ class AgentToolRegistry:
                     ws_rel = ""
                 else:
                     ws_rel, target_path = self._ws_prepare_target(project, raw_dest, create_parents=True)
+                # Internet Saver mode allows small downloads up to 2 MiB ("ufak indirmeler açık, abartma")
+                dl_cap = 2 * 1024 * 1024 if eff_net == "saver" else 25 * 1024 * 1024
                 res = download_public_file(
                     url,
                     target_path,
+                    max_bytes=dl_cap,
                     timeout=int(a.get("timeout") or 30),
                 )
                 if ws_rel:
                     res["workspace_path"] = ws_rel
-                self.pc_fs._log_audit("web_download", f"{res['url'][:120]} -> {target_path}", "ok", f"{res['bytes']} B", run_id=run_id, model=model)
+                self.pc_fs._log_audit("web_download", f"{res['url'][:120]} -> {target_path}", "ok", f"{res['bytes']} B (net={eff_net})", run_id=run_id, model=model)
                 return True, res, f"İndirildi: {ws_rel or target_path.name} ({res['bytes']} B · sha256 {res['sha256'][:10]})"
 
             if t == "mcp_list_tools":
@@ -1027,6 +1041,7 @@ class UniversalAgentRunner:
         full_access: bool = False,
         read_only_tools: bool = False,
         offline_mode: bool = False,
+        network_mode: str = "default",
         role_instruction: str = "",
         budget_job_id: str | None = None,
         step_prefix: str = "",
@@ -1210,24 +1225,26 @@ class UniversalAgentRunner:
 
             # Re-evaluate live policy before EVERY tool call (monotonically narrows if user tightened access mid-run!)
             step_full = full_access
-            step_offline = offline_mode
-            step_allow_web = allow_web and not offline_mode
+            step_net = str(network_mode or ("offline" if offline_mode else "default")).strip().lower()
+            step_offline = offline_mode or (step_net in ("limit", "offline"))
+            step_allow_web = allow_web and not step_offline
             step_allow_cmd = allow_cmd
             step_roots = allowed_root_ids
             if policy_resolver is not None:
                 try:
                     live_pol = policy_resolver() or {}
                     live_mode = str(live_pol.get("access_mode") or "safe")
-                    live_net = str(live_pol.get("network_mode") or "default")
+                    live_net = str(live_pol.get("network_mode") or "default").strip().lower()
+                    net_rank = {"default": 0, "saver": 1, "limit": 2, "offline": 3}
+                    if net_rank.get(live_net, 0) > net_rank.get(step_net, 0):
+                        step_net = live_net
                     if live_mode != "full":
                         step_full = False
                     if live_mode == "safe" and full_access:
                         # User explicitly downgraded from Full Access to Safe mid-run: revoke implicit dev cmd permission!
                         step_allow_cmd = False
-                    if live_net == "limit":
+                    if step_net in ("limit", "offline"):
                         step_offline = True
-                        step_allow_web = False
-                    elif live_net == "saver":
                         step_allow_web = False
                     if "live_root_ids" in live_pol and step_roots is not None:
                         live_set = set(live_pol["live_root_ids"])
@@ -1249,6 +1266,7 @@ class UniversalAgentRunner:
                 full_access=step_full,
                 read_only_tools=read_only_tools,
                 offline_mode=step_offline,
+                network_mode=step_net,
                 cancel_event=cancel_ev,
             )
 

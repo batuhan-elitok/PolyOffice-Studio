@@ -375,12 +375,13 @@
                         </select>
                       </label>
 
-                      <label class="dock-mini-lbl" title="İnternet kullanımı: Varsayılan, Tasarruf (arka plan yok + düşük veri), Limit (0 İnternet — yalnız yerel Ollama/LM Studio/Mock)." data-i18n-title="composer.net_tip">
+                      <label class="dock-mini-lbl" title="İnternet kullanımı: Varsayılan (tam), Tasarruf (ufak indirme ≤2 MB, arka plan yok), Limit (en az veri, 0 indirme), Çevrimdışı (0 İnternet — yalnız yerel)." data-i18n-title="composer.net_tip">
                         <span data-i18n="composer.net_lbl">📶 İnternet</span>
-                        <select id="networkModeSelect" class="select-compact" style="width:142px;">
+                        <select id="networkModeSelect" class="select-compact" style="width:154px;">
                           <option value="default" selected data-i18n="composer.net_default">🌐 Varsayılan</option>
-                          <option value="saver" data-i18n="composer.net_saver">📉 Tasarruf</option>
-                          <option value="limit" data-i18n="composer.net_limit">✈ Limit (0 İnternet)</option>
+                          <option value="saver" data-i18n="composer.net_saver">📉 Tasarruf (≤2 MB)</option>
+                          <option value="limit" data-i18n="composer.net_limit">🪫 Limit (0 İndirme)</option>
+                          <option value="offline" data-i18n="composer.net_offline">✈ Çevrimdışı (0 Net)</option>
                         </select>
                       </label>
 

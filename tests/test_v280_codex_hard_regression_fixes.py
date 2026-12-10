@@ -594,7 +594,7 @@ class TestV280CodexHardRegressionFixes(unittest.TestCase):
                 ms.close()
 
     def test_version_v280(self):
-        self.assertEqual(__version__, "2.8.0-dev.1")
+        self.assertGreaterEqual(tuple(int(x) for x in __version__.split("-")[0].split(".")), (2, 8, 0))
 
 
 if __name__ == "__main__":

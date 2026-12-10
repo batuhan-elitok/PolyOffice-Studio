@@ -701,7 +701,8 @@ def restore_safe_profile_zip(archive: bytes | Path, destination_dir: Path) -> di
                 db_file = staged / db_name
                 if db_file.is_file():
                     try:
-                        conn = sqlite3.connect(f"file:{db_file.as_posix()}?mode=ro", uri=True)
+                        # Use Path.as_uri() so literal '%' (e.g. 'Profil %20'), spaces & Unicode are properly percent-encoded!
+                        conn = sqlite3.connect(f"{db_file.resolve().as_uri()}?mode=ro", uri=True)
                         try:
                             row = conn.execute("PRAGMA quick_check").fetchone()
                             if not row or str(row[0]).lower() != "ok":
@@ -991,11 +992,13 @@ class StudioBackend:
                 try:
                     src_o = sqlite3.connect(str(orch_db_path))
                     try:
-                        _add_bytes(zf, "multimodel-office.sqlite", _sqlite_hot_bytes(src_o))
+                        orch_bytes = _sqlite_hot_bytes(src_o)
                     finally:
                         src_o.close()
-                except Exception:
-                    pass
+                except (sqlite3.Error, OSError) as exc:
+                    raise ValueError(f"Ekip görev veritabanı (multimodel-office.sqlite) yedeklenemedi: {exc}") from None
+                # NEVER swallow size-cap errors from _add_bytes: fail loudly instead of emitting a partial ZIP!
+                _add_bytes(zf, "multimodel-office.sqlite", orch_bytes)
 
             # 2) Model / Token / Internet policy & project folder link metadata (zero credentials)
             pol_path = self.base_dir / "model_policy.json"
@@ -1163,9 +1166,9 @@ class StudioBackend:
 
     def _enforce_network_mode(self, acc: AccountProfile) -> str:
         net_mode = self._network_mode()
-        if net_mode == "limit" and not self._is_local_only_account(acc):
+        if net_mode == "offline" and not self._is_local_only_account(acc):
             raise ValueError(
-                f"✈ İnternet Limit Modu (0 Harcama) aktif — '{acc.label}' bulut sağlayıcısına erişim engellendi. "
+                f"✈ Çevrimdışı Mod (0 İnternet) aktif — '{acc.label}' bulut sağlayıcısına erişim engellendi. "
                 "Yerel Ollama/LM Studio seçin veya Ayarlar'dan İnternet modunu değiştirin."
             )
         return net_mode
@@ -1188,8 +1191,8 @@ class StudioBackend:
                 except Exception:
                     pass
                 net_mode = self._network_mode()
-                if net_mode == "limit":
-                    # Zero-internet mode: NEVER spawn cloud CLI probes or touch the network on startup!
+                if net_mode in ("limit", "offline"):
+                    # Minimal-data / offline modes: NEVER spawn cloud CLI probes or touch the network on startup!
                     return
                 self.scan_local()
                 if net_mode == "saver":
@@ -1535,12 +1538,17 @@ class StudioBackend:
             raise ValueError("İzole test modunda dış sağlayıcı taraması kapalı.")
         accounts = {a.id: a for a in self.all_accounts()}
         acc = accounts.get(acc_id)
-        if acc is not None and self._network_mode() == "limit" and not self._is_local_only_account(acc):
+        if acc is not None and self._network_mode() in ("limit", "offline") and not self._is_local_only_account(acc):
+            is_off = self._network_mode() == "offline"
             return {
                 "account_id": acc_id,
                 "health": {
                     "ok": False,
-                    "detail": "✈ İnternet Limit Modu (0 Harcama) açık — bulut sağlık kontrolü atlandı.",
+                    "detail": (
+                        "✈ Çevrimdışı Mod (0 İnternet) açık — bulut sağlık kontrolü atlandı."
+                        if is_off
+                        else "🪫 İnternet Limit Modu (En Az Veri · 0 İndirme) açık — bulut sağlık/kota yoklaması atlandı."
+                    ),
                     "version": "",
                     "authenticated": None,
                     "binary_path": "",
@@ -2195,7 +2203,7 @@ class StudioBackend:
         policy = self.policy_store.load()
         ref = self.collect_reference_context(project, include_files, include_pc_roots=include_files)
         accounts = self.all_accounts()
-        if policy.network_mode == "limit":
+        if policy.network_mode == "offline":
             accounts = [a for a in accounts if self._is_local_only_account(a)]
             if mgr_tuple is not None:
                 allowed_ids = {a.id for a in accounts}
@@ -2686,7 +2694,11 @@ class StudioBackend:
             if acc.is_paid_api and not allow_paid:
                 raise ValueError(f"Seçilen hesap ({acc.label}) ücretli API kullanıyor; ücretli API iznini işaretleyin.")
         net_mode = self._enforce_network_mode(acc)
-        if net_mode == "saver" and tok_prof["mode"] in ("default", "ultra"):
+        if net_mode == "limit":
+            tok_prof = resolve_token_profile("limit", prompt=content, effort=effort)
+            eff_effort = tok_prof["effort"]
+            include_files = include_files and tok_prof["ref_files_cap"] > 0
+        elif net_mode == "saver" and tok_prof["mode"] in ("default", "ultra"):
             tok_prof = resolve_token_profile("saver", prompt=content, effort=effort)
             eff_effort = tok_prof["effort"]
             include_files = include_files and tok_prof["ref_files_cap"] > 0
@@ -3009,9 +3021,14 @@ class StudioBackend:
             if acc.is_paid_api and not allow_paid:
                 raise ValueError(f"Seçilen hesap ({acc.label}) ücretli API kullanıyor; ücretli API iznini onaylayın.")
         net_mode_ag = self._enforce_network_mode(acc)
-        if net_mode_ag in ("saver", "limit"):
+        if net_mode_ag in ("limit", "offline"):
             allow_web = False
-        if net_mode_ag == "saver" and tok_prof["mode"] in ("default", "ultra"):
+        if net_mode_ag == "limit":
+            tok_prof = resolve_token_profile("limit", prompt=content, effort=effort)
+            eff_effort = tok_prof["effort"]
+            max_steps = min(max_steps, 8)
+            include_files = include_files and tok_prof["ref_files_cap"] > 0
+        elif net_mode_ag == "saver" and tok_prof["mode"] in ("default", "ultra"):
             tok_prof = resolve_token_profile("saver", prompt=content, effort=effort)
             eff_effort = tok_prof["effort"]
             max_steps = min(max_steps, 12)
@@ -3163,7 +3180,8 @@ class StudioBackend:
                     allow_cmd=allow_cmd,
                     allowed_root_ids=allowed_root_ids,
                     full_access=full_access,
-                    offline_mode=(net_mode_ag == "limit"),
+                    offline_mode=(net_mode_ag in ("limit", "offline")),
+                    network_mode=net_mode_ag,
                     policy_resolver=self._live_policy_snapshot,
                     max_output_tokens=tok_prof["agent_max_output"],
                     start_step=1,
@@ -3389,7 +3407,7 @@ class StudioBackend:
                 if acc.is_paid_api and not allow_paid:
                     raise ValueError(f"Seçilen hesap ({acc.label}) ücretli API kullanıyor; ücretli API iznini işaretleyin.")
             net_mode_res = self._enforce_network_mode(acc)
-            if net_mode_res in ("saver", "limit"):
+            if net_mode_res in ("limit", "offline"):
                 allow_web = False
 
             # Restore FULL original prompt from durable user_message_id (no 4000-char loss!) + original attachments!
@@ -3507,7 +3525,8 @@ class StudioBackend:
                         allow_cmd=allow_cmd,
                         allowed_root_ids=allowed_root_ids,
                         full_access=full_access,
-                        offline_mode=(net_mode_res == "limit"),
+                        offline_mode=(net_mode_res in ("limit", "offline")),
+                        network_mode=net_mode_res,
                         policy_resolver=self._live_policy_snapshot,
                         start_step=saved_next_step,
                         attachments=att_model_images,
@@ -3972,12 +3991,13 @@ class StudioBackend:
             team_tool_cfg = {
                 "enabled": enable_team_tools,
                 "access_mode": access_mode,
-                "offline_mode": (policy.network_mode == "limit"),
+                "network_mode": policy.network_mode,
+                "offline_mode": (policy.network_mode in ("limit", "offline")),
                 "use_brain": use_brain,
-                "allow_web": bool(body.get("allow_web", access_mode == "full")) and (policy.network_mode not in ("saver", "limit")),
+                "allow_web": bool(body.get("allow_web", access_mode == "full")) and (policy.network_mode not in ("limit", "offline")),
                 "allow_cmd": bool(body.get("allow_cmd", access_mode in ("project", "full"))),
                 "language": str(body.get("language") or "tr").strip().lower(),
-                "token_mode": team_tok["mode"],
+                "token_mode": "limit" if policy.network_mode == "limit" else team_tok["mode"],
                 "allowed_root_ids": self._normalize_allowed_root_ids(body.get("allowed_root_ids"), default_snapshot=True),
                 "force_mock_tools": bool(body.get("force_mock_tools", False)),
             }
@@ -4130,7 +4150,12 @@ class StudioBackend:
         else:
             eff_roots = saved_roots
 
-        allow_web = bool(saved.get("allow_web", False)) and (policy.network_mode not in ("saver", "limit"))
+        net_rank = {"default": 0, "saver": 1, "limit": 2, "offline": 3}
+        saved_net = str(saved.get("network_mode") or ("limit" if saved.get("offline_mode") else "default"))
+        cur_net = str(policy.network_mode or "default")
+        eff_net = saved_net if net_rank.get(saved_net, 0) >= net_rank.get(cur_net, 0) else cur_net
+
+        allow_web = bool(saved.get("allow_web", False)) and (eff_net not in ("limit", "offline"))
         if "allow_web" in body:
             allow_web = bool(allow_web and bool(body["allow_web"]))
         allow_cmd = bool(saved.get("allow_cmd", False)) and (eff_mode in ("project", "full"))
@@ -4143,7 +4168,8 @@ class StudioBackend:
         return {
             "enabled": True,
             "access_mode": eff_mode,
-            "offline_mode": bool(saved.get("offline_mode", False)) or (policy.network_mode == "limit"),
+            "network_mode": eff_net,
+            "offline_mode": eff_net in ("limit", "offline"),
             "use_brain": use_brain,
             "allow_web": allow_web,
             "allow_cmd": allow_cmd,
@@ -4283,6 +4309,10 @@ class StudioBackend:
                     if ev.get("ok") and ev.get("workspace_path"):
                         self.sse.publish("files_updated", {"project": proj, "paths": [ev["workspace_path"]]})
 
+            cur_live_net = self.policy_store.load().network_mode
+            net_rank = {"default": 0, "saver": 1, "limit": 2, "offline": 3}
+            cfg_net = str(cfg.get("network_mode") or ("limit" if cfg.get("offline_mode") else "default"))
+            node_net = cfg_net if net_rank.get(cfg_net, 0) >= net_rank.get(cur_live_net, 0) else cur_live_net
             res = self.agent_runner.run(
                 account=acc,
                 model=node["model"],
@@ -4299,12 +4329,13 @@ class StudioBackend:
                 cancel_event=cancel_event,
                 language=str(cfg.get("language") or "tr"),
                 use_brain=bool(cfg.get("use_brain", True)),
-                allow_web=bool(cfg.get("allow_web", False)),
+                allow_web=bool(cfg.get("allow_web", False)) and (node_net not in ("limit", "offline")),
                 allow_cmd=bool(cfg.get("allow_cmd", False)),
                 allowed_root_ids=cfg.get("allowed_root_ids"),
                 full_access=full_access,
                 read_only_tools=read_only_tools,
-                offline_mode=bool(cfg.get("offline_mode", False)) or (self.policy_store.load().network_mode == "limit"),
+                offline_mode=(node_net in ("limit", "offline")),
+                network_mode=node_net,
                 policy_resolver=self._live_policy_snapshot,
                 max_output_tokens=4096,
                 start_step=1,
