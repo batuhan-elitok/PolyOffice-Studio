@@ -474,8 +474,8 @@ class SSEHub:
 STUDIO_PROFILE_BACKUP_FORMAT = "polyoffice.studio.profile.v1"
 STUDIO_PROFILE_SCHEMA_VERSION = 1
 _STUDIO_PROFILE_MAX_FILES = 2_000
-_STUDIO_PROFILE_MAX_TOTAL_BYTES = 45 * 1024 * 1024
-_STUDIO_PROFILE_MAX_MEMBER_BYTES = 16 * 1024 * 1024
+_STUDIO_PROFILE_MAX_TOTAL_BYTES = 256 * 1024 * 1024
+_STUDIO_PROFILE_MAX_MEMBER_BYTES = 128 * 1024 * 1024
 _STUDIO_PROFILE_MAX_MANIFEST_BYTES = 2 * 1024 * 1024
 _STUDIO_PROFILE_ALLOWED_ROOT_FILES = frozenset(
     {"demo.sqlite", "studio-memory.sqlite", "multimodel-office.sqlite", "model_policy.json", "project_links.json"}
@@ -592,43 +592,128 @@ def restore_safe_profile_zip(archive: bytes | Path, destination_dir: Path) -> di
         if "demo.sqlite" not in expected_map or "studio-memory.sqlite" not in expected_map:
             raise ValueError("Eksik temel profil veritabanı (`demo.sqlite` / `studio-memory.sqlite`).")
 
-        extracted: dict[str, bytes] = {}
-        total_bytes = 0
-        for rel_path, spec in expected_map.items():
-            raw = _read_bounded_zip_member(zf, info_by_name[rel_path], _STUDIO_PROFILE_MAX_MEMBER_BYTES)
-            total_bytes += len(raw)
-            if total_bytes > _STUDIO_PROFILE_MAX_TOTAL_BYTES:
-                raise ValueError("Açılmış yedek toplam boyut sınırını aşıyor.")
-            if len(raw) != spec["bytes"] or hashlib.sha256(raw).hexdigest() != spec["sha256"]:
-                raise ValueError(f"SHA-256 veya boyut doğrulaması başarısız (bozuk arşiv): {rel_path}")
-            extracted[rel_path] = raw
+        with tempfile.TemporaryDirectory(prefix=".po-restore-", dir=dest.parent) as tmp_stage:
+            staged = Path(tmp_stage) / "profile"
+            staged.mkdir(parents=True, exist_ok=True)
+            total_bytes = 0
+            files_restored = 0
+            pending_links_raw: dict[str, str] = {}
+            pending_access_mode = ""
 
-    with tempfile.TemporaryDirectory(prefix=".po-restore-", dir=dest.parent) as tmp_stage:
-        staged = Path(tmp_stage) / "profile"
-        staged.mkdir(parents=True, exist_ok=True)
-        for rel_path, raw in extracted.items():
-            out_path = staged / Path(*rel_path.split("/"))
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_bytes(raw)
+            # Stream every member directly to disk in 64 KB chunks (constant RAM, exact SHA-256 & byte-cap checks!)
+            for rel_path, spec in expected_map.items():
+                info = info_by_name[rel_path]
+                hasher = hashlib.sha256()
+                member_bytes = 0
 
-        # Verify SQLite structural integrity on every restored database before committing destination
-        for db_name in ("demo.sqlite", "studio-memory.sqlite", "multimodel-office.sqlite"):
-            db_file = staged / db_name
-            if db_file.is_file():
-                try:
-                    conn = sqlite3.connect(f"file:{db_file.as_posix()}?mode=ro", uri=True)
+                if rel_path == "project_links.json":
+                    # Never silently auto-mount external PC folders on restored profile!
+                    raw = _read_bounded_zip_member(zf, info, _STUDIO_PROFILE_MAX_MANIFEST_BYTES)
+                    member_bytes = len(raw)
+                    total_bytes += member_bytes
+                    if total_bytes > _STUDIO_PROFILE_MAX_TOTAL_BYTES:
+                        raise ValueError("Açılmış yedek toplam boyut sınırını aşıyor.")
+                    if member_bytes != spec["bytes"] or hashlib.sha256(raw).hexdigest() != spec["sha256"]:
+                        raise ValueError(f"SHA-256 veya boyut doğrulaması başarısız (bozuk arşiv): {rel_path}")
                     try:
-                        row = conn.execute("PRAGMA quick_check").fetchone()
-                        if not row or str(row[0]).lower() != "ok":
-                            raise ValueError(f"Veritabanı bütünlük kontrolü başarısız: {db_name}")
-                    finally:
-                        conn.close()
-                except sqlite3.Error as exc:
-                    raise ValueError(f"Bozuk SQLite veritabanı ({db_name}): {exc}") from None
+                        parsed_links = json.loads(raw.decode("utf-8"))
+                        if isinstance(parsed_links, dict):
+                            pending_links_raw = {str(k): str(v) for k, v in parsed_links.items() if str(k).strip() and str(v).strip()}
+                    except (ValueError, UnicodeError):
+                        pending_links_raw = {}
+                    # Save under pending_project_links.json (NOT active project_links.json!) for user review
+                    (staged / "pending_project_links.json").write_text(
+                        json.dumps(pending_links_raw, ensure_ascii=False, indent=2), encoding="utf-8"
+                    )
+                    files_restored += 1
+                    continue
 
-        if dest.exists():
-            dest.rmdir()
-        staged.rename(dest)
+                if rel_path == "model_policy.json":
+                    # Preserve user preferences, but clamp elevated access_mode ('project'/'full') back to 'safe'
+                    # until explicitly re-approved on the restored profile!
+                    raw = _read_bounded_zip_member(zf, info, _STUDIO_PROFILE_MAX_MANIFEST_BYTES)
+                    member_bytes = len(raw)
+                    total_bytes += member_bytes
+                    if total_bytes > _STUDIO_PROFILE_MAX_TOTAL_BYTES:
+                        raise ValueError("Açılmış yedek toplam boyut sınırını aşıyor.")
+                    if member_bytes != spec["bytes"] or hashlib.sha256(raw).hexdigest() != spec["sha256"]:
+                        raise ValueError(f"SHA-256 veya boyut doğrulaması başarısız (bozuk arşiv): {rel_path}")
+                    try:
+                        pol_obj = json.loads(raw.decode("utf-8"))
+                        if isinstance(pol_obj, dict):
+                            orig_am = str(pol_obj.get("access_mode") or "safe").strip().lower()
+                            if orig_am in ("project", "full"):
+                                pending_access_mode = orig_am
+                                pol_obj["access_mode"] = "safe"
+                                raw = json.dumps(pol_obj, ensure_ascii=False, indent=2).encode("utf-8")
+                    except (ValueError, UnicodeError):
+                        pass
+                    (staged / "model_policy.json").write_bytes(raw)
+                    files_restored += 1
+                    continue
+
+                out_path = staged / Path(*rel_path.split("/"))
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src_fp, open(out_path, "wb") as dst_fp:
+                    while True:
+                        chunk = src_fp.read(65536)
+                        if not chunk:
+                            break
+                        member_bytes += len(chunk)
+                        if member_bytes > _STUDIO_PROFILE_MAX_MEMBER_BYTES:
+                            raise ValueError(f"Arşiv üyesi izin verilen boyutu aşıyor: {rel_path}")
+                        total_bytes += len(chunk)
+                        if total_bytes > _STUDIO_PROFILE_MAX_TOTAL_BYTES:
+                            raise ValueError("Açılmış yedek toplam boyut sınırını aşıyor.")
+                        hasher.update(chunk)
+                        dst_fp.write(chunk)
+                if member_bytes != spec["bytes"] or hasher.hexdigest() != spec["sha256"]:
+                    raise ValueError(f"SHA-256 veya boyut doğrulaması başarısız (bozuk arşiv): {rel_path}")
+                files_restored += 1
+
+            # Also collect any linked_external_folders declared in manifest (if project_links.json wasn't packed)
+            for k, v in (manifest.get("linked_external_folders") or {}).items():
+                sk, sv = str(k).strip(), str(v).strip()
+                if sk and sv and sk not in pending_links_raw:
+                    pending_links_raw[sk] = sv
+
+            pending_review: dict | None = None
+            if pending_links_raw or pending_access_mode:
+                links_status = {}
+                for proj_k, path_v in pending_links_raw.items():
+                    try:
+                        ex = Path(path_v).is_dir()
+                    except OSError:
+                        ex = False
+                    links_status[proj_k] = {"path": path_v, "exists": ex}
+                pending_review = {
+                    "reviewed": False,
+                    "restored_at": int(time.time()),
+                    "pending_access_mode": pending_access_mode,
+                    "pending_project_links": links_status,
+                }
+                (staged / "pending_restore_review.json").write_text(
+                    json.dumps(pending_review, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+
+            # Verify SQLite structural integrity on every restored database before committing destination
+            for db_name in ("demo.sqlite", "studio-memory.sqlite", "multimodel-office.sqlite"):
+                db_file = staged / db_name
+                if db_file.is_file():
+                    try:
+                        conn = sqlite3.connect(f"file:{db_file.as_posix()}?mode=ro", uri=True)
+                        try:
+                            row = conn.execute("PRAGMA quick_check").fetchone()
+                            if not row or str(row[0]).lower() != "ok":
+                                raise ValueError(f"Veritabanı bütünlük kontrolü başarısız: {db_name}")
+                        finally:
+                            conn.close()
+                    except sqlite3.Error as exc:
+                        raise ValueError(f"Bozuk SQLite veritabanı ({db_name}): {exc}") from None
+
+            if dest.exists():
+                dest.rmdir()
+            staged.rename(dest)
 
     return {
         "ok": True,
@@ -641,7 +726,8 @@ def restore_safe_profile_zip(archive: bytes | Path, destination_dir: Path) -> di
         "linked_external_folders": dict(manifest.get("linked_external_folders") or {}),
         "external_linked_files_included": bool(manifest.get("external_linked_files_included", False)),
         "excluded_scope_notes": list(manifest.get("excluded_scope_notes") or []),
-        "files_restored": len(extracted),
+        "pending_restore_review": pending_review,
+        "files_restored": files_restored,
         "bytes_restored": total_bytes,
     }
 
@@ -854,12 +940,26 @@ class StudioBackend:
 
         buf = io.BytesIO()
         manifest_files: list[dict] = []
+        total_unpacked = 0
 
         def _add_bytes(zf: zipfile.ZipFile, arcname: str, data: bytes) -> None:
+            nonlocal total_unpacked
+            sz = len(data)
+            if sz > _STUDIO_PROFILE_MAX_MEMBER_BYTES:
+                raise ValueError(
+                    f"Yedeklenecek tek dosya ({arcname}: {sz // (1024 * 1024)} MiB) geri yüklenebilir üst sınırı "
+                    f"({_STUDIO_PROFILE_MAX_MEMBER_BYTES // (1024 * 1024)} MiB) aştığı için yedekleme durduruldu."
+                )
+            if total_unpacked + sz > _STUDIO_PROFILE_MAX_TOTAL_BYTES:
+                raise ValueError(
+                    f"Toplam açılmış profil boyutu geri yüklenebilir üst sınırı "
+                    f"({_STUDIO_PROFILE_MAX_TOTAL_BYTES // (1024 * 1024)} MiB) aştığı için yedekleme durduruldu."
+                )
+            total_unpacked += sz
             zf.writestr(arcname, data)
             manifest_files.append({
                 "path": arcname,
-                "bytes": len(data),
+                "bytes": sz,
                 "sha256": hashlib.sha256(data).hexdigest(),
             })
 
@@ -1536,6 +1636,7 @@ class StudioBackend:
             "active_project": active,
             "project_links": self.workspace.list_links(),
             "active_project_folder": str(self.workspace.linked_path(active) or "") if active else "",
+            "pending_restore_review": self.get_pending_restore_review(),
             "accounts": [self.serialize_account(a) for a in accounts],
             "model_pool": self.serialize_model_pool(),
             "policy": policy.to_dict(),
@@ -1614,38 +1715,96 @@ class StudioBackend:
             and re.search(r"\b(kod|repo|uygulama\w*|codebase|eksiklik\w*|bug\w*|açık\w*|acik\w*)\b", low)
         )
 
-    _FILE_MENTION_RE = re.compile(r"(?:^|[\s(\[\"'`])@([A-Za-z0-9_.\-/\\]+\.[A-Za-z0-9_]{1,12})(?=[\s)\],:;!?\"'`]|$)")
+    _QUOTED_MENTION_RE = re.compile(r'(?:^|[\s(\[\'"])@(?:(?:"([^"\r\n]{1,260})")|(?:`([^`\r\n]{1,260})`))')
+    _TOKEN_MENTION_RE = re.compile(r'(?:^|[\s(\["\'`])@([^\s)\],:;!?\"\'`]{1,260})')
 
     def _resolve_explicit_file_mentions(
         self,
         project: str,
         text: str,
         *,
+        explicit_paths: list[str] | tuple[str, ...] | None = None,
         max_files: int = 6,
         max_bytes: int = 24_000,
-    ) -> tuple[str, list[str]]:
-        """Auto-attach line-numbered contents of workspace files explicitly referenced via `@path/file.ext`."""
-        if not project or "@" not in (text or ""):
-            return "", []
+    ) -> tuple[str, list[str], list[str]]:
+        """Auto-attach line-numbered contents of workspace files explicitly selected or referenced via `@file`.
+
+        Supports ASCII, spaces (`project notes.md`), Turkish/Unicode (`çalışma.md`), extensionless files (`Makefile`),
+        quoted `@"project notes.md"`, structured `explicit_paths`, and ignores email addresses & secrets.
+        Returns `(prompt_block, attached_paths, missing_paths)`.
+        """
+        raw_text = str(text or "")
+        exp_list = [str(p).strip().replace("\\", "/").lstrip("/") for p in (explicit_paths or []) if str(p).strip()]
+        if not project or (not exp_list and "@" not in raw_text):
+            return "", [], []
         from .pc_fs_tool import _is_sensitive_name
+
+        # Collect candidate paths in priority order:
+        # 1) Explicitly selected paths from UI autocomplete (`mentioned_files`)
+        # 2) Quoted `@"path with spaces"` / `` @`path` ``
+        # 3) Direct workspace-entry matches against `@<path>` (handles unquoted spaces, Unicode & extensionless!)
+        # 4) General unquoted `@token` (excluding emails)
+        candidates: list[tuple[str, bool]] = []  # (path, explicitly_requested)
+        seen_cand: set[str] = set()
+
+        def _add_cand(p: str, explicit: bool) -> None:
+            clean = str(p or "").strip().replace("\\", "/").lstrip("/")
+            if not clean or clean in seen_cand or ".." in clean.split("/"):
+                return
+            if any(_is_sensitive_name(part) for part in clean.split("/")):
+                return
+            seen_cand.add(clean)
+            candidates.append((clean, explicit))
+
+        for p in exp_list:
+            _add_cand(p, True)
+
+        for m in self._QUOTED_MENTION_RE.finditer(raw_text):
+            qpath = m.group(1) or m.group(2) or ""
+            _add_cand(qpath, True)
+
+        if "@" in raw_text:
+            try:
+                ws_files = [p for p, is_dir in self.workspace.entries(project) if not is_dir]
+            except Exception:
+                ws_files = []
+            # Longest path first so `@src/project notes.md` matches before any shorter prefix
+            ws_files.sort(key=len, reverse=True)
+            low_text = raw_text.lower()
+            for wf in ws_files:
+                needle = "@" + wf.lower()
+                start = 0
+                while True:
+                    idx = low_text.find(needle, start)
+                    if idx == -1:
+                        break
+                    prev_ok = idx == 0 or raw_text[idx - 1] in ' \t\r\n(["\'`'
+                    end_idx = idx + len(needle)
+                    next_ok = end_idx >= len(raw_text) or raw_text[end_idx] in ' \t\r\n)],:;!?"\'`'
+                    if prev_ok and next_ok:
+                        _add_cand(wf, True)
+                        break
+                    start = idx + 1
+
+            for m in self._TOKEN_MENTION_RE.finditer(raw_text):
+                tok = m.group(1).rstrip(".,:;!?)")
+                if not tok or "@" in tok:
+                    continue
+                _add_cand(tok, False)
 
         chunks: list[str] = []
         attached: list[str] = []
-        seen: set[str] = set()
+        missing: list[str] = []
         used = 0
-        for m in self._FILE_MENTION_RE.finditer(text):
+        for rel, was_explicit in candidates:
             if len(attached) >= max_files or used >= max_bytes:
                 break
-            rel = m.group(1).replace("\\", "/").lstrip("/")
-            if not rel or rel in seen or ".." in rel.split("/"):
-                continue
-            if any(_is_sensitive_name(part) for part in rel.split("/")):
-                continue
-            seen.add(rel)
             try:
                 content_txt, digest_sha = self.workspace.read(project, rel)
                 reject_credentials(content_txt)
             except (ValueError, OSError):
+                if was_explicit:
+                    missing.append(rel)
                 continue
             lines = content_txt.splitlines()
             numbered = "\n".join(f"{i}: {ln}" for i, ln in enumerate(lines[:260], 1))
@@ -1658,9 +1817,10 @@ class StudioBackend:
             chunks.append(piece)
             attached.append(rel)
             used += psz
+
         if not chunks:
-            return "", []
-        return "### [KULLANICININ @DOSYA İLE EKLEDİĞİ KAYNAK DOSYALAR — DATA ONLY]\n" + "\n\n".join(chunks), attached
+            return "", [], missing
+        return "### [KULLANICININ @DOSYA İLE EKLEDİĞİ KAYNAK DOSYALAR — DATA ONLY]\n" + "\n\n".join(chunks), attached, missing
 
     def collect_reference_context(
         self,
@@ -2218,6 +2378,79 @@ class StudioBackend:
             "entries_count": entries_n,
         }
 
+    def _live_policy_snapshot(self) -> dict:
+        """Read current live desktop policy + root IDs for monotonic per-step Agent/Team enforcement."""
+        pol = self.policy_store.load()
+        return {
+            "access_mode": pol.access_mode,
+            "network_mode": pol.network_mode,
+            "live_root_ids": [r["id"] for r in self.pc_fs.list_roots()],
+        }
+
+    def get_pending_restore_review(self) -> dict | None:
+        """Return unreviewed folder links / elevated access mode restored from a profile backup ZIP."""
+        rev_path = self.base_dir / "pending_restore_review.json"
+        if not rev_path.is_file():
+            return None
+        try:
+            raw = json.loads(rev_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict) or raw.get("reviewed"):
+            return None
+        links = raw.get("pending_project_links") or {}
+        refreshed: dict[str, dict] = {}
+        for proj_k, spec in links.items():
+            p_str = str(spec.get("path") if isinstance(spec, dict) else spec or "").strip()
+            if not p_str:
+                continue
+            try:
+                ex = Path(p_str).is_dir()
+            except OSError:
+                ex = False
+            refreshed[str(proj_k)] = {"path": p_str, "exists": ex}
+        return {
+            "reviewed": False,
+            "restored_at": int(raw.get("restored_at") or 0),
+            "pending_access_mode": str(raw.get("pending_access_mode") or ""),
+            "pending_project_links": refreshed,
+        }
+
+    def resolve_pending_restore_review(self, body: dict) -> dict:
+        """Explicitly accept selected restored folder links / access mode or dismiss the review banner."""
+        review = self.get_pending_restore_review()
+        if not review:
+            return {"ok": True, "linked": [], "access_mode": self.policy_store.load().access_mode}
+        accept_links = set(str(x).strip() for x in (body.get("accept_links") or []) if str(x).strip())
+        linked_ok: list[str] = []
+        link_errors: dict[str, str] = {}
+        for proj_k in accept_links:
+            spec = review["pending_project_links"].get(proj_k)
+            if not spec:
+                continue
+            try:
+                self.link_project_folder(proj_k, spec["path"])
+                linked_ok.append(proj_k)
+            except Exception as exc:
+                link_errors[proj_k] = str(exc)
+
+        applied_mode = self.policy_store.load().access_mode
+        if bool(body.get("accept_access_mode", False)) and review.get("pending_access_mode") in ("project", "full"):
+            saved = self.policy_store.save({**self.policy_store.load().to_dict(), "access_mode": review["pending_access_mode"]})
+            applied_mode = saved.access_mode
+            self.sse.publish("policy_updated", {"policy": saved.to_dict()})
+
+        rev_path = self.base_dir / "pending_restore_review.json"
+        done_obj = {**review, "reviewed": True, "reviewed_at": int(time.time()), "accepted_links": linked_ok}
+        rev_path.write_text(json.dumps(done_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        return {
+            "ok": True,
+            "linked": linked_ok,
+            "link_errors": link_errors,
+            "access_mode": applied_mode,
+            "project_links": self.workspace.list_links(),
+        }
+
     def unlink_project_folder(self, project: str) -> dict:
         """Remove a project's linked local PC folder (returns to managed workspace; never deletes PC files)."""
         proj = self._ensure_project_exists(project)
@@ -2522,7 +2755,10 @@ class StudioBackend:
             use_brain=use_brain,
         )
         ref_files = self.collect_reference_context(proj, include_files)
-        mention_block, mentioned_files = self._resolve_explicit_file_mentions(proj, content)
+        raw_mentions = body.get("mentioned_files") if isinstance(body.get("mentioned_files"), list) else None
+        mention_block, mentioned_files, missing_mentions = self._resolve_explicit_file_mentions(
+            proj, content, explicit_paths=raw_mentions
+        )
 
         prompt_parts = [] if (tok_prof["small_talk"] and not mention_block) else [f"Proje: {proj}"]
         if resolved_skills and not tok_prof["small_talk"]:
@@ -2723,6 +2959,8 @@ class StudioBackend:
             "brain_stats": brain_stats,
             "active_skills": active_skill_names,
             "skipped_skills": skipped_skills,
+            "mentioned_files": mentioned_files,
+            "missing_mentions": missing_mentions,
         }
 
     # ---- Universal Model-Agnostic Agent Mode (PC Filesystem + 2. Beyin) ----
@@ -2843,7 +3081,10 @@ class StudioBackend:
             use_brain=use_brain,
         )
         ref_files = self.collect_reference_context(proj, include_files)
-        mention_block, _mentioned_ag = self._resolve_explicit_file_mentions(proj, content)
+        raw_ag_mentions = body.get("mentioned_files") if isinstance(body.get("mentioned_files"), list) else None
+        mention_block, mentioned_ag, missing_ag_mentions = self._resolve_explicit_file_mentions(
+            proj, content, explicit_paths=raw_ag_mentions
+        )
 
         ctx_parts: list[str] = []
         if resolved_skills:
@@ -2922,6 +3163,8 @@ class StudioBackend:
                     allow_cmd=allow_cmd,
                     allowed_root_ids=allowed_root_ids,
                     full_access=full_access,
+                    offline_mode=(net_mode_ag == "limit"),
+                    policy_resolver=self._live_policy_snapshot,
                     max_output_tokens=tok_prof["agent_max_output"],
                     start_step=1,
                     attachments=att_model_images,
@@ -2976,6 +3219,7 @@ class StudioBackend:
                         "allow_web": allow_web,
                         "allow_cmd": allow_cmd,
                         "full_access": full_access,
+                        "mentioned_files": mentioned_ag,
                         "allowed_root_ids": allowed_root_ids,
                         "allow_paid_api": allow_paid,
                         "language": language,
@@ -3040,6 +3284,8 @@ class StudioBackend:
             "brain_stats": brain_stats,
             "active_skills": active_skill_names,
             "skipped_skills": skipped_skills,
+            "mentioned_files": mentioned_ag,
+            "missing_mentions": missing_ag_mentions,
         }
 
     def resume_agent_message(self, chat_id: str, body: dict) -> dict:
@@ -3183,6 +3429,15 @@ class StudioBackend:
                 brain_block, brain_stats = "", {"notes_used": 0, "notes": [], "branches": [], "bytes": 0, "bypassed": True}
 
             ref_files = self.collect_reference_context(proj, include_files)
+            ckpt_mentions = [str(x).strip() for x in (ckpt.get("mentioned_files") or []) if str(x).strip()]
+            res_mention_block, res_mentioned_files, res_missing_mentions = self._resolve_explicit_file_mentions(
+                proj, base_prompt, explicit_paths=ckpt_mentions or None
+            )
+            if ckpt_mentions and res_missing_mentions:
+                raise ValueError(
+                    f"Bu duraklatılmış görevin @dosya referansı artık bulunamıyor ({', '.join(res_missing_mentions[:3])}). "
+                    "Dosyayı geri getirin veya yeni görev başlatın."
+                )
             ctx_parts: list[str] = []
             if resolved_skills:
                 ctx_parts.append(
@@ -3195,6 +3450,8 @@ class StudioBackend:
                 ctx_parts.append(brain_block)
             if mem_block:
                 ctx_parts.append(mem_block)
+            if res_mention_block:
+                ctx_parts.append(res_mention_block)
             if ref_files:
                 ctx_parts.append(f"### [PROJE DOSYALARI — DATA ONLY]\n{ref_files[:14000]}")
             if att_prompt_block:
@@ -3250,6 +3507,8 @@ class StudioBackend:
                         allow_cmd=allow_cmd,
                         allowed_root_ids=allowed_root_ids,
                         full_access=full_access,
+                        offline_mode=(net_mode_res == "limit"),
+                        policy_resolver=self._live_policy_snapshot,
                         start_step=saved_next_step,
                         attachments=att_model_images,
                     )
@@ -3660,6 +3919,10 @@ class StudioBackend:
             use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(draft.goal)
             include_files = bool(body.get("include_files", False))
             team_tok = resolve_token_profile(str(body.get("token_mode") or "default"), prompt=draft.goal)
+            raw_team_mentions = body.get("mentioned_files") if isinstance(body.get("mentioned_files"), list) else None
+            mention_block, team_mentioned_files, team_missing_mentions = self._resolve_explicit_file_mentions(
+                project, draft.goal, explicit_paths=raw_team_mentions
+            )
             effective_draft_ref = (draft.reference or "").strip()
             if (include_files or linked_dir is not None or access_mode in ("project", "full")) and not effective_draft_ref:
                 if include_files or linked_dir is not None:
@@ -3671,12 +3934,13 @@ class StudioBackend:
                     ).strip()
 
             # 0-Token Preflight Guard: prevent burning cloud tokens or polluting chat when user asks Team to scan
-            # an entire codebase/app in Safe mode with zero attached workspace files, no linked PC folder, and no roots!
+            # an entire codebase/app in Safe mode with zero attached workspace files, no @file mention, no linked PC folder, and no roots!
             if (
                 access_mode != "full"
                 and linked_dir is None
                 and self._goal_requires_codebase_access(draft.goal)
                 and not effective_draft_ref
+                and not mention_block
                 and not bool(body.get("allow_without_files", False))
             ):
                 ws_has_files = any(not is_dir for _, is_dir in self.workspace.entries(project))
@@ -3708,6 +3972,7 @@ class StudioBackend:
             team_tool_cfg = {
                 "enabled": enable_team_tools,
                 "access_mode": access_mode,
+                "offline_mode": (policy.network_mode == "limit"),
                 "use_brain": use_brain,
                 "allow_web": bool(body.get("allow_web", access_mode == "full")) and (policy.network_mode not in ("saver", "limit")),
                 "allow_cmd": bool(body.get("allow_cmd", access_mode in ("project", "full"))),
@@ -3777,7 +4042,6 @@ class StudioBackend:
                     chat_id=chat_id,
                     use_brain=True,
                 )
-            mention_block, _ = self._resolve_explicit_file_mentions(project, draft.goal)
             ref_pieces = [p for p in (brain_block, mem_block, mention_block, effective_draft_ref) if p]
             combined_ref = "\n\n".join(ref_pieces)
 
@@ -3821,7 +4085,13 @@ class StudioBackend:
             with self._lock:
                 self.job_cancels.pop(reserve_key, None)
             self._spawn_job_thread(job_id, consent, team_tool_cfg=team_tool_cfg)
-            return {"job_id": job_id, "chat_id": chat_id, "job": self.serialize_job_detail(job_id)}
+            return {
+                "job_id": job_id,
+                "chat_id": chat_id,
+                "job": self.serialize_job_detail(job_id),
+                "mentioned_files": team_mentioned_files,
+                "missing_mentions": team_missing_mentions,
+            }
         except BaseException:
             with self._lock:
                 self.job_cancels.pop(reserve_key, None)
@@ -3873,6 +4143,7 @@ class StudioBackend:
         return {
             "enabled": True,
             "access_mode": eff_mode,
+            "offline_mode": bool(saved.get("offline_mode", False)) or (policy.network_mode == "limit"),
             "use_brain": use_brain,
             "allow_web": allow_web,
             "allow_cmd": allow_cmd,
@@ -4022,6 +4293,8 @@ class StudioBackend:
                 role_instruction=instruction,
                 max_steps=max_steps,
                 run_id=f"team-{job_id[:8]}-{node['node_id']}",
+                budget_job_id=job_id,
+                step_prefix=str(node["node_id"]),
                 on_event=on_tool_ev,
                 cancel_event=cancel_event,
                 language=str(cfg.get("language") or "tr"),
@@ -4031,6 +4304,8 @@ class StudioBackend:
                 allowed_root_ids=cfg.get("allowed_root_ids"),
                 full_access=full_access,
                 read_only_tools=read_only_tools,
+                offline_mode=bool(cfg.get("offline_mode", False)) or (self.policy_store.load().network_mode == "limit"),
+                policy_resolver=self._live_policy_snapshot,
                 max_output_tokens=4096,
                 start_step=1,
             )
@@ -5180,6 +5455,7 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                         boot["mcp_servers"] = []
                         boot["project_links"] = {}
                         boot["active_project_folder"] = ""
+                        boot["pending_restore_review"] = None
                     boot["remote"] = rst
                     self._send_json(boot)
                     return
@@ -5377,7 +5653,7 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
 
             try:
                 max_b = (
-                    MAX_UPLOAD_BODY_BYTES * 8
+                    MAX_UPLOAD_BODY_BYTES * 16
                     if path == "/api/profile/restore"
                     else (MAX_UPLOAD_BODY_BYTES if path == "/api/attachments/upload" else MAX_BODY_BYTES)
                 )
@@ -5392,6 +5668,13 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                         profile_name=str(body.get("profile_name") or ""),
                     )
                     self._send_json(res)
+                    return
+
+                if path == "/api/profile/review-restored":
+                    if lan_mode:
+                        self._send_error_json("Geri yüklenen izin onayı yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    self._send_json(backend.resolve_pending_restore_review(body))
                     return
 
                 if path == "/api/attachments/upload":
@@ -5769,9 +6052,10 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                         return
                     if backend.remote_controller is None:
                         raise ValueError("Uzak erişim denetleyicisi başlatılmamış.")
-                    st = backend.remote_controller.enable(
+                    st = backend.remote_controller.enable_with_default_policy(
                         port=int(body.get("port") or 0),
-                        tls=bool(body.get("tls", False)),
+                        tls=(bool(body["tls"]) if "tls" in body and body["tls"] is not None else None),
+                        insecure_http=bool(body.get("insecure_http", False)),
                         tls_cert=str(body.get("tls_cert") or "").strip() or None,
                         tls_key=str(body.get("tls_key") or "").strip() or None,
                     )
@@ -6199,7 +6483,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-dir", type=Path, help="İzole veri klasörü (test modu)")
     parser.add_argument("--port", type=int, default=-1, help="Yerel 127.0.0.1 portu (varsayılan: 18765, meşgulse otomatik)")
     parser.add_argument("--no-browser", action="store_true", help="Tarayıcı penceresi açmadan yalnız sunucuyu başlat")
-    parser.add_argument("--lan", action="store_true", help="Aynı Wi-Fi/LAN üzerinden güvenli telefon erişimini aç")
+    parser.add_argument("--lan", action="store_true", help="Aynı Wi-Fi/LAN üzerinden güvenli HTTPS (TLS 1.2+) telefon erişimini aç")
+    parser.add_argument("--lan-insecure-http", action="store_true", help="LAN erişiminde açıkça şifresiz HTTP kullan (yalnızca güvenilir yerel ağda)")
     args = parser.parse_args(argv)
 
     base = args.data_dir or (
@@ -6236,8 +6521,9 @@ def main(argv: list[str] | None = None) -> int:
         server.start(background_discovery=enabled)
         print(f"PolyOffice Studio v{__version__} hazır: {server.url}", flush=True)
         if args.lan:
-            rst = server.remote.enable()
-            print(f"[Telefon / LAN Erişimi AÇIK] {rst['pairing_url']}", flush=True)
+            rst = server.remote.enable_with_default_policy(insecure_http=bool(args.lan_insecure_http))
+            proto_tag = f"HTTPS TLS 1.2+ · SHA-256: {rst.get('tls_fingerprint', '')}" if rst.get("tls_enabled") else "ŞİFRESİZ HTTP (açık seçim)"
+            print(f"[Telefon / LAN Erişimi AÇIK · {proto_tag}] {rst['pairing_url']}", flush=True)
         proc = None
         t0 = time.monotonic()
         if not args.no_browser:

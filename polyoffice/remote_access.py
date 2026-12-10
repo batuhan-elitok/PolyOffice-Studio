@@ -707,6 +707,30 @@ class RemoteAccessController:
         with self._lock:
             return self._httpd is not None
 
+    def enable_with_default_policy(
+        self,
+        *,
+        port: int = 0,
+        tls: bool | None = None,
+        insecure_http: bool = False,
+        tls_cert: str | Path | None = None,
+        tls_key: str | Path | None = None,
+    ) -> dict:
+        """Unified LAN transport policy shared by UI, HTTP API, and CLI `--lan`.
+
+        - Defaults to HTTPS (TLS 1.2+) unless caller explicitly opts into plaintext HTTP
+          (`tls=False` or `insecure_http=True`).
+        - Never silently downgrades to plaintext HTTP when OpenSSL is missing.
+        """
+        explicit_http = bool(insecure_http) or (tls is False)
+        use_tls = not explicit_http
+        if use_tls and not (tls_cert and tls_key) and not _find_openssl():
+            raise RuntimeError(
+                "Yerel HTTPS (TLS 1.2+) için OpenSSL bulunamadı. Güvenlik gereği şifresiz HTTP otomatik açılmadı; "
+                "şifresiz yerel Wi-Fi HTTP kullanmak istiyorsanız açıkça `--lan-insecure-http` (veya API'de `tls: false`) belirtin."
+            )
+        return self.enable(port=port, tls=use_tls, tls_cert=tls_cert, tls_key=tls_key)
+
     def enable(
         self,
         *,

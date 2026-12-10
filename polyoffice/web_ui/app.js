@@ -22,6 +22,8 @@
     directChatStreaming: {}, // { chatId: { askId, text, thinking, model, accountLabel } }
     chatErrors: {}, // { chatId: { error, prompt, at } }
     pendingAttachments: [], // [{ id, name, kind, mime, size, url }]
+    composerMentionedFiles: [], // exact workspace paths picked via @file autocomplete
+    restoreReviewShown: false,
     remote: null,
     memories: [],
     brainNotes: [],
@@ -432,6 +434,10 @@
     state.projectLinks = data.project_links || {};
     state.activeProjectFolder = data.active_project_folder || state.projectLinks[state.project] || '';
     syncProjectFolderAndAccessUI({ syncToggles: true });
+    if (data.pending_restore_review && !data.pending_restore_review.reviewed && !state.remote?.client_is_remote && !state.restoreReviewShown) {
+      state.restoreReviewShown = true;
+      setTimeout(() => openPendingRestoreReviewModal(data.pending_restore_review), 250);
+    }
 
     // Project select
     const psel = $('projectSelect');
@@ -2222,12 +2228,14 @@
         if (!confirmed) return;
       }
 
+      const teamMentions = (state.composerMentionedFiles || []).filter((p) => (d.goal || '').includes(p));
       const res = await api('/api/jobs/start', {
         method: 'POST',
         body: {
           project: state.project,
           chat_id: state.activeChatId || '',
           draft: d,
+          mentioned_files: teamMentions,
           allow_paid_api: $('chkAllowPaid').checked || paidMembers.length > 0,
           include_files: Boolean($('chkIncludeFiles')?.checked),
           allow_web: Boolean($('chkAllowWeb')?.checked),
@@ -2239,6 +2247,10 @@
           confirmed: true,
         },
       });
+      state.composerMentionedFiles = [];
+      if ((res.missing_mentions || []).length) {
+        toast(`Bulunamayan veya okunamayan @dosya: ${res.missing_mentions.join(', ')}`, 'warn', 6000);
+      }
       state.currentJobId = res.job_id;
       state.currentJob = res.job;
       state.draftStarted = true;
@@ -2827,6 +2839,8 @@
     renderChatThread();
     scrollChatToBottom(true);
 
+    const sentMentions = (state.composerMentionedFiles || []).filter((p) => text.includes(p));
+    state.composerMentionedFiles = [];
     try {
       const res = await api(`/api/chats/${encodeURIComponent(cid)}/send`, {
         method: 'POST',
@@ -2834,6 +2848,7 @@
           project: state.project,
           content: text,
           attachments: sentAtts.map((a) => a.id),
+          mentioned_files: sentMentions,
           account_id: mc.account_id,
           model: mc.model,
           effort: mc.effort,
@@ -2846,6 +2861,9 @@
           confirmed: true,
         },
       });
+      if ((res.missing_mentions || []).length) {
+        toast(`Bulunamayan veya okunamayan @dosya: ${res.missing_mentions.join(', ')}`, 'warn', 6000);
+      }
       if (res.user_message && state.activeChat && state.activeChat.id === cid) {
         const list = state.activeChat.messages || [];
         const tidx = list.findIndex((m) => m.id === tmpId);
@@ -2939,6 +2957,8 @@
     renderChatThread();
     scrollChatToBottom(true);
 
+    const sentAgMentions = (state.composerMentionedFiles || []).filter((p) => text.includes(p));
+    state.composerMentionedFiles = [];
     try {
       const res = await api(`/api/chats/${encodeURIComponent(cid)}/agent`, {
         method: 'POST',
@@ -2946,6 +2966,7 @@
           project: state.project,
           content: text,
           attachments: sentAtts.map((a) => a.id),
+          mentioned_files: sentAgMentions,
           account_id: mc.account_id,
           model: mc.model,
           effort: mc.effort,
@@ -2962,6 +2983,9 @@
           confirmed: true,
         },
       });
+      if ((res.missing_mentions || []).length) {
+        toast(`Bulunamayan veya okunamayan @dosya: ${res.missing_mentions.join(', ')}`, 'warn', 6000);
+      }
       if (res.user_message && state.activeChat && state.activeChat.id === cid) {
         const list = state.activeChat.messages || [];
         const tidx = list.findIndex((m) => m.id === tmpId);
@@ -6832,6 +6856,74 @@
     }
   }
 
+  function openPendingRestoreReviewModal(review) {
+    if (!review) return;
+    const isEn = curLang() === 'en';
+    const links = review.pending_project_links || {};
+    const linkEntries = Object.entries(links);
+    const pendingMode = String(review.pending_access_mode || '');
+    const linksHtml = linkEntries.length
+      ? `<div style="margin:10px 0;">
+           <strong style="font-size:12.5px;">📁 ${isEn ? 'Restored External PC Folder Links (Not Mounted Yet):' : 'Yedekten Gelen Harici PC Klasörü Bağlantıları (Henüz Bağlanmadı):'}</strong>
+           <div style="margin-top:6px;display:flex;flex-direction:column;gap:6px;">
+             ${linkEntries
+               .map(
+                 ([proj, spec]) => `
+                 <label style="display:flex;align-items:flex-start;gap:8px;padding:7px 9px;border-radius:8px;background:var(--bg-void);border:1px solid var(--border-subtle);font-size:12px;">
+                   <input type="checkbox" class="_revLinkChk" value="${esc(proj)}" ${spec.exists ? '' : 'disabled'} />
+                   <div style="min-width:0;flex:1;">
+                     <div><strong>${esc(proj)}</strong> ${spec.exists ? `<span class="pill pill-emerald">${isEn ? 'Found on disk' : 'Diskte bulundu'}</span>` : `<span class="pill pill-red">${isEn ? 'Missing / moved' : 'Yol bulunamadı / taşınmış'}</span>`}</div>
+                     <div class="muted-sm mono" style="word-break:break-all;margin-top:2px;">${esc(spec.path)}</div>
+                   </div>
+                 </label>`
+               )
+               .join('')}
+           </div>
+         </div>`
+      : '';
+    const modeHtml = pendingMode
+      ? `<label class="chip-toggle" style="margin-top:8px;display:inline-flex;">
+           <input type="checkbox" id="_revAcceptMode" />
+           <span>⚡ ${isEn ? `Re-enable previous access mode (${pendingMode}) — currently clamped to Safe Mode` : `Önceki erişim modunu yeniden aç (${pendingMode}) — güvenlik gereği Korumalı Modda açıldı`}</span>
+         </label>`
+      : '';
+
+    openModal(
+      isEn ? '🛡 Review Restored Permissions' : '🛡 Geri Yüklenen İzinleri Gözden Geçir',
+      `<div style="font-size:12.5px;line-height:1.5;">
+         <p style="margin:0 0 8px;">${isEn
+           ? 'Your chats, memories, and Second Brain notes are ready. For safety, restored external folder links and elevated access modes stay paused until you approve them on this profile.'
+           : 'Sohbetlerin, hafızan ve 2. Beyin notların hazır. Güvenlik gereği yedekten gelen harici PC klasör bağlantıları ve geniş erişim modu sen bu profilde onaylayana kadar kapalı tutulur.'}</p>
+         ${linksHtml}
+         ${modeHtml}
+       </div>`,
+      `<button type="button" class="btn btn-ghost" id="_revDismiss">${isEn ? 'Keep Safe & Dismiss' : 'Korumalı Kal & Kapat'}</button>
+       <button type="button" class="btn btn-primary" id="_revApply">${isEn ? 'Apply Selected' : 'Seçilenleri Onayla'}</button>`
+    );
+    const submitReview = async (applySelected) => {
+      const accept_links = applySelected
+        ? Array.from(document.querySelectorAll('._revLinkChk:checked')).map((el) => el.value)
+        : [];
+      const accept_access_mode = applySelected && Boolean($('_revAcceptMode')?.checked);
+      try {
+        const res = await api('/api/profile/review-restored', {
+          method: 'POST',
+          body: { accept_links, accept_access_mode },
+        });
+        closeModal();
+        state.projectLinks = res.project_links || state.projectLinks;
+        state.activeProjectFolder = state.projectLinks[state.project] || '';
+        syncProjectFolderAndAccessUI({ syncToggles: true });
+        await loadFiles();
+        toast(isEn ? 'Restored permissions updated.' : 'Geri yüklenen izin tercihleri uygulandı.', 'ok', 4000);
+      } catch (err) {
+        toast(err.message, 'err', 5500);
+      }
+    };
+    if ($('_revDismiss')) $('_revDismiss').onclick = () => submitReview(false);
+    if ($('_revApply')) $('_revApply').onclick = () => submitReview(true);
+  }
+
   function openExportProfileModal() {
     const isEn = curLang() === 'en';
     const links = state.projectLinks || {};
@@ -8174,10 +8266,10 @@
         return;
       }
 
-      // 2) @file mention anywhere after whitespace or start of input
-      const atMatch = before.match(/(?:^|[\s(\["'`])@([A-Za-z0-9_.\-/\\]*)$/);
+      // 2) @file mention anywhere after whitespace or start of input (supports spaces & Turkish Unicode!)
+      const atMatch = before.match(/(?:^|[\s(\["'`])@([^\r\n@]{0,120})$/);
       if (atMatch) {
-        const q = atMatch[1].toLowerCase();
+        const q = atMatch[1].replace(/^["'`]/, '').toLowerCase();
         const atPos = before.lastIndexOf('@');
         const files = (state.files || []).filter((f) => !f.is_dir).map((f) => String(f.path || ''));
         const matched = files
@@ -8193,7 +8285,8 @@
         suggestItems = matched.map((p) => ({
           icon: '📄',
           label: `@${p}`,
-          value: `@${p} `,
+          rawPath: p,
+          value: /\s/.test(p) ? `@"${p}" ` : `@${p} `,
           desc: p.includes('/') ? p.split('/').slice(0, -1).join('/') : (isEn ? 'root' : 'kök'),
         }));
         suggestKind = 'file';
@@ -8227,6 +8320,9 @@
         return;
       }
       if (suggestKind === 'file' && suggestStart >= 0) {
+        if (it.rawPath && !state.composerMentionedFiles.includes(it.rawPath)) {
+          state.composerMentionedFiles.push(it.rawPath);
+        }
         const nextVal = val.slice(0, suggestStart) + it.value + val.slice(pos);
         inp.value = nextVal;
         const newPos = suggestStart + it.value.length;

@@ -80,8 +80,8 @@ class TestV170RemotePhoneAndDesktop(unittest.TestCase):
         self.assertFalse(status0["enabled"])
         self.assertFalse(status0["client_is_remote"])
 
-        # 2) Enable on ephemeral LAN port via desktop server
-        st1, rem = self._req(self.base, "/api/remote/enable", token=self.token, method="POST", body={"port": 0})
+        # 2) Enable on ephemeral LAN port via desktop server (explicit plaintext HTTP for localhost HTTP test)
+        st1, rem = self._req(self.base, "/api/remote/enable", token=self.token, method="POST", body={"port": 0, "tls": False})
         self.assertEqual(st1, 200)
         self.assertTrue(rem["enabled"])
         self.assertGreater(rem["port"], 0)

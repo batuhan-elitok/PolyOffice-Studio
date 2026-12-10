@@ -455,6 +455,7 @@ class AgentToolRegistry:
         allowed_root_ids: list[str] | None = None,
         full_access: bool = False,
         read_only_tools: bool = False,
+        offline_mode: bool = False,
         cancel_event: threading.Event | None = None,
     ) -> tuple[bool, dict, str]:
         """Run one validated tool call. Returns `(ok, result_dict, short_human_summary)`."""
@@ -753,7 +754,8 @@ class AgentToolRegistry:
                     allowed_root_ids=allowed_root_ids,
                     full_access=full_access,
                 )
-                if full_access and not read_only_tools:
+                use_dev_unisolated = bool(full_access and not read_only_tools and not offline_mode)
+                if use_dev_unisolated:
                     res = run_developer_command(
                         cmd_raw,
                         cwd=cwd_dir,
@@ -761,7 +763,23 @@ class AgentToolRegistry:
                         cancel_event=cancel_event,
                     )
                 else:
-                    argv = validate_safe_command(cmd_raw)
+                    try:
+                        argv = validate_safe_command(cmd_raw)
+                    except PermissionError as p_exc:
+                        if offline_mode and full_access:
+                            self.pc_fs._log_audit("cmd_run", str(cmd_raw)[:140], "denied", "offline_limit_blocks_dev_cmd", run_id=run_id, model=model)
+                            return (
+                                False,
+                                {
+                                    "error": (
+                                        "✈ İnternet Limit Modu (0 İnternet) açıkken yalıtımsız/ağ erişimli Tam Yetki komutları engellidir. "
+                                        f"Yalnızca ağsız Windows MXC yalıtımlı doğrulama komutları çalıştırılabilir ({p_exc})."
+                                    ),
+                                    "offline_blocked": True,
+                                },
+                                "Engellendi: 0 İnternet modunda yalnızca ağsız MXC yalıtımlı doğrulama komutları çalışır.",
+                            )
+                        raise
                     res = run_bounded_argv(
                         argv,
                         cwd=cwd_dir,
@@ -770,7 +788,7 @@ class AgentToolRegistry:
                         require_isolation=True,
                         allow_network=False,
                     )
-                if res.get("error") and not res.get("isolated") and not full_access:
+                if res.get("error") and not res.get("isolated") and not use_dev_unisolated:
                     status_tag = "isolation_unavailable"
                     self.pc_fs._log_audit(
                         "cmd_run",
@@ -786,11 +804,11 @@ class AgentToolRegistry:
                     "cmd_run",
                     str(cwd_dir),
                     status_tag,
-                    f"rc={res['returncode']} iso={res.get('isolation_backend')} cmd={str(cmd_raw)[:140]}",
+                    f"rc={res['returncode']} iso={res.get('isolation_backend')} offline={offline_mode} cmd={str(cmd_raw)[:140]}",
                     run_id=run_id,
                     model=model,
                 )
-                label_prefix = "Geliştirici komutu" if (full_access and not read_only_tools) else "Yalıtılmış komut"
+                label_prefix = "Geliştirici komutu" if use_dev_unisolated else "Yalıtılmış komut"
                 summary = (
                     f"{label_prefix} geçti (rc=0, {res['duration_ms']} ms): {str(cmd_raw)[:70]}"
                     if res["ok"]
@@ -845,12 +863,13 @@ class AgentToolRegistry:
 
             if t == "web_fetch":
                 url = str(a.get("url") or "").strip()
-                if not allow_web:
-                    self.pc_fs._log_audit("web_fetch", url[:200], "denied", "allow_web=False", run_id=run_id, model=model)
+                if offline_mode or not allow_web:
+                    reason = "offline_mode=True" if offline_mode else "allow_web=False"
+                    self.pc_fs._log_audit("web_fetch", url[:200], "denied", reason, run_id=run_id, model=model)
                     return (
                         False,
-                        {"error": "Web erişimi bu görevde kapalı. Composer Ayarları'ndan '🌐 Web' iznini açın."},
-                        "Engellendi: Web okuma bu görevde kapalı.",
+                        {"error": "✈ İnternet Limit Modu (0 İnternet) açık; web erişimi engellendi." if offline_mode else "Web erişimi bu görevde kapalı. Composer Ayarları'ndan '🌐 Web' iznini açın."},
+                        "Engellendi: 0 İnternet modunda web kapalı." if offline_mode else "Engellendi: Web okuma bu görevde kapalı.",
                     )
                 res = fetch_web_page(url, timeout=int(a.get("timeout") or 12))
                 self.pc_fs._log_audit("web_fetch", res["url"][:200], "ok", f"{res['bytes']} B", run_id=run_id, model=model)
@@ -858,12 +877,13 @@ class AgentToolRegistry:
 
             if t == "web_download":
                 url = str(a.get("url") or "").strip()
-                if not allow_web:
-                    self.pc_fs._log_audit("web_download", url[:200], "denied", "allow_web=False", run_id=run_id, model=model)
+                if offline_mode or not allow_web:
+                    reason = "offline_mode=True" if offline_mode else "allow_web=False"
+                    self.pc_fs._log_audit("web_download", url[:200], "denied", reason, run_id=run_id, model=model)
                     return (
                         False,
-                        {"error": "Web indirme kapalı. '🌐 Web' iznini veya Tam Yetki modunu açın."},
-                        "Engellendi: Web indirme bu görevde kapalı.",
+                        {"error": "✈ İnternet Limit Modu (0 İnternet) açık; dosya indirme engellendi." if offline_mode else "Web indirme kapalı. '🌐 Web' iznini veya Tam Yetki modunu açın."},
+                        "Engellendi: 0 İnternet modunda indirme kapalı." if offline_mode else "Engellendi: Web indirme bu görevde kapalı.",
                     )
                 raw_dest = str(a.get("path") or a.get("dest") or "").strip()
                 if not raw_dest:
@@ -1006,7 +1026,11 @@ class UniversalAgentRunner:
         allowed_root_ids: list[str] | None = None,
         full_access: bool = False,
         read_only_tools: bool = False,
+        offline_mode: bool = False,
         role_instruction: str = "",
+        budget_job_id: str | None = None,
+        step_prefix: str = "",
+        policy_resolver: Callable[[], dict] | None = None,
         max_output_tokens: int = 4096,
         start_step: int | None = None,
         attachments: tuple[dict, ...] = (),
@@ -1139,8 +1163,8 @@ class UniversalAgentRunner:
                 res = self.registry.execute_turn(
                     req,
                     consent,
-                    job_id=rid,
-                    step_id=f"s{step_idx}",
+                    job_id=(budget_job_id or rid),
+                    step_id=(f"{step_prefix}:s{step_idx}" if step_prefix else f"s{step_idx}"),
                     on_event=on_turn_ev,
                     cancel_event=cancel_ev,
                 )
@@ -1184,6 +1208,33 @@ class UniversalAgentRunner:
             args_preview = _truncate_utf8(json.dumps(tool_args, ensure_ascii=False), 220)
             emit({"kind": "tool_start", "step": step_idx, "tool": tool_name, "args_summary": args_preview})
 
+            # Re-evaluate live policy before EVERY tool call (monotonically narrows if user tightened access mid-run!)
+            step_full = full_access
+            step_offline = offline_mode
+            step_allow_web = allow_web and not offline_mode
+            step_allow_cmd = allow_cmd
+            step_roots = allowed_root_ids
+            if policy_resolver is not None:
+                try:
+                    live_pol = policy_resolver() or {}
+                    live_mode = str(live_pol.get("access_mode") or "safe")
+                    live_net = str(live_pol.get("network_mode") or "default")
+                    if live_mode != "full":
+                        step_full = False
+                    if live_mode == "safe" and full_access:
+                        # User explicitly downgraded from Full Access to Safe mid-run: revoke implicit dev cmd permission!
+                        step_allow_cmd = False
+                    if live_net == "limit":
+                        step_offline = True
+                        step_allow_web = False
+                    elif live_net == "saver":
+                        step_allow_web = False
+                    if "live_root_ids" in live_pol and step_roots is not None:
+                        live_set = set(live_pol["live_root_ids"])
+                        step_roots = [r for r in step_roots if r in live_set]
+                except Exception:
+                    pass
+
             ok, tool_res, human_summary = self.tools.execute(
                 tool_name,
                 tool_args,
@@ -1192,11 +1243,12 @@ class UniversalAgentRunner:
                 model=actual_model,
                 account_label=account.label,
                 use_brain=use_brain,
-                allow_web=allow_web,
-                allow_cmd=allow_cmd,
-                allowed_root_ids=allowed_root_ids,
-                full_access=full_access,
+                allow_web=step_allow_web,
+                allow_cmd=step_allow_cmd,
+                allowed_root_ids=step_roots,
+                full_access=step_full,
                 read_only_tools=read_only_tools,
+                offline_mode=step_offline,
                 cancel_event=cancel_ev,
             )
 

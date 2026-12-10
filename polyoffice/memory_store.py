@@ -286,6 +286,37 @@ class MemoryStore:
             return self.get_chat(existing[0]["id"], project=proj)
         return self.create_chat(proj, title="Genel Sohbet", mode="chat")
 
+    def get_chat_header(self, chat_id: str, *, project: str | None = None) -> dict:
+        """O(1) chat existence & empty check without loading any chat_message rows."""
+        cid = str(chat_id or "").strip()
+        if not cid:
+            raise LookupError("Sohbet bulunamadı.")
+        with self._lock:
+            if project is not None:
+                proj = _clean_project(project)
+                row = self.db.execute(
+                    """SELECT id, project, title, mode,
+                              EXISTS(SELECT 1 FROM chat_message m WHERE m.chat_id = chat_thread.id) AS has_messages
+                       FROM chat_thread WHERE id = ? AND project = ?""",
+                    (cid, proj),
+                ).fetchone()
+            else:
+                row = self.db.execute(
+                    """SELECT id, project, title, mode,
+                              EXISTS(SELECT 1 FROM chat_message m WHERE m.chat_id = chat_thread.id) AS has_messages
+                       FROM chat_thread WHERE id = ?""",
+                    (cid,),
+                ).fetchone()
+        if not row:
+            raise LookupError("Sohbet bulunamadı.")
+        return {
+            "id": row["id"],
+            "project": row["project"],
+            "title": row["title"],
+            "mode": row["mode"],
+            "has_messages": bool(row["has_messages"]),
+        }
+
     def get_chat(
         self,
         chat_id: str,
@@ -512,7 +543,7 @@ class MemoryStore:
         meta: dict | None = None,
         auto_title: bool = True,
     ) -> dict:
-        chat = self.get_chat(chat_id, project=project)
+        chat = self.get_chat_header(chat_id, project=project)
         clean_role = str(role or "user").strip().lower()
         if clean_role not in ("user", "assistant", "system"):
             raise ValueError("Geçersiz mesaj rolü.")
@@ -559,7 +590,7 @@ class MemoryStore:
             if (
                 auto_title
                 and clean_role == "user"
-                and chat["message_count"] == 0
+                and not chat["has_messages"]
                 and chat["title"] in ("Yeni Sohbet", "Genel Mimari & Sohbet")
             ):
                 snippet = " ".join(text.split()).strip()[:54]

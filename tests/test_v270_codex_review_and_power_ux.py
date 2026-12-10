@@ -110,7 +110,7 @@ class TestV270CodexReviewAndPowerUX(unittest.TestCase):
                 def scripted_exec(req, consent, **kw):
                     if (req.metadata or {}).get("kind") == "universal_agent":
                         sid = str(kw.get("step_id") or "")
-                        if sid == "s1":
+                        if sid.endswith("s1"):
                             return TurnResult(
                                 text='<<<TOOL_CALL>>>\n{"tool":"ws_edit","args":{"path":"ver.py","target":"VER = \'old\'","replacement":"VER = \'2.7\'"}}\n<<<END_TOOL_CALL>>>',
                                 usage={"input_tokens": 10, "output_tokens": 10, "total_tokens": 20},
@@ -175,13 +175,15 @@ class TestV270CodexReviewAndPowerUX(unittest.TestCase):
                     self.assertEqual(Path(manifest["linked_external_folders"]["LinkedApp"]).resolve(), ext_repo.resolve())
                     self.assertTrue(manifest["excluded_scope_notes"])
 
-                # Round-trip restore into clean sibling directory preserves project_links.json & reports external links!
+                # Round-trip restore keeps external links pending review (NOT auto-mounted!)
                 restored_dir = Path(td) / "restored_profile"
                 res = restore_safe_profile_zip(zip_bytes, restored_dir)
                 self.assertTrue(res["ok"])
                 self.assertFalse(res["external_linked_files_included"])
                 self.assertIn("LinkedApp", res["linked_external_folders"])
-                self.assertTrue((restored_dir / "project_links.json").is_file())
+                self.assertFalse((restored_dir / "project_links.json").exists())
+                self.assertTrue((restored_dir / "pending_project_links.json").is_file())
+                self.assertTrue((restored_dir / "pending_restore_review.json").is_file())
             finally:
                 backend.close()
 
@@ -198,7 +200,7 @@ class TestV270CodexReviewAndPowerUX(unittest.TestCase):
                 proj = backend.office_actor.call(lambda o: o.projects()[0]["name"])
                 backend.link_project_folder(proj, str(repo))
 
-                block, files = backend._resolve_explicit_file_mentions(
+                block, files, _missing = backend._resolve_explicit_file_mentions(
                     proj,
                     "Lütfen @src/calc.py dosyasını incele, mailim batuhan@gmail.com ve @.env veya @../evil.py okunmasın.",
                 )
@@ -238,7 +240,7 @@ class TestV270CodexReviewAndPowerUX(unittest.TestCase):
                 backend.close()
 
     def test_04_https_default_on_isolation_badges_and_power_ux_ui(self):
-        self.assertEqual(__version__, "2.7.0-dev.1")
+        self.assertGreaterEqual(tuple(int(x) for x in __version__.split("-")[0].split(".")), (2, 7, 0))
         ui_dir = Path(__file__).resolve().parents[1] / "polyoffice" / "web_ui"
         html = (ui_dir / "index.html").read_text(encoding="utf-8")
         app_js = (ui_dir / "app.js").read_text(encoding="utf-8")

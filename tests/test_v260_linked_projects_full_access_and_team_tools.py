@@ -341,8 +341,8 @@ class TestV260LinkedProjectsFullAccessAndTeamTools(unittest.TestCase):
                     # UniversalAgentRunner calls with metadata.kind == 'universal_agent'
                     if meta.get("kind") == "universal_agent":
                         # QA node is read-only: attempt ws_write to confirm read_only_tools blocks it!
-                        if "qa" in job_tag:
-                            if step_id == "s1":
+                        if "qa" in job_tag or step_id.startswith("qa"):
+                            if step_id.endswith("s1"):
                                 return TurnResult(
                                     text='<<<TOOL_CALL>>>\n{"tool":"ws_write","args":{"path":"qa_hack.txt","content":"no"}}\n<<<END_TOOL_CALL>>>',
                                     usage={"input_tokens": 20, "output_tokens": 15, "total_tokens": 35},
@@ -360,7 +360,7 @@ class TestV260LinkedProjectsFullAccessAndTeamTools(unittest.TestCase):
                             )
                         # Developer node: step 1 ws_read, step 2 ws_edit, step 3 final report
                         dev_calls["n"] += 1
-                        if step_id == "s1":
+                        if step_id.endswith("s1"):
                             return TurnResult(
                                 text='<<<TOOL_CALL>>>\n{"tool":"ws_read","args":{"path":"app.py"}}\n<<<END_TOOL_CALL>>>',
                                 usage={"input_tokens": 20, "output_tokens": 15, "total_tokens": 35},
@@ -368,7 +368,7 @@ class TestV260LinkedProjectsFullAccessAndTeamTools(unittest.TestCase):
                                 model="mock-dev",
                                 provider_kind=ProviderKind.MOCK,
                             )
-                        if step_id == "s2":
+                        if step_id.endswith("s2"):
                             return TurnResult(
                                 text='<<<TOOL_CALL>>>\n{"tool":"ws_edit","args":{"path":"app.py","target":"VERSION = \'1.0\'","replacement":"VERSION = \'2.6\'"}}\n<<<END_TOOL_CALL>>>',
                                 usage={"input_tokens": 25, "output_tokens": 20, "total_tokens": 45},
