@@ -29,6 +29,7 @@
     brainScope: '',
     brainGraphMode: false,
     agentRoots: [],
+    chatAgentRootScope: {}, // { chatId: string[] | null } (null = all registered roots)
     agentBackups: [],
     agentAudit: [],
     mcpServers: [],
@@ -2435,6 +2436,7 @@
       renderChatThread();
       renderActiveChatSkills();
       renderInlinePlanReadyCard();
+      updateAgentCounters();
       syncStreamingStopButtons(chat.id);
       scrollChatToBottom(true);
       if (!silent) {
@@ -2763,6 +2765,7 @@
           skills: state.activeChat?.skills || [],
           include_files: $('chkIncludeFiles').checked,
           allow_web: Boolean($('chkAllowWeb')?.checked),
+          allowed_root_ids: getScopedAgentRootIds(cid),
           allow_paid_api: Boolean(acc.is_paid_api),
           use_brain: isBrainEnabled(),
           token_mode: currentTokenMode(),
@@ -3814,15 +3817,8 @@
 
     // Update artifact counter inside Files screen (left activity bar stays distraction-free)
     const latestWithArts = state.jobs.find((j) => j.artifact_count > 0);
-    if (latestWithArts) {
-      if ($('badgeArtifacts')) {
-        $('badgeArtifacts').textContent = String(latestWithArts.artifact_count);
-        $('badgeArtifacts').classList.remove('hidden');
-      }
-      if ($('filesArtCount')) $('filesArtCount').textContent = String(latestWithArts.artifact_count);
-    } else {
-      if ($('badgeArtifacts')) $('badgeArtifacts').classList.add('hidden');
-      if ($('filesArtCount')) $('filesArtCount').textContent = '0';
+    if ($('filesArtCount')) {
+      $('filesArtCount').textContent = latestWithArts ? String(latestWithArts.artifact_count) : '0';
     }
 
     const sel = $('jobSelect');
@@ -6060,10 +6056,6 @@
     const st = state.brainStats || { active: 0, total: 0, global_count: 0, project_count: 0, links_count: 0 };
     const active = Number(st.active || 0);
     if ($('brainPillLabel')) $('brainPillLabel').textContent = t('sb.brain_pill', { n: active });
-    if ($('badgeBrain')) {
-      $('badgeBrain').textContent = String(active);
-      $('badgeBrain').classList.toggle('hidden', active === 0);
-    }
     if ($('brainStatsPill')) {
       $('brainStatsPill').textContent = `${active} Aktif Not · ${st.global_count || 0} Global · ${st.links_count || 0} Bağlantı`;
     }
@@ -6516,20 +6508,126 @@
   // =========================================================================
   // SCREEN 8: UNIVERSAL AGENT, PC ALLOWLISTED FOLDERS & 1-CLICK UNDO BACKUPS
   // =========================================================================
+  function getScopedAgentRootIds(chatId) {
+    const cid = chatId || state.activeChatId || '__default__';
+    const raw = state.chatAgentRootScope[cid];
+    if (!Array.isArray(raw)) return null; // null => all registered roots
+    const valid = new Set((state.agentRoots || []).map((r) => r.id));
+    return raw.filter((id) => valid.has(id));
+  }
+
   function updateAgentCounters() {
-    const cnt = (state.agentRoots || []).length;
-    if ($('badgeAgentRoots')) {
-      $('badgeAgentRoots').textContent = String(cnt);
-      $('badgeAgentRoots').classList.toggle('hidden', cnt === 0);
-    }
+    const roots = state.agentRoots || [];
+    const cnt = roots.length;
+    const scoped = getScopedAgentRootIds(state.activeChatId);
     if ($('agentRootsDockLabel')) {
-      $('agentRootsDockLabel').textContent = t('sb.pc_folders_pill', { n: cnt });
+      if (cnt === 0) {
+        $('agentRootsDockLabel').textContent = t('sb.pc_folders_pill', { n: 0 });
+      } else if (Array.isArray(scoped) && scoped.length === 0) {
+        $('agentRootsDockLabel').textContent = t('agent.scope_only_proj');
+      } else if (Array.isArray(scoped) && scoped.length < cnt) {
+        $('agentRootsDockLabel').textContent = t('agent.scope_subset', { k: scoped.length, n: cnt });
+      } else {
+        $('agentRootsDockLabel').textContent = t('sb.pc_folders_pill', { n: cnt });
+      }
     }
     if ($('btnAgentRootsDock')) {
       $('btnAgentRootsDock').classList.toggle('needs-root', cnt === 0);
     }
     if ($('agentRootsCountPill')) {
       $('agentRootsCountPill').textContent = `${cnt} Klasör`;
+    }
+  }
+
+  function openAgentRootScopeModal() {
+    const roots = state.agentRoots || [];
+    if (!roots.length) {
+      setView('agent');
+      return;
+    }
+    const cid = state.activeChatId || '__default__';
+    const curScope = getScopedAgentRootIds(cid);
+    const activeSet = curScope === null ? new Set(roots.map((r) => r.id)) : new Set(curScope);
+    const rowsHtml = roots
+      .map(
+        (r) => `
+        <label class="chip-toggle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;margin-bottom:6px;width:100%;box-sizing:border-box;">
+          <span style="display:inline-flex;align-items:center;gap:8px;min-width:0;">
+            <input type="checkbox" class="agent-scope-chk" value="${esc(r.id)}" ${activeSet.has(r.id) ? 'checked' : ''} />
+            <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;">
+              <strong>${esc(r.label)}</strong>
+              <span class="muted-sm mono" style="display:block;font-size:11px;word-break:break-all;">${esc(r.path)}</span>
+            </span>
+          </span>
+          <span class="pill ${r.read_only ? 'pill-amber' : 'pill-emerald'}" style="flex-shrink:0;">${r.read_only ? 'RO' : 'RW'}</span>
+        </label>`
+      )
+      .join('');
+    openModal(
+      t('agent.scope_modal_title'),
+      `<p class="hint-text" style="margin:0 0 10px;">${esc(t('agent.scope_modal_desc'))}</p>
+       <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+         <button type="button" class="btn btn-sm btn-ghost" id="_scopeAll">${esc(t('agent.scope_all'))}</button>
+         <button type="button" class="btn btn-sm btn-ghost" id="_scopeNone">${esc(t('agent.scope_none'))}</button>
+         <button type="button" class="btn btn-sm btn-secondary" id="_scopeManage">${esc(t('agent.scope_manage'))}</button>
+       </div>
+       <div id="_scopeList">${rowsHtml}</div>`,
+      `<button type="button" class="btn btn-ghost" id="_scopeCancel">${esc(t('modal.cancel'))}</button>
+       <button type="button" class="btn btn-primary" id="_scopeSave">${esc(t('agent.scope_save'))}</button>`
+    );
+    if ($('_scopeCancel')) $('_scopeCancel').onclick = closeModal;
+    if ($('_scopeAll')) {
+      $('_scopeAll').onclick = () => document.querySelectorAll('.agent-scope-chk').forEach((c) => { c.checked = true; });
+    }
+    if ($('_scopeNone')) {
+      $('_scopeNone').onclick = () => document.querySelectorAll('.agent-scope-chk').forEach((c) => { c.checked = false; });
+    }
+    if ($('_scopeManage')) {
+      $('_scopeManage').onclick = () => {
+        closeModal();
+        setView('agent');
+      };
+    }
+    if ($('_scopeSave')) {
+      $('_scopeSave').onclick = () => {
+        const picked = Array.from(document.querySelectorAll('.agent-scope-chk'))
+          .filter((c) => c.checked)
+          .map((c) => c.value);
+        state.chatAgentRootScope[cid] = picked.length === roots.length ? null : picked;
+        updateAgentCounters();
+        closeModal();
+      };
+    }
+  }
+
+  async function downloadSafeProfileBackup() {
+    try {
+      const headers = {};
+      if (AUTH_TOKEN) headers['X-PolyOffice-Token'] = AUTH_TOKEN;
+      const resp = await fetch('/api/profile/export', { method: 'GET', headers, credentials: 'same-origin' });
+      if (!resp.ok) {
+        let msg = `HTTP ${resp.status}`;
+        try {
+          const j = await resp.json();
+          if (j?.error) msg = j.error;
+        } catch (_) {}
+        throw new Error(msg);
+      }
+      const blob = await resp.blob();
+      const cd = resp.headers.get('Content-Disposition') || '';
+      const m = cd.match(/filename="([^"]+)"/);
+      const fname = m ? m[1] : `polyoffice-profile-backup.zip`;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fname;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      toast(t('models.export_backup_ok'), 'ok', 4200);
+    } catch (err) {
+      toast(err.message || String(err), 'err', 5000);
     }
   }
 
@@ -7499,7 +7597,8 @@
     };
     $('btnStartPlan').onclick = startPlan;
     if ($('btnSendAgent')) $('btnSendAgent').onclick = sendAgentTurn;
-    if ($('btnAgentRootsDock')) $('btnAgentRootsDock').onclick = () => setView('agent');
+    if ($('btnAgentRootsDock')) $('btnAgentRootsDock').onclick = openAgentRootScopeModal;
+    if ($('btnExportProfileBackup')) $('btnExportProfileBackup').onclick = downloadSafeProfileBackup;
     $('btnAddMember').onclick = addDraftMember;
     $('btnAddTask').onclick = addDraftTask;
     $('btnOpenPolicyQuick').onclick = openPolicyDrawer;
@@ -8021,9 +8120,12 @@
     btn.classList.toggle('is-active', active);
     if (rem.client_is_remote) {
       txt.textContent = isEn ? '📱 Connected' : '📱 Bağlı';
+      if ($('btnExportProfileBackup')) $('btnExportProfileBackup').classList.add('hidden');
     } else if (active) {
       txt.textContent = isEn ? '📱 Phone ON' : '📱 Telefon Açık';
+      if ($('btnExportProfileBackup')) $('btnExportProfileBackup').classList.remove('hidden');
     } else {
+      if ($('btnExportProfileBackup')) $('btnExportProfileBackup').classList.remove('hidden');
       txt.textContent = isEn ? '📱 Phone' : '📱 Telefon';
     }
   }

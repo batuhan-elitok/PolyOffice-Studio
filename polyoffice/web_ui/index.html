@@ -356,22 +356,22 @@
                         <span id="chatSkillsCountBadge" class="inline-count hidden">0</span>
                       </button>
 
-                      <label class="dock-mini-lbl" title="Token kullanım bütçesi: Limit (en az token), Tasarruf, Varsayılan (dengeli), Ultra (maksimum derinlik).">
-                        <span>⚡ Token</span>
+                      <label class="dock-mini-lbl" title="Token kullanım bütçesi: Limit (en az token), Tasarruf, Varsayılan (dengeli), Ultra (maksimum derinlik)." data-i18n-title="composer.tok_tip">
+                        <span data-i18n="composer.tok_lbl">⚡ Token</span>
                         <select id="tokenModeSelect" class="select-compact" style="width:128px;">
-                          <option value="limit">🪫 Limit (En Az)</option>
-                          <option value="saver">🌱 Tasarruf</option>
-                          <option value="default" selected>⚖ Varsayılan</option>
-                          <option value="ultra">🚀 Ultra (Maks)</option>
+                          <option value="limit" data-i18n="composer.tok_limit">🪫 Limit (En Az)</option>
+                          <option value="saver" data-i18n="composer.tok_saver">🌱 Tasarruf</option>
+                          <option value="default" selected data-i18n="composer.tok_default">⚖ Varsayılan</option>
+                          <option value="ultra" data-i18n="composer.tok_ultra">🚀 Ultra (Maks)</option>
                         </select>
                       </label>
 
-                      <label class="dock-mini-lbl" title="İnternet kullanımı: Varsayılan, Tasarruf (arka plan yok + düşük veri), Limit (0 İnternet — yalnız yerel Ollama/LM Studio/Mock).">
-                        <span>📶 İnternet</span>
+                      <label class="dock-mini-lbl" title="İnternet kullanımı: Varsayılan, Tasarruf (arka plan yok + düşük veri), Limit (0 İnternet — yalnız yerel Ollama/LM Studio/Mock)." data-i18n-title="composer.net_tip">
+                        <span data-i18n="composer.net_lbl">📶 İnternet</span>
                         <select id="networkModeSelect" class="select-compact" style="width:142px;">
-                          <option value="default" selected>🌐 Varsayılan</option>
-                          <option value="saver">📉 Tasarruf</option>
-                          <option value="limit">✈ Limit (0 İnternet)</option>
+                          <option value="default" selected data-i18n="composer.net_default">🌐 Varsayılan</option>
+                          <option value="saver" data-i18n="composer.net_saver">📉 Tasarruf</option>
+                          <option value="limit" data-i18n="composer.net_limit">✈ Limit (0 İnternet)</option>
                         </select>
                       </label>
 
@@ -426,14 +426,14 @@
                         <span data-i18n="composer.files">Dosyalar</span>
                       </label>
 
-                      <label class="chip-toggle chip-compact agent-only-ctrl hidden" title="Açıkken Agent herkese açık web sayfalarını salt-okunur okuyabilir (SSRF korumalı; yerel/özel ağ kapalı).">
+                      <label class="chip-toggle chip-compact agent-only-ctrl hidden" title="Açıkken Agent herkese açık web sayfalarını salt-okunur okuyabilir (SSRF korumalı; yerel/özel ağ kapalı)." data-i18n-title="composer.web_tip">
                         <input type="checkbox" id="chkAllowWeb" />
-                        <span>🌐 Web</span>
+                        <span data-i18n="composer.web_lbl">🌐 Web</span>
                       </label>
 
-                      <label class="chip-toggle chip-compact" title="Uzun bir görev bittiğinde veya hata verdiğinde hafif ses ve arka plan bildirimi ver.">
+                      <label class="chip-toggle chip-compact" title="Uzun bir görev bittiğinde veya hata verdiğinde hafif ses ve arka plan bildirimi ver." data-i18n-title="composer.notify_tip">
                         <input type="checkbox" id="chkNotifyDone" checked />
-                        <span>🔔 Bildirim</span>
+                        <span data-i18n="composer.notify_lbl">🔔 Bildirim</span>
                       </label>
 
                       <label class="chip-toggle chip-warn chip-compact">
@@ -627,6 +627,7 @@
                 <button id="btnScanLocal" class="btn btn-ghost" data-i18n="models.scan">Yerel CLI'ları Tara</button>
                 <button id="btnAddDetected" class="btn btn-secondary" data-i18n="models.add_detected">Bulunanları Ekle</button>
                 <button id="btnRefreshAllHealth" class="btn btn-ghost" data-i18n="models.refresh">↻ Tümünü Yenile</button>
+                <button id="btnExportProfileBackup" class="btn btn-ghost" data-i18n="models.export_backup" data-i18n-title="models.export_backup_tip" title="Sohbetler, projeler, onaylı skill'ler, 2. Beyin notları ve model kurallarını API anahtarı olmadan güvenli ZIP olarak indir.">💾 Profili Yedekle (ZIP)</button>
                 <button id="btnAddAccount" class="btn btn-primary" data-i18n="models.add_api">+ API / Özel Sağlayıcı</button>
               </div>
             </div>
@@ -837,15 +838,15 @@
             <div class="section-block">
               <div class="section-head">
                 <div class="section-title-row">
-                  <h2>🔌 MCP Eklenti Merkezi (Model Context Protocol)</h2>
+                  <h2 data-i18n="agent.mcp_title">🔌 MCP Eklenti Merkezi (Model Context Protocol)</h2>
                   <span id="mcpServersCountPill" class="pill pill-violet">0 Sunucu</span>
                 </div>
                 <div class="section-actions">
-                  <button type="button" id="btnAddMcpServer" class="btn btn-sm btn-primary">+ MCP Sunucusu Ekle</button>
+                  <button type="button" id="btnAddMcpServer" class="btn btn-sm btn-primary" data-i18n="agent.mcp_add">+ MCP Sunucusu Ekle</button>
                 </div>
               </div>
-              <p class="hint-text" style="margin:0 0 10px;">
-                Standart stdio MCP sunucularını ekle — Antigravity, Codex, Claude, Gemini veya yerel Ollama fark etmeksizin tüm modeller güvenli izin kapısıyla araçları kullanabilir. Yeni sunucular varsayılan olarak <strong>Salt-Okunur</strong> başlar.
+              <p class="hint-text" style="margin:0 0 10px;" data-i18n="agent.mcp_desc">
+                Standart stdio MCP sunucularını ekle — Antigravity, Codex, Claude, Gemini veya yerel Ollama fark etmeksizin tüm modeller güvenli izin kapısıyla araçları kullanabilir. Yeni sunucular varsayılan olarak Salt-Okunur başlar.
               </p>
               <div id="mcpPresetsRow" class="mcp-presets-row"></div>
               <div id="mcpServersGrid" class="agent-roots-grid"></div>

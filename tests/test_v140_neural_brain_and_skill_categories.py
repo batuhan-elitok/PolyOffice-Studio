@@ -138,31 +138,35 @@ class TestV140NeuralBrainAndSkillCategories(unittest.TestCase):
             chat = self._json("/api/chats", method="POST", body={"project": "Alpha", "title": "Bypass Test", "mode": "chat"})["chat"]
             cid = chat["id"]
 
+            def _wait_asst(expected_n: int) -> None:
+                for _ in range(80):
+                    ch = self._json(f"/api/chats/{cid}?project=Alpha")["chat"]
+                    asst = [m for m in ch["messages"] if m["role"] == "assistant"]
+                    if len(asst) >= expected_n:
+                        return
+                    time.sleep(0.05)
+
             # 1) Normal message -> receives Second Brain + Memory
             self._json(
                 f"/api/chats/{cid}/send",
                 method="POST",
                 body={"project": "Alpha", "content": "Merhaba Python önerisi ver", "account_id": "mock-local", "model": "mock-coder", "use_brain": True, "confirmed": True},
             )
+            _wait_asst(1)
             # 2) Phrase bypass ("2. beyini kullanma") -> pure native prompt, NO brain, NO memory
             self._json(
                 f"/api/chats/{cid}/send",
                 method="POST",
                 body={"project": "Alpha", "content": "2. beyini kullanma, bana özgün cevap ver", "account_id": "mock-local", "model": "mock-coder", "use_brain": True, "confirmed": True},
             )
+            _wait_asst(2)
             # 3) UI Toggle bypass (`use_brain=False`) -> pure native prompt
             self._json(
                 f"/api/chats/{cid}/send",
                 method="POST",
                 body={"project": "Alpha", "content": "Sıradan bir soru soruyorum", "account_id": "mock-local", "model": "mock-coder", "use_brain": False, "confirmed": True},
             )
-
-            for _ in range(80):
-                ch = self._json(f"/api/chats/{cid}?project=Alpha")["chat"]
-                asst = [m for m in ch["messages"] if m["role"] == "assistant"]
-                if len(asst) >= 3:
-                    break
-                time.sleep(0.05)
+            _wait_asst(3)
 
             self.assertEqual(len(seen_prompts), 3)
             self.assertIn("UNIQUE_SECRET_PREF_XYZ", seen_prompts[0])

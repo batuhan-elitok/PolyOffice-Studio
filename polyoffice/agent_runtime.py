@@ -162,8 +162,9 @@ class AgentToolRegistry:
         language: str = "tr",
         use_brain: bool = True,
         allow_web: bool = False,
+        allowed_root_ids: list[str] | None = None,
     ) -> str:
-        roots = self.pc_fs.list_roots()
+        roots = self.pc_fs.list_roots(allowed_root_ids=allowed_root_ids)
         is_en = (language or "tr").lower().startswith("en")
         if roots:
             roots_lines = "\n".join(
@@ -325,7 +326,7 @@ class AgentToolRegistry:
             "- Görev tamamlandığında `<<<TOOL_CALL>>>` bloğu OLMADAN, yaptığın değişiklikleri ve sonucu net Türkçe Markdown ile raporla."
         )
 
-    def _resolve_exec_dir(self, raw_dir: str, project: str) -> Path:
+    def _resolve_exec_dir(self, raw_dir: str, project: str, *, allowed_root_ids: list[str] | None = None) -> Path:
         raw = str(raw_dir or "").strip()
         if not raw or raw.lower() in ("workspace", "project", "."):
             if self.workspace is None:
@@ -333,7 +334,7 @@ class AgentToolRegistry:
             ws_dir = self.workspace.root(project).resolve()
             ws_dir.mkdir(parents=True, exist_ok=True)
             return ws_dir
-        target, _ = self.pc_fs.resolve_allowed_path(raw, write=False)
+        target, _ = self.pc_fs.resolve_allowed_path(raw, write=False, allowed_root_ids=allowed_root_ids)
         if not target.is_dir():
             raise ValueError(f"Çalışma dizini bulunamadı veya klasör değil: {target}")
         return target
@@ -349,6 +350,7 @@ class AgentToolRegistry:
         account_label: str,
         use_brain: bool = True,
         allow_web: bool = False,
+        allowed_root_ids: list[str] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> tuple[bool, dict, str]:
         """Run one validated tool call. Returns `(ok, result_dict, short_human_summary)`."""
@@ -448,7 +450,7 @@ class AgentToolRegistry:
                 return True, res, f"Proje dosyası silindi (yedekli): {clean} ({res['backup_id']})"
 
             if t == "fs_roots":
-                roots = self.pc_fs.list_roots()
+                roots = self.pc_fs.list_roots(allowed_root_ids=allowed_root_ids)
                 return True, {"roots": roots}, f"{len(roots)} izinli klasör listelendi"
 
             if t == "fs_list":
@@ -457,6 +459,7 @@ class AgentToolRegistry:
                     max_entries=int(a.get("max_entries") or 80),
                     run_id=run_id,
                     model=model,
+                    allowed_root_ids=allowed_root_ids,
                 )
                 return True, res, f"{res['path']} ({len(res['entries'])} öğe)"
 
@@ -468,6 +471,7 @@ class AgentToolRegistry:
                     max_hits=int(a.get("max_hits") or 35),
                     run_id=run_id,
                     model=model,
+                    allowed_root_ids=allowed_root_ids,
                 )
                 return True, res, f"'{res['query']}' için {len(res['hits'])} eşleşme ({res['scanned_files']} dosya)"
 
@@ -478,6 +482,7 @@ class AgentToolRegistry:
                     end_line=int(a.get("end_line") or 220),
                     run_id=run_id,
                     model=model,
+                    allowed_root_ids=allowed_root_ids,
                 )
                 return True, res, f"{res['path']} (satır {res['start_line']}-{res['end_line']}/{res['total_lines']})"
 
@@ -490,6 +495,7 @@ class AgentToolRegistry:
                     run_id=run_id,
                     model=model,
                     account_label=account_label,
+                    allowed_root_ids=allowed_root_ids,
                 )
                 return True, res, f"Düzenlendi: {res['path']} ({res['replacements']} değişiklik · yedek {res['backup_id']})"
 
@@ -500,17 +506,23 @@ class AgentToolRegistry:
                     run_id=run_id,
                     model=model,
                     account_label=account_label,
+                    allowed_root_ids=allowed_root_ids,
                 )
                 verb = "Güncellendi" if res["existed_before"] else "Oluşturuldu"
                 return True, res, f"{verb}: {res['path']} ({res['bytes']} B · yedek {res['backup_id']})"
 
             if t == "fs_mkdir":
-                res = self.pc_fs.make_dir(str(a.get("path") or ""), run_id=run_id, model=model)
+                res = self.pc_fs.make_dir(
+                    str(a.get("path") or ""),
+                    run_id=run_id,
+                    model=model,
+                    allowed_root_ids=allowed_root_ids,
+                )
                 return True, res, f"Klasör oluşturuldu: {res['path']}"
 
             if t == "cmd_run":
                 cmd_raw = a.get("command") or ""
-                cwd_dir = self._resolve_exec_dir(str(a.get("cwd") or "workspace"), project)
+                cwd_dir = self._resolve_exec_dir(str(a.get("cwd") or "workspace"), project, allowed_root_ids=allowed_root_ids)
                 argv = validate_safe_command(cmd_raw)
                 res = run_bounded_argv(
                     argv,
@@ -535,14 +547,14 @@ class AgentToolRegistry:
                 return res["ok"], res, summary
 
             if t == "git_status":
-                cwd_dir = self._resolve_exec_dir(str(a.get("path") or a.get("cwd") or "workspace"), project)
+                cwd_dir = self._resolve_exec_dir(str(a.get("path") or a.get("cwd") or "workspace"), project, allowed_root_ids=allowed_root_ids)
                 res = run_git_readonly(cwd_dir, "status", ["--short", "--branch"])
                 self.pc_fs._log_audit("git_status", str(cwd_dir), "ok" if res["ok"] else "fail", "", run_id=run_id, model=model)
                 first_line = (res["stdout"].splitlines() or ["(temiz)"])[0][:80]
                 return res["ok"], res, f"Git durumu ({cwd_dir.name}): {first_line}"
 
             if t == "git_diff":
-                cwd_dir = self._resolve_exec_dir(str(a.get("path") or a.get("cwd") or "workspace"), project)
+                cwd_dir = self._resolve_exec_dir(str(a.get("path") or a.get("cwd") or "workspace"), project, allowed_root_ids=allowed_root_ids)
                 extra = ["--no-color"]
                 if bool(a.get("staged", False)):
                     extra.append("--cached")
@@ -557,7 +569,7 @@ class AgentToolRegistry:
                 return res["ok"], res, f"Git diff ({cwd_dir.name}): {lines_n} satır"
 
             if t == "git_log":
-                cwd_dir = self._resolve_exec_dir(str(a.get("path") or a.get("cwd") or "workspace"), project)
+                cwd_dir = self._resolve_exec_dir(str(a.get("path") or a.get("cwd") or "workspace"), project, allowed_root_ids=allowed_root_ids)
                 lim = max(1, min(25, int(a.get("limit") or 8)))
                 res = run_git_readonly(cwd_dir, "log", [f"-n{lim}", "--oneline", "--date=short", "--format=%h %ad %s"])
                 self.pc_fs._log_audit("git_log", str(cwd_dir), "ok" if res["ok"] else "fail", f"n={lim}", run_id=run_id, model=model)
@@ -693,6 +705,7 @@ class UniversalAgentRunner:
         language: str = "tr",
         use_brain: bool = True,
         allow_web: bool = False,
+        allowed_root_ids: list[str] | None = None,
         max_output_tokens: int = 4096,
         start_step: int | None = None,
         attachments: tuple[dict, ...] = (),
@@ -726,7 +739,13 @@ class UniversalAgentRunner:
             )
         instruction = (
             lead_inst
-            + self.tools.catalog_prompt(project=project, language=language, use_brain=use_brain, allow_web=allow_web)
+            + self.tools.catalog_prompt(
+                project=project,
+                language=language,
+                use_brain=use_brain,
+                allow_web=allow_web,
+                allowed_root_ids=allowed_root_ids,
+            )
             + (f"\n\n{skills_notice}" if skills_notice else "")
             + "\n\n"
             + MEMORY_FENCE_NOTICE
@@ -869,6 +888,7 @@ class UniversalAgentRunner:
                 account_label=account.label,
                 use_brain=use_brain,
                 allow_web=allow_web,
+                allowed_root_ids=allowed_root_ids,
                 cancel_event=cancel_ev,
             )
 

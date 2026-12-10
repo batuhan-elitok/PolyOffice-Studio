@@ -494,12 +494,15 @@ class PCFilesystemGuard:
     # ------------------------------------------------------------------
     # ALLOWED ROOT MANAGEMENT
     # ------------------------------------------------------------------
-    def list_roots(self) -> list[dict]:
+    def list_roots(self, *, allowed_root_ids: list[str] | set[str] | tuple[str, ...] | None = None) -> list[dict]:
+        allow_set = {str(x).strip() for x in allowed_root_ids if str(x).strip()} if allowed_root_ids is not None else None
         with self._lock:
             rows = self.db.execute("SELECT * FROM allowed_root ORDER BY created_at DESC, label ASC").fetchall()
             out = []
             for r in rows:
                 d = dict(r)
+                if allow_set is not None and d["id"] not in allow_set:
+                    continue
                 p = Path(d["path"])
                 out.append(
                     {
@@ -566,12 +569,20 @@ class PCFilesystemGuard:
     # ------------------------------------------------------------------
     # PATH CONTAINMENT & SECURITY CHECK
     # ------------------------------------------------------------------
-    def resolve_allowed_path(self, raw_path: str, *, write: bool = False) -> tuple[Path, dict]:
+    def resolve_allowed_path(
+        self,
+        raw_path: str,
+        *,
+        write: bool = False,
+        allowed_root_ids: list[str] | set[str] | tuple[str, ...] | None = None,
+    ) -> tuple[Path, dict]:
         raw = str(raw_path or "").strip().strip('"').strip("'")
         if not raw or any(ord(c) < 32 for c in raw):
             raise ValueError("Geçersiz dosya yolu.")
-        roots = self.list_roots()
+        roots = self.list_roots(allowed_root_ids=allowed_root_ids)
         if not roots:
+            if allowed_root_ids is not None:
+                raise PermissionError("Bu Agent görevi için harici PC klasörü seçilmedi (yalnız aktif proje çalışma alanı erişilebilir).")
             raise PermissionError("Agent için henüz hiç izinli PC klasörü eklenmedi. Önce 'Agent & PC' ekranından bir klasör ekleyin.")
 
         cand = Path(raw).expanduser()
@@ -624,9 +635,17 @@ class PCFilesystemGuard:
     # ------------------------------------------------------------------
     # PC FILESYSTEM TOOLS FOR UNIVERSAL AGENT
     # ------------------------------------------------------------------
-    def list_dir(self, raw_path: str, *, max_entries: int = 80, run_id: str = "", model: str = "") -> dict:
+    def list_dir(
+        self,
+        raw_path: str,
+        *,
+        max_entries: int = 80,
+        run_id: str = "",
+        model: str = "",
+        allowed_root_ids: list[str] | set[str] | tuple[str, ...] | None = None,
+    ) -> dict:
         try:
-            target, root = self.resolve_allowed_path(raw_path, write=False)
+            target, root = self.resolve_allowed_path(raw_path, write=False, allowed_root_ids=allowed_root_ids)
             if not target.exists() or not target.is_dir():
                 raise FileNotFoundError(f"Klasör bulunamadı: {target}")
             cap = max(1, min(MAX_LIST_ENTRIES, int(max_entries or 80)))
@@ -661,9 +680,10 @@ class PCFilesystemGuard:
         max_hits: int = 35,
         run_id: str = "",
         model: str = "",
+        allowed_root_ids: list[str] | set[str] | tuple[str, ...] | None = None,
     ) -> dict:
         try:
-            target, root = self.resolve_allowed_path(raw_path, write=False)
+            target, root = self.resolve_allowed_path(raw_path, write=False, allowed_root_ids=allowed_root_ids)
             if not target.exists() or not target.is_dir():
                 raise FileNotFoundError(f"Arama klasörü bulunamadı: {target}")
             q = str(query or "").strip()
@@ -735,9 +755,10 @@ class PCFilesystemGuard:
         end_line: int = 220,
         run_id: str = "",
         model: str = "",
+        allowed_root_ids: list[str] | set[str] | tuple[str, ...] | None = None,
     ) -> dict:
         try:
-            target, root = self.resolve_allowed_path(raw_path, write=False)
+            target, root = self.resolve_allowed_path(raw_path, write=False, allowed_root_ids=allowed_root_ids)
             if not target.exists() or not target.is_file():
                 raise FileNotFoundError(f"Dosya bulunamadı: {target}")
             st = target.stat()
@@ -950,9 +971,10 @@ class PCFilesystemGuard:
         run_id: str = "",
         model: str = "",
         account_label: str = "",
+        allowed_root_ids: list[str] | set[str] | tuple[str, ...] | None = None,
     ) -> dict:
         try:
-            target, _ = self.resolve_allowed_path(raw_path, write=True)
+            target, _ = self.resolve_allowed_path(raw_path, write=True, allowed_root_ids=allowed_root_ids)
             if not target.exists() or not target.is_file():
                 raise FileNotFoundError(f"Düzenlenecek dosya bulunamadı: {target}")
             if not target_text:
@@ -996,9 +1018,10 @@ class PCFilesystemGuard:
         run_id: str = "",
         model: str = "",
         account_label: str = "",
+        allowed_root_ids: list[str] | set[str] | tuple[str, ...] | None = None,
     ) -> dict:
         try:
-            target, _ = self.resolve_allowed_path(raw_path, write=True)
+            target, _ = self.resolve_allowed_path(raw_path, write=True, allowed_root_ids=allowed_root_ids)
             return self._record_backup_and_write(
                 target, str(content or ""), op="fs_write", run_id=run_id, model=model, account_label=account_label
             )
@@ -1006,9 +1029,16 @@ class PCFilesystemGuard:
             self._log_audit("fs_write", raw_path, "blocked", str(exc), run_id=run_id, model=model)
             raise
 
-    def make_dir(self, raw_path: str, *, run_id: str = "", model: str = "") -> dict:
+    def make_dir(
+        self,
+        raw_path: str,
+        *,
+        run_id: str = "",
+        model: str = "",
+        allowed_root_ids: list[str] | set[str] | tuple[str, ...] | None = None,
+    ) -> dict:
         try:
-            target, _ = self.resolve_allowed_path(raw_path, write=True)
+            target, _ = self.resolve_allowed_path(raw_path, write=True, allowed_root_ids=allowed_root_ids)
             target.mkdir(parents=True, exist_ok=True)
             self._log_audit("fs_mkdir", str(target), "ok", "", run_id=run_id, model=model)
             return {"path": str(target), "created": True}

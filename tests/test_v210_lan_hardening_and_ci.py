@@ -25,7 +25,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 class TestLanHardeningAndDistribution(unittest.TestCase):
     def test_version_v210(self):
-        self.assertTrue(__version__.startswith("2.1."), msg=__version__)
+        parts = __version__.split("-")[0].split(".")
+        ver_tuple = tuple(int(p) for p in parts[:2])
+        self.assertGreaterEqual(ver_tuple, (2, 1), msg=__version__)
 
     def test_lan_auth_guard_sliding_window_lockout_and_client_tracking(self):
         g = LanAuthGuard(max_failures=3, window_sec=60.0, lockout_sec=120.0)

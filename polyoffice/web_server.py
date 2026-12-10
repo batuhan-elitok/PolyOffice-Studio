@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import mimetypes
 import os
@@ -20,13 +22,16 @@ import queue
 import re
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
 from uuid import uuid4
 import webbrowser
+import zipfile
 
 from . import __version__
 from .agent_runtime import AgentToolRegistry, UniversalAgentRunner
@@ -540,6 +545,121 @@ class StudioBackend:
         self.chat_pause_flags: dict[str, threading.Event] = {}
         self._resuming_messages: set[str] = set()
         self.closed = False
+
+    def _normalize_allowed_root_ids(self, raw_ids) -> list[str] | None:
+        """Return None (all registered roots) or a validated list of currently registered root IDs."""
+        if raw_ids is None:
+            return None
+        if not isinstance(raw_ids, (list, tuple, set)):
+            return None
+        valid_ids = {r["id"] for r in self.pc_fs.list_roots()}
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in raw_ids:
+            rid = str(item or "").strip()
+            if rid and rid in valid_ids and rid not in seen:
+                seen.add(rid)
+                out.append(rid)
+        return out
+
+    def export_safe_profile_zip(self) -> tuple[bytes, str]:
+        """Build a hot-consistent, credential-free portable backup ZIP of the user's PolyOffice profile.
+
+        Includes:
+        - `demo.sqlite` (projects, skills, team jobs — hot SQLite `.backup()`)
+        - `studio-memory.sqlite` (chats, messages, shared memories — hot SQLite `.backup()`)
+        - `second_brain/` (all `.md` notes, credential-screened)
+        - `model_policy.json` (model/effort/token/internet policy)
+        - `manifest.json` (version, UTC timestamp, SHA-256 checksums, security exclusions)
+
+        Security invariant:
+        - NEVER exports DPAPI vault keys, OAuth tokens, remote LAN PINs, `.env`, `*.key`, `*.pem`, or secrets.
+        """
+        from .pc_fs_tool import _is_sensitive_name
+
+        buf = io.BytesIO()
+        manifest_files: list[dict] = []
+
+        def _add_bytes(zf: zipfile.ZipFile, arcname: str, data: bytes) -> None:
+            zf.writestr(arcname, data)
+            manifest_files.append({
+                "path": arcname,
+                "bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            })
+
+        def _sqlite_hot_bytes(src_conn: sqlite3.Connection) -> bytes:
+            fd, tmp_name = tempfile.mkstemp(prefix="po-bak-", suffix=".sqlite")
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                dst = sqlite3.connect(str(tmp_path))
+                try:
+                    src_conn.backup(dst)
+                finally:
+                    dst.close()
+                return tmp_path.read_bytes()
+            finally:
+                tmp_path.unlink(missing_ok=True)
+
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            # 1) Hot-consistent SQLite snapshots
+            demo_bytes = self.office_actor.call(lambda o: _sqlite_hot_bytes(o.db))
+            _add_bytes(zf, "demo.sqlite", demo_bytes)
+
+            with self.memory._lock:
+                mem_bytes = _sqlite_hot_bytes(self.memory.db)
+            _add_bytes(zf, "studio-memory.sqlite", mem_bytes)
+
+            # 2) Model / Token / Internet policy (contains zero credentials)
+            pol_path = self.base_dir / "model_policy.json"
+            if pol_path.is_file():
+                pol_raw = pol_path.read_bytes()
+                try:
+                    reject_credentials(pol_raw.decode("utf-8", errors="replace"))
+                    _add_bytes(zf, "model_policy.json", pol_raw)
+                except ValueError:
+                    pass
+
+            # 3) Second Brain Markdown vault (credential-screened)
+            brain_root = self.base_dir / "second_brain"
+            if brain_root.is_dir():
+                for fpath in sorted(brain_root.rglob("*.md")):
+                    if not fpath.is_file() or fpath.is_symlink():
+                        continue
+                    rel = fpath.relative_to(brain_root)
+                    if any(_is_sensitive_name(part) for part in rel.parts):
+                        continue
+                    try:
+                        raw = fpath.read_bytes()
+                        if b"\x00" in raw[:4096] or len(raw) > 512_000:
+                            continue
+                        reject_credentials(raw.decode("utf-8", errors="replace"))
+                        _add_bytes(zf, f"second_brain/{rel.as_posix()}", raw)
+                    except (OSError, ValueError):
+                        continue
+
+            # 4) Signed-style SHA-256 manifest
+            manifest = {
+                "app": "PolyOffice Studio",
+                "version": __version__,
+                "exported_at_epoch": int(time.time()),
+                "exported_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "file_count": len(manifest_files),
+                "excluded_for_security": [
+                    "provider_vault_dpapi_secrets",
+                    "oauth_tokens",
+                    "remote_lan_pin",
+                    "env_and_key_files",
+                    "agent_backups",
+                ],
+                "files": manifest_files,
+            }
+            zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
+
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+        fname = f"polyoffice-profile-backup-{stamp}.zip"
+        return buf.getvalue(), fname
 
     def _is_local_only_account(self, acc: AccountProfile) -> bool:
         if acc.kind in (ProviderKind.MOCK, ProviderKind.OLLAMA_LOCAL):
@@ -1851,6 +1971,7 @@ class StudioBackend:
         allow_web = bool(body.get("allow_web", False))
         allow_paid = bool(body.get("allow_paid_api", False))
         confirmed = bool(body.get("confirmed", False))
+        allowed_root_ids = self._normalize_allowed_root_ids(body.get("allowed_root_ids"))
 
         accounts = {a.id: a for a in self.all_accounts()}
         acc = accounts.get(account_id)
@@ -2009,6 +2130,7 @@ class StudioBackend:
                     language=language,
                     use_brain=use_brain,
                     allow_web=allow_web,
+                    allowed_root_ids=allowed_root_ids,
                     max_output_tokens=tok_prof["agent_max_output"],
                     start_step=1,
                     attachments=att_model_images,
@@ -2038,6 +2160,8 @@ class StudioBackend:
                     "agent_backups": res.backups,
                     "workspace_files": res.workspace_files,
                     "stopped_reason": res.stopped_reason,
+                    "use_brain": use_brain,
+                    "allowed_root_ids": allowed_root_ids,
                     "agent_paused": is_paused,
                     "next_step": res.next_step,
                     "remaining_steps": remaining_budget,
@@ -2057,6 +2181,7 @@ class StudioBackend:
                         "skills": active_skill_names,
                         "include_files": include_files,
                         "allow_web": allow_web,
+                        "allowed_root_ids": allowed_root_ids,
                         "allow_paid_api": allow_paid,
                         "language": language,
                         "steps": res.steps[-20:],
@@ -2194,6 +2319,17 @@ class StudioBackend:
             if "allow_web" in body:
                 allow_web = bool(allow_web and bool(body["allow_web"]))
 
+            # Enforce intersection of checkpoint external-folder scope & current live roots
+            ckpt_roots = self._normalize_allowed_root_ids(ckpt.get("allowed_root_ids")) if "allowed_root_ids" in ckpt else None
+            req_roots = self._normalize_allowed_root_ids(body.get("allowed_root_ids")) if "allowed_root_ids" in body else None
+            if ckpt_roots is not None and req_roots is not None:
+                req_set = set(req_roots)
+                allowed_root_ids = [r for r in ckpt_roots if r in req_set]
+            elif ckpt_roots is not None:
+                allowed_root_ids = ckpt_roots
+            else:
+                allowed_root_ids = req_roots
+
             accounts = {a.id: a for a in self.all_accounts()}
             acc = accounts.get(account_id)
             if not acc:
@@ -2205,6 +2341,9 @@ class StudioBackend:
                     raise ValueError("Canlı Agent devamı için açık kullanıcı onayı gerekli.")
                 if acc.is_paid_api and not allow_paid:
                     raise ValueError(f"Seçilen hesap ({acc.label}) ücretli API kullanıyor; ücretli API iznini işaretleyin.")
+            net_mode_res = self._enforce_network_mode(acc)
+            if net_mode_res in ("saver", "limit"):
+                allow_web = False
 
             base_prompt = str(ckpt.get("user_prompt") or "")
             if follow_up:
@@ -2284,6 +2423,7 @@ class StudioBackend:
                         language=language,
                         use_brain=use_brain,
                         allow_web=allow_web,
+                        allowed_root_ids=allowed_root_ids,
                         start_step=saved_next_step,
                     )
                     is_paused = res.stopped_reason == "paused"
@@ -2311,7 +2451,9 @@ class StudioBackend:
                         "agent_backups": res.backups,
                         "workspace_files": res.workspace_files,
                         "stopped_reason": res.stopped_reason,
-                        "agent_paused": is_paused,
+                        "use_brain": use_brain,
+                    "allowed_root_ids": allowed_root_ids,
+                    "agent_paused": is_paused,
                         "next_step": res.next_step,
                         "remaining_steps": new_remaining,
                         "resumed_from": target_id,
@@ -2331,6 +2473,7 @@ class StudioBackend:
                             "use_brain": use_brain,
                             "include_files": include_files,
                             "allow_web": allow_web,
+                            "allowed_root_ids": allowed_root_ids,
                             "skills": active_skill_names,
                             "steps": res.steps[-20:],
                             "scratchpad": res.scratchpad[-10:],
@@ -3933,6 +4076,17 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                     return
                 if path == "/api/mcp/servers":
                     self._send_json({"servers": backend.mcp.list_servers(), "presets": list(MCP_PRESETS)})
+                    return
+                if path == "/api/profile/export":
+                    if lan_mode:
+                        self._send_error_json("Güvenlik gereği profil yedeği yalnızca bilgisayardan (localhost) indirilebilir.", 403)
+                        return
+                    zip_bytes, zip_name = backend.export_safe_profile_zip()
+                    self.send_response(200)
+                    self._send_common_headers("application/zip", len(zip_bytes))
+                    self.send_header("Content-Disposition", f'attachment; filename="{zip_name}"')
+                    self.end_headers()
+                    self.wfile.write(zip_bytes)
                     return
                 if path.startswith("/api/attachments/"):
                     att_id = urllib.parse.unquote(path[len("/api/attachments/"):]).strip()
