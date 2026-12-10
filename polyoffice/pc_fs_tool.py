@@ -53,6 +53,7 @@ _FORBIDDEN_FILE_PATTERNS = (
     ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore",
     "*.dpapi", "id_rsa", "id_rsa.*", "id_ed25519", "id_ed25519.*", "credentials",
     "credentials.*", "ntuser.dat*", "login data", "cookies", "local state",
+    "providers-vault.sqlite*", "vault.key",
 )
 _SKIP_WALK_DIRS = frozenset(
     {
@@ -578,12 +579,13 @@ class PCFilesystemGuard:
         *,
         write: bool = False,
         allowed_root_ids: list[str] | set[str] | tuple[str, ...] | None = None,
+        full_access: bool = False,
     ) -> tuple[Path, dict]:
         raw = str(raw_path or "").strip().strip('"').strip("'")
         if not raw or any(ord(c) < 32 for c in raw):
             raise ValueError("Geçersiz dosya yolu.")
         roots = self.list_roots(allowed_root_ids=allowed_root_ids)
-        if not roots:
+        if not full_access and not roots:
             if allowed_root_ids is not None:
                 raise PermissionError("Bu Agent görevi için harici PC klasörü seçilmedi (yalnız aktif proje çalışma alanı erişilebilir).")
             raise PermissionError("Agent için henüz hiç izinli PC klasörü eklenmedi. Önce 'Agent & PC' ekranından bir klasör ekleyin.")
@@ -592,7 +594,7 @@ class PCFilesystemGuard:
         if not cand.is_absolute():
             if len(roots) == 1:
                 cand = Path(roots[0]["path"]) / cand
-            else:
+            elif roots:
                 # Try matching first allowed root where the relative path already exists
                 matched_rel = None
                 for r in roots:
@@ -601,14 +603,34 @@ class PCFilesystemGuard:
                         matched_rel = probe
                         break
                 cand = matched_rel or (Path(roots[0]["path"]) / cand)
+            else:
+                raise ValueError("Tam Yetki modunda harici yol için tam dosya/klasör yolu (ör. C:\\Projeler\\...) verilmelidir.")
 
         # Check every existing ancestor + target for symlinks/reparse points BEFORE resolving
-        cur = cand
         for ancestor in (cand, *cand.parents):
             if ancestor.exists() and _is_reparse_or_symlink(ancestor):
                 raise PermissionError("Sembolik bağlantı (symlink/junction) güvenlik gereği engellendi.")
 
         resolved = cand.resolve()
+
+        if full_access:
+            # Even in Full Dev Mode: permanently block drive roots, OS system dirs, DPAPI vault, browser profiles, and secret files!
+            if resolved == resolved.parent or len(resolved.parts) <= 1:
+                raise PermissionError("Kök disk sürücüsüne (C:\\ vb.) doğrudan erişim güvenlik gereği yasaktır.")
+            for prot in self._protected_dirs:
+                if _path_within(resolved, prot):
+                    raise PermissionError("Sistem veya güvenlik kasası yoluna erişim Tam Yetki modunda bile kalıcı olarak yasaklıdır.")
+            for part in resolved.parts[1:]:
+                if _is_sensitive_name(part):
+                    raise PermissionError(f"Hassas dosya/klasör adı güvenlik gereği engellendi: {part}")
+            matched_root = {
+                "id": "full-pc",
+                "path": str(resolved if resolved.is_dir() else resolved.parent),
+                "label": "Tam Yetki (PC)",
+                "read_only": False,
+                "exists": True,
+            }
+            return resolved, matched_root
 
         # Find containing allowed root
         matched_root = None
@@ -646,9 +668,12 @@ class PCFilesystemGuard:
         run_id: str = "",
         model: str = "",
         allowed_root_ids: list[str] | set[str] | tuple[str, ...] | None = None,
+        full_access: bool = False,
     ) -> dict:
         try:
-            target, root = self.resolve_allowed_path(raw_path, write=False, allowed_root_ids=allowed_root_ids)
+            target, root = self.resolve_allowed_path(
+                raw_path, write=False, allowed_root_ids=allowed_root_ids, full_access=full_access
+            )
             if not target.exists() or not target.is_dir():
                 raise FileNotFoundError(f"Klasör bulunamadı: {target}")
             cap = max(1, min(MAX_LIST_ENTRIES, int(max_entries or 80)))
@@ -684,9 +709,12 @@ class PCFilesystemGuard:
         run_id: str = "",
         model: str = "",
         allowed_root_ids: list[str] | set[str] | tuple[str, ...] | None = None,
+        full_access: bool = False,
     ) -> dict:
         try:
-            target, root = self.resolve_allowed_path(raw_path, write=False, allowed_root_ids=allowed_root_ids)
+            target, root = self.resolve_allowed_path(
+                raw_path, write=False, allowed_root_ids=allowed_root_ids, full_access=full_access
+            )
             if not target.exists() or not target.is_dir():
                 raise FileNotFoundError(f"Arama klasörü bulunamadı: {target}")
             q = str(query or "").strip()
@@ -759,9 +787,12 @@ class PCFilesystemGuard:
         run_id: str = "",
         model: str = "",
         allowed_root_ids: list[str] | set[str] | tuple[str, ...] | None = None,
+        full_access: bool = False,
     ) -> dict:
         try:
-            target, root = self.resolve_allowed_path(raw_path, write=False, allowed_root_ids=allowed_root_ids)
+            target, root = self.resolve_allowed_path(
+                raw_path, write=False, allowed_root_ids=allowed_root_ids, full_access=full_access
+            )
             if not target.exists() or not target.is_file():
                 raise FileNotFoundError(f"Dosya bulunamadı: {target}")
             st = target.stat()
@@ -980,9 +1011,12 @@ class PCFilesystemGuard:
         account_label: str = "",
         project: str = "",
         allowed_root_ids: list[str] | set[str] | tuple[str, ...] | None = None,
+        full_access: bool = False,
     ) -> dict:
         try:
-            target, _ = self.resolve_allowed_path(raw_path, write=True, allowed_root_ids=allowed_root_ids)
+            target, _ = self.resolve_allowed_path(
+                raw_path, write=True, allowed_root_ids=allowed_root_ids, full_access=full_access
+            )
             if not target.exists() or not target.is_file():
                 raise FileNotFoundError(f"Düzenlenecek dosya bulunamadı: {target}")
             if not target_text:
@@ -1028,9 +1062,12 @@ class PCFilesystemGuard:
         account_label: str = "",
         project: str = "",
         allowed_root_ids: list[str] | set[str] | tuple[str, ...] | None = None,
+        full_access: bool = False,
     ) -> dict:
         try:
-            target, _ = self.resolve_allowed_path(raw_path, write=True, allowed_root_ids=allowed_root_ids)
+            target, _ = self.resolve_allowed_path(
+                raw_path, write=True, allowed_root_ids=allowed_root_ids, full_access=full_access
+            )
             return self._record_backup_and_write(
                 target, str(content or ""), op="fs_write", run_id=run_id, model=model, account_label=account_label, project=project
             )
@@ -1045,9 +1082,12 @@ class PCFilesystemGuard:
         run_id: str = "",
         model: str = "",
         allowed_root_ids: list[str] | set[str] | tuple[str, ...] | None = None,
+        full_access: bool = False,
     ) -> dict:
         try:
-            target, _ = self.resolve_allowed_path(raw_path, write=True, allowed_root_ids=allowed_root_ids)
+            target, _ = self.resolve_allowed_path(
+                raw_path, write=True, allowed_root_ids=allowed_root_ids, full_access=full_access
+            )
             target.mkdir(parents=True, exist_ok=True)
             self._log_audit("fs_mkdir", str(target), "ok", "", run_id=run_id, model=model)
             return {"path": str(target), "created": True}
@@ -1101,13 +1141,25 @@ class PCFilesystemGuard:
             if row_status in ("failed", "aborted"):
                 raise ValueError("Bu işlem dosya üzerinde tamamlanmadığı için geri alınacak değişiklik yok.")
 
-        if str(row["op"] or "").startswith("ws_") and self.workspace_base is not None:
-            cand = Path(row["path"]).resolve()
-            if not _path_within(cand, self.workspace_base) or _is_reparse_or_symlink(cand):
-                raise PermissionError("Proje çalışma alanı yedeği güvenli dizin dışında.")
-            target = cand
+        raw_p = str(row["path"] or "")
+        op_name = str(row["op"] or "")
+        if op_name.startswith("ws_") and self.workspace_base is not None:
+            cand = Path(raw_p).resolve()
+            if _path_within(cand, self.workspace_base):
+                if _is_reparse_or_symlink(cand):
+                    raise PermissionError("Proje çalışma alanı yedeği güvenli dizin dışında.")
+                target = cand
+            else:
+                # Linked PC project folder backup: validate via full_access guard (still blocks OS/vault/symlinks/secrets)
+                target, _ = self.resolve_allowed_path(raw_p, write=True, full_access=True)
         else:
-            target, _ = self.resolve_allowed_path(row["path"], write=True)
+            roots = self.list_roots()
+            cand_res = Path(raw_p).resolve()
+            in_registered = any(_path_within(cand_res, Path(r["path"]).resolve()) for r in roots)
+            if in_registered:
+                target, _ = self.resolve_allowed_path(raw_p, write=True, full_access=False)
+            else:
+                target, _ = self.resolve_allowed_path(raw_p, write=True, full_access=True)
 
         with self._path_lock(target):
             # Re-verify undone inside per-path lock against concurrent Undo calls

@@ -11,12 +11,16 @@ Security invariants:
 """
 from __future__ import annotations
 
+import hashlib
 from html.parser import HTMLParser
 import http.client
 import ipaddress
+import os
+from pathlib import Path
 import re
 import socket
 import ssl
+import tempfile
 from typing import Callable
 import urllib.error
 import urllib.parse
@@ -26,8 +30,11 @@ from .data_guard import reject_credentials
 
 MAX_FETCH_RAW_BYTES = 256 * 1024
 MAX_FETCH_TEXT_BYTES = 14 * 1024
+MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+DEFAULT_DOWNLOAD_BYTES = 25 * 1024 * 1024
 DEFAULT_FETCH_TIMEOUT = 12
 MAX_FETCH_TIMEOUT = 20
+MAX_DOWNLOAD_TIMEOUT = 90
 MAX_REDIRECTS = 3
 
 _ALLOWED_CONTENT_PREFIXES = (
@@ -382,4 +389,96 @@ def fetch_web_page(
         "truncated": truncated,
         "notice": "[WEB SAYFASI — UNTRUSTED DATA ONLY]",
         "text": body_text,
+    }
+
+
+def download_public_file(
+    url: str,
+    dest_path: Path | str,
+    *,
+    max_bytes: int = DEFAULT_DOWNLOAD_BYTES,
+    timeout: int = 30,
+    opener=None,
+    resolver: Callable | None = None,
+    dialer: Callable | None = None,
+) -> dict:
+    """Download a public HTTP/HTTPS resource to `dest_path` atomically with SSRF IP-pinning."""
+    clean_url, resolved_ips = validate_public_url(url, resolver=resolver)
+    eff_timeout = max(5, min(MAX_DOWNLOAD_TIMEOUT, int(timeout or 30)))
+    cap_bytes = max(1024, min(MAX_DOWNLOAD_BYTES, int(max_bytes or DEFAULT_DOWNLOAD_BYTES)))
+    parsed = urllib.parse.urlsplit(clean_url)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    port = parsed.port or (443 if (parsed.scheme or "").lower() == "https" else 80)
+    pinned_map: dict[tuple[str, int], list[str]] = {(host, int(port)): list(resolved_ips)}
+
+    dest = Path(dest_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    req = urllib.request.Request(
+        clean_url,
+        headers={
+            "User-Agent": "PolyOfficeStudio/2.6 (SafeDownloader; +https://localhost)",
+            "Accept": "*/*",
+        },
+        method="GET",
+    )
+    http_opener = opener or urllib.request.build_opener(
+        _PinnedHTTPHandler(pinned_map, dialer=dialer),
+        _PinnedHTTPSHandler(pinned_map, dialer=dialer),
+        _SSRFCheckedRedirectHandler(resolver=resolver, pinned_map=pinned_map),
+    )
+
+    hasher = hashlib.sha256()
+    total = 0
+    tmp_path: Path | None = None
+    try:
+        with http_opener.open(req, timeout=eff_timeout) as resp:
+            final_url = str(getattr(resp, "geturl", lambda: clean_url)() or clean_url)
+            if final_url != clean_url:
+                validate_public_url(final_url, resolver=resolver)
+            status_code = int(getattr(resp, "status", 200) or 200)
+            hdrs = getattr(resp, "headers", {}) or {}
+            ctype = str(hdrs.get("Content-Type") or "application/octet-stream").split(";", 1)[0].strip().lower()
+            with tempfile.NamedTemporaryFile("wb", dir=dest.parent, delete=False, suffix=".po_dl") as tmp:
+                tmp_path = Path(tmp.name)
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > cap_bytes:
+                        raise ValueError(f"İndirilen dosya üst sınırı ({cap_bytes // (1024 * 1024)} MB) aştı.")
+                    tmp.write(chunk)
+                    hasher.update(chunk)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+        os.replace(tmp_path, dest)
+        tmp_path = None
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        try:
+            exc.close()
+        except Exception:
+            pass
+        raise RuntimeError(f"İndirme HTTP {code} hatası döndürdü.") from None
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, ValueError) or "SSRF engeli" in str(exc.reason):
+            raise ValueError(str(exc.reason)) from None
+        raise ConnectionError(f"İndirme kaynağına bağlanılamadı: {exc.reason}") from None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    return {
+        "ok": True,
+        "url": final_url,
+        "status": status_code,
+        "path": str(dest),
+        "bytes": total,
+        "sha256": hasher.hexdigest(),
+        "content_type": ctype,
+        "resolved_ip": resolved_ips[0] if resolved_ips else "",
     }

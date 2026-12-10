@@ -12,7 +12,9 @@ Why model-agnostic:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import fnmatch
 import json
+import os
 from pathlib import Path
 import re
 import threading
@@ -24,12 +26,25 @@ from .budget_guard import AccountProfile, ExecutionConsent
 from .data_guard import reject_credentials
 from .mcp_client import MCPRegistry
 from .memory_store import MEMORY_FENCE_NOTICE
-from .pc_fs_tool import PCFilesystemGuard
+from .pc_fs_tool import (
+    MAX_READ_BYTES,
+    MAX_SEARCH_FILES,
+    MAX_SEARCH_HITS,
+    PCFilesystemGuard,
+    _SKIP_WALK_DIRS,
+    _is_reparse_or_symlink,
+    _is_sensitive_name,
+)
 from .providers.base import ProviderCancelledError, TurnEvent, TurnRequest
 from .providers.registry import ProviderRegistry
-from .safe_cmd_tool import run_bounded_argv, run_git_readonly, validate_safe_command
+from .safe_cmd_tool import run_bounded_argv, run_developer_command, run_git_readonly, validate_safe_command
 from .second_brain import BRAIN_FENCE_NOTICE, SecondBrain
-from .web_fetch_tool import fetch_web_page
+from .web_fetch_tool import download_public_file, fetch_web_page
+
+_MUTATING_TOOLS = frozenset({
+    "ws_write", "ws_edit", "ws_mkdir", "ws_delete",
+    "fs_write", "fs_edit", "fs_mkdir", "web_download",
+})
 
 DEFAULT_MAX_STEPS = 16
 HARD_MAX_STEPS = 60
@@ -164,10 +179,20 @@ class AgentToolRegistry:
         allow_web: bool = False,
         allow_cmd: bool = False,
         allowed_root_ids: list[str] | None = None,
+        full_access: bool = False,
+        read_only_tools: bool = False,
     ) -> str:
         roots = self.pc_fs.list_roots(allowed_root_ids=allowed_root_ids)
         is_en = (language or "tr").lower().startswith("en")
-        if roots:
+        if full_access:
+            roots_lines = (
+                "  - ⚡ FULL DESKTOP ACCESS ENABLED: You can access ANY user PC folder directly via full path in `fs_*` (OS system folders, browser profiles, `.ssh` and vault remain protected; every write takes an automatic SHA-256 Undo backup)."
+                if is_en
+                else "  - ⚡ TAM YETKİ (MASAÜSTÜ GELİŞTİRİCİ MODU) AÇIK: `fs_*` araçlarıyla bilgisayarındaki herhangi bir kullanıcı klasörüne doğrudan tam yol vererek erişebilirsin (Windows sistem klasörleri, tarayıcı profilleri, `.ssh` ve şifre kasası korunur; her düzenlemede otomatik SHA-256 Geri Al yedeği alınır)."
+            )
+            if roots:
+                roots_lines += "\n" + "\n".join(f"  - [Kısayol] {r['label']}: {r['path']}" for r in roots)
+        elif roots:
             roots_lines = "\n".join(
                 f"  - {r['label']}: {r['path']} ({'READ-ONLY' if r['read_only'] else 'READ+WRITE · Auto-Backup'})"
                 if is_en
@@ -183,38 +208,67 @@ class AgentToolRegistry:
 
         ws_block = ""
         if self.workspace is not None:
+            linked_dir = None
+            if hasattr(self.workspace, "linked_path"):
+                try:
+                    linked_dir = self.workspace.linked_path(project)
+                except Exception:
+                    linked_dir = None
             try:
                 ws_entries = self.workspace.entries(project)
-                ws_preview = ", ".join(p + ("/" if d else "") for p, d in ws_entries[:25]) or ("(empty)" if is_en else "(boş)")
+                ws_preview = ", ".join(p + ("/" if d else "") for p, d in ws_entries[:30]) or ("(empty)" if is_en else "(boş)")
             except Exception:
                 ws_preview = ""
+            linked_note_en = f" (Linked PC Repo: `{linked_dir}`)" if linked_dir else ""
+            linked_note_tr = f" (Bağlı PC Klasörü: `{linked_dir}`)" if linked_dir else ""
             if is_en:
+                ws_mut_en = (
+                    ""
+                    if read_only_tools
+                    else (
+                        '4. `ws_write` — args: `{"path":"src/main.py","content":"<full content>"}` — Create or update a project file (auto-creates parent dirs & Undo backup).\n'
+                        '5. `ws_edit` — args: `{"path":"src/main.py","target":"<old text>","replacement":"<new text>","replace_all":false}` — Targeted edit inside a project file (Undo backup).\n'
+                        '6. `ws_mkdir` — args: `{"path":"src/utils"}` — Create a folder inside the project workspace.\n'
+                        '7. `ws_delete` — args: `{"path":"old.py"}` — Delete a project file (creates Undo backup first).\n'
+                    )
+                )
                 ws_block = (
-                    "\nProject Workspace Tools (develop directly inside the active project — 1-click Undo enabled):\n"
-                    '1. `ws_list` — args: `{}` — List all files & folders inside the active project workspace.\n'
-                    '2. `ws_read` — args: `{"path":"src/main.py","start_line":1,"end_line":220}` — Read a project file.\n'
-                    '3. `ws_write` — args: `{"path":"src/main.py","content":"<full content>"}` — Create or update a project file (auto-creates parent dirs & Undo backup).\n'
-                    '4. `ws_edit` — args: `{"path":"src/main.py","target":"<old text>","replacement":"<new text>","replace_all":false}` — Targeted edit inside a project file (Undo backup).\n'
-                    '5. `ws_mkdir` — args: `{"path":"src/utils"}` — Create a folder inside the project workspace.\n'
-                    '6. `ws_delete` — args: `{"path":"old.py"}` — Delete a project file (creates Undo backup first).\n'
-                    f"Active Project Workspace Files: {ws_preview}\n"
+                    f"\nProject Workspace Tools{linked_note_en}:\n"
+                    '1. `ws_list` — args: `{"path":"","max_entries":120}` — List files & folders inside the active project workspace (or a subfolder).\n'
+                    '2. `ws_search` — args: `{"query":"<text>","glob":"*","max_hits":35}` — Search filenames and text across the active project workspace.\n'
+                    '3. `ws_read` — args: `{"path":"src/main.py","start_line":1,"end_line":220}` — Read a project file.\n'
+                    + ws_mut_en
+                    + f"Active Project Workspace Preview: {ws_preview}\n"
                 )
             else:
+                ws_mut_tr = (
+                    ""
+                    if read_only_tools
+                    else (
+                        '4. `ws_write` — args: `{"path":"src/main.py","content":"<tam içerik>"}` — Proje içinde yeni dosya oluştur veya üzerine yaz (üst klasörleri otomatik açar ve Geri Al yedeği alır).\n'
+                        '5. `ws_edit` — args: `{"path":"src/main.py","target":"<eski metin>","replacement":"<yeni metin>","replace_all":false}` — Proje dosyasında hedefli düzenleme yap (Geri Al yedeği alır).\n'
+                        '6. `ws_mkdir` — args: `{"path":"src/utils"}` — Proje içinde klasör oluştur.\n'
+                        '7. `ws_delete` — args: `{"path":"old.py"}` — Proje dosyasını yedekleyip sil.\n'
+                    )
+                )
                 ws_block = (
-                    "\nProje İçi Geliştirme Araçları (aktif proje içinde doğrudan dosya oluştur/düzenle — 1-tık Geri Al destekli):\n"
-                    '1. `ws_list` — args: `{}` — Aktif projedeki tüm dosya ve klasörleri listele.\n'
-                    '2. `ws_read` — args: `{"path":"src/main.py","start_line":1,"end_line":220}` — Proje dosyasından satır oku.\n'
-                    '3. `ws_write` — args: `{"path":"src/main.py","content":"<tam içerik>"}` — Proje içinde yeni dosya oluştur veya üzerine yaz (üst klasörleri otomatik açar ve Geri Al yedeği alır).\n'
-                    '4. `ws_edit` — args: `{"path":"src/main.py","target":"<eski metin>","replacement":"<yeni metin>","replace_all":false}` — Proje dosyasında hedefli düzenleme yap (Geri Al yedeği alır).\n'
-                    '5. `ws_mkdir` — args: `{"path":"src/utils"}` — Proje içinde klasör oluştur.\n'
-                    '6. `ws_delete` — args: `{"path":"old.py"}` — Proje dosyasını yedekleyip sil.\n'
-                    f"Aktif Proje Çalışma Alanı Dosyaları: {ws_preview}\n"
+                    f"\nProje İçi Geliştirme Araçları{linked_note_tr}:\n"
+                    '1. `ws_list` — args: `{"path":"","max_entries":120}` — Aktif projedeki (veya alt klasördeki) dosya ve klasörleri listele.\n'
+                    '2. `ws_search` — args: `{"query":"<metin>","glob":"*","max_hits":35}` — Aktif proje dosyalarında dosya adı ve içerik ara.\n'
+                    '3. `ws_read` — args: `{"path":"src/main.py","start_line":1,"end_line":220}` — Proje dosyasından satır oku.\n'
+                    + ws_mut_tr
+                    + f"Aktif Proje Çalışma Alanı Önizlemesi: {ws_preview}\n"
                 )
 
         enabled_mcp = [s for s in (self.mcp.list_servers() if self.mcp else []) if s.get("enabled", True)]
         if is_en:
             web_line_en = (
                 '18. `web_fetch` — args: `{"url":"https://..."}` — Read-only SSRF-protected web page text reader (public HTTP/HTTPS only).\n'
+                + (
+                    '18b. `web_download` — args: `{"url":"https://...","path":"downloads/file.ext"}` — Download a public HTTP/HTTPS file into the active project workspace or allowed PC path (SSRF-protected, SHA-256 verified).\n'
+                    if not read_only_tools
+                    else ""
+                )
                 if allow_web
                 else ""
             )
@@ -238,6 +292,24 @@ class AgentToolRegistry:
                 if use_brain
                 else "(Second Brain is DISABLED for this task — do not attempt to read or write Second Brain memory notes.)\n\n"
             )
+            fs_mut_en = (
+                ""
+                if read_only_tools
+                else (
+                    '11. `fs_edit` — args: `{"path":"<file>","target":"<old>","replacement":"<new>","replace_all":false}` — Edit external file (auto Undo backup).\n'
+                    '12. `fs_write` — args: `{"path":"<file>","content":"<full content>"}` — Write external file (auto Undo backup).\n'
+                    '13. `fs_mkdir` — args: `{"path":"<folder>"}` — Create external subfolder.\n'
+                )
+            )
+            cmd_line_en = (
+                (
+                    '14. `cmd_run` — args: `{"command":"<any dev command: python, pytest, pip, npm, git, curl, scripts>","cwd":"workspace|<dir>","timeout":60}` — FULL DEV MODE developer command runner (network & installs enabled; catastrophic OS wipes blocked).\n'
+                    if (full_access and not read_only_tools)
+                    else '14. `cmd_run` — args: `{"command":"python -m unittest ...","cwd":"workspace|<allowed_dir>","timeout":25}` — Run allowlisted test/lint/build/syntax checks (`python -m unittest/pytest/py_compile`, `pytest`, `node --check/--test`, `npm test`, `dotnet/cargo/go test|build`). Never runs destructive shell commands.\n'
+                )
+                if allow_cmd
+                else '(Command execution `cmd_run` is DISABLED for this task.)\n'
+            )
             return (
                 "## AVAILABLE TOOLS (PolyOffice Universal Agent Protocol)\n"
                 "To invoke a tool, output ONLY the following block (one tool per step):\n"
@@ -250,32 +322,31 @@ class AgentToolRegistry:
                 '8. `fs_list` — args: `{"path":"<folder>","max_entries":80}` — List external folder contents.\n'
                 '9. `fs_search` — args: `{"path":"<folder>","query":"<text>","glob":"*"}` — Search files & text.\n'
                 '10. `fs_read` — args: `{"path":"<file>","start_line":1,"end_line":220}` — Read external file lines.\n'
-                '11. `fs_edit` — args: `{"path":"<file>","target":"<old>","replacement":"<new>","replace_all":false}` — Edit external file (auto Undo backup).\n'
-                '12. `fs_write` — args: `{"path":"<file>","content":"<full content>"}` — Write external file (auto Undo backup).\n'
-                '13. `fs_mkdir` — args: `{"path":"<folder>"}` — Create external subfolder.\n'
-                + (
-                    '14. `cmd_run` — args: `{"command":"python -m unittest ...","cwd":"workspace|<allowed_dir>","timeout":25}` — Run allowlisted test/lint/build/syntax checks (`python -m unittest/pytest/py_compile`, `pytest`, `node --check/--test`, `npm test`, `dotnet/cargo/go test|build`). Never runs destructive shell commands.\n'
-                    if allow_cmd
-                    else '(Command execution `cmd_run` is DISABLED for this task.)\n'
-                )
+                + fs_mut_en
+                + cmd_line_en
                 + '15. `git_status` — args: `{"path":"workspace|<allowed_dir>"}` — Read-only git branch & changed files status.\n'
                 '16. `git_diff` — args: `{"path":"workspace|<allowed_dir>","file":"","staged":false}` — Read-only git diff (bounded).\n'
                 '17. `git_log` — args: `{"path":"workspace|<allowed_dir>","limit":8}` — Read-only recent git commits.\n'
                 + web_line_en
                 + mcp_lines_en
                 + brain_lines
-                + f"Allowlisted External PC Folders:\n{roots_lines}\n"
+                + f"External PC Access Scope:\n{roots_lines}\n"
                 + f"Active Project: {project}\n\n"
                 + "Rules:\n"
-                "- When asked to create/edit/build files in the project, use `ws_write`/`ws_edit`/`ws_read` directly!\n"
+                "- When inspecting or building files in the project, use `ws_list`/`ws_search`/`ws_read` (and `ws_write`/`ws_edit` if permitted) directly!\n"
                 "- After editing code, run `cmd_run` (e.g. `python -m unittest` or `node --check`) to verify your changes actually work!\n"
                 "- Always read an existing file (`ws_read`/`fs_read`) before editing it.\n"
                 "- Never touch credentials or system files.\n"
-                "- When finished, reply WITHOUT `<<<TOOL_CALL>>>` in crisp, clear English Markdown summarizing what you built or changed."
+                "- When finished, reply WITHOUT `<<<TOOL_CALL>>>` in crisp, clear English Markdown summarizing what you verified or changed."
             )
 
         web_line_tr = (
             '18. `web_fetch` — args: `{"url":"https://..."}` — Salt-okunur, SSRF korumalı web sayfası metin okuyucu (yalnızca genel HTTP/HTTPS).\n'
+            + (
+                '18b. `web_download` — args: `{"url":"https://...","path":"downloads/dosya.ext"}` — Genel HTTP/HTTPS dosyasını aktif projeye veya izinli PC yoluna indir (SSRF korumalı, SHA-256 doğrulamalı).\n'
+                if not read_only_tools
+                else ""
+            )
             if allow_web
             else ""
         )
@@ -299,6 +370,24 @@ class AgentToolRegistry:
             if use_brain
             else "(Bu görev için 2. Beyin KAPALI — hafıza notlarını okuma veya kaydetme araçları devre dışıdır.)\n\n"
         )
+        fs_mut_tr = (
+            ""
+            if read_only_tools
+            else (
+                '11. `fs_edit` — args: `{"path":"<dosya>","target":"<eski metin>","replacement":"<yeni metin>","replace_all":false}` — Harici dosyada hedefli düzenleme yap (otomatik Geri Al yedeği).\n'
+                '12. `fs_write` — args: `{"path":"<dosya>","content":"<tam içerik>"}` — Harici dosya oluştur/yaz (otomatik Geri Al yedeği).\n'
+                '13. `fs_mkdir` — args: `{"path":"<klasör>"}` — Harici alt klasör oluştur.\n'
+            )
+        )
+        cmd_line_tr = (
+            (
+                '14. `cmd_run` — args: `{"command":"<geliştirici komutu: python, pytest, pip, npm, git, curl, script>","cwd":"workspace|<klasör>","timeout":60}` — TAM YETKİ geliştirici komut çalıştırıcı (ağ ve paket kurulumu açık; yıkıcı OS/kasa komutları engelli).\n'
+                if (full_access and not read_only_tools)
+                else '14. `cmd_run` — args: `{"command":"python -m unittest ...","cwd":"workspace|<izinli_klasör>","timeout":25}` — İzinli test/derleme/sözdizimi komutlarını çalıştır (`python -m unittest/pytest/py_compile`, `pytest`, `node --check/--test`, `npm test`, `dotnet/cargo/go test|build`). Yıkıcı kabuk komutları engellidir.\n'
+            )
+            if allow_cmd
+            else '(Bu görev için komut çalıştırma `cmd_run` KAPALIDIR.)\n'
+        )
         return (
             "## KULLANABİLECEĞİN ARAÇLAR (PolyOffice Evrensel Agent Protokolü)\n"
             "Bir araç çalıştırmak istediğinde YALNIZCA aşağıdaki bloğu döndür (tek adımda tek araç):\n"
@@ -311,31 +400,32 @@ class AgentToolRegistry:
             '8. `fs_list` — args: `{"path":"<klasör>","max_entries":80}` — Harici klasör içeriğini listele.\n'
             '9. `fs_search` — args: `{"path":"<klasör>","query":"<metin>","glob":"*"}` — Dosya adı ve içerik ara.\n'
             '10. `fs_read` — args: `{"path":"<dosya>","start_line":1,"end_line":220}` — Harici dosyadan satır oku.\n'
-            '11. `fs_edit` — args: `{"path":"<dosya>","target":"<eski metin>","replacement":"<yeni metin>","replace_all":false}` — Harici dosyada hedefli düzenleme yap (otomatik Geri Al yedeği).\n'
-            '12. `fs_write` — args: `{"path":"<dosya>","content":"<tam içerik>"}` — Harici dosya oluştur/yaz (otomatik Geri Al yedeği).\n'
-            '13. `fs_mkdir` — args: `{"path":"<klasör>"}` — Harici alt klasör oluştur.\n'
-            + (
-                '14. `cmd_run` — args: `{"command":"python -m unittest ...","cwd":"workspace|<izinli_klasör>","timeout":25}` — İzinli test/derleme/sözdizimi komutlarını çalıştır (`python -m unittest/pytest/py_compile`, `pytest`, `node --check/--test`, `npm test`, `dotnet/cargo/go test|build`). Yıkıcı kabuk komutları engellidir.\n'
-                if allow_cmd
-                else '(Bu görev için komut çalıştırma `cmd_run` KAPALIDIR.)\n'
-            )
+            + fs_mut_tr
+            + cmd_line_tr
             + '15. `git_status` — args: `{"path":"workspace|<izinli_klasör>"}` — Salt-okunur Git dal ve değişen dosya durumu.\n'
             '16. `git_diff` — args: `{"path":"workspace|<izinli_klasör>","file":"","staged":false}` — Salt-okunur Git fark (diff) çıktısı.\n'
             '17. `git_log` — args: `{"path":"workspace|<izinli_klasör>","limit":8}` — Salt-okunur son Git commit geçmişi.\n'
             + web_line_tr
             + mcp_lines_tr
             + brain_lines_tr
-            + f"İzinli Harici PC Klasörleri:\n{roots_lines}\n"
+            + f"Harici PC Erişim Kapsamı:\n{roots_lines}\n"
             + f"Aktif Proje: {project}\n\n"
             + "Kurallar:\n"
-            "- Kullanıcı aktif projede dosya oluşturmanı veya geliştirme yapmanı istediğinde doğrudan `ws_write`, `ws_edit`, `ws_read`, `ws_list` araçlarını kullan.\n"
+            "- Aktif projede inceleme veya geliştirme yaparken doğrudan `ws_list`, `ws_search`, `ws_read` (ve yetkin varsa `ws_write`, `ws_edit`) araçlarını kullan.\n"
             "- Kod yazdıktan veya düzenledikten sonra mümkünse `cmd_run` ile test/sözdizimi doğrulaması yapıp sonucunu gerçek kanıtla raporla.\n"
             "- Mevcut bir dosyayı düzenlemeden önce mutlaka `ws_read` veya `fs_read` ile güncel içeriğini oku.\n"
-            "- Yalnızca proje çalışma alanı ve izinli klasörler içinde çalış; sistem/şifre dosyalarına dokunma.\n"
-            "- Görev tamamlandığında `<<<TOOL_CALL>>>` bloğu OLMADAN, yaptığın değişiklikleri ve sonucu net Türkçe Markdown ile raporla."
+            "- Sistem ve şifre kasası dosyalarına dokunma.\n"
+            "- Görev tamamlandığında `<<<TOOL_CALL>>>` bloğu OLMADAN, bulgularını/değişikliklerini net Türkçe Markdown ile raporla."
         )
 
-    def _resolve_exec_dir(self, raw_dir: str, project: str, *, allowed_root_ids: list[str] | None = None) -> Path:
+    def _resolve_exec_dir(
+        self,
+        raw_dir: str,
+        project: str,
+        *,
+        allowed_root_ids: list[str] | None = None,
+        full_access: bool = False,
+    ) -> Path:
         raw = str(raw_dir or "").strip()
         if not raw or raw.lower() in ("workspace", "project", "."):
             if self.workspace is None:
@@ -343,7 +433,9 @@ class AgentToolRegistry:
             ws_dir = self.workspace.root(project).resolve()
             ws_dir.mkdir(parents=True, exist_ok=True)
             return ws_dir
-        target, _ = self.pc_fs.resolve_allowed_path(raw, write=False, allowed_root_ids=allowed_root_ids)
+        target, _ = self.pc_fs.resolve_allowed_path(
+            raw, write=False, allowed_root_ids=allowed_root_ids, full_access=full_access
+        )
         if not target.is_dir():
             raise ValueError(f"Çalışma dizini bulunamadı veya klasör değil: {target}")
         return target
@@ -361,21 +453,125 @@ class AgentToolRegistry:
         allow_web: bool = False,
         allow_cmd: bool = False,
         allowed_root_ids: list[str] | None = None,
+        full_access: bool = False,
+        read_only_tools: bool = False,
         cancel_event: threading.Event | None = None,
     ) -> tuple[bool, dict, str]:
         """Run one validated tool call. Returns `(ok, result_dict, short_human_summary)`."""
         t = (tool or "").strip().lower()
         a = args if isinstance(args, dict) else {}
+        if read_only_tools and t in _MUTATING_TOOLS:
+            self.pc_fs._log_audit(t, str(a.get("path") or ""), "denied", "read_only_tools=True", run_id=run_id, model=model)
+            return (
+                False,
+                {"error": f"Salt-okunur rol sınırından dolayı '{t}' yazma aracı kapalıdır; yalnızca inceleme ve doğrulama araçlarını kullanın."},
+                f"Engellendi: Salt-okunur rolde '{t}' kapalı.",
+            )
         try:
             # --- Active Project Workspace Tools (in-project AI development) ---
             if t == "ws_list":
                 if self.workspace is None:
                     raise ValueError("Proje çalışma alanı kullanılamıyor.")
-                entries = [
-                    {"path": rel, "is_dir": is_dir}
-                    for rel, is_dir in self.workspace.entries(project)[:200]
-                ]
-                return True, {"project": project, "entries": entries}, f"Proje dosyaları listelendi ({len(entries)} öğe)"
+                sub = str(a.get("path") or "").strip().replace("\\", "/").strip("/")
+                cap = max(1, min(300, int(a.get("max_entries") or 200)))
+                if sub:
+                    _, sub_target = self._ws_prepare_target(project, sub, create_parents=False)
+                    if not sub_target.exists() or not sub_target.is_dir():
+                        raise FileNotFoundError(f"Proje alt klasörü bulunamadı: {sub}")
+                    entries = []
+                    for child in sorted(sub_target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+                        if _is_sensitive_name(child.name) or _is_reparse_or_symlink(child):
+                            continue
+                        if child.is_dir() and child.name.lower() in _SKIP_WALK_DIRS:
+                            continue
+                        entries.append({"path": f"{sub}/{child.name}", "is_dir": child.is_dir()})
+                        if len(entries) >= cap:
+                            break
+                else:
+                    entries = [
+                        {"path": rel, "is_dir": is_dir}
+                        for rel, is_dir in self.workspace.entries(project)[:cap]
+                    ]
+                linked = str(self.workspace.linked_path(project) or "") if hasattr(self.workspace, "linked_path") else ""
+                return (
+                    True,
+                    {"project": project, "linked_path": linked, "entries": entries},
+                    f"Proje dosyaları listelendi ({len(entries)} öğe)",
+                )
+
+            if t == "ws_search":
+                if self.workspace is None:
+                    raise ValueError("Proje çalışma alanı kullanılamıyor.")
+                q = str(a.get("query") or "").strip()
+                if not q:
+                    raise ValueError("Arama metni (query) boş olamaz.")
+                q_low = q.lower()
+                pat = str(a.get("glob") or a.get("glob_pattern") or "*").strip() or "*"
+                cap = max(1, min(MAX_SEARCH_HITS, int(a.get("max_hits") or 35)))
+                ws_root = self.workspace.root(project).resolve()
+                sub = str(a.get("path") or "").strip().replace("\\", "/").strip("/")
+                if sub:
+                    _, search_root = self._ws_prepare_target(project, sub, create_parents=False)
+                else:
+                    search_root = ws_root
+                if not search_root.exists() or not search_root.is_dir():
+                    raise FileNotFoundError(f"Arama klasörü bulunamadı: {sub or '.'}")
+                hits = []
+                scanned = 0
+                for dirpath, dirnames, filenames in os.walk(search_root):
+                    dirnames[:] = [
+                        d for d in sorted(dirnames)
+                        if d.lower() not in _SKIP_WALK_DIRS
+                        and not _is_sensitive_name(d)
+                        and not _is_reparse_or_symlink(Path(dirpath) / d)
+                    ]
+                    for fname in sorted(filenames):
+                        if _is_sensitive_name(fname) or not fnmatch.fnmatch(fname.lower(), pat.lower()):
+                            continue
+                        fpath = Path(dirpath) / fname
+                        if _is_reparse_or_symlink(fpath):
+                            continue
+                        scanned += 1
+                        if scanned > MAX_SEARCH_FILES:
+                            break
+                        try:
+                            rel_p = fpath.resolve().relative_to(ws_root).as_posix()
+                        except ValueError:
+                            continue
+                        if q_low in fname.lower() or q_low in rel_p.lower():
+                            hits.append({"path": rel_p, "line": 0, "match": f"[dosya adı] {rel_p}"})
+                            if len(hits) >= cap:
+                                break
+                        try:
+                            st = fpath.stat()
+                            if st.st_size > MAX_READ_BYTES:
+                                continue
+                            raw_b = fpath.read_bytes()
+                            if b"\x00" in raw_b[:4096]:
+                                continue
+                            text = raw_b.decode("utf-8", errors="ignore")
+                        except OSError:
+                            continue
+                        for idx, line in enumerate(text.splitlines(), 1):
+                            if q_low in line.lower():
+                                snippet = line.strip()[:200]
+                                try:
+                                    reject_credentials(snippet)
+                                except ValueError:
+                                    snippet = "[hassas satır gizlendi]"
+                                hits.append({"path": rel_p, "line": idx, "match": snippet})
+                                if len(hits) >= cap:
+                                    break
+                        if len(hits) >= cap:
+                            break
+                    if len(hits) >= cap or scanned > MAX_SEARCH_FILES:
+                        break
+                self.pc_fs._log_audit("ws_search", str(search_root), "ok", f"q={q[:40]} hits={len(hits)}", run_id=run_id, model=model)
+                return (
+                    True,
+                    {"project": project, "query": q, "scanned_files": scanned, "hits": hits},
+                    f"Proje içi '{q}' araması: {len(hits)} eşleşme ({scanned} dosya)",
+                )
 
             if t == "ws_read":
                 clean, _ = self._ws_prepare_target(project, str(a.get("path") or ""), create_parents=False)
@@ -461,7 +657,11 @@ class AgentToolRegistry:
 
             if t == "fs_roots":
                 roots = self.pc_fs.list_roots(allowed_root_ids=allowed_root_ids)
-                return True, {"roots": roots}, f"{len(roots)} izinli klasör listelendi"
+                return (
+                    True,
+                    {"roots": roots, "full_access": bool(full_access)},
+                    f"{len(roots)} izinli klasör" + (" · ⚡ Tam Yetki açık" if full_access else " listelendi"),
+                )
 
             if t == "fs_list":
                 res = self.pc_fs.list_dir(
@@ -470,6 +670,7 @@ class AgentToolRegistry:
                     run_id=run_id,
                     model=model,
                     allowed_root_ids=allowed_root_ids,
+                    full_access=full_access,
                 )
                 return True, res, f"{res['path']} ({len(res['entries'])} öğe)"
 
@@ -482,6 +683,7 @@ class AgentToolRegistry:
                     run_id=run_id,
                     model=model,
                     allowed_root_ids=allowed_root_ids,
+                    full_access=full_access,
                 )
                 return True, res, f"'{res['query']}' için {len(res['hits'])} eşleşme ({res['scanned_files']} dosya)"
 
@@ -493,6 +695,7 @@ class AgentToolRegistry:
                     run_id=run_id,
                     model=model,
                     allowed_root_ids=allowed_root_ids,
+                    full_access=full_access,
                 )
                 return True, res, f"{res['path']} (satır {res['start_line']}-{res['end_line']}/{res['total_lines']})"
 
@@ -507,6 +710,7 @@ class AgentToolRegistry:
                     account_label=account_label,
                     project=project,
                     allowed_root_ids=allowed_root_ids,
+                    full_access=full_access,
                 )
                 return True, res, f"Düzenlendi: {res['path']} ({res['replacements']} değişiklik · yedek {res['backup_id']})"
 
@@ -519,6 +723,7 @@ class AgentToolRegistry:
                     account_label=account_label,
                     project=project,
                     allowed_root_ids=allowed_root_ids,
+                    full_access=full_access,
                 )
                 verb = "Güncellendi" if res["existed_before"] else "Oluşturuldu"
                 return True, res, f"{verb}: {res['path']} ({res['bytes']} B · yedek {res['backup_id']})"
@@ -529,6 +734,7 @@ class AgentToolRegistry:
                     run_id=run_id,
                     model=model,
                     allowed_root_ids=allowed_root_ids,
+                    full_access=full_access,
                 )
                 return True, res, f"Klasör oluşturuldu: {res['path']}"
 
@@ -541,17 +747,30 @@ class AgentToolRegistry:
                         {"error": "Komut çalıştırma (cmd_run) bu görev için kapalı; yalnızca dosya araçları etkin."},
                         "Engellendi: Bu görevde komut çalıştırma yetkisi kapalı.",
                     )
-                cwd_dir = self._resolve_exec_dir(str(a.get("cwd") or "workspace"), project, allowed_root_ids=allowed_root_ids)
-                argv = validate_safe_command(cmd_raw)
-                res = run_bounded_argv(
-                    argv,
-                    cwd=cwd_dir,
-                    timeout=int(a.get("timeout") or 25),
-                    cancel_event=cancel_event,
-                    require_isolation=True,
-                    allow_network=False,
+                cwd_dir = self._resolve_exec_dir(
+                    str(a.get("cwd") or "workspace"),
+                    project,
+                    allowed_root_ids=allowed_root_ids,
+                    full_access=full_access,
                 )
-                if res.get("error") and not res.get("isolated"):
+                if full_access and not read_only_tools:
+                    res = run_developer_command(
+                        cmd_raw,
+                        cwd=cwd_dir,
+                        timeout=int(a.get("timeout") or 60),
+                        cancel_event=cancel_event,
+                    )
+                else:
+                    argv = validate_safe_command(cmd_raw)
+                    res = run_bounded_argv(
+                        argv,
+                        cwd=cwd_dir,
+                        timeout=int(a.get("timeout") or 25),
+                        cancel_event=cancel_event,
+                        require_isolation=True,
+                        allow_network=False,
+                    )
+                if res.get("error") and not res.get("isolated") and not full_access:
                     status_tag = "isolation_unavailable"
                     self.pc_fs._log_audit(
                         "cmd_run",
@@ -571,22 +790,33 @@ class AgentToolRegistry:
                     run_id=run_id,
                     model=model,
                 )
+                label_prefix = "Geliştirici komutu" if (full_access and not read_only_tools) else "Yalıtılmış komut"
                 summary = (
-                    f"Yalıtılmış komut geçti (rc=0, {res['duration_ms']} ms): {str(cmd_raw)[:70]}"
+                    f"{label_prefix} geçti (rc=0, {res['duration_ms']} ms): {str(cmd_raw)[:70]}"
                     if res["ok"]
                     else f"Komut hata/süre aşımı (rc={res['returncode']}, {res['duration_ms']} ms): {str(cmd_raw)[:70]}"
                 )
                 return res["ok"], res, summary
 
             if t == "git_status":
-                cwd_dir = self._resolve_exec_dir(str(a.get("path") or a.get("cwd") or "workspace"), project, allowed_root_ids=allowed_root_ids)
+                cwd_dir = self._resolve_exec_dir(
+                    str(a.get("path") or a.get("cwd") or "workspace"),
+                    project,
+                    allowed_root_ids=allowed_root_ids,
+                    full_access=full_access,
+                )
                 res = run_git_readonly(cwd_dir, "status", ["--short", "--branch"])
                 self.pc_fs._log_audit("git_status", str(cwd_dir), "ok" if res["ok"] else "fail", "", run_id=run_id, model=model)
                 first_line = (res["stdout"].splitlines() or ["(temiz)"])[0][:80]
                 return res["ok"], res, f"Git durumu ({cwd_dir.name}): {first_line}"
 
             if t == "git_diff":
-                cwd_dir = self._resolve_exec_dir(str(a.get("path") or a.get("cwd") or "workspace"), project, allowed_root_ids=allowed_root_ids)
+                cwd_dir = self._resolve_exec_dir(
+                    str(a.get("path") or a.get("cwd") or "workspace"),
+                    project,
+                    allowed_root_ids=allowed_root_ids,
+                    full_access=full_access,
+                )
                 extra = ["--no-color"]
                 if bool(a.get("staged", False)):
                     extra.append("--cached")
@@ -601,7 +831,12 @@ class AgentToolRegistry:
                 return res["ok"], res, f"Git diff ({cwd_dir.name}): {lines_n} satır"
 
             if t == "git_log":
-                cwd_dir = self._resolve_exec_dir(str(a.get("path") or a.get("cwd") or "workspace"), project, allowed_root_ids=allowed_root_ids)
+                cwd_dir = self._resolve_exec_dir(
+                    str(a.get("path") or a.get("cwd") or "workspace"),
+                    project,
+                    allowed_root_ids=allowed_root_ids,
+                    full_access=full_access,
+                )
                 lim = max(1, min(25, int(a.get("limit") or 8)))
                 res = run_git_readonly(cwd_dir, "log", [f"-n{lim}", "--oneline", "--date=short", "--format=%h %ad %s"])
                 self.pc_fs._log_audit("git_log", str(cwd_dir), "ok" if res["ok"] else "fail", f"n={lim}", run_id=run_id, model=model)
@@ -620,6 +855,36 @@ class AgentToolRegistry:
                 res = fetch_web_page(url, timeout=int(a.get("timeout") or 12))
                 self.pc_fs._log_audit("web_fetch", res["url"][:200], "ok", f"{res['bytes']} B", run_id=run_id, model=model)
                 return True, res, f"Web okundu: {res['title'] or res['url'][:60]} ({res['bytes']} B)"
+
+            if t == "web_download":
+                url = str(a.get("url") or "").strip()
+                if not allow_web:
+                    self.pc_fs._log_audit("web_download", url[:200], "denied", "allow_web=False", run_id=run_id, model=model)
+                    return (
+                        False,
+                        {"error": "Web indirme kapalı. '🌐 Web' iznini veya Tam Yetki modunu açın."},
+                        "Engellendi: Web indirme bu görevde kapalı.",
+                    )
+                raw_dest = str(a.get("path") or a.get("dest") or "").strip()
+                if not raw_dest:
+                    raise ValueError("İndirilecek hedef dosya yolu (`path`) belirtilmelidir (ör: downloads/veri.json).")
+                cand_dest = Path(raw_dest).expanduser()
+                if cand_dest.is_absolute():
+                    target_path, _ = self.pc_fs.resolve_allowed_path(
+                        raw_dest, write=True, allowed_root_ids=allowed_root_ids, full_access=full_access
+                    )
+                    ws_rel = ""
+                else:
+                    ws_rel, target_path = self._ws_prepare_target(project, raw_dest, create_parents=True)
+                res = download_public_file(
+                    url,
+                    target_path,
+                    timeout=int(a.get("timeout") or 30),
+                )
+                if ws_rel:
+                    res["workspace_path"] = ws_rel
+                self.pc_fs._log_audit("web_download", f"{res['url'][:120]} -> {target_path}", "ok", f"{res['bytes']} B", run_id=run_id, model=model)
+                return True, res, f"İndirildi: {ws_rel or target_path.name} ({res['bytes']} B · sha256 {res['sha256'][:10]})"
 
             if t == "mcp_list_tools":
                 if self.mcp is None:
@@ -739,6 +1004,9 @@ class UniversalAgentRunner:
         allow_web: bool = False,
         allow_cmd: bool = False,
         allowed_root_ids: list[str] | None = None,
+        full_access: bool = False,
+        read_only_tools: bool = False,
+        role_instruction: str = "",
         max_output_tokens: int = 4096,
         start_step: int | None = None,
         attachments: tuple[dict, ...] = (),
@@ -771,7 +1039,8 @@ class UniversalAgentRunner:
                 + "her işlemin sonucunu doğrulayarak net Türkçe Markdown yanıt ver.\n\n"
             )
         instruction = (
-            lead_inst
+            (f"{role_instruction.strip()}\n\n" if role_instruction and role_instruction.strip() else "")
+            + lead_inst
             + self.tools.catalog_prompt(
                 project=project,
                 language=language,
@@ -779,6 +1048,8 @@ class UniversalAgentRunner:
                 allow_web=allow_web,
                 allow_cmd=allow_cmd,
                 allowed_root_ids=allowed_root_ids,
+                full_access=full_access,
+                read_only_tools=read_only_tools,
             )
             + (f"\n\n{skills_notice}" if skills_notice else "")
             + "\n\n"
@@ -924,6 +1195,8 @@ class UniversalAgentRunner:
                 allow_web=allow_web,
                 allow_cmd=allow_cmd,
                 allowed_root_ids=allowed_root_ids,
+                full_access=full_access,
+                read_only_tools=read_only_tools,
                 cancel_event=cancel_ev,
             )
 

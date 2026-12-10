@@ -75,8 +75,8 @@ from .memory_store import (
 from .model_policy import ModelPolicyStore
 from .orchestrator import AgentBinding, MultiAgentOrchestrator
 from .safe_cmd_tool import probe_cmd_isolation
-from .pc_fs_tool import PCFilesystemGuard, UndoConflictError
-from .providers import INSTALL_HINTS, ModelSpec, ProviderRegistry, TurnEvent, TurnRequest
+from .pc_fs_tool import PCFilesystemGuard, UndoConflictError, _path_within
+from .providers import INSTALL_HINTS, ModelSpec, ProviderRegistry, TurnEvent, TurnRequest, TurnResult
 from .providers.process_guard import cli_login_command, profile_env_for_account, sanitized_cli_env, silent_windows_popen_kwargs
 from .remote_access import RemoteAccessController, is_private_lan_host
 from .safe_cmd_tool import run_git_readonly
@@ -754,6 +754,7 @@ class StudioBackend:
         self.workspace = Workspace(
             self.base_dir / "workspaces",
             lambda p: self.office_actor.call(lambda o: any(x["name"] == p for x in o.projects())),
+            links_file=self.base_dir / "project_links.json",
         )
 
         cipher = None if (enabled and os.name == "nt") else _TestVaultCipher()
@@ -1512,6 +1513,8 @@ class StudioBackend:
             "enabled": self.enabled,
             "projects": projects,
             "active_project": active,
+            "project_links": self.workspace.list_links(),
+            "active_project_folder": str(self.workspace.linked_path(active) or "") if active else "",
             "accounts": [self.serialize_account(a) for a in accounts],
             "model_pool": self.serialize_model_pool(),
             "policy": policy.to_dict(),
@@ -2088,7 +2091,14 @@ class StudioBackend:
 
     # ---- Parallel DAG Jobs ----
 
-    def _build_consent(self, bindings: list[AgentBinding], *, allow_paid_api: bool, confirmed: bool) -> ExecutionConsent:
+    def _build_consent(
+        self,
+        bindings: list[AgentBinding],
+        *,
+        allow_paid_api: bool,
+        confirmed: bool,
+        max_calls: int = 40,
+    ) -> ExecutionConsent:
         accounts = {a.id: a for a in self.all_accounts()}
         paid_accounts = []
         non_mock = False
@@ -2111,10 +2121,45 @@ class StudioBackend:
             allowed_accounts=frozenset(b.account_id for b in bindings),
             allow_paid_api=bool(paid_accounts and allow_paid_api),
             allow_native_cli_tools=False,
-            max_calls=40,
+            max_calls=max(10, min(160, int(max_calls or 40))),
             expires_at=time.time() + 1800,
             confirmed_by_user=True,
         )
+
+    def link_project_folder(self, project: str, raw_path: str) -> dict:
+        """Bind a PolyOffice project directly to a real local PC folder (desktop-only)."""
+        proj = self._ensure_project_exists(project)
+        cand = Path(str(raw_path or "").strip().strip('"').strip("'")).expanduser()
+        if cand.exists():
+            try:
+                res_cand = cand.resolve()
+            except OSError:
+                res_cand = cand
+            for prot in self.pc_fs._protected_dirs:
+                if _path_within(res_cand, prot):
+                    raise PermissionError("Sistem, tarayıcı profili veya PolyOffice güvenlik kasası proje klasörü olarak bağlanamaz.")
+        linked = self.workspace.link_project(proj, raw_path)
+        entries_n = len(self.workspace.entries(proj))
+        self.sse.publish("files_updated", {"project": proj, "linked_path": str(linked)})
+        self.sse.publish("project_links_updated", {"project": proj, "linked_path": str(linked)})
+        return {
+            "project": proj,
+            "linked_path": str(linked),
+            "project_links": self.workspace.list_links(),
+            "entries_count": entries_n,
+        }
+
+    def unlink_project_folder(self, project: str) -> dict:
+        """Remove a project's linked local PC folder (returns to managed workspace; never deletes PC files)."""
+        proj = self._ensure_project_exists(project)
+        removed = self.workspace.unlink_project(proj)
+        self.sse.publish("files_updated", {"project": proj, "linked_path": ""})
+        self.sse.publish("project_links_updated", {"project": proj, "linked_path": ""})
+        return {
+            "project": proj,
+            "unlinked": removed,
+            "project_links": self.workspace.list_links(),
+        }
 
     def _ensure_project_exists(self, project: str) -> str:
         proj = str(project or "").strip()
@@ -2634,8 +2679,10 @@ class StudioBackend:
         elif tok_prof["mode"] == "saver":
             max_steps = min(max_steps, 12)
         include_files = bool(body.get("include_files", False)) and tok_prof["ref_files_cap"] > 0
-        allow_web = bool(body.get("allow_web", False))
-        allow_cmd = bool(body.get("allow_cmd", False))
+        access_mode = self.policy_store.load().access_mode
+        full_access = access_mode == "full"
+        allow_web = bool(body["allow_web"]) if "allow_web" in body else full_access
+        allow_cmd = bool(body["allow_cmd"]) if "allow_cmd" in body else (access_mode in ("project", "full"))
         allow_paid = bool(body.get("allow_paid_api", False))
         confirmed = bool(body.get("confirmed", False))
         allowed_root_ids = self._normalize_allowed_root_ids(body.get("allowed_root_ids"), default_snapshot=True)
@@ -2799,6 +2846,7 @@ class StudioBackend:
                     allow_web=allow_web,
                     allow_cmd=allow_cmd,
                     allowed_root_ids=allowed_root_ids,
+                    full_access=full_access,
                     max_output_tokens=tok_prof["agent_max_output"],
                     start_step=1,
                     attachments=att_model_images,
@@ -2852,6 +2900,7 @@ class StudioBackend:
                         "include_files": include_files,
                         "allow_web": allow_web,
                         "allow_cmd": allow_cmd,
+                        "full_access": full_access,
                         "allowed_root_ids": allowed_root_ids,
                         "allow_paid_api": allow_paid,
                         "language": language,
@@ -2992,6 +3041,7 @@ class StudioBackend:
             allow_cmd = bool(ckpt.get("allow_cmd", True))
             if "allow_cmd" in body:
                 allow_cmd = bool(allow_cmd and bool(body["allow_cmd"]))
+            full_access = bool(ckpt.get("full_access", False)) and (self.policy_store.load().access_mode == "full")
 
             # Enforce strict intersection of checkpoint external-folder scope & current live roots
             ckpt_roots = (
@@ -3124,6 +3174,7 @@ class StudioBackend:
                         allow_web=allow_web,
                         allow_cmd=allow_cmd,
                         allowed_root_ids=allowed_root_ids,
+                        full_access=full_access,
                         start_step=saved_next_step,
                         attachments=att_model_images,
                     )
@@ -3175,6 +3226,7 @@ class StudioBackend:
                             "include_files": include_files,
                             "allow_web": allow_web,
                             "allow_cmd": allow_cmd,
+                            "full_access": full_access,
                             "allowed_root_ids": allowed_root_ids,
                             "attachment_ids": ckpt_att_ids,
                             "user_message_id": orig_msg_id,
@@ -3526,21 +3578,29 @@ class StudioBackend:
                 ba = all_accs_map.get(b.account_id)
                 if ba is not None:
                     self._enforce_network_mode(ba)
-            consent = self._build_consent(bindings, allow_paid_api=allow_paid, confirmed=confirmed)
 
+            policy = self.policy_store.load()
+            access_mode = policy.access_mode
+            linked_dir = self.workspace.linked_path(project)
             use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(draft.goal)
             include_files = bool(body.get("include_files", False))
             team_tok = resolve_token_profile(str(body.get("token_mode") or "default"), prompt=draft.goal)
             effective_draft_ref = (draft.reference or "").strip()
-            if include_files and not effective_draft_ref:
-                effective_draft_ref = self.collect_reference_context(
-                    project, True, include_pc_roots=True, max_bytes=max(12_000, team_tok.get("ref_files_cap") or 26_000)
-                ).strip()
+            if (include_files or linked_dir is not None or access_mode in ("project", "full")) and not effective_draft_ref:
+                if include_files or linked_dir is not None:
+                    effective_draft_ref = self.collect_reference_context(
+                        project,
+                        True,
+                        include_pc_roots=include_files,
+                        max_bytes=max(12_000, team_tok.get("ref_files_cap") or 26_000),
+                    ).strip()
 
             # 0-Token Preflight Guard: prevent burning cloud tokens or polluting chat when user asks Team to scan
-            # an entire codebase/app with zero attached workspace files or allowlisted PC folders!
+            # an entire codebase/app in Safe mode with zero attached workspace files, no linked PC folder, and no roots!
             if (
-                self._goal_requires_codebase_access(draft.goal)
+                access_mode != "full"
+                and linked_dir is None
+                and self._goal_requires_codebase_access(draft.goal)
                 and not effective_draft_ref
                 and not bool(body.get("allow_without_files", False))
             ):
@@ -3553,11 +3613,34 @@ class StudioBackend:
                         "sohbet ayarlarından '📄 Dosyalar' kutusunu açıp tekrar başlat (0 token harcandı)."
                     )
                 raise ValueError(
-                    "Kod/uygulama taraması için henüz bağlı bir proje dosyası veya İzinli PC Klasörü yok! "
-                    "Boşuna token harcamamak için görev başlatılmadı. Çözüm: Sol menüden 'Agent → İzinli PC Klasörleri' "
-                    "bölümüne taramak istediğin klasörü (örn. PolyOffice_v1.0_dev) salt-okunur ekle, sonra '📄 Dosyalar' "
-                    "kutusunu açıp Ekip görevini başlat (veya canlı adım adım kod keşfi için 🤖 Agent modunu kullan)."
+                    "Kod/uygulama taraması için henüz bağlı bir proje klasörü veya İzinli PC Klasörü yok! "
+                    "Boşuna token harcamamak için görev başlatılmadı. Çözüm: Üst çubuktaki '📁 Klasör Bağla' butonuyla "
+                    "projeni gerçek PC klasörüne (örn. PolyOffice_v1.0_dev) bağla, ya da '⚡ Tam Yetki' moduna geçip tekrar başlat."
                 )
+
+            enable_team_tools = bool(
+                body.get(
+                    "enable_team_tools",
+                    access_mode in ("project", "full") or linked_dir is not None or include_files,
+                )
+            )
+            consent = self._build_consent(
+                bindings,
+                allow_paid_api=allow_paid,
+                confirmed=confirmed,
+                max_calls=100 if enable_team_tools else 40,
+            )
+            team_tool_cfg = {
+                "enabled": enable_team_tools,
+                "access_mode": access_mode,
+                "use_brain": use_brain,
+                "allow_web": bool(body.get("allow_web", access_mode == "full")) and (policy.network_mode not in ("saver", "limit")),
+                "allow_cmd": bool(body.get("allow_cmd", access_mode in ("project", "full"))),
+                "language": str(body.get("language") or "tr").strip().lower(),
+                "token_mode": team_tok["mode"],
+                "allowed_root_ids": self._normalize_allowed_root_ids(body.get("allowed_root_ids"), default_snapshot=True),
+                "force_mock_tools": bool(body.get("force_mock_tools", False)),
+            }
 
             user_msg_id = ""
             if chat_id:
@@ -3660,7 +3743,7 @@ class StudioBackend:
                 self.sse.publish("chats_updated", {"project": project, "chat_id": chat_id, "job_id": job_id})
             with self._lock:
                 self.job_cancels.pop(reserve_key, None)
-            self._spawn_job_thread(job_id, consent)
+            self._spawn_job_thread(job_id, consent, team_tool_cfg=team_tool_cfg)
             return {"job_id": job_id, "chat_id": chat_id, "job": self.serialize_job_detail(job_id)}
         except BaseException:
             with self._lock:
@@ -3734,7 +3817,114 @@ class StudioBackend:
         res = self.terminate_job(job_id)
         return {"stopped": bool(res.get("was_active") or res.get("terminated")), "job_id": job_id}
 
-    def _spawn_job_thread(self, job_id: str, consent: ExecutionConsent) -> None:
+    def _make_team_node_runner(self, job_id: str, cfg: dict | None):
+        """Build a tool-enabled runner callback for DAG specialists when project/full/files access is active."""
+        if not cfg or not cfg.get("enabled"):
+            return None
+
+        def run_node(
+            cur_job: dict,
+            node: dict,
+            agent: AgentBinding,
+            instruction: str,
+            prompt: str,
+            consent: ExecutionConsent,
+            cb,
+            cancel_event: threading.Event,
+        ) -> TurnResult | None:
+            node_kind = str(node.get("kind") or "work").lower()
+            if node_kind == "final":
+                return None
+            acc_map = {a.id: a for a in self.all_accounts()}
+            acc = acc_map.get(node["account_id"])
+            if acc is None:
+                return None
+            if acc.kind is ProviderKind.MOCK and not cfg.get("force_mock_tools", False):
+                return None
+
+            proj = str(cur_job.get("project") or "")
+            role_low = str(agent.role or "").lower()
+            is_qa = (node_kind == "qa") or any(k in role_low for k in ("qa", "review", "audit", "critic", "security"))
+            access_mode = str(cfg.get("access_mode") or "safe")
+            full_access = access_mode == "full"
+            is_safe = access_mode == "safe"
+            read_only_tools = bool(is_qa or is_safe)
+            tok_mode = str(cfg.get("token_mode") or "default")
+            max_steps = 4 if tok_mode == "limit" else (6 if (is_qa or is_safe) else (10 if full_access else 8))
+
+            def on_tool_ev(ev: dict):
+                if cb is None:
+                    return
+                kind = str(ev.get("kind") or "")
+                if kind == "thinking_delta" and ev.get("text"):
+                    cb(TurnEvent(kind="thinking_delta", text=str(ev["text"])))
+                elif kind == "text_delta" and ev.get("text"):
+                    cb(TurnEvent(kind="text_delta", text=str(ev["text"])))
+                elif kind == "tool_start":
+                    cb(
+                        TurnEvent(
+                            kind="thinking_delta",
+                            text=f"\n[Araç #{ev.get('step')}: {ev.get('tool')}] {ev.get('args_summary', '')}\n",
+                        )
+                    )
+                elif kind == "tool_done":
+                    status_icon = "✓" if ev.get("ok") else "✗"
+                    cb(
+                        TurnEvent(
+                            kind="thinking_delta",
+                            text=f"[Araç #{ev.get('step')} {status_icon}] {ev.get('summary', '')}\n",
+                        )
+                    )
+                    if ev.get("ok") and ev.get("workspace_path"):
+                        self.sse.publish("files_updated", {"project": proj, "paths": [ev["workspace_path"]]})
+
+            res = self.agent_runner.run(
+                account=acc,
+                model=node["model"],
+                effort=node["effort"],
+                project=proj,
+                user_prompt=prompt,
+                consent=consent,
+                role_instruction=instruction,
+                max_steps=max_steps,
+                run_id=f"team-{job_id[:8]}-{node['node_id']}",
+                on_event=on_tool_ev,
+                cancel_event=cancel_event,
+                language=str(cfg.get("language") or "tr"),
+                use_brain=bool(cfg.get("use_brain", True)),
+                allow_web=bool(cfg.get("allow_web", False)),
+                allow_cmd=bool(cfg.get("allow_cmd", False)),
+                allowed_root_ids=cfg.get("allowed_root_ids"),
+                full_access=full_access,
+                read_only_tools=read_only_tools,
+                max_output_tokens=4096,
+                start_step=1,
+            )
+            if res.backups:
+                self.sse.publish("agent_fs_updated", {"run_id": res.run_id, "backups": len(res.backups)})
+            if res.workspace_files:
+                self.sse.publish("files_updated", {"project": proj, "paths": res.workspace_files})
+
+            out_text = (res.text or "").strip()
+            if node_kind != "qa" and not out_text.rstrip().endswith("}"):
+                if res.backups:
+                    edits_list = ", ".join(b.get("path", "") for b in res.backups[:8] if b.get("path"))
+                    out_text += f"\n\n> **Canlı Araç Kanıtı ({len(res.steps)} adım · {len(res.backups)} yedekli değişiklik):** {edits_list}"
+                elif res.steps:
+                    tools_used = ", ".join(sorted({s.get("tool", "") for s in res.steps if s.get("tool")}))
+                    out_text += f"\n\n> **Canlı Araç Kanıtı ({len(res.steps)} adım):** {tools_used}"
+            return TurnResult(
+                text=out_text,
+                usage=res.usage or {},
+                session_id=res.run_id,
+                model=res.model or node["model"],
+                provider_kind=acc.kind,
+                thinking=res.thinking or "",
+            )
+
+        return run_node
+
+    def _spawn_job_thread(self, job_id: str, consent: ExecutionConsent, *, team_tool_cfg: dict | None = None) -> None:
         cancel_ev = threading.Event()
         pause_ev = threading.Event()
         with self._lock:
@@ -3779,6 +3969,7 @@ class StudioBackend:
                     cancel_event=cancel_ev,
                     pause_event=pause_ev,
                     on_stream=on_stream,
+                    node_runner=self._make_team_node_runner(job_id, team_tool_cfg),
                 )
                 detail = self.serialize_job_detail(job_id, include_buffers=False)
                 linked_chat_id = self.memory.find_chat_by_job(job_id)
@@ -4853,6 +5044,8 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                         rst["qr_svg"] = ""
                         boot["agent_roots"] = []
                         boot["mcp_servers"] = []
+                        boot["project_links"] = {}
+                        boot["active_project_folder"] = ""
                     boot["remote"] = rst
                     self._send_json(boot)
                     return
@@ -5091,7 +5284,41 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                     created = backend.office_actor.call(
                         lambda o: (o.create_project(name, autonomy), o.seed_base(name))[0]
                     )
-                    self._send_json({"project": created, "projects": backend.office_actor.call(lambda o: o.projects())})
+                    linked_raw = str(body.get("linked_path") or "").strip()
+                    linked_info = None
+                    if linked_raw and not lan_mode:
+                        linked_info = backend.link_project_folder(created["name"], linked_raw)
+                    self._send_json(
+                        {
+                            "project": created,
+                            "projects": backend.office_actor.call(lambda o: o.projects()),
+                            "project_links": backend.workspace.list_links(),
+                            "linked": linked_info,
+                        }
+                    )
+                    return
+
+                if path == "/api/projects/link-folder":
+                    if lan_mode:
+                        self._send_error_json("PC klasörü bağlama yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    proj = str(body.get("project") or "").strip()
+                    raw_path = str(body.get("path") or "").strip()
+                    if bool(body.get("pick", False)) and not raw_path:
+                        picked = backend.pick_pc_folder_dialog()
+                        if picked.get("cancelled") or not picked.get("path"):
+                            self._send_json({"cancelled": True, "project": proj})
+                            return
+                        raw_path = str(picked["path"])
+                    self._send_json(backend.link_project_folder(proj, raw_path))
+                    return
+
+                if path == "/api/projects/unlink-folder":
+                    if lan_mode:
+                        self._send_error_json("Klasör bağlantısını kaldırma yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    proj = str(body.get("project") or "").strip()
+                    self._send_json(backend.unlink_project_folder(proj))
                     return
 
                 if path == "/api/providers/scan":

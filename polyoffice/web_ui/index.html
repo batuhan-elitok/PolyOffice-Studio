@@ -40,6 +40,15 @@
           <button id="btnNewProject" class="icon-btn" title="Yeni Proje Oluştur" data-i18n-title="topbar.new_project_title" aria-label="Yeni Proje">
             <svg viewBox="0 0 16 16" fill="none"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
           </button>
+          <button id="btnLinkProjectFolder" class="btn-link-folder" title="Projeyi PC Klasörüne Bağla" data-i18n-title="topbar.link_folder_title">
+            <span id="linkFolderIcon">📁</span>
+            <span id="linkFolderText" data-i18n="topbar.link_folder">Klasör Bağla</span>
+          </button>
+          <select id="accessModeSelect" class="select-compact access-mode-select" title="Masaüstü Erişim Modu (Korumalı / Proje Geliştirme / Tam Yetki)" data-i18n-title="topbar.access_mode_title" aria-label="Erişim Modu">
+            <option value="safe" data-i18n="access.safe">🛡 Korumalı</option>
+            <option value="project" data-i18n="access.project">🛠 Proje Geliştirme</option>
+            <option value="full" data-i18n="access.full">⚡ Tam Yetki</option>
+          </select>
         </div>
       </div>
 

@@ -5,6 +5,7 @@ The UI does not expose arbitrary host directories to agents. The checks protect
 normal application use, not a hostile process racing the local filesystem.
 """
 import hashlib
+import json
 import os
 import re
 import stat
@@ -15,6 +16,14 @@ from .fs_atomic import rename_no_overwrite
 MAX_BYTES = 1024 * 1024
 MAX_ENTRIES = 2000
 _RESERVED = re.compile(r'^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³]) *(?:\.|$)', re.I)
+_SKIP_SCAN_DIRS = frozenset({
+    '.git', 'node_modules', '__pycache__', '.venv', 'venv',
+    'dist', 'build', 'library', 'temp', 'obj', 'bin', '.pytest_cache', '.mypy_cache',
+})
+_FORBIDDEN_LINK_PREFIXES = (
+    'c:\\windows', 'c:\\program files', 'c:\\program files (x86)', 'c:\\programdata',
+    '/etc', '/usr', '/bin', '/sbin', '/var', '/sys', '/proc', '/system',
+)
 
 
 def components(relative):
@@ -48,17 +57,94 @@ def _check_ancestors(path):
 
 
 class Workspace:
-    def __init__(self, base, project_exists):
+    def __init__(self, base, project_exists, links_file=None):
         self.base=Path(base).absolute()
         _check_ancestors(self.base)
         _check(self.base)
         self.base.mkdir(parents=True,exist_ok=True)
         _check(self.base)
         self.project_exists=project_exists
+        self._links_file = Path(links_file).absolute() if links_file is not None else None
+        self._links: dict[str, str] = {}
+        self._load_links()
+
+    def _load_links(self):
+        if self._links_file is None or not self._links_file.is_file():
+            self._links = {}
+            return
+        try:
+            raw = json.loads(self._links_file.read_text(encoding='utf-8'))
+            if isinstance(raw, dict):
+                self._links = {str(k): str(v) for k, v in raw.items() if str(k).strip() and str(v).strip()}
+        except (OSError, ValueError):
+            self._links = {}
+
+    def _save_links(self):
+        if self._links_file is None:
+            return
+        self._links_file.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(self._links, ensure_ascii=False, indent=2)
+        fd, name = tempfile.mkstemp(prefix='.po-links-', dir=self._links_file.parent)
+        tmp = Path(name)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self._links_file)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def link_project(self, project: str, folder: str | Path) -> Path:
+        if not self.project_exists(project):
+            raise LookupError('Proje bulunamadı.')
+        raw = str(folder or '').strip()
+        if not raw:
+            raise ValueError('Klasör yolu boş olamaz.')
+        target = Path(raw).expanduser().resolve()
+        if not target.exists() or not target.is_dir():
+            raise ValueError(f'Geçerli bir klasör bulunamadı: {target}')
+        info = _check(target)
+        if info is None or not stat.S_ISDIR(info.st_mode):
+            raise ValueError('Bağlantı/kısayol klasör bağlanamaz.')
+        if target.parent == target:
+            raise ValueError('Tüm disk kökü (ör. C:\\) doğrudan proje klasörü olarak bağlanamaz.')
+        low = str(target).lower().rstrip('\\/')
+        for pref in _FORBIDDEN_LINK_PREFIXES:
+            if low == pref or low.startswith(pref + '\\') or low.startswith(pref + '/'):
+                raise ValueError(f'İşletim sistemi klasörü proje olarak bağlanamaz: {target}')
+        self._links[project] = str(target)
+        self._save_links()
+        return target
+
+    def unlink_project(self, project: str) -> bool:
+        removed = self._links.pop(project, None) is not None
+        if removed:
+            self._save_links()
+        return removed
+
+    def linked_path(self, project: str) -> Path | None:
+        raw = self._links.get(project)
+        if not raw:
+            return None
+        p = Path(raw)
+        try:
+            info = _check(p)
+            if info is not None and stat.S_ISDIR(info.st_mode):
+                return p
+        except (ValueError, OSError):
+            return None
+        return None
+
+    def list_links(self) -> dict[str, str]:
+        return {k: v for k, v in self._links.items() if self.linked_path(k) is not None}
 
     def root(self, project):
         if not self.project_exists(project):
             raise LookupError('Proje bulunamadı.')
+        linked = self.linked_path(project)
+        if linked is not None:
+            return linked
         _check_ancestors(self.base)
         _check(self.base)
         path=self.base / hashlib.sha256(project.encode('utf-8')).hexdigest()
@@ -96,6 +182,8 @@ class Workspace:
                     if info is None:continue
                 except (ValueError,OSError):continue
                 if stat.S_ISDIR(info.st_mode):
+                    if entry.name.casefold() in _SKIP_SCAN_DIRS:
+                        continue
                     result.append((relative,True));visit(Path(entry.path),relative+'/',depth+1)
                 elif stat.S_ISREG(info.st_mode):result.append((relative,False))
         visit(root,'',0)

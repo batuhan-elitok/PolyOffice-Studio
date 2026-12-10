@@ -37,6 +37,7 @@ from .providers.base import (
     ProviderQuotaError,
     TurnEvent,
     TurnRequest,
+    TurnResult,
 )
 from .providers.registry import ProviderRegistry
 
@@ -964,6 +965,11 @@ class MultiAgentOrchestrator:
         pause_event: threading.Event | None = None,
         on_stream: StreamCallback | None = None,
         max_workers: int = 4,
+        node_runner: Callable[
+            [dict, dict, AgentBinding, str, str, ExecutionConsent, Callable[[TurnEvent], None] | None, threading.Event],
+            TurnResult | None,
+        ]
+        | None = None,
     ) -> str:
         """Execute ready DAG nodes in parallel across heterogeneous provider accounts."""
         self.recover()
@@ -1021,14 +1027,18 @@ class MultiAgentOrchestrator:
                             metadata={"job_id": job_id, "node_id": nid, "role": agent.role, "round": node["round"]},
                         )
                         cb = (lambda ev: on_stream(job_id, nid, agent.name, ev)) if on_stream else None
-                        result = self.registry.execute_turn(
-                            req,
-                            consent,
-                            job_id=job_id,
-                            step_id=nid,
-                            on_event=cb,
-                            cancel_event=cancel_event,
-                        )
+                        result = None
+                        if node_runner is not None:
+                            result = node_runner(cur_job, node, agent, instruction, prompt, consent, cb, cancel_event)
+                        if result is None:
+                            result = self.registry.execute_turn(
+                                req,
+                                consent,
+                                job_id=job_id,
+                                step_id=nid,
+                                on_event=cb,
+                                cancel_event=cancel_event,
+                            )
                     except (ProviderQuotaError, PoolPausedError) as exc:
                         with self.tx():
                             self.db.execute("UPDATE dag_node SET state='quota_paused' WHERE job_id=? AND node_id=?", (job_id, nid))

@@ -339,9 +339,10 @@ def run_bounded_argv(
     cancel_event: threading.Event | None = None,
     require_isolation: bool = True,
     allow_network: bool = False,
+    max_timeout: int = MAX_CMD_TIMEOUT,
 ) -> dict:
     """Execute pre-validated argv inside ProcessTreeGuard (+ Windows MXC OS sandbox when isolated)."""
-    eff_timeout = max(2, min(MAX_CMD_TIMEOUT, int(timeout or DEFAULT_CMD_TIMEOUT)))
+    eff_timeout = max(2, min(int(max_timeout or MAX_CMD_TIMEOUT), int(timeout or DEFAULT_CMD_TIMEOUT)))
     t0 = time.monotonic()
     iso_home: Path | None = None
     exec_argv = list(argv)
@@ -525,4 +526,69 @@ def run_git_readonly(cwd: Path, subcommand: str, extra_args: list[str] | None = 
     res = run_bounded_argv(argv, cwd=cwd, timeout=timeout, require_isolation=False)
     if res["stdout"] and len(res["stdout"].encode("utf-8")) > MAX_GIT_DIFF_BYTES:
         res["stdout"] = res["stdout"].encode("utf-8")[:MAX_GIT_DIFF_BYTES].decode("utf-8", errors="ignore") + "\n…(git çıktısı kırpıldı)"
+    return res
+
+
+MAX_DEV_CMD_TIMEOUT = 120
+
+_CATASTROPHIC_DEV_CMD_PATTERNS = (
+    re.compile(r"(?:^|[\s;&|`(])(format(?:\.com)?|diskpart(?:\.exe)?|bcdedit(?:\.exe)?|sdelete(?:\.exe)?)\b", re.I),
+    re.compile(r"(?:^|[\s;&|`(])(shutdown(?:\.exe)?|restart-computer|stop-computer)\b", re.I),
+    re.compile(r"\bcipher(?:\.exe)?\s+/w\b", re.I),
+    re.compile(r"\breg(?:\.exe)?\s+(?:delete|add)\s+hklm\b", re.I),
+    re.compile(r"\brm\s+-[^\s]*r[^\s]*f[^\s]*\s+/(?:\s|$|\*)", re.I),
+    re.compile(r"\b(?:rd|rmdir)\s+/s\s+/q\s+[a-z]:\\(?:windows|program files|\s|$)", re.I),
+    re.compile(r"\bdel\s+/[fq]\s+/[sq]\s+[a-z]:\\(?:windows|program files)", re.I),
+    re.compile(r"\bremove-item\b[^\r\n]*-recurse[^\r\n]*[a-z]:\\(?:windows|program files|\s|$)", re.I),
+    re.compile(r"providers-vault\.sqlite|vault\.key", re.I),
+)
+
+
+def validate_developer_command(command: str | list[str]) -> list[str]:
+    """Validate a desktop Full Dev Mode command (blocks catastrophic OS/vault destruction)."""
+    if isinstance(command, list):
+        tokens = [str(x) for x in command if str(x).strip()]
+        if not tokens:
+            raise ValueError("Çalıştırılacak komut boş olamaz.")
+        joined = " ".join(tokens)
+        for pat in _CATASTROPHIC_DEV_CMD_PATTERNS:
+            if pat.search(joined):
+                raise PermissionError("Güvenlik engeli: Yıkıcı işletim sistemi veya kasa komutu Tam Yetki modunda bile engellidir.")
+        return tokens
+
+    raw_str = str(command or "").strip()
+    if not raw_str:
+        raise ValueError("Çalıştırılacak komut boş olamaz.")
+    if len(raw_str) > 4000:
+        raise ValueError("Komut uzunluğu çok fazla (maks 4000 karakter).")
+    for pat in _CATASTROPHIC_DEV_CMD_PATTERNS:
+        if pat.search(raw_str):
+            raise PermissionError("Güvenlik engeli: Yıkıcı işletim sistemi veya kasa komutu Tam Yetki modunda bile engellidir.")
+
+    if os.name == "nt":
+        ps_exe = shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
+        return [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", raw_str]
+    sh_exe = shutil.which("bash") or "/bin/sh"
+    return [sh_exe, "-c", raw_str]
+
+
+def run_developer_command(
+    command: str | list[str],
+    *,
+    cwd: Path,
+    timeout: int = 60,
+    cancel_event: threading.Event | None = None,
+) -> dict:
+    """Run an unrestricted developer command (desktop Full Dev Mode ONLY) inside ProcessTreeGuard."""
+    argv = validate_developer_command(command)
+    res = run_bounded_argv(
+        argv,
+        cwd=cwd,
+        timeout=max(2, min(MAX_DEV_CMD_TIMEOUT, int(timeout or 60))),
+        cancel_event=cancel_event,
+        require_isolation=False,
+        allow_network=True,
+        max_timeout=MAX_DEV_CMD_TIMEOUT,
+    )
+    res["isolation_backend"] = "full_dev_process_guard"
     return res

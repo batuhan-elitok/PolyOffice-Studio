@@ -545,6 +545,58 @@ html, body {
   gap: 6px;
 }
 
+.btn-link-folder {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  max-width: 175px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  transition: all var(--ease);
+}
+.btn-link-folder:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: rgba(255, 255, 255, 0.08);
+}
+.btn-link-folder.is-linked {
+  border-color: rgba(52, 211, 153, 0.48);
+  background: rgba(52, 211, 153, 0.13);
+  color: #6ee7b7;
+}
+#linkFolderText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.access-mode-select {
+  height: 28px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border-radius: 999px;
+  max-width: 158px;
+}
+.access-mode-select.mode-project {
+  border-color: rgba(96, 165, 250, 0.5);
+  background: rgba(96, 165, 250, 0.14);
+  color: #93c5fd;
+}
+.access-mode-select.mode-full {
+  border-color: rgba(251, 191, 36, 0.58);
+  background: rgba(251, 191, 36, 0.15);
+  color: #fde68a;
+}
+
 .picker-label {
   font-size: 10px;
   font-weight: 700;
@@ -5096,6 +5148,10 @@ select option {
   .btn-remote-pill {
     padding: 0 8px;
     font-size: 11px;
+  }
+  .btn-link-folder,
+  .access-mode-select {
+    display: none !important;
   }
   .workbench {
     padding-bottom: calc(58px + env(safe-area-inset-bottom, 0px));

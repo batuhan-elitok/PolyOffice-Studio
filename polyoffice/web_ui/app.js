@@ -14,6 +14,8 @@
     skillCategory: 'all',
     bootstrap: null,
     project: '',
+    projectLinks: {},
+    activeProjectFolder: '',
     chats: [],
     activeChatId: null,
     activeChat: null,
@@ -81,12 +83,47 @@
   const isBrainEnabled = () => ($('chkUseBrain') ? Boolean($('chkUseBrain').checked) : true);
   const currentTokenMode = () => ($('tokenModeSelect')?.value || localStorage.getItem('po_token_mode') || 'default');
   const currentNetworkMode = () => ($('networkModeSelect')?.value || state.policy?.network_mode || 'default');
+  const currentAccessMode = () => ($('accessModeSelect')?.value || state.policy?.access_mode || 'safe');
   function syncNetworkModeUI() {
     const nm = state.policy?.network_mode || 'default';
     if ($('networkModeSelect') && ['default', 'saver', 'limit'].includes(nm)) {
       $('networkModeSelect').value = nm;
     }
     syncComposerOptionsSummary();
+  }
+  function syncProjectFolderAndAccessUI({ syncToggles = false } = {}) {
+    const isLan = Boolean(state.remote?.client_is_remote);
+    const linkBtn = $('btnLinkProjectFolder');
+    const modeSel = $('accessModeSelect');
+    if (linkBtn) {
+      linkBtn.classList.toggle('hidden', isLan || !state.project);
+      const linked = String(state.activeProjectFolder || (state.projectLinks && state.projectLinks[state.project]) || '').trim();
+      if (linked) {
+        const parts = linked.replace(/[/\\]+$/, '').split(/[/\\]/);
+        const base = parts[parts.length - 1] || linked;
+        linkBtn.classList.add('is-linked');
+        if ($('linkFolderText')) $('linkFolderText').textContent = `${base} ✓`;
+        linkBtn.title = `${curLang() === 'en' ? 'Linked PC Folder' : 'Bağlı PC Klasörü'}: ${linked}`;
+      } else {
+        linkBtn.classList.remove('is-linked');
+        if ($('linkFolderText')) $('linkFolderText').textContent = t('topbar.link_folder');
+        linkBtn.title = t('topbar.link_folder_title');
+      }
+    }
+    if (modeSel) {
+      modeSel.classList.toggle('hidden', isLan);
+      const am = ['safe', 'project', 'full'].includes(state.policy?.access_mode) ? state.policy.access_mode : 'safe';
+      modeSel.value = am;
+      modeSel.classList.toggle('mode-project', am === 'project');
+      modeSel.classList.toggle('mode-full', am === 'full');
+      if (syncToggles) {
+        if ($('chkAllowCmd')) $('chkAllowCmd').checked = (am === 'project' || am === 'full');
+        if ($('chkAllowWeb') && am === 'full' && currentNetworkMode() === 'default') {
+          $('chkAllowWeb').checked = true;
+        }
+        syncComposerOptionsSummary();
+      }
+    }
   }
   const isNotifyEnabled = () => ($('chkNotifyDone') ? Boolean($('chkNotifyDone').checked) : localStorage.getItem('po_notify_done') !== '0');
 
@@ -392,6 +429,9 @@
     syncAutoFailoverUI();
     syncNetworkModeUI();
     state.project = data.active_project || '';
+    state.projectLinks = data.project_links || {};
+    state.activeProjectFolder = data.active_project_folder || state.projectLinks[state.project] || '';
+    syncProjectFolderAndAccessUI({ syncToggles: true });
 
     // Project select
     const psel = $('projectSelect');
@@ -1088,11 +1128,28 @@
       if (d.policy) {
         state.policy = d.policy;
         syncAutoFailoverUI();
-    syncNetworkModeUI();
         syncNetworkModeUI();
+        syncProjectFolderAndAccessUI();
         renderPlannerQuickStats();
         if (state.view === 'providers') renderPolicyOverview();
       }
+    });
+
+    es.addEventListener('project_links_updated', (e) => {
+      try {
+        const d = JSON.parse(e.data);
+        if (d.project) {
+          if (d.linked_path) {
+            state.projectLinks = { ...(state.projectLinks || {}), [d.project]: d.linked_path };
+          } else if (state.projectLinks) {
+            delete state.projectLinks[d.project];
+          }
+          if (d.project === state.project) {
+            state.activeProjectFolder = d.linked_path || '';
+            syncProjectFolderAndAccessUI();
+          }
+        }
+      } catch {}
     });
 
     es.addEventListener('account_failover', (e) => {
@@ -2173,8 +2230,12 @@
           draft: d,
           allow_paid_api: $('chkAllowPaid').checked || paidMembers.length > 0,
           include_files: Boolean($('chkIncludeFiles')?.checked),
+          allow_web: Boolean($('chkAllowWeb')?.checked),
+          allow_cmd: Boolean($('chkAllowCmd')?.checked),
+          allowed_root_ids: getScopedAgentRootIds(state.activeChatId),
           use_brain: isBrainEnabled(),
           token_mode: currentTokenMode(),
+          language: curLang(),
           confirmed: true,
         },
       });
@@ -7540,23 +7601,49 @@
       renderWorkspaceEditor();
     };
     $('btnNewProject').onclick = () => {
+      const isEn = curLang() === 'en';
       openModal(
-        'Yeni Proje Oluştur',
-        `<div class="form-field"><label>Proje Adı</label><input id="npName" class="input-dark" placeholder="Örn: AI Araştırma Ofisi" /></div>`,
-        `<button class="btn btn-ghost" id="_npCancel">Vazgeç</button><button class="btn btn-primary" id="_npSave">Oluştur</button>`
+        isEn ? 'Create New Project' : 'Yeni Proje Oluştur',
+        `<div class="form-field"><label>${isEn ? 'Project Name' : 'Proje Adı'}</label><input id="npName" class="input-dark" placeholder="${isEn ? 'e.g. PolyOffice Dev' : 'Örn: PolyOffice Geliştirme'}" /></div>
+         <div class="form-field" style="margin-top:10px;">
+           <label>${isEn ? 'Link Real PC Folder (Optional)' : 'Gerçek PC Klasörü Bağla (Opsiyonel)'}</label>
+           <div style="display:flex;gap:6px;">
+             <input id="npLinkedPath" class="input-dark" style="flex:1;" placeholder="${isEn ? 'e.g. C:\\Projects\\MyRepo' : 'Örn: C:\\Projeler\\PolyOffice_v1.0_dev'}" />
+             <button type="button" class="btn btn-ghost btn-sm" id="_npPickFolder">📂 ${isEn ? 'Browse' : 'Seç'}</button>
+           </div>
+           <div class="muted" style="font-size:11px;margin-top:4px;">${isEn ? 'When linked, Files, Agent, Team & Observer work directly on your real codebase with automatic Undo backups.' : 'Bağlandığında Dosyalar, Agent, Ekip ve Danışman doğrudan gerçek kod klasöründe otomatik Geri Al yedeğiyle çalışır.'}</div>
+         </div>`,
+        `<button class="btn btn-ghost" id="_npCancel">${isEn ? 'Cancel' : 'Vazgeç'}</button><button class="btn btn-primary" id="_npSave">${isEn ? 'Create' : 'Oluştur'}</button>`
       );
       $('npName').focus();
       $('_npCancel').onclick = closeModal;
+      if ($('_npPickFolder')) {
+        $('_npPickFolder').onclick = async () => {
+          try {
+            const p = await api('/api/agent/pick-folder', { method: 'POST', body: {} });
+            if (p.path && $('npLinkedPath')) {
+              $('npLinkedPath').value = p.path;
+              if ($('npName') && !$('npName').value.trim()) {
+                const segs = p.path.replace(/[/\\]+$/, '').split(/[/\\]/);
+                $('npName').value = segs[segs.length - 1] || '';
+              }
+            }
+          } catch (err) {
+            toast(err.message, 'err');
+          }
+        };
+      }
       const submitNewProject = async () => {
         const name = $('npName').value.trim();
         if (!name) return;
+        const linked_path = ($('npLinkedPath')?.value || '').trim();
         try {
-          await api('/api/projects', { method: 'POST', body: { name } });
+          await api('/api/projects', { method: 'POST', body: { name, linked_path } });
           closeModal();
           state.draft = null;
           await loadBootstrap(name);
           renderDraft();
-          toast(`Proje oluşturuldu: ${name}`, 'ok');
+          toast(linked_path ? `${name} oluşturuldu ve klasöre bağlandı.` : `Proje oluşturuldu: ${name}`, 'ok');
         } catch (err) {
           toast(err.message, 'err');
         }
@@ -7569,6 +7656,144 @@
         }
       };
     };
+
+    if ($('btnLinkProjectFolder')) {
+      $('btnLinkProjectFolder').onclick = () => {
+        if (!state.project) return;
+        const isEn = curLang() === 'en';
+        const curLinked = String(state.activeProjectFolder || (state.projectLinks && state.projectLinks[state.project]) || '').trim();
+        openModal(
+          isEn ? `Link PC Folder — ${state.project}` : `Projeyi PC Klasörüne Bağla — ${state.project}`,
+          `<p class="muted" style="font-size:12.5px;margin:0 0 12px;">
+             ${isEn
+               ? 'Bind this project directly to a local PC repository/folder so Files, Universal Agent, and Multi-AI Team can read, edit, and test your real codebase directly (every edit creates a 1-click SHA-256 Undo backup).'
+               : 'Bu projeyi doğrudan yerel bir PC klasörüne bağla. Bağlandığında Dosyalar sekmesi, Agent, Çoklu Ajan Ekibi ve Danışman gerçek kod tabanın üzerinde doğrudan çalışır (her değişiklikte otomatik SHA-256 Geri Al yedeği alınır).'}
+           </p>
+           ${curLinked ? `<div class="notice-banner" style="margin-bottom:10px;font-size:12px;">✓ ${isEn ? 'Currently linked' : 'Şu an bağlı'}: <code>${esc(curLinked)}</code></div>` : ''}
+           <div class="form-field">
+             <label>${isEn ? 'Local Folder Path' : 'Yerel Klasör Yolu'}</label>
+             <div style="display:flex;gap:6px;">
+               <input id="linkFolderInput" class="input-dark" style="flex:1;" value="${esc(curLinked)}" placeholder="C:\\Users\\...\\PolyOffice_v1.0_dev" />
+               <button type="button" class="btn btn-ghost btn-sm" id="_lfBrowse">📂 ${isEn ? 'Browse' : 'Klasör Seç'}</button>
+             </div>
+           </div>`,
+          `${curLinked ? `<button class="btn btn-ghost" id="_lfUnlink" style="margin-right:auto;color:#fca5a5;">${isEn ? 'Unlink Folder' : 'Bağlantıyı Kaldır'}</button>` : ''}
+           <button class="btn btn-ghost" id="_lfCancel">${isEn ? 'Cancel' : 'Vazgeç'}</button>
+           <button class="btn btn-primary" id="_lfSave">${isEn ? 'Link Folder' : 'Klasörü Bağla'}</button>`
+        );
+        $('_lfCancel').onclick = closeModal;
+        $('_lfBrowse').onclick = async () => {
+          try {
+            const p = await api('/api/agent/pick-folder', { method: 'POST', body: {} });
+            if (p.path && $('linkFolderInput')) $('linkFolderInput').value = p.path;
+          } catch (err) {
+            toast(err.message, 'err');
+          }
+        };
+        if ($('_lfUnlink')) {
+          $('_lfUnlink').onclick = async () => {
+            try {
+              const res = await api('/api/projects/unlink-folder', { method: 'POST', body: { project: state.project } });
+              state.projectLinks = res.project_links || {};
+              state.activeProjectFolder = '';
+              syncProjectFolderAndAccessUI();
+              await loadFiles();
+              closeModal();
+              toast(isEn ? 'Project folder unlinked (PC files untouched).' : 'Klasör bağlantısı kaldırıldı (PC dosyalarına dokunulmadı).', 'ok');
+            } catch (err) {
+              toast(err.message, 'err');
+            }
+          };
+        }
+        $('_lfSave').onclick = async () => {
+          const pathVal = ($('linkFolderInput')?.value || '').trim();
+          if (!pathVal) {
+            toast(isEn ? 'Select or enter a folder path.' : 'Bir klasör yolu seçin veya yazın.', 'warn');
+            return;
+          }
+          try {
+            const res = await api('/api/projects/link-folder', { method: 'POST', body: { project: state.project, path: pathVal } });
+            state.projectLinks = res.project_links || {};
+            state.activeProjectFolder = res.linked_path || pathVal;
+            syncProjectFolderAndAccessUI();
+            await loadFiles();
+            closeModal();
+            toast(
+              isEn
+                ? `Linked to ${res.linked_path} (${res.entries_count || 0} items)`
+                : `Bağlandı: ${res.linked_path} (${res.entries_count || 0} öğe)`,
+              'ok',
+              4500
+            );
+          } catch (err) {
+            toast(err.message, 'err', 5500);
+          }
+        };
+      };
+    }
+
+    if ($('accessModeSelect')) {
+      $('accessModeSelect').onchange = async () => {
+        const prev = state.policy?.access_mode || 'safe';
+        const nextMode = $('accessModeSelect').value;
+        const isEn = curLang() === 'en';
+        const applyMode = async (modeVal) => {
+          try {
+            await savePolicy({ ...(state.policy || {}), access_mode: modeVal });
+            syncProjectFolderAndAccessUI({ syncToggles: true });
+            const msgs = isEn
+              ? {
+                  safe: '🛡 Safe Mode enabled (allowlisted folders & isolated tests only).',
+                  project: '🛠 Project Dev Mode enabled (live tool-using Team + project editing & tests).',
+                  full: '⚡ Full Desktop Access enabled (unrestricted user PC paths, downloads & dev commands; vault/OS protected).',
+                }
+              : {
+                  safe: '🛡 Korumalı Mod aktif (yalnız izinli klasörler ve yalıtılmış komutlar).',
+                  project: '🛠 Proje Geliştirme Modu aktif (canlı araçlı Ekip + proje içi kod düzenleme ve testler).',
+                  full: '⚡ Tam Yetki Modu aktif (serbest PC klasör erişimi, dosya indirme ve geliştirici komutları; kasa/Windows korunur).',
+                };
+            toast(msgs[modeVal] || modeVal, modeVal === 'full' ? 'warn' : 'ok', 5000);
+          } catch (err) {
+            toast(err.message, 'err', 5000);
+            syncProjectFolderAndAccessUI();
+          }
+        };
+        if (nextMode === 'full' && prev !== 'full') {
+          $('accessModeSelect').value = prev;
+          openModal(
+            isEn ? '⚡ Enable Full Desktop Access Mode?' : '⚡ Tam Yetki (Geliştirici) Modu Açılsın mı?',
+            `<div style="font-size:13px;line-height:1.55;">
+               <p style="margin:0 0 10px;">${isEn
+                 ? 'This gives PolyOffice Agent & Multi-AI Team Codex/Antigravity-level freedom on this PC:'
+                 : 'Bu mod PolyOffice Agent ve Çoklu Ajan Ekibine bu bilgisayarda Codex / Antigravity düzeyinde özgürlük verir:'}</p>
+               <ul style="margin:0 0 12px;padding-left:18px;">
+                 <li>${isEn ? 'Read, search & edit any user PC folder directly without pre-registering.' : 'Önceden klasör kaydetmeden bilgisayardaki tüm kullanıcı klasörlerini tarama ve düzenleme.'}</li>
+                 <li>${isEn ? 'Download files from public URLs (`web_download`).' : 'İnternetten dosya indirme (`web_download`) ve paket/bağımlılık kurma.'}</li>
+                 <li>${isEn ? 'Run full developer commands (`pip`, `npm`, `git`, `python`, `curl`, scripts).' : 'Tam geliştirici komutları çalıştırma (`pip`, `npm`, `git`, `python`, `curl`, betikler).'}</li>
+                 <li>${isEn ? 'Multi-AI Team specialists actively inspect, edit & test your linked project.' : 'Çoklu Ajan Ekibi (⚡ Ekip) uzmanlarının projeyi canlı tarayıp doğrudan geliştirmesi.'}</li>
+               </ul>
+               <div class="notice-banner" style="font-size:12px;">
+                 🛡 ${isEn
+                   ? 'Still protected: Windows system folders, browser profiles, .ssh, DPAPI credential vault, catastrophic wipe commands — and every file edit takes an automatic 1-click SHA-256 Undo backup.'
+                   : 'Hâlâ korumalı: Windows sistem klasörleri, tarayıcı profilleri, .ssh, şifre kasası (vault) ve yıkıcı OS komutları kalıcı olarak engellidir; her dosya düzenlemesinde otomatik 1-tık SHA-256 Geri Al yedeği alınır.'}
+               </div>
+             </div>`,
+            `<button class="btn btn-ghost" id="_amCancel">${isEn ? 'Cancel' : 'Vazgeç'}</button>
+             <button class="btn btn-primary" id="_amConfirm" style="background:#d97706;border-color:#f59e0b;">⚡ ${isEn ? 'Enable Full Access' : 'Tam Yetkiyi Aç'}</button>`
+          );
+          $('_amCancel').onclick = () => {
+            closeModal();
+            syncProjectFolderAndAccessUI();
+          };
+          $('_amConfirm').onclick = async () => {
+            closeModal();
+            await applyMode('full');
+          };
+          return;
+        }
+        await applyMode(nextMode);
+      };
+    }
 
     // Left sidebar tabs (Sohbetler | Hafıza | Dosyalar)
     document.querySelectorAll('#leftSidebarTabs .sb-tab').forEach((b) => {
@@ -7659,7 +7884,8 @@
         updateAgentCounters();
         syncUseBrainUI();
         syncAutoFailoverUI();
-    syncNetworkModeUI();
+        syncNetworkModeUI();
+        syncProjectFolderAndAccessUI();
         if (state.view === 'skills') renderSkillsGrid();
         if (state.view === 'brain') renderBrainNoteList();
         if (state.bootstrap) {

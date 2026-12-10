@@ -21,6 +21,7 @@ VALID_MODES = ("all_except_blocked", "only_allowed")
 VALID_FAMILIES = ("gemini", "anthropic", "openai", "ollama", "custom")
 VALID_EFFORTS = ("low", "medium", "high", "xhigh")
 VALID_NETWORK_MODES = ("default", "saver", "limit")
+VALID_ACCESS_MODES = ("safe", "project", "full")
 EFFORT_RANK = {"default": 1, "low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 4}
 _TIER_SUFFIXES = ("-low", "-medium", "-high", "-xhigh")
 
@@ -57,6 +58,7 @@ class ModelPolicy:
     auto_scale_complexity: bool = True
     auto_failover: bool = True
     network_mode: str = "default"  # default | saver | limit (0 internet)
+    access_mode: str = "safe"  # safe | project | full (PC-only developer power)
 
     def normalized(self) -> "ModelPolicy":
         mode = self.mode if self.mode in VALID_MODES else "all_except_blocked"
@@ -64,6 +66,9 @@ class ModelPolicy:
         net_mode = str(self.network_mode or "default").strip().lower()
         if net_mode not in VALID_NETWORK_MODES:
             net_mode = "default"
+        acc_mode = str(self.access_mode or "safe").strip().lower()
+        if acc_mode not in VALID_ACCESS_MODES:
+            acc_mode = "safe"
         return ModelPolicy(
             mode=mode,
             disabled_families=sorted({str(x).strip().lower() for x in self.disabled_families if str(x).strip().lower() in VALID_FAMILIES}),
@@ -77,6 +82,7 @@ class ModelPolicy:
             auto_scale_complexity=bool(self.auto_scale_complexity),
             auto_failover=bool(self.auto_failover),
             network_mode=net_mode,
+            access_mode=acc_mode,
         )
 
     def to_dict(self) -> dict:
@@ -92,6 +98,7 @@ class ModelPolicy:
             "auto_scale_complexity": n.auto_scale_complexity,
             "auto_failover": n.auto_failover,
             "network_mode": n.network_mode,
+            "access_mode": n.access_mode,
             "summary": n.summary_tr(),
         }
 
@@ -110,6 +117,7 @@ class ModelPolicy:
             auto_scale_complexity=bool(raw.get("auto_scale_complexity", True)),
             auto_failover=bool(raw.get("auto_failover", True)),
             network_mode=str(raw.get("network_mode") or "default"),
+            access_mode=str(raw.get("access_mode") or "safe"),
         ).normalized()
 
     def allows(self, *, family: str, model_id: str, effort: str = "default") -> bool:
