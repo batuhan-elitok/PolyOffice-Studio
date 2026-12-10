@@ -42,4 +42,81 @@ jobs:
       - name: Run full offline security & regression test suite
         shell: pwsh
         run: |
-          python -B -m unittest discover -s tests -p "test_*.py" -v
+          python -B -m unittest discover -s tests -p "test_*.py" -q
+
+      - name: Build Portable Windows ZIP & Smoke-Test First Boot, Mock Chat, Skills & Backup Restore
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $env:RUNNER_TEMP "po-release-$($env:GITHUB_RUN_ID)"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_portable_zip.ps1 -OutDir $outDir
+          $zip = Get-ChildItem -Path $outDir -Filter "PolyOffice-Studio-v*-portable.zip" | Select-Object -First 1
+          if (-not $zip) { throw "Portable ZIP not produced!" }
+          $unpack = Join-Path $env:RUNNER_TEMP "po-portable-unpack"
+          if (Test-Path $unpack) { Remove-Item -Recurse -Force $unpack }
+          Expand-Archive -Path $zip.FullName -DestinationPath $unpack -Force
+          $pkgRoot = (Get-ChildItem -Path $unpack -Directory | Select-Object -First 1).FullName
+          if (-not $pkgRoot) { $pkgRoot = $unpack }
+          Set-Location $pkgRoot
+          python -B -c @"
+          import json, tempfile, time
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          from polyoffice.web_server import StudioServer, restore_safe_profile_zip
+
+          with tempfile.TemporaryDirectory() as td:
+              data_dir = Path(td) / 'profile_orig'
+              restored_dir = Path(td) / 'profile_restored'
+              srv = StudioServer(data_dir, port=0, enabled=False)
+              srv.start(background_discovery=False)
+              try:
+                  hdr = {'X-PolyOffice-Token': srv.backend.token, 'Content-Type': 'application/json'}
+                  with urlopen(Request(srv.base_url + '/api/bootstrap', headers=hdr), timeout=10) as r:
+                      boot = json.loads(r.read().decode('utf-8'))
+                  proj = boot['active_project']
+                  cid = boot['chats'][0]['id']
+                  # Load bundled offline Skills from samples/skills inside the portable package
+                  req_sk = Request(
+                      srv.base_url + '/api/skills/load-samples',
+                      data=json.dumps({'project': proj}).encode('utf-8'),
+                      headers=hdr,
+                      method='POST',
+                  )
+                  with urlopen(req_sk, timeout=10) as rsk:
+                      sk_res = json.loads(rsk.read().decode('utf-8'))
+                  assert sk_res['approved_count'] >= 20, f'Expected bundled skills, got {sk_res["approved_count"]}'
+                  # Send a Mock direct chat message and verify assistant reply is persisted
+                  req_send = Request(
+                      f'{srv.base_url}/api/chats/{cid}/send',
+                      data=json.dumps({'project': proj, 'content': 'CI Smoke Mock Test', 'account_id': 'mock-local', 'model': 'mock-pro'}).encode('utf-8'),
+                      headers=hdr,
+                      method='POST',
+                  )
+                  with urlopen(req_send, timeout=10) as rs:
+                      assert rs.status == 200
+                  deadline = time.monotonic() + 10.0
+                  replied = False
+                  while time.monotonic() < deadline:
+                      ch = srv.backend.get_chat(cid, proj)
+                      if any(m['role'] == 'assistant' for m in ch['messages']):
+                          replied = True
+                          break
+                      time.sleep(0.1)
+                  assert replied, 'Mock reply not received in portable package smoke test'
+                  # Export backup ZIP and restore cleanly into restored_dir
+                  zbytes, _ = srv.backend.export_safe_profile_zip()
+                  res = restore_safe_profile_zip(zbytes, restored_dir)
+                  assert res['ok'] and res['files_restored'] >= 2
+              finally:
+                  srv.stop()
+              # Boot from restored profile and confirm chat & skills survived intact
+              srv2 = StudioServer(restored_dir, port=0, enabled=False)
+              try:
+                  boot2 = srv2.backend.bootstrap()
+                  assert len(boot2['approved_skills']) >= 20
+                  ch2 = srv2.backend.get_chat(cid, proj)
+                  assert any('CI Smoke Mock Test' in m['content'] for m in ch2['messages'])
+                  print('PORTABLE SMOKE + RESTORE OK:', res['files_restored'], 'files,', len(boot2['approved_skills']), 'skills')
+              finally:
+                  srv2.stop()
+          "@

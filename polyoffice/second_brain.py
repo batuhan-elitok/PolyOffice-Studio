@@ -562,6 +562,9 @@ class SecondBrain:
             if "auto_learned" not in cols:
                 self.db.execute("ALTER TABLE brain_note ADD COLUMN auto_learned INTEGER NOT NULL DEFAULT 0")
             self.db.commit()
+            row_cnt = int(self.db.execute("SELECT COUNT(*) FROM brain_note").fetchone()[0] or 0)
+        if row_cnt == 0 and any(self.vault_dir.rglob("*.md")):
+            self.sync_from_vault()
 
     def close(self) -> None:
         with self._lock:

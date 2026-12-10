@@ -50,8 +50,8 @@ try {
         Copy-Item -Path $SamplesSrc -Destination (Join-Path $StageRoot "samples") -Recurse -Force
     }
 
-    # Verify required launchers exist in package
-    foreach ($req in @("BASLAT.bat", "_find_python.bat", "polyoffice\web_server.py")) {
+    # Verify required launchers & bundled skills exist in package
+    foreach ($req in @("BASLAT.bat", "_find_python.bat", "polyoffice\web_server.py", "samples\skills")) {
         if (-not (Test-Path (Join-Path $StageRoot $req))) {
             throw "Missing required portable file: $req"
         }

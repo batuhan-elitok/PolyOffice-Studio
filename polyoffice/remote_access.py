@@ -8,12 +8,20 @@ Security invariants:
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
+import os
+from pathlib import Path
 import secrets
+import shutil
 import socket
+import ssl
+import subprocess
 import threading
 import time
 from http.server import ThreadingHTTPServer
+
+from .providers.process_guard import silent_windows_popen_kwargs
 
 
 # ---------------------------------------------------------------------------
@@ -481,8 +489,86 @@ class LanAuthGuard:
 # OPT-IN LAN REMOTE COMPANION CONTROLLER
 # ---------------------------------------------------------------------------
 
+def _find_openssl() -> str | None:
+    found = shutil.which("openssl")
+    if found:
+        return found
+    if os.name == "nt":
+        for cand in (
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "usr" / "bin" / "openssl.exe",
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "mingw64" / "bin" / "openssl.exe",
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Git" / "usr" / "bin" / "openssl.exe",
+        ):
+            if cand.is_file():
+                return str(cand)
+    return None
+
+
+def _cert_sha256_fingerprint(cert_path: Path) -> str:
+    try:
+        pem = cert_path.read_text(encoding="utf-8", errors="ignore")
+        der = ssl.PEM_cert_to_DER_cert(pem)
+        raw = hashlib.sha256(der).hexdigest().upper()
+        return ":".join(raw[i : i + 2] for i in range(0, min(len(raw), 32), 2))
+    except Exception:
+        return ""
+
+
+def ensure_local_tls_cert(tls_dir: Path, ips: list[str] | None = None) -> tuple[Path, Path, str]:
+    """Ensure a local SAN-equipped TLS cert+key exists for optional HTTPS LAN mode."""
+    tls_dir.mkdir(parents=True, exist_ok=True)
+    cert_path = tls_dir / "lan_cert.pem"
+    key_path = tls_dir / "lan_key.pem"
+    if cert_path.is_file() and key_path.is_file():
+        return cert_path, key_path, _cert_sha256_fingerprint(cert_path)
+    openssl_bin = _find_openssl()
+    if not openssl_bin:
+        raise FileNotFoundError(
+            "HTTPS sertifikası üretmek için `openssl` bulunamadı. "
+            "Harici bir sertifika (`tls_cert`/`tls_key`), `mkcert` veya Tailscale HTTPS kullanabilirsiniz."
+        )
+    san_entries = ["DNS:localhost", "IP:127.0.0.1"]
+    for ip in (ips or []):
+        clean_ip = str(ip or "").strip()
+        if clean_ip and f"IP:{clean_ip}" not in san_entries:
+            san_entries.append(f"IP:{clean_ip}")
+    cmd = [
+        openssl_bin,
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        str(key_path),
+        "-out",
+        str(cert_path),
+        "-days",
+        "365",
+        "-subj",
+        "/CN=PolyOffice Studio Local LAN",
+        "-addext",
+        f"subjectAltName={','.join(san_entries)}",
+    ]
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        **(silent_windows_popen_kwargs() if os.name == "nt" else {}),
+    )
+    if res.returncode != 0 or not cert_path.is_file() or not key_path.is_file():
+        raise RuntimeError(f"Yerel TLS sertifikası oluşturulamadı: {(res.stderr or res.stdout or '')[:240]}")
+    try:
+        if os.name != "nt":
+            os.chmod(key_path, 0o600)
+    except OSError:
+        pass
+    return cert_path, key_path, _cert_sha256_fingerprint(cert_path)
+
+
 class RemoteAccessController:
-    """Manages an opt-in private Wi-Fi/LAN HTTP listener with independent revocable token."""
+    """Manages an opt-in private Wi-Fi/LAN HTTP/HTTPS listener with revocable per-device sessions."""
 
     def __init__(self, backend, handler_factory):
         self._backend = backend
@@ -492,17 +578,42 @@ class RemoteAccessController:
         self._thread: threading.Thread | None = None
         self._port: int = 0
         self._started_at: int = 0
+        self._tls_enabled: bool = False
+        self._tls_mode: str = "http"
+        self._tls_fingerprint: str = ""
         self.auth_guard = LanAuthGuard()
-        self._pairing_codes: dict[str, float] = {}  # code -> expires_monotonic
+        self._pairing_codes: dict[str, dict] = {}  # code -> {expires: float, allowed_projects: list[str] | None}
         self._device_sessions: dict[str, dict] = {}  # session_token -> device record
 
-    def create_pairing_code(self, *, ttl_sec: int = 180) -> tuple[str, int]:
+    @property
+    def tls_enabled(self) -> bool:
+        with self._lock:
+            return bool(self._tls_enabled)
+
+    def create_pairing_code(
+        self,
+        *,
+        ttl_sec: int = 180,
+        allowed_projects: list[str] | None = None,
+    ) -> tuple[str, int]:
         """Mint a short-lived, single-use pairing code for onboarding one phone/browser."""
         now = time.monotonic()
+        clean_projs = (
+            [str(p).strip() for p in allowed_projects if str(p).strip()]
+            if isinstance(allowed_projects, (list, tuple, set, frozenset))
+            else None
+        )
         with self._lock:
-            self._pairing_codes = {c: exp for c, exp in self._pairing_codes.items() if exp > now}
+            self._pairing_codes = {
+                c: info
+                for c, info in self._pairing_codes.items()
+                if (info["expires"] if isinstance(info, dict) else float(info)) > now
+            }
             code = secrets.token_urlsafe(12)
-            self._pairing_codes[code] = now + max(15, int(ttl_sec))
+            self._pairing_codes[code] = {
+                "expires": now + max(15, int(ttl_sec)),
+                "allowed_projects": clean_projs,
+            }
             return code, max(15, int(ttl_sec))
 
     def redeem_pairing_code(self, code: str, ip: str, user_agent: str = "", *, session_ttl_sec: int = 43_200) -> dict | None:
@@ -513,8 +624,12 @@ class RemoteAccessController:
         now_m = time.monotonic()
         wall = int(time.time())
         with self._lock:
-            exp = self._pairing_codes.pop(raw, None)
-            if exp is None or exp <= now_m:
+            entry = self._pairing_codes.pop(raw, None)
+            if entry is None:
+                return None
+            exp = entry["expires"] if isinstance(entry, dict) else float(entry)
+            allowed_projs = entry.get("allowed_projects") if isinstance(entry, dict) else None
+            if exp <= now_m:
                 return None
             sess_tok = "dev-" + secrets.token_urlsafe(24)
             sess_id = "d-" + secrets.token_hex(4)
@@ -523,6 +638,7 @@ class RemoteAccessController:
                 "token": sess_tok,
                 "ip": str(ip or "unknown"),
                 "device": _short_ua(user_agent),
+                "allowed_projects": list(allowed_projs) if allowed_projs is not None else None,
                 "created_at": wall,
                 "last_seen": wall,
                 "expires_at": wall + max(300, int(session_ttl_sec)),
@@ -591,12 +707,39 @@ class RemoteAccessController:
         with self._lock:
             return self._httpd is not None
 
-    def enable(self, *, port: int = 0) -> dict:
+    def enable(
+        self,
+        *,
+        port: int = 0,
+        tls: bool = False,
+        tls_cert: str | Path | None = None,
+        tls_key: str | Path | None = None,
+    ) -> dict:
         with self._lock:
             if self._httpd is not None:
                 return self.status()
             token = secrets.token_urlsafe(24)
             self._backend.remote_token = token
+            use_tls = bool(tls or (tls_cert and tls_key))
+            tls_mode = "http"
+            tls_fp = ""
+            ssl_ctx: ssl.SSLContext | None = None
+            if use_tls:
+                if tls_cert and tls_key:
+                    c_path = Path(tls_cert)
+                    k_path = Path(tls_key)
+                    if not c_path.is_file() or not k_path.is_file():
+                        raise FileNotFoundError("Belirtilen TLS sertifika veya anahtar dosyası bulunamadı.")
+                    tls_fp = _cert_sha256_fingerprint(c_path)
+                    tls_mode = "https_custom"
+                else:
+                    base_dir = Path(getattr(self._backend, "base_dir", Path(".")))
+                    c_path, k_path, tls_fp = ensure_local_tls_cert(base_dir / "tls", detect_lan_ipv4())
+                    tls_mode = "https_self_signed"
+                ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                ssl_ctx.load_cert_chain(certfile=str(c_path), keyfile=str(k_path))
+
             handler_cls = self._handler_factory(self._backend, lan_mode=True)
             httpd = None
             if port > 0:
@@ -606,10 +749,19 @@ class RemoteAccessController:
                     httpd = ThreadingHTTPServer(("0.0.0.0", 18766), handler_cls)
                 except OSError:
                     httpd = ThreadingHTTPServer(("0.0.0.0", 0), handler_cls)
+            if ssl_ctx is not None:
+                try:
+                    httpd.socket = ssl_ctx.wrap_socket(httpd.socket, server_side=True)
+                except Exception:
+                    httpd.server_close()
+                    raise
             httpd.daemon_threads = True
             self._httpd = httpd
             self._port = int(httpd.server_address[1])
             self._started_at = int(time.time())
+            self._tls_enabled = bool(ssl_ctx is not None)
+            self._tls_mode = tls_mode
+            self._tls_fingerprint = tls_fp
             self._thread = threading.Thread(target=httpd.serve_forever, daemon=True, name="polyoffice-lan-http")
             self._thread.start()
             self.create_pairing_code(ttl_sec=180)
@@ -635,6 +787,9 @@ class RemoteAccessController:
             self._httpd = None
             self._port = 0
             self._started_at = 0
+            self._tls_enabled = False
+            self._tls_mode = "http"
+            self._tls_fingerprint = ""
             self._backend.remote_token = ""
             self._pairing_codes.clear()
             self._device_sessions.clear()
@@ -658,13 +813,30 @@ class RemoteAccessController:
             enabled = self._httpd is not None
             port = self._port
             started_at = self._started_at
+            tls_enabled = self._tls_enabled
+            tls_mode = self._tls_mode
+            tls_fp = self._tls_fingerprint
             tok = str(getattr(self._backend, "remote_token", "") or "")
-            self._pairing_codes = {c: exp for c, exp in self._pairing_codes.items() if exp > now_m}
+            self._pairing_codes = {
+                c: info
+                for c, info in self._pairing_codes.items()
+                if (info["expires"] if isinstance(info, dict) else float(info)) > now_m
+            }
             active_pair_code = next(iter(self._pairing_codes.keys()), "")
-            pair_rem = int(max(0, self._pairing_codes[active_pair_code] - now_m)) if active_pair_code else 0
+            if active_pair_code:
+                pinfo = self._pairing_codes[active_pair_code]
+                exp_v = pinfo["expires"] if isinstance(pinfo, dict) else float(pinfo)
+                pair_rem = int(max(0, exp_v - now_m))
+            else:
+                pair_rem = 0
         if not enabled or not port or not tok:
             return {
                 "enabled": False,
+                "scheme": "http",
+                "tls_enabled": False,
+                "tls_mode": "http",
+                "tls_fingerprint": "",
+                "tls_available": bool(_find_openssl()),
                 "ip": primary_ip,
                 "ips": ips,
                 "port": 0,
@@ -679,18 +851,24 @@ class RemoteAccessController:
             }
         if not active_pair_code:
             active_pair_code, pair_rem = self.create_pairing_code(ttl_sec=180)
-        url = f"http://{primary_ip}:{port}/?token={tok}"
-        pairing_url = f"http://{primary_ip}:{port}/?pair={active_pair_code}"
+        scheme = "https" if tls_enabled else "http"
+        url = f"{scheme}://{primary_ip}:{port}/?token={tok}"
+        pairing_url = f"{scheme}://{primary_ip}:{port}/?pair={active_pair_code}"
         svg = qr_svg(pairing_url)
         return {
             "enabled": True,
+            "scheme": scheme,
+            "tls_enabled": tls_enabled,
+            "tls_mode": tls_mode,
+            "tls_fingerprint": tls_fp,
+            "tls_available": bool(_find_openssl()),
             "ip": primary_ip,
             "ips": ips,
             "port": port,
             "url": url,
             "pairing_url": pairing_url,
             "pairing_expires_in": pair_rem,
-            "base_url": f"http://{primary_ip}:{port}",
+            "base_url": f"{scheme}://{primary_ip}:{port}",
             "qr_svg": svg,
             "started_at": started_at,
             "clients": self.auth_guard.list_clients(),

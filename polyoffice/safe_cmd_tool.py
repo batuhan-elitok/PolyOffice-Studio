@@ -10,12 +10,15 @@ Security invariants:
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 
@@ -204,16 +207,208 @@ def _scrub_output(raw: str) -> str:
         return "[Güvenlik: Komut çıktısında hassas anahtar/kimlik bilgisi deseni tespit edildiği için gizlendi]"
 
 
+_CMD_SANDBOX_PROFILE = "polyoffice-cmd"
+
+
+def _resolve_mxc_executable() -> Path | None:
+    """Locate the Windows MXC sandbox driver (`codex.exe`) if present on this machine."""
+    if os.name != "nt":
+        return None
+    try:
+        from .cli_runtime import executable
+
+        exe = Path(executable())
+        return exe if exe.is_file() else None
+    except Exception:
+        return None
+
+
+def probe_cmd_isolation() -> dict:
+    """Report whether OS-level command worker isolation is available on this host."""
+    if os.name != "nt":
+        return {
+            "available": False,
+            "backend": "unavailable",
+            "reason": "Windows MXC süreç yalıtımı yalnızca Windows makinelerde desteklenir.",
+            "executable": "",
+        }
+    exe = _resolve_mxc_executable()
+    if exe is None:
+        return {
+            "available": False,
+            "backend": "unavailable",
+            "reason": "Windows MXC yalıtım sürücüsü (codex sandbox) bulunamadı; komut çalıştırma güvenlik gereği kapalı tutulur.",
+            "executable": "",
+        }
+    return {
+        "available": True,
+        "backend": "windows_mxc",
+        "reason": "Windows MXC dosya sistemi ve ağ yalıtımı hazır.",
+        "executable": str(exe),
+    }
+
+
+def _collect_runtime_read_paths(mxc_exe: Path, argv: list[str]) -> list[Path]:
+    raw_dirs: list[Path] = [mxc_exe.parent]
+    if argv:
+        try:
+            exe_path = Path(argv[0]).resolve()
+            raw_dirs.append(exe_path.parent)
+            if _norm_exe_name(str(exe_path)) in ("python", "python3", "py", "pytest"):
+                raw_dirs.append(Path(sys.base_prefix).resolve())
+                raw_dirs.append(Path(sys.prefix).resolve())
+                # If running from Scripts/ inside a venv or Python install, include parent root too
+                if exe_path.parent.name.lower() in ("scripts", "bin"):
+                    raw_dirs.append(exe_path.parent.parent)
+        except OSError:
+            pass
+    seen: set[str] = set()
+    out: list[Path] = []
+    for d in raw_dirs:
+        try:
+            rp = d.resolve()
+        except OSError:
+            continue
+        if not rp.is_dir():
+            continue
+        key = str(rp).casefold()
+        if key not in seen:
+            seen.add(key)
+            out.append(rp)
+    return out
+
+
+def _build_mxc_cmd_config(home: Path, runtime_paths: list[Path], *, allow_network: bool = False) -> str:
+    runtime = "\n".join(f'{json.dumps(str(p))} = "read"' for p in runtime_paths)
+    config = home / "config.toml"
+    net_val = "true" if allow_network else "false"
+    return (
+        f'default_permissions = "{_CMD_SANDBOX_PROFILE}"\n'
+        "[windows]\n"
+        'sandbox = "mxc"\n'
+        "[analytics]\n"
+        "enabled = false\n"
+        f"[permissions.{_CMD_SANDBOX_PROFILE}.filesystem]\n"
+        '":root" = "deny"\n'
+        '":minimal" = "read"\n'
+        f"{runtime}\n"
+        f'{json.dumps(str(home))} = "write"\n'
+        f'{json.dumps(str(home / "temp"))} = "write"\n'
+        f'{json.dumps(str(home / "database"))} = "write"\n'
+        f'{json.dumps(str(config))} = "read"\n'
+        f'[permissions.{_CMD_SANDBOX_PROFILE}.filesystem.":workspace_roots"]\n'
+        '"." = "write"\n'
+        f"[permissions.{_CMD_SANDBOX_PROFILE}.network]\n"
+        f"enabled = {net_val}\n"
+    )
+
+
+def _isolated_mxc_env(home: Path, argv: list[str]) -> dict[str, str]:
+    system = os.environ.get("SystemRoot")
+    if not system:
+        raise OSError("SystemRoot ortam değişkeni okunamadı.")
+    path_parts = [str(Path(system) / "System32")]
+    if argv:
+        try:
+            pdir = str(Path(argv[0]).resolve().parent)
+            if pdir and pdir not in path_parts:
+                path_parts.insert(0, pdir)
+        except OSError:
+            pass
+    env = {
+        "SystemRoot": system,
+        "SystemDrive": Path(system).drive,
+        "WINDIR": system,
+        "PATH": os.pathsep.join(path_parts),
+        "PYTHONUTF8": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    for name in ("CODEX_HOME", "USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA"):
+        env[name] = str(home)
+    env["TEMP"] = env["TMP"] = str(home / "temp")
+    env["CODEX_SQLITE_HOME"] = str(home / "database")
+    env["SQLITE_TMPDIR"] = env["TEMP"]
+    return env
+
+
 def run_bounded_argv(
     argv: list[str],
     *,
     cwd: Path,
     timeout: int = DEFAULT_CMD_TIMEOUT,
     cancel_event: threading.Event | None = None,
+    require_isolation: bool = True,
+    allow_network: bool = False,
 ) -> dict:
-    """Execute pre-validated argv inside ProcessTreeGuard without shell=True."""
+    """Execute pre-validated argv inside ProcessTreeGuard (+ Windows MXC OS sandbox when isolated)."""
     eff_timeout = max(2, min(MAX_CMD_TIMEOUT, int(timeout or DEFAULT_CMD_TIMEOUT)))
-    env = sanitized_cli_env(strip_api_keys=True)
+    t0 = time.monotonic()
+    iso_home: Path | None = None
+    exec_argv = list(argv)
+    isolated = False
+    iso_backend = "process_guard_only"
+
+    if require_isolation:
+        mxc_exe = _resolve_mxc_executable()
+        if mxc_exe is None:
+            return {
+                "ok": False,
+                "returncode": -1,
+                "timed_out": False,
+                "cancelled": False,
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+                "cwd": str(cwd),
+                "stdout": "",
+                "stderr": "",
+                "isolated": False,
+                "isolation_backend": "unavailable",
+                "error": (
+                    "OS süreç yalıtımı (Windows MXC) bu makinede bulunamadığı için komut çalıştırılmadı. "
+                    "Agent dosya araçları çalışmaya devam eder."
+                ),
+            }
+        try:
+            iso_home = Path(tempfile.mkdtemp(prefix="po-cmd-iso-"))
+            (iso_home / "temp").mkdir(parents=True, exist_ok=True)
+            (iso_home / "database").mkdir(parents=True, exist_ok=True)
+            rt_paths = _collect_runtime_read_paths(mxc_exe, argv)
+            (iso_home / "config.toml").write_text(
+                _build_mxc_cmd_config(iso_home, rt_paths, allow_network=allow_network),
+                encoding="utf-8",
+            )
+            env = _isolated_mxc_env(iso_home, argv)
+            exec_argv = [
+                str(mxc_exe),
+                "sandbox",
+                "--include-managed-config",
+                "-C",
+                str(cwd.resolve()),
+                "-P",
+                _CMD_SANDBOX_PROFILE,
+                "--",
+                *argv,
+            ]
+            isolated = True
+            iso_backend = "windows_mxc"
+        except Exception as exc:
+            if iso_home is not None:
+                shutil.rmtree(iso_home, ignore_errors=True)
+            return {
+                "ok": False,
+                "returncode": -1,
+                "timed_out": False,
+                "cancelled": False,
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+                "cwd": str(cwd),
+                "stdout": "",
+                "stderr": "",
+                "isolated": False,
+                "isolation_backend": "failed_init",
+                "error": f"OS süreç yalıtımı başlatılamadı ({exc}). Agent dosya araçları çalışmaya devam eder.",
+            }
+    else:
+        env = sanitized_cli_env(strip_api_keys=True)
+
     kwargs: dict = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
@@ -226,66 +421,84 @@ def run_bounded_argv(
     else:
         kwargs["start_new_session"] = True
 
-    t0 = time.monotonic()
     timed_out = False
     cancelled = False
     stdout_chunks: list[bytes] = []
     stderr_chunks: list[bytes] = []
 
-    with ProcessTreeGuard() as guard:
-        proc = subprocess.Popen(argv, **kwargs)
-        guard.assign(proc)
-        done = threading.Event()
-
-        def _read(stream, sink: list[bytes]):
-            total = 0
+    try:
+        with ProcessTreeGuard() as guard:
             try:
-                while stream:
-                    chunk = stream.read(4096)
-                    if not chunk:
-                        break
-                    if total < MAX_CMD_OUTPUT_BYTES * 2:
-                        sink.append(chunk)
-                        total += len(chunk)
-            except OSError:
-                pass
+                proc = subprocess.Popen(exec_argv, **kwargs)
+            except OSError as exc:
+                return {
+                    "ok": False,
+                    "returncode": -1,
+                    "timed_out": False,
+                    "cancelled": False,
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                    "cwd": str(cwd),
+                    "stdout": "",
+                    "stderr": "",
+                    "isolated": False,
+                    "isolation_backend": "failed_start" if require_isolation else iso_backend,
+                    "error": f"Yalıtılmış işçi başlatılamadı ({exc}). Agent dosya araçları çalışmaya devam eder.",
+                }
+            guard.assign(proc)
+            done = threading.Event()
 
-        def _watch():
-            nonlocal timed_out, cancelled
-            deadline = time.monotonic() + eff_timeout
-            while not done.wait(0.05):
-                if cancel_event is not None and cancel_event.is_set():
-                    cancelled = True
-                    guard.terminate(proc)
-                    return
-                if time.monotonic() >= deadline:
-                    timed_out = True
-                    guard.terminate(proc)
-                    return
-
-        t_out = threading.Thread(target=_read, args=(proc.stdout, stdout_chunks), daemon=True)
-        t_err = threading.Thread(target=_read, args=(proc.stderr, stderr_chunks), daemon=True)
-        t_watch = threading.Thread(target=_watch, daemon=True)
-        t_out.start()
-        t_err.start()
-        t_watch.start()
-        try:
-            rc = proc.wait(timeout=eff_timeout + 3)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            guard.terminate(proc)
-            rc = -1
-        finally:
-            done.set()
-            t_watch.join(timeout=1.0)
-            t_out.join(timeout=1.0)
-            t_err.join(timeout=1.0)
-            for s in (proc.stdout, proc.stderr):
+            def _read(stream, sink: list[bytes]):
+                total = 0
                 try:
-                    if s:
-                        s.close()
+                    while stream:
+                        chunk = stream.read(4096)
+                        if not chunk:
+                            break
+                        if total < MAX_CMD_OUTPUT_BYTES * 2:
+                            sink.append(chunk)
+                            total += len(chunk)
                 except OSError:
                     pass
+
+            def _watch():
+                nonlocal timed_out, cancelled
+                deadline = time.monotonic() + eff_timeout
+                while not done.wait(0.05):
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        guard.terminate(proc)
+                        return
+                    if time.monotonic() >= deadline:
+                        timed_out = True
+                        guard.terminate(proc)
+                        return
+
+            t_out = threading.Thread(target=_read, args=(proc.stdout, stdout_chunks), daemon=True)
+            t_err = threading.Thread(target=_read, args=(proc.stderr, stderr_chunks), daemon=True)
+            t_watch = threading.Thread(target=_watch, daemon=True)
+            t_out.start()
+            t_err.start()
+            t_watch.start()
+            try:
+                rc = proc.wait(timeout=eff_timeout + 3)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                guard.terminate(proc)
+                rc = -1
+            finally:
+                done.set()
+                t_watch.join(timeout=1.0)
+                t_out.join(timeout=1.0)
+                t_err.join(timeout=1.0)
+                for s in (proc.stdout, proc.stderr):
+                    try:
+                        if s:
+                            s.close()
+                    except OSError:
+                        pass
+    finally:
+        if iso_home is not None:
+            shutil.rmtree(iso_home, ignore_errors=True)
 
     duration_ms = int((time.monotonic() - t0) * 1000)
     out_txt = _scrub_output(b"".join(stdout_chunks).decode("utf-8", errors="replace"))
@@ -299,6 +512,8 @@ def run_bounded_argv(
         "cwd": str(cwd),
         "stdout": out_txt,
         "stderr": err_txt,
+        "isolated": isolated,
+        "isolation_backend": iso_backend,
     }
 
 
@@ -307,7 +522,7 @@ def run_git_readonly(cwd: Path, subcommand: str, extra_args: list[str] | None = 
     if subcommand not in _SAFE_GIT_SUBCMDS:
         raise PermissionError(f"Salt-okunur olmayan git komutu engellendi: {subcommand}")
     argv = validate_safe_command(["git", subcommand, *(extra_args or [])])
-    res = run_bounded_argv(argv, cwd=cwd, timeout=timeout)
+    res = run_bounded_argv(argv, cwd=cwd, timeout=timeout, require_isolation=False)
     if res["stdout"] and len(res["stdout"].encode("utf-8")) > MAX_GIT_DIFF_BYTES:
         res["stdout"] = res["stdout"].encode("utf-8")[:MAX_GIT_DIFF_BYTES].decode("utf-8", errors="ignore") + "\n…(git çıktısı kırpıldı)"
     return res

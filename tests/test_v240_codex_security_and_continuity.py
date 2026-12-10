@@ -137,7 +137,9 @@ class TestV240CodexSecurityAndContinuity(unittest.TestCase):
                 )
                 self.assertTrue(ok_ws, msg=out_ws)
 
-                # Execution succeeds cleanly when allow_cmd=True (using allowlisted python -m unittest)
+                # Execution succeeds cleanly when allow_cmd=True (using allowlisted python -m unittest inside OS isolation)
+                from polyoffice.safe_cmd_tool import probe_cmd_isolation
+
                 ok_py, out_py, _ = reg.execute(
                     "cmd_run",
                     {"command": "python -m unittest --help"},
@@ -147,7 +149,12 @@ class TestV240CodexSecurityAndContinuity(unittest.TestCase):
                     account_label="Mock",
                     allow_cmd=True,
                 )
-                self.assertTrue(ok_py, msg=out_py)
+                if probe_cmd_isolation()["available"]:
+                    self.assertTrue(ok_py, msg=out_py)
+                    self.assertTrue(out_py.get("isolated"), msg=out_py)
+                else:
+                    self.assertFalse(ok_py)
+                    self.assertEqual(out_py.get("isolation_backend"), "unavailable")
             finally:
                 backend.close()
 
@@ -453,15 +460,15 @@ class TestV240CodexSecurityAndContinuity(unittest.TestCase):
                 conn_b, resp_b = open_sse(lan_port, f"192.168.1.10:{lan_port}", rec_b["token"])
                 conn_d, resp_d = open_sse(server.port, f"127.0.0.1:{server.port}", server.backend.token)
                 try:
-                    # Queue an event, then revoke Device A immediately and publish a secret event
+                    # Queue an event, then revoke Device A immediately and publish an allowed LAN chat event
                     self.assertTrue(server.remote.revoke_device_session(rec_a["id"]))
-                    server.backend.sse.publish("secret_after_revoke", {"msg": "only_valid_clients"})
+                    server.backend.sse.publish("chat_delta", {"chat_id": "c1", "project": "SUBÜ ASIC", "text": "only_valid_clients"})
 
-                    # Device A must reach EOF without ever seeing secret_after_revoke
+                    # Device A must reach EOF without ever seeing only_valid_clients
                     rest_a = resp_a.read()
-                    self.assertNotIn(b"secret_after_revoke", rest_a)
+                    self.assertNotIn(b"only_valid_clients", rest_a)
 
-                    # Device B and Desktop MUST receive secret_after_revoke
+                    # Device B and Desktop MUST receive only_valid_clients
                     def read_until(resp, marker: bytes) -> bytes:
                         buf = b""
                         deadline = time.monotonic() + 3.0
@@ -479,9 +486,9 @@ class TestV240CodexSecurityAndContinuity(unittest.TestCase):
 
                     # Rotating LAN token closes Device B too, while Desktop keeps receiving
                     server.remote.rotate_token()
-                    server.backend.sse.publish("desktop_only_event", {"msg": "desk_alive"})
+                    server.backend.sse.publish("chat_delta", {"chat_id": "c1", "project": "SUBÜ ASIC", "text": "desk_alive"})
                     rest_b = resp_b.read()
-                    self.assertNotIn(b"desktop_only_event", rest_b)
+                    self.assertNotIn(b"desk_alive", rest_b)
                     buf_d2 = read_until(resp_d, b"desk_alive")
                     self.assertIn(b"desk_alive", buf_d2)
                 finally:

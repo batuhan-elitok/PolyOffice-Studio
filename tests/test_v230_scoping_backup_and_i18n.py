@@ -80,6 +80,7 @@ class TestV230ScopingBackupAndI18n(unittest.TestCase):
                     run_id="r1",
                     model="mock",
                     account_label="Mock",
+                    allow_cmd=True,
                     allowed_root_ids=scoped_ids,
                 )
                 self.assertFalse(ok_blk)

@@ -141,7 +141,9 @@ class TestSafeCmdAndGit(unittest.TestCase):
                 )
                 self.assertTrue(ok2)
 
-                # Run unittest via cmd_run inside workspace
+                # Run unittest via cmd_run inside workspace (requires explicit allow_cmd=True + OS isolation)
+                from polyoffice.safe_cmd_tool import probe_cmd_isolation
+
                 ok_run, res_run, _ = tools.execute(
                     "cmd_run",
                     {"command": "python -B -m unittest -v test_calc.py", "cwd": "workspace"},
@@ -149,14 +151,19 @@ class TestSafeCmdAndGit(unittest.TestCase):
                     run_id="r1",
                     model="mock-coder",
                     account_label="Mock",
+                    allow_cmd=True,
                 )
-                self.assertTrue(ok_run, msg=res_run)
-                self.assertEqual(res_run["returncode"], 0)
-                self.assertIn("OK", res_run["stderr"] + res_run["stdout"])
-
-                # Audit trail recorded
-                audits = pc_fs.list_audit()
-                self.assertTrue(any(a["tool"] == "cmd_run" and a["status"] == "ok" for a in audits))
+                if probe_cmd_isolation()["available"]:
+                    self.assertTrue(ok_run, msg=res_run)
+                    self.assertTrue(res_run.get("isolated"), msg=res_run)
+                    self.assertEqual(res_run["returncode"], 0)
+                    self.assertIn("OK", res_run["stderr"] + res_run["stdout"])
+                    audits = pc_fs.list_audit()
+                    self.assertTrue(any(a["tool"] == "cmd_run" and a["status"] == "ok" for a in audits))
+                else:
+                    # Fail-closed when OS sandbox driver is absent on host (e.g. CI runner)
+                    self.assertFalse(ok_run)
+                    self.assertEqual(res_run.get("isolation_backend"), "unavailable")
 
                 # Out-of-bounds cwd must fail cleanly
                 outside = Path(td).parent
@@ -167,6 +174,7 @@ class TestSafeCmdAndGit(unittest.TestCase):
                     run_id="r1",
                     model="mock-coder",
                     account_label="Mock",
+                    allow_cmd=True,
                 )
                 self.assertFalse(ok_bad)
                 self.assertIn("error", res_bad)

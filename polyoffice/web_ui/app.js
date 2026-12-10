@@ -64,8 +64,10 @@
     sse: null,
     sseHadDisconnect: false,
     chatSelectSeq: 0,
+    loadingOlderMsgs: false,
     rafPending: false,
   };
+  const CHAT_PAGE_SIZE = 50;
 
   const $ = (id) => document.getElementById(id);
   const I18N = window.PO_I18N;
@@ -144,6 +146,7 @@
     else if (nm === 'saver') parts.push('📉');
     if ($('chkIncludeFiles')?.checked) parts.push('📄');
     if ($('chkAllowWeb')?.checked) parts.push('🌐');
+    if ($('chkAllowCmd')?.checked) parts.push('⌘');
     if ($('chkAllowPaid')?.checked) parts.push('$');
     badge.textContent = parts.length ? parts.join(' ') : '0';
     badge.classList.toggle('hidden', parts.length === 0);
@@ -405,6 +408,14 @@
     state.memories = data.memories || [];
     state.brainStats = data.brain_stats || null;
     state.agentRoots = data.agent_roots || [];
+    if ($('allowCmdToggleWrap') && data.cmd_isolation) {
+      const iso = data.cmd_isolation;
+      if (!iso.available) {
+        $('allowCmdToggleWrap').title = `${t('composer.cmd_tip')} (${iso.reason || 'OS yalıtım sürücüsü yok'})`;
+      } else {
+        $('allowCmdToggleWrap').title = `${t('composer.cmd_tip')} [${iso.backend}]`;
+      }
+    }
 
     updateModelSelectors();
     updateTopbarQuotaAndCounts();
@@ -1271,10 +1282,8 @@
       delete state.chatErrors[d.chat_id];
       if (d.chat_id === state.activeChatId) syncStreamingStopButtons(d.chat_id);
       if (d.project === state.project) {
-        if (d.chat_id === state.activeChatId && d.chat) {
-          state.activeChat = d.chat;
-          renderChatThread();
-          scrollChatToBottom(true);
+        if (d.chat_id === state.activeChatId) {
+          applyIncrementalChatDone(d);
         }
         await loadChats(state.activeChatId);
       }
@@ -1340,10 +1349,8 @@
       }
       if (d.chat_id === state.activeChatId) syncStreamingStopButtons(d.chat_id);
       if (d.project === state.project) {
-        if (d.chat_id === state.activeChatId && d.chat) {
-          state.activeChat = d.chat;
-          renderChatThread();
-          scrollChatToBottom(true);
+        if (d.chat_id === state.activeChatId) {
+          applyIncrementalChatDone(d);
         }
         await loadChats(state.activeChatId);
         if ((d.workspace_files || []).length) await loadFiles();
@@ -2201,6 +2208,44 @@
     if (state.officeSubTab === 'chat') scrollChatToBottom(true);
   }
 
+  function isChatNearBottom(threshold = 180) {
+    const box = $('officeSub-chat');
+    if (!box || box.classList.contains('hidden')) return true;
+    return box.scrollHeight - box.scrollTop - box.clientHeight < threshold;
+  }
+
+  function applyIncrementalChatDone(d) {
+    const box = $('officeSub-chat');
+    const wasNearBottom = isChatNearBottom(180);
+    const savedScrollTop = box ? box.scrollTop : 0;
+
+    if (d.chat && !state.activeChat) {
+      state.activeChat = d.chat;
+    } else if (state.activeChat && state.activeChat.id === d.chat_id) {
+      const meta = d.chat_meta || {};
+      if (meta.title) {
+        state.activeChat.title = meta.title;
+        if ($('activeChatTitle')) $('activeChatTitle').textContent = meta.title;
+      }
+      if (typeof meta.message_count === 'number') {
+        state.activeChat.message_count = meta.message_count;
+      }
+      if (d.message && d.message.id) {
+        const list = (state.activeChat.messages ||= []);
+        const idx = list.findIndex((m) => m.id === d.message.id);
+        if (idx >= 0) list[idx] = d.message;
+        else list.push(d.message);
+      }
+    }
+    renderChatThread();
+    if (wasNearBottom) {
+      scrollChatToBottom(true);
+    } else if (box) {
+      // User is reading older history: preserve exact scroll position without yanking downward
+      box.scrollTop = savedScrollTop;
+    }
+  }
+
   function scrollChatToBottom(force = false) {
     const box = $('officeSub-chat');
     if (!box || box.classList.contains('hidden')) return;
@@ -2440,8 +2485,11 @@
     if (!chatId || !state.project) return;
     const reqSeq = ++state.chatSelectSeq;
     const reqProj = state.project;
+    state.loadingOlderMsgs = false;
     try {
-      const res = await api(`/api/chats/${encodeURIComponent(chatId)}?project=${encodeURIComponent(reqProj)}`);
+      const res = await api(
+        `/api/chats/${encodeURIComponent(chatId)}?project=${encodeURIComponent(reqProj)}&limit=${CHAT_PAGE_SIZE}`
+      );
       // Guard against rapid A -> B chat switching race where slow A finishes after B!
       if (reqSeq !== state.chatSelectSeq || reqProj !== state.project) return;
       const chat = res.chat;
@@ -2478,6 +2526,45 @@
       }
     } catch (err) {
       if (!silent) toast(err.message, 'err');
+    }
+  }
+
+  async function loadOlderChatMessages() {
+    const chat = state.activeChat;
+    if (!chat || !chat.has_more || !chat.next_before_rowid || state.loadingOlderMsgs) return;
+    const cid = chat.id;
+    const reqProj = state.project;
+    const reqSeq = state.chatSelectSeq;
+    const box = $('officeSub-chat');
+    const prevScrollHeight = box ? box.scrollHeight : 0;
+    const prevScrollTop = box ? box.scrollTop : 0;
+    state.loadingOlderMsgs = true;
+    const btn = $('btnLoadOlderMsgs');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api(
+        `/api/chats/${encodeURIComponent(cid)}?project=${encodeURIComponent(reqProj)}&limit=${CHAT_PAGE_SIZE}&before_rowid=${encodeURIComponent(chat.next_before_rowid)}`
+      );
+      if (reqSeq !== state.chatSelectSeq || reqProj !== state.project || state.activeChatId !== cid) return;
+      const page = res.chat || {};
+      const older = Array.isArray(page.messages) ? page.messages : [];
+      const curMsgs = state.activeChat.messages || [];
+      const existingIds = new Set(curMsgs.map((m) => m.id));
+      const uniqueOlder = older.filter((m) => m && m.id && !existingIds.has(m.id));
+      state.activeChat.messages = [...uniqueOlder, ...curMsgs];
+      state.activeChat.has_more = Boolean(page.has_more);
+      state.activeChat.next_before_rowid = page.next_before_rowid ?? null;
+      if (typeof page.message_count === 'number') state.activeChat.message_count = page.message_count;
+      renderChatThread();
+      if (box) {
+        const delta = box.scrollHeight - prevScrollHeight;
+        box.scrollTop = prevScrollTop + Math.max(0, delta);
+      }
+    } catch (err) {
+      toast(err.message, 'err');
+    } finally {
+      state.loadingOlderMsgs = false;
+      if ($('btnLoadOlderMsgs')) $('btnLoadOlderMsgs').disabled = false;
     }
   }
 
@@ -2697,6 +2784,12 @@
           confirmed: true,
         },
       });
+      if (res.user_message && state.activeChat && state.activeChat.id === cid) {
+        const list = state.activeChat.messages || [];
+        const tidx = list.findIndex((m) => m.id === tmpId);
+        if (tidx >= 0) list[tidx] = res.user_message;
+        else if (!list.some((m) => m.id === res.user_message.id)) list.push(res.user_message);
+      }
       if (state.directChatStreaming[cid] && res.ask_id) {
         state.directChatStreaming[cid].askId = res.ask_id;
       }
@@ -2798,6 +2891,7 @@
           skills: state.activeChat?.skills || [],
           include_files: $('chkIncludeFiles').checked,
           allow_web: Boolean($('chkAllowWeb')?.checked),
+          allow_cmd: Boolean($('chkAllowCmd')?.checked),
           allowed_root_ids: getScopedAgentRootIds(cid),
           allow_paid_api: Boolean(acc.is_paid_api),
           use_brain: isBrainEnabled(),
@@ -2806,6 +2900,12 @@
           confirmed: true,
         },
       });
+      if (res.user_message && state.activeChat && state.activeChat.id === cid) {
+        const list = state.activeChat.messages || [];
+        const tidx = list.findIndex((m) => m.id === tmpId);
+        if (tidx >= 0) list[tidx] = res.user_message;
+        else if (!list.some((m) => m.id === res.user_message.id)) list.push(res.user_message);
+      }
       if (state.agentStreaming[cid] && res.run_id) {
         state.agentStreaming[cid].runId = res.run_id;
       }
@@ -2869,6 +2969,12 @@
           confirmed: true,
         },
       });
+      if (res.user_message && state.activeChat && state.activeChat.id === cid) {
+        const list = state.activeChat.messages || [];
+        const tidx = list.findIndex((m) => m.id === tmpId);
+        if (tidx >= 0) list[tidx] = res.user_message;
+        else if (!list.some((m) => m.id === res.user_message.id)) list.push(res.user_message);
+      }
       if (state.agentStreaming[cid] && res.run_id) {
         state.agentStreaming[cid].runId = res.run_id;
       }
@@ -2971,7 +3077,8 @@
     const msgs = chat?.messages || [];
 
     if ($('chatThreadMeta')) {
-      $('chatThreadMeta').textContent = String(msgs.length);
+      const totalCnt = Number(chat?.message_count || msgs.length);
+      $('chatThreadMeta').textContent = totalCnt > msgs.length ? `${msgs.length}/${totalCnt}` : String(msgs.length);
     }
 
     if (!msgs.length && !stream && !agentStream) {
@@ -2984,7 +3091,15 @@
 
     const rawByMsg = {};
     const lastIdx = msgs.length - 1;
-    let html = msgs
+    const loadOlderHtml =
+      chat?.has_more && chat?.next_before_rowid
+        ? `<div style="display:flex;justify-content:center;padding:4px 0 12px;">
+             <button type="button" id="btnLoadOlderMsgs" class="btn btn-sm btn-ghost">${esc(t('chat.load_older', { n: msgs.length }))}</button>
+           </div>`
+        : '';
+    let html =
+      loadOlderHtml +
+      msgs
       .map((m, idx) => {
         if (m.role === 'user') {
           const uMode = m.mode === 'team' ? t('turn.mode_team_u') : m.mode === 'agent' ? t('turn.mode_agent_u') : t('turn.mode_chat_u');
@@ -3315,6 +3430,9 @@
     }
 
     list.innerHTML = html;
+    if ($('btnLoadOlderMsgs')) {
+      $('btnLoadOlderMsgs').onclick = loadOlderChatMessages;
+    }
     if ($('btnDismissChatErr')) {
       $('btnDismissChatErr').onclick = () => {
         delete state.chatErrors[errChatId];
@@ -6671,6 +6789,28 @@
     }
   }
 
+  async function uploadAndRestoreProfileBackup(file) {
+    if (!file) return;
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let binary = '';
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+      }
+      const data_b64 = btoa(binary);
+      const baseName = String(file.name || 'restored').replace(/\.zip$/i, '');
+      const res = await api('/api/profile/restore', {
+        method: 'POST',
+        body: { data_b64, profile_name: baseName },
+      });
+      toast(`${t('models.restore_backup_ok')} (${res.files_restored} dosya → ${res.destination})`, 'ok', 7500);
+    } catch (err) {
+      toast(err.message || 'Profil yedeği geri yüklenemedi.', 'err', 7000);
+    }
+  }
+
   async function undoAgentBackup(backupId, opts = {}) {
     if (!backupId) return;
     const isEn = curLang() === 'en';
@@ -7552,6 +7692,7 @@
     }
     if ($('chkIncludeFiles')) $('chkIncludeFiles').onchange = syncComposerOptionsSummary;
     if ($('chkAllowWeb')) $('chkAllowWeb').onchange = syncComposerOptionsSummary;
+    if ($('chkAllowCmd')) $('chkAllowCmd').onchange = syncComposerOptionsSummary;
     if ($('chkAllowPaid')) $('chkAllowPaid').onchange = syncComposerOptionsSummary;
     if ($('tokenModeSelect')) {
       const savedTm = localStorage.getItem('po_token_mode') || 'default';
@@ -7650,6 +7791,14 @@
     if ($('btnSendAgent')) $('btnSendAgent').onclick = sendAgentTurn;
     if ($('btnAgentRootsDock')) $('btnAgentRootsDock').onclick = openAgentRootScopeModal;
     if ($('btnExportProfileBackup')) $('btnExportProfileBackup').onclick = downloadSafeProfileBackup;
+    if ($('btnRestoreProfileBackup') && $('profileRestoreFileInput')) {
+      $('btnRestoreProfileBackup').onclick = () => $('profileRestoreFileInput').click();
+      $('profileRestoreFileInput').onchange = async (e) => {
+        const f = e.target.files?.[0];
+        e.target.value = '';
+        if (f) await uploadAndRestoreProfileBackup(f);
+      };
+    }
     $('btnAddMember').onclick = addDraftMember;
     $('btnAddTask').onclick = addDraftTask;
     $('btnOpenPolicyQuick').onclick = openPolicyDrawer;
@@ -8172,11 +8321,14 @@
     if (rem.client_is_remote) {
       txt.textContent = isEn ? '📱 Connected' : '📱 Bağlı';
       if ($('btnExportProfileBackup')) $('btnExportProfileBackup').classList.add('hidden');
+      if ($('btnRestoreProfileBackup')) $('btnRestoreProfileBackup').classList.add('hidden');
     } else if (active) {
       txt.textContent = isEn ? '📱 Phone ON' : '📱 Telefon Açık';
       if ($('btnExportProfileBackup')) $('btnExportProfileBackup').classList.remove('hidden');
+      if ($('btnRestoreProfileBackup')) $('btnRestoreProfileBackup').classList.remove('hidden');
     } else {
       if ($('btnExportProfileBackup')) $('btnExportProfileBackup').classList.remove('hidden');
+      if ($('btnRestoreProfileBackup')) $('btnRestoreProfileBackup').classList.remove('hidden');
       txt.textContent = isEn ? '📱 Phone' : '📱 Telefon';
     }
   }
@@ -8204,7 +8356,8 @@
       const qrBlock = active
         ? `
           <div class="remote-qr-box">
-            <span class="pill pill-emerald">${isEn ? 'LIVE ON PRIVATE WI-FI / LAN' : 'ÖZEL WI-FI / LAN ÜZERİNDE AKTİF'} · :${esc(rem.port)}</span>
+            <span class="pill pill-emerald">${isEn ? 'LIVE ON PRIVATE WI-FI / LAN' : 'ÖZEL WI-FI / LAN ÜZERİNDE AKTİF'} · ${(rem.scheme || 'http').toUpperCase()} :${esc(rem.port)}</span>
+            ${rem.tls_enabled && rem.tls_fingerprint ? `<div class="muted-sm mono" style="font-size:10.5px;">🔐 TLS SHA-256: ${esc(rem.tls_fingerprint)}</div>` : ''}
             <div class="remote-qr-frame">${rem.qr_svg || ''}</div>
             <div class="remote-url-box mono">${esc(pairUrl)}</div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
@@ -8259,6 +8412,10 @@
                 ? 'By default PolyOffice runs strictly on 127.0.0.1. Turn this on whenever you want to track tasks, check model limits, and send replies from your phone over private Wi-Fi using a revocable token + QR code.'
                 : 'PolyOffice varsayılan olarak yalnızca 127.0.0.1’de kapalı çalışır. İstediğinde tek tıkla açıp aynı Wi-Fi’daki telefonundan limitleri, canlı akışı ve gelen yanıtları takip edebilir, telefondan yeni mesaj gönderebilirsin. İstediğin an tek tıkla kapatırsın.'}
             </p>
+            <label class="chip-toggle" style="margin-bottom:10px;display:inline-flex;">
+              <input type="checkbox" id="_remUseTls" ${rem.tls_available ? '' : 'disabled'} />
+              <span>🔐 ${isEn ? 'Encrypt LAN with local HTTPS (TLS 1.2+)' : 'LAN trafiğini yerel HTTPS (TLS 1.2+) ile şifrele'}</span>
+            </label>
             <button type="button" class="btn btn-emerald" id="_remEnable" style="width:100%;">▶ ${isEn ? 'Enable Phone Access & Generate QR' : 'Telefon Erişimini Aç & QR Kod Üret'}</button>
           </div>`;
 
@@ -8286,7 +8443,10 @@
       $('_remEnable').onclick = async () => {
         $('_remEnable').disabled = true;
         try {
-          state.remote = await api('/api/remote/enable', { method: 'POST', body: {} });
+          state.remote = await api('/api/remote/enable', {
+            method: 'POST',
+            body: { tls: Boolean($('_remUseTls')?.checked) },
+          });
           syncRemoteAccessPill();
           toast(isEn ? 'Phone access enabled!' : 'Telefon erişimi açıldı! QR kodu telefonla okutabilirsin.', 'ok', 4200);
           openRemoteAccessModal();

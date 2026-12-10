@@ -162,7 +162,7 @@ class AgentToolRegistry:
         language: str = "tr",
         use_brain: bool = True,
         allow_web: bool = False,
-        allow_cmd: bool = True,
+        allow_cmd: bool = False,
         allowed_root_ids: list[str] | None = None,
     ) -> str:
         roots = self.pc_fs.list_roots(allowed_root_ids=allowed_root_ids)
@@ -359,7 +359,7 @@ class AgentToolRegistry:
         account_label: str,
         use_brain: bool = True,
         allow_web: bool = False,
-        allow_cmd: bool = True,
+        allow_cmd: bool = False,
         allowed_root_ids: list[str] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> tuple[bool, dict, str]:
@@ -548,18 +548,31 @@ class AgentToolRegistry:
                     cwd=cwd_dir,
                     timeout=int(a.get("timeout") or 25),
                     cancel_event=cancel_event,
+                    require_isolation=True,
+                    allow_network=False,
                 )
-                status_tag = "ok" if res["ok"] else ("timeout" if res["timed_out"] else "fail")
+                if res.get("error") and not res.get("isolated"):
+                    status_tag = "isolation_unavailable"
+                    self.pc_fs._log_audit(
+                        "cmd_run",
+                        str(cwd_dir),
+                        status_tag,
+                        f"backend={res.get('isolation_backend')} cmd={str(cmd_raw)[:140]}",
+                        run_id=run_id,
+                        model=model,
+                    )
+                    return False, res, f"Yalıtım başlatılamadı: {res['error']}"
+                status_tag = "ok" if res["ok"] else ("cancelled" if res["cancelled"] else ("timeout" if res["timed_out"] else "fail"))
                 self.pc_fs._log_audit(
                     "cmd_run",
                     str(cwd_dir),
                     status_tag,
-                    f"rc={res['returncode']} cmd={str(cmd_raw)[:140]}",
+                    f"rc={res['returncode']} iso={res.get('isolation_backend')} cmd={str(cmd_raw)[:140]}",
                     run_id=run_id,
                     model=model,
                 )
                 summary = (
-                    f"Komut geçti (rc=0, {res['duration_ms']} ms): {str(cmd_raw)[:70]}"
+                    f"Yalıtılmış komut geçti (rc=0, {res['duration_ms']} ms): {str(cmd_raw)[:70]}"
                     if res["ok"]
                     else f"Komut hata/süre aşımı (rc={res['returncode']}, {res['duration_ms']} ms): {str(cmd_raw)[:70]}"
                 )
@@ -724,7 +737,7 @@ class UniversalAgentRunner:
         language: str = "tr",
         use_brain: bool = True,
         allow_web: bool = False,
-        allow_cmd: bool = True,
+        allow_cmd: bool = False,
         allowed_root_ids: list[str] | None = None,
         max_output_tokens: int = 4096,
         start_step: int | None = None,

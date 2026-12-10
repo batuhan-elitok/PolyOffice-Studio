@@ -8,6 +8,7 @@ Reuses the exact same `DemoOffice`, `Workspace`, `ProviderVault` (Windows DPAPI)
 from __future__ import annotations
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from http import HTTPStatus
@@ -73,6 +74,7 @@ from .memory_store import (
 )
 from .model_policy import ModelPolicyStore
 from .orchestrator import AgentBinding, MultiAgentOrchestrator
+from .safe_cmd_tool import probe_cmd_isolation
 from .pc_fs_tool import PCFilesystemGuard, UndoConflictError
 from .providers import INSTALL_HINTS, ModelSpec, ProviderRegistry, TurnEvent, TurnRequest
 from .providers.process_guard import cli_login_command, profile_env_for_account, sanitized_cli_env, silent_windows_popen_kwargs
@@ -350,17 +352,63 @@ class _OfficeActor:
         self._pool.shutdown(wait=False)
 
 
+_LAN_ALLOWED_SSE_EVENTS = frozenset(
+    {
+        "hello",
+        "chat_delta",
+        "chat_done",
+        "chat_error",
+        "chat_paused",
+        "chat_stopped",
+        "observer_delta",
+        "observer_done",
+        "observer_error",
+        "account_failover",
+        "job_pausing",
+        "job_stopping",
+        "job_started",
+        "job_step",
+        "job_done",
+        "job_updated",
+        "job_error",
+        "remote_updated",
+    }
+)
+_LAN_STRIPPED_EVENT_KEYS = frozenset(
+    {"path", "paths", "backups", "diff", "args_summary", "workspace_files", "root_id", "roots", "steps"}
+)
+
+
+def _sanitize_lan_sse_payload(payload: dict) -> dict:
+    """Strip desktop-only filesystem paths, diffs, and backup internals before emitting to LAN."""
+    clean: dict = {}
+    for k, v in payload.items():
+        if k in _LAN_STRIPPED_EVENT_KEYS:
+            continue
+        clean[k] = v
+    return clean
+
+
 class SSEHub:
-    """Thread-safe Server-Sent Events pub/sub broadcaster with per-session LAN revocation."""
+    """Thread-safe Server-Sent Events pub/sub broadcaster with per-role/project filtering & LAN revocation."""
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._clients: dict[queue.Queue, tuple[bool, str]] = {}
+        # queue -> (is_lan, session_token, allowed_projects: frozenset[str] | None, allow_agent_events: bool)
+        self._clients: dict[queue.Queue, tuple[bool, str, frozenset[str] | None, bool]] = {}
 
-    def subscribe(self, *, is_lan: bool = False, session_token: str = "") -> queue.Queue:
+    def subscribe(
+        self,
+        *,
+        is_lan: bool = False,
+        session_token: str = "",
+        allowed_projects: list[str] | tuple[str, ...] | set[str] | frozenset[str] | None = None,
+        allow_agent_events: bool = False,
+    ) -> queue.Queue:
         q: queue.Queue = queue.Queue(maxsize=500)
+        proj_set = frozenset(str(p).strip() for p in allowed_projects if str(p).strip()) if allowed_projects is not None else None
         with self._lock:
-            self._clients[q] = (bool(is_lan), str(session_token or ""))
+            self._clients[q] = (bool(is_lan), str(session_token or ""), proj_set, bool(allow_agent_events))
         return q
 
     def unsubscribe(self, q: queue.Queue) -> None:
@@ -371,7 +419,7 @@ class SSEHub:
         """Immediately evict open LAN SSE streams (all LAN streams or one specific device session)."""
         evicted: list[queue.Queue] = []
         with self._lock:
-            for q, (is_lan, tok) in list(self._clients.items()):
+            for q, (is_lan, tok, _projs, _allow_ag) in list(self._clients.items()):
                 if not is_lan:
                     continue
                 if session_token is not None and tok != session_token:
@@ -393,18 +441,205 @@ class SSEHub:
         return len(evicted)
 
     def publish(self, event_type: str, data: dict) -> None:
-        payload = {"type": event_type, "at": time.time(), **data}
+        etype = str(event_type or "message")
+        payload = {"type": etype, "at": time.time(), **data}
+        ev_project = str(data.get("project") or "").strip() if isinstance(data, dict) else ""
+        lan_payload: dict | None = None
         with self._lock:
-            clients = list(self._clients.keys())
-        for q in clients:
+            subs = list(self._clients.items())
+        for q, (is_lan, _tok, allowed_projs, allow_ag) in subs:
+            if is_lan:
+                # Default-deny: desktop-only events (agent_step, agent_done, agent_fs_updated, files_updated,
+                # brain_updated, mcp_updated, providers_updated, policy_updated, etc.) NEVER leak to LAN!
+                if etype not in _LAN_ALLOWED_SSE_EVENTS:
+                    if not (allow_ag and etype in ("agent_step", "agent_done", "agent_error")):
+                        continue
+                if allowed_projs is not None and ev_project and ev_project not in allowed_projs:
+                    continue
+                if lan_payload is None:
+                    lan_payload = _sanitize_lan_sse_payload(payload)
+                item = lan_payload
+            else:
+                item = payload
             try:
-                q.put_nowait(payload)
+                q.put_nowait(item)
             except queue.Full:
                 try:
                     q.get_nowait()
-                    q.put_nowait(payload)
+                    q.put_nowait(item)
                 except (queue.Empty, queue.Full):
                     pass
+
+
+STUDIO_PROFILE_BACKUP_FORMAT = "polyoffice.studio.profile.v1"
+STUDIO_PROFILE_SCHEMA_VERSION = 1
+_STUDIO_PROFILE_MAX_FILES = 2_000
+_STUDIO_PROFILE_MAX_TOTAL_BYTES = 45 * 1024 * 1024
+_STUDIO_PROFILE_MAX_MEMBER_BYTES = 16 * 1024 * 1024
+_STUDIO_PROFILE_MAX_MANIFEST_BYTES = 2 * 1024 * 1024
+_STUDIO_PROFILE_ALLOWED_ROOT_FILES = frozenset(
+    {"demo.sqlite", "studio-memory.sqlite", "multimodel-office.sqlite", "model_policy.json"}
+)
+_STUDIO_PROFILE_ALLOWED_DIRS = frozenset({"second_brain", "workspaces", "attachments"})
+
+
+def _validate_profile_arcname(name: str) -> tuple[str, ...]:
+    from .pc_fs_tool import _is_sensitive_name
+
+    raw = str(name or "")
+    if not raw or "\\" in raw or raw.startswith("/") or "\x00" in raw or ":" in raw:
+        raise ValueError(f"Güvensiz arşiv yolu: {raw!r}")
+    parts = tuple(raw.split("/"))
+    if any(p in ("", ".", "..") for p in parts):
+        raise ValueError(f"Geçersiz arşiv yolu: {raw!r}")
+    if any(_is_sensitive_name(p) for p in parts):
+        raise ValueError(f"Güvenlik gereği hassas dosya yedekten geri yüklenemez: {raw}")
+    if len(parts) == 1:
+        if parts[0] not in _STUDIO_PROFILE_ALLOWED_ROOT_FILES:
+            raise ValueError(f"Desteklenmeyen kök dosya: {raw}")
+    else:
+        if parts[0] not in _STUDIO_PROFILE_ALLOWED_DIRS:
+            raise ValueError(f"Desteklenmeyen klasör kapsamı: {raw}")
+    return parts
+
+
+def _read_bounded_zip_member(zf: zipfile.ZipFile, info: zipfile.ZipInfo, max_bytes: int) -> bytes:
+    with zf.open(info, "r") as fp:
+        data = fp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"Arşiv üyesi izin verilen boyutu aşıyor: {info.filename}")
+    return data
+
+
+def restore_safe_profile_zip(archive: bytes | Path, destination_dir: Path) -> dict:
+    """Verify and atomically restore a Studio profile backup ZIP into a fresh profile folder.
+
+    Guarantees:
+    - Refuses to overwrite an existing non-empty profile folder.
+    - Enforces `format == 'polyoffice.studio.profile.v1'` and `schema_version == 1`.
+    - Verifies exact member list, path safety, symlink/traversal/secret rejection, and SHA-256 checksums.
+    - Stages into a sibling temp folder and verifies every restored `.sqlite` database via `PRAGMA quick_check`
+      before moving into `destination_dir`.
+    """
+    dest = Path(destination_dir).resolve()
+    if dest.exists():
+        if not dest.is_dir() or any(dest.iterdir()):
+            raise ValueError(
+                f"Hedef profil klasörü zaten mevcut ve dolu ({dest}). "
+                "Mevcut profili korumak için yalnızca boş veya yeni bir klasöre geri yükleme yapılır."
+            )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    src = io.BytesIO(archive) if isinstance(archive, (bytes, bytearray)) else Path(archive)
+    try:
+        zf_ctx = zipfile.ZipFile(src, "r")
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise ValueError(f"Geçersiz veya bozuk ZIP arşivi: {exc}") from None
+
+    with zf_ctx as zf:
+        infos = [i for i in zf.infolist() if not i.is_dir()]
+        if not infos or len(infos) > _STUDIO_PROFILE_MAX_FILES + 1:
+            raise ValueError("Arşivdeki dosya sayısı geçersiz veya sınırı aşıyor.")
+        seen_fold: set[str] = set()
+        info_by_name: dict[str, zipfile.ZipInfo] = {}
+        for info in infos:
+            # Reject symlinks / special Unix file types embedded in ZIP
+            unix_mode = (info.external_attr >> 16) & 0o170000
+            if unix_mode and unix_mode not in (0o100000,):
+                raise ValueError(f"Arşivde desteklenmeyen özel dosya/bağlantı türü bulundu: {info.filename}")
+            fk = info.filename.casefold()
+            if fk in seen_fold:
+                raise ValueError(f"Arşivde yinelenen dosya adı: {info.filename}")
+            seen_fold.add(fk)
+            info_by_name[info.filename] = info
+
+        if "manifest.json" not in info_by_name:
+            raise ValueError("Profil yedeğinde `manifest.json` bulunamadı.")
+        raw_manifest = _read_bounded_zip_member(zf, info_by_name["manifest.json"], _STUDIO_PROFILE_MAX_MANIFEST_BYTES)
+        try:
+            manifest = json.loads(raw_manifest.decode("utf-8"))
+        except (ValueError, UnicodeError) as exc:
+            raise ValueError(f"Manifest JSON okunamadı: {exc}") from None
+
+        if not isinstance(manifest, dict):
+            raise ValueError("Manifest biçimi geçersiz.")
+        fmt = str(manifest.get("format") or "").strip()
+        sv = manifest.get("schema_version")
+        if fmt != STUDIO_PROFILE_BACKUP_FORMAT or sv != STUDIO_PROFILE_SCHEMA_VERSION:
+            raise ValueError(
+                f"Uyumsuz yedek sürümü/biçimi (beklenen: {STUDIO_PROFILE_BACKUP_FORMAT} v{STUDIO_PROFILE_SCHEMA_VERSION}, "
+                f"gelen: {fmt or 'yok'} v{sv}). Mevcut profil korunarak işlem iptal edildi."
+            )
+        m_files = manifest.get("files")
+        if not isinstance(m_files, list) or not m_files:
+            raise ValueError("Manifest dosya listesi geçersiz veya boş.")
+
+        expected_map: dict[str, dict] = {}
+        for item in m_files:
+            if not isinstance(item, dict):
+                raise ValueError("Manifest dosya kaydı geçersiz.")
+            p = str(item.get("path") or "")
+            _validate_profile_arcname(p)
+            if p in expected_map:
+                raise ValueError(f"Manifestte yinelenen kayıt: {p}")
+            if type(item.get("bytes")) is not int or not isinstance(item.get("sha256"), str):
+                raise ValueError(f"Manifest boyut/SHA-256 alanı geçersiz: {p}")
+            expected_map[p] = item
+
+        actual_members = set(info_by_name.keys()) - {"manifest.json"}
+        if actual_members != set(expected_map.keys()):
+            raise ValueError("Arşiv içeriği ile manifest dosya listesi uyuşmuyor.")
+        if "demo.sqlite" not in expected_map or "studio-memory.sqlite" not in expected_map:
+            raise ValueError("Eksik temel profil veritabanı (`demo.sqlite` / `studio-memory.sqlite`).")
+
+        extracted: dict[str, bytes] = {}
+        total_bytes = 0
+        for rel_path, spec in expected_map.items():
+            raw = _read_bounded_zip_member(zf, info_by_name[rel_path], _STUDIO_PROFILE_MAX_MEMBER_BYTES)
+            total_bytes += len(raw)
+            if total_bytes > _STUDIO_PROFILE_MAX_TOTAL_BYTES:
+                raise ValueError("Açılmış yedek toplam boyut sınırını aşıyor.")
+            if len(raw) != spec["bytes"] or hashlib.sha256(raw).hexdigest() != spec["sha256"]:
+                raise ValueError(f"SHA-256 veya boyut doğrulaması başarısız (bozuk arşiv): {rel_path}")
+            extracted[rel_path] = raw
+
+    with tempfile.TemporaryDirectory(prefix=".po-restore-", dir=dest.parent) as tmp_stage:
+        staged = Path(tmp_stage) / "profile"
+        staged.mkdir(parents=True, exist_ok=True)
+        for rel_path, raw in extracted.items():
+            out_path = staged / Path(*rel_path.split("/"))
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(raw)
+
+        # Verify SQLite structural integrity on every restored database before committing destination
+        for db_name in ("demo.sqlite", "studio-memory.sqlite", "multimodel-office.sqlite"):
+            db_file = staged / db_name
+            if db_file.is_file():
+                try:
+                    conn = sqlite3.connect(f"file:{db_file.as_posix()}?mode=ro", uri=True)
+                    try:
+                        row = conn.execute("PRAGMA quick_check").fetchone()
+                        if not row or str(row[0]).lower() != "ok":
+                            raise ValueError(f"Veritabanı bütünlük kontrolü başarısız: {db_name}")
+                    finally:
+                        conn.close()
+                except sqlite3.Error as exc:
+                    raise ValueError(f"Bozuk SQLite veritabanı ({db_name}): {exc}") from None
+
+        if dest.exists():
+            dest.rmdir()
+        staged.rename(dest)
+
+    return {
+        "ok": True,
+        "destination": str(dest),
+        "format": STUDIO_PROFILE_BACKUP_FORMAT,
+        "schema_version": STUDIO_PROFILE_SCHEMA_VERSION,
+        "app_version": str(manifest.get("version") or ""),
+        "included_sections": list(manifest.get("included_sections") or []),
+        "files_restored": len(extracted),
+        "bytes_restored": total_bytes,
+    }
 
 
 def compute_dag_waves(tasks: list[dict]) -> dict[str, int]:
@@ -736,9 +971,11 @@ class StudioBackend:
                     except (OSError, ValueError):
                         continue
 
-            # 6) Signed-style SHA-256 manifest declaring exact included & excluded sections
+            # 6) Signed-style SHA-256 manifest declaring exact format, schema version & included/excluded sections
             manifest = {
                 "app": "PolyOffice Studio",
+                "format": STUDIO_PROFILE_BACKUP_FORMAT,
+                "schema_version": STUDIO_PROFILE_SCHEMA_VERSION,
                 "version": __version__,
                 "exported_at_epoch": int(time.time()),
                 "exported_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -766,6 +1003,26 @@ class StudioBackend:
         stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
         fname = f"polyoffice-profile-backup-{stamp}.zip"
         return buf.getvalue(), fname
+
+    def restore_profile_zip_to_new_dir(self, data_b64: str, *, profile_name: str = "") -> dict:
+        """Verify and restore a PolyOffice Studio profile ZIP into a brand-new sibling profile folder.
+
+        Never overwrites the active profile directory.
+        """
+        raw_b64 = str(data_b64 or "").strip()
+        if not raw_b64:
+            raise ValueError("Yedek ZIP verisi boş.")
+        if "," in raw_b64[:80] and raw_b64.lower().startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[1]
+        try:
+            zip_bytes = base64.b64decode(raw_b64, validate=True)
+        except Exception:
+            raise ValueError("Geçersiz base64 ZIP verisi.") from None
+        slug = re.sub(r"[^A-Za-z0-9_-]+", "_", str(profile_name or "").strip()).strip("_")[:36]
+        stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+        folder_name = f"PolyOfficeRestored_{slug}_{stamp}" if slug else f"PolyOfficeRestored_{stamp}"
+        dest = self.base_dir.parent / folder_name
+        return restore_safe_profile_zip(zip_bytes, dest)
 
     def _is_local_only_account(self, acc: AccountProfile) -> bool:
         if acc.kind in (ProviderKind.MOCK, ProviderKind.OLLAMA_LOCAL):
@@ -1184,6 +1441,7 @@ class StudioBackend:
             "agent_backups_count": sum(1 for b in self.pc_fs.list_backups(limit=100) if not b["undone"]),
             "mcp_servers": self.mcp.list_servers(),
             "mcp_presets": list(MCP_PRESETS),
+            "cmd_isolation": probe_cmd_isolation(),
             "openai_compat_presets": list(OPENAI_COMPAT_PRESETS),
             "memory_categories": [
                 {"id": c, "label": MEMORY_CATEGORY_LABELS[c]} for c in MEMORY_CATEGORIES
@@ -1721,6 +1979,21 @@ class StudioBackend:
 
     # ---- Project Chats, Direct Single-Model Chat & Shared Memory ----
 
+    def _chat_meta_summary(self, chat_id: str, project: str) -> dict:
+        """Lightweight chat metadata (NO messages array) for incremental SSE updates on large chats."""
+        ch = self.memory.get_chat(chat_id, project=project, limit=1)
+        return {
+            "id": ch["id"],
+            "project": ch["project"],
+            "title": ch["title"],
+            "mode": ch["mode"],
+            "pinned": ch["pinned"],
+            "updated_at": ch["updated_at"],
+            "message_count": ch["message_count"],
+            "skills": ch.get("skills") or [],
+            "model_choice": ch.get("model_choice") or {},
+        }
+
     def list_chats(self, project: str) -> list[dict]:
         proj = self._ensure_project_exists(project)
         return self._bootstrap_project_chats(proj)
@@ -2080,7 +2353,7 @@ class StudioBackend:
                         "project": proj,
                         "ask_id": ask_id,
                         "message": asst_msg,
-                        "chat": self.memory.get_chat(chat["id"], project=proj),
+                        "chat_meta": self._chat_meta_summary(chat["id"], proj),
                     },
                 )
             except Exception as exc:
@@ -2136,7 +2409,7 @@ class StudioBackend:
             max_steps = min(max_steps, 12)
         include_files = bool(body.get("include_files", False)) and tok_prof["ref_files_cap"] > 0
         allow_web = bool(body.get("allow_web", False))
-        allow_cmd = bool(body.get("allow_cmd", True))
+        allow_cmd = bool(body.get("allow_cmd", False))
         allow_paid = bool(body.get("allow_paid_api", False))
         confirmed = bool(body.get("confirmed", False))
         allowed_root_ids = self._normalize_allowed_root_ids(body.get("allowed_root_ids"), default_snapshot=True)
@@ -2390,7 +2663,7 @@ class StudioBackend:
                         "run_id": res.run_id,
                         "paused": is_paused,
                         "message": asst_msg,
-                        "chat": self.memory.get_chat(chat["id"], project=proj),
+                        "chat_meta": self._chat_meta_summary(chat["id"], proj),
                         "steps": res.steps,
                         "backups": res.backups,
                         "workspace_files": res.workspace_files,
@@ -2714,7 +2987,7 @@ class StudioBackend:
                             "run_id": res.run_id,
                             "paused": is_paused,
                             "message": asst_msg,
-                            "chat": self.memory.get_chat(chat["id"], project=proj),
+                            "chat_meta": self._chat_meta_summary(chat["id"], proj),
                             "steps": res.steps,
                             "backups": res.backups,
                             "workspace_files": res.workspace_files,
@@ -4025,7 +4298,9 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                 return True
             parsed = urllib.parse.urlparse(origin)
             if lan_mode:
-                return parsed.scheme == "http" and is_private_lan_host(parsed.hostname or "")
+                tls_on = bool(backend.remote_controller and backend.remote_controller.tls_enabled)
+                expected_scheme = "https" if tls_on else "http"
+                return parsed.scheme == expected_scheme and is_private_lan_host(parsed.hostname or "")
             return parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost")
 
         def _extract_token(self, query: dict[str, list[str]]) -> str:
@@ -4162,7 +4437,8 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                 if lan_mode:
                     ck_val = str(getattr(self, "_active_auth_token", "") or backend.remote_token or "")
                     if ck_val:
-                        extra.append(("Set-Cookie", f"po_remote_session={ck_val}; HttpOnly; SameSite=Strict; Path=/"))
+                        sec_attr = "; Secure" if (backend.remote_controller and backend.remote_controller.tls_enabled) else ""
+                        extra.append(("Set-Cookie", f"po_remote_session={ck_val}; HttpOnly; SameSite=Strict{sec_attr}; Path=/"))
                 else:
                     extra.append(("Set-Cookie", f"po_session={backend.token}; HttpOnly; SameSite=Strict; Path=/"))
             self.send_response(200)
@@ -4179,7 +4455,12 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
             self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
             sess_tok = str(getattr(self, "_active_auth_token", "") or "")
-            q = backend.sse.subscribe(is_lan=lan_mode, session_token=sess_tok)
+            allowed_projs = None
+            if lan_mode and backend.remote_controller is not None and sess_tok:
+                dev_rec = backend.remote_controller.validate_device_session(sess_tok)
+                if dev_rec and dev_rec.get("allowed_projects") is not None:
+                    allowed_projs = dev_rec.get("allowed_projects")
+            q = backend.sse.subscribe(is_lan=lan_mode, session_token=sess_tok, allowed_projects=allowed_projs)
             try:
                 if lan_mode and not self._is_session_token_valid(sess_tok):
                     return
@@ -4243,13 +4524,14 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                         else None
                     )
                     if rec:
+                        sec_attr = "; Secure" if (backend.remote_controller and backend.remote_controller.tls_enabled) else ""
                         self.send_response(302)
                         self._send_common_headers(
                             "text/plain; charset=utf-8",
                             0,
                             extra_headers=[
                                 ("Location", "/"),
-                                ("Set-Cookie", f"po_remote_session={rec['token']}; HttpOnly; SameSite=Strict; Path=/"),
+                                ("Set-Cookie", f"po_remote_session={rec['token']}; HttpOnly; SameSite=Strict{sec_attr}; Path=/"),
                             ],
                         )
                         self.end_headers()
@@ -4314,6 +4596,8 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                         rst["url"] = ""
                         rst["pairing_url"] = ""
                         rst["qr_svg"] = ""
+                        boot["agent_roots"] = []
+                        boot["mcp_servers"] = []
                     boot["remote"] = rst
                     self._send_json(boot)
                     return
@@ -4510,8 +4794,23 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                 return
 
             try:
-                max_b = MAX_UPLOAD_BODY_BYTES if path == "/api/attachments/upload" else MAX_BODY_BYTES
+                max_b = (
+                    MAX_UPLOAD_BODY_BYTES * 8
+                    if path == "/api/profile/restore"
+                    else (MAX_UPLOAD_BODY_BYTES if path == "/api/attachments/upload" else MAX_BODY_BYTES)
+                )
                 body = self._read_json(max_bytes=max_b)
+
+                if path == "/api/profile/restore":
+                    if lan_mode:
+                        self._send_error_json("Profil geri yükleme yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    res = backend.restore_profile_zip_to_new_dir(
+                        str(body.get("data_b64") or ""),
+                        profile_name=str(body.get("profile_name") or ""),
+                    )
+                    self._send_json(res)
+                    return
 
                 if path == "/api/attachments/upload":
                     proj_raw = str(body.get("project") or "").strip()
@@ -4854,8 +5153,13 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                         return
                     if backend.remote_controller is None:
                         raise ValueError("Uzak erişim denetleyicisi başlatılmamış.")
-                    st = backend.remote_controller.enable(port=int(body.get("port") or 0))
-                    backend.sse.publish("remote_updated", {"enabled": st["enabled"], "port": st["port"]})
+                    st = backend.remote_controller.enable(
+                        port=int(body.get("port") or 0),
+                        tls=bool(body.get("tls", False)),
+                        tls_cert=str(body.get("tls_cert") or "").strip() or None,
+                        tls_key=str(body.get("tls_key") or "").strip() or None,
+                    )
+                    backend.sse.publish("remote_updated", {"enabled": st["enabled"], "port": st["port"], "scheme": st.get("scheme", "http")})
                     self._send_json({**st, "client_is_remote": False})
                     return
 
@@ -5151,7 +5455,8 @@ class StudioServer:
         except Exception:
             pass
         try:
-            self.httpd.shutdown()
+            if self._thread is not None and self._thread.is_alive():
+                self.httpd.shutdown()
             self.httpd.server_close()
         except Exception:
             pass
