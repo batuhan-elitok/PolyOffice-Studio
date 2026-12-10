@@ -62,6 +62,8 @@
     userToggledExplorer: false,
     userToggledObserver: false,
     sse: null,
+    sseHadDisconnect: false,
+    chatSelectSeq: 0,
     rafPending: false,
   };
 
@@ -1037,9 +1039,24 @@
     es.addEventListener('hello', () => {
       $('sseStatus').className = 'sb-item sb-ok';
       $('sseStatus').innerHTML = `<span class="sb-dot"></span> ${esc(t('sb.live_conn'))}`;
+      if (state.sseHadDisconnect) {
+        state.sseHadDisconnect = false;
+        // Reconcile missed chat/agent/team completion events after SSE reconnect
+        const cid = state.activeChatId;
+        if (cid && state.project) {
+          delete state.directChatStreaming[cid];
+          delete state.agentStreaming[cid];
+          syncStreamingStopButtons(cid);
+          selectChat(cid, { silent: true, keepDraft: true }).catch(() => {});
+        }
+        if (state.currentJobId) {
+          refreshJob(state.currentJobId).catch(() => {});
+        }
+      }
     });
 
     es.onerror = () => {
+      state.sseHadDisconnect = true;
       $('sseStatus').className = 'sb-item sb-err';
       $('sseStatus').innerHTML = `<span class="sb-dot"></span> ${esc(t('sb.reconnecting'))}`;
     };
@@ -2421,8 +2438,12 @@
 
   async function selectChat(chatId, { silent = false, keepDraft = false } = {}) {
     if (!chatId || !state.project) return;
+    const reqSeq = ++state.chatSelectSeq;
+    const reqProj = state.project;
     try {
-      const res = await api(`/api/chats/${encodeURIComponent(chatId)}?project=${encodeURIComponent(state.project)}`);
+      const res = await api(`/api/chats/${encodeURIComponent(chatId)}?project=${encodeURIComponent(reqProj)}`);
+      // Guard against rapid A -> B chat switching race where slow A finishes after B!
+      if (reqSeq !== state.chatSelectSeq || reqProj !== state.project) return;
       const chat = res.chat;
       state.activeChatId = chat.id;
       state.activeChat = chat;
@@ -6530,9 +6551,10 @@
   // =========================================================================
   function getScopedAgentRootIds(chatId) {
     const cid = chatId || state.activeChatId || '__default__';
+    const allIds = (state.agentRoots || []).map((r) => r.id);
     const raw = state.chatAgentRootScope[cid];
-    if (!Array.isArray(raw)) return null; // null => all registered roots
-    const valid = new Set((state.agentRoots || []).map((r) => r.id));
+    if (!Array.isArray(raw)) return allIds; // Explicit snapshot of currently registered roots (never null)
+    const valid = new Set(allIds);
     return raw.filter((id) => valid.has(id));
   }
 
@@ -6567,7 +6589,7 @@
     }
     const cid = state.activeChatId || '__default__';
     const curScope = getScopedAgentRootIds(cid);
-    const activeSet = curScope === null ? new Set(roots.map((r) => r.id)) : new Set(curScope);
+    const activeSet = new Set(curScope);
     const rowsHtml = roots
       .map(
         (r) => `
@@ -6613,7 +6635,7 @@
         const picked = Array.from(document.querySelectorAll('.agent-scope-chk'))
           .filter((c) => c.checked)
           .map((c) => c.value);
-        state.chatAgentRootScope[cid] = picked.length === roots.length ? null : picked;
+        state.chatAgentRootScope[cid] = picked;
         updateAgentCounters();
         closeModal();
       };
@@ -8177,24 +8199,40 @@
             <div class="muted-sm" style="margin-top:4px;">${isEn ? 'You can view live status, check quotas, read answers, and send new replies from your phone. PC folder permissions stay locked to the desktop screen for security.' : 'Canlı durumu, kotaları ve gelen yanıtları izleyebilir, yeni mesaj veya yanıt gönderebilirsin. Güvenlik gereği PC klasör izinleri yalnızca bilgisayar ekranından değiştirilebilir.'}</div>
           </div>`;
       }
+      const pairUrl = rem.pairing_url || rem.url || '';
+      const sessionsList = Array.isArray(rem.sessions) ? rem.sessions : [];
       const qrBlock = active
         ? `
           <div class="remote-qr-box">
             <span class="pill pill-emerald">${isEn ? 'LIVE ON PRIVATE WI-FI / LAN' : 'ÖZEL WI-FI / LAN ÜZERİNDE AKTİF'} · :${esc(rem.port)}</span>
             <div class="remote-qr-frame">${rem.qr_svg || ''}</div>
-            <div class="remote-url-box mono">${esc(rem.url || '')}</div>
+            <div class="remote-url-box mono">${esc(pairUrl)}</div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
-              <button type="button" class="btn btn-sm btn-secondary" id="_remCopyUrl">📋 ${isEn ? 'Copy Link' : 'Linki Kopyala'}</button>
-              <button type="button" class="btn btn-sm btn-ghost" id="_remRotate">↻ ${isEn ? 'Rotate Token' : 'Kodu Yenile'}</button>
+              <button type="button" class="btn btn-sm btn-secondary" id="_remCopyUrl">📋 ${isEn ? 'Copy One-Time Link' : 'Tek Kullanımlık Linki Kopyala'}</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="_remNewPair">+ ${isEn ? 'Fresh QR' : 'Yeni QR'}</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="_remRotate">↻ ${isEn ? 'Revoke All' : 'Tümünü İptal Et'}</button>
               <button type="button" class="btn btn-sm btn-danger" id="_remDisable">⏹ ${isEn ? 'Turn Off' : 'Erişimi Kapat'}</button>
             </div>
             <div class="muted-sm" style="text-align:center;line-height:1.45;">
               ${isEn
-                ? 'Scan the QR code with your phone camera (on the same Wi-Fi). If Windows Firewall prompts, allow Private Networks. Rate-limit & brute-force lockout active.'
-                : 'Aynı Wi-Fi’daki telefonunun kamerasıyla QR kodu okut — doğrudan giriş yapar. Windows Güvenlik Duvarı sorarsa "Özel ağlar" iznini onayla. Hatalı token hız sınırı aktiftir.'}
+                ? `One-time QR pairing link (expires in ~${Math.max(1, Math.round((rem.pairing_expires_in || 180) / 60))} min). Issues an HttpOnly per-device cookie and clears the URL automatically. Phone sessions are restricted to read-only + chat.`
+                : `Tek kullanımlık QR eşleştirme bağlantısı (~${Math.max(1, Math.round((rem.pairing_expires_in || 180) / 60))} dk geçerli). Cihaza özel HttpOnly oturum verir ve adresten kodu temizler. Telefon oturumu salt-okunur + sohbet ile sınırlıdır.`}
             </div>
             ${
-              (rem.clients || []).length
+              sessionsList.length
+                ? `<div style="width:100%;margin-top:8px;padding:8px 10px;border-radius:8px;background:rgba(15,23,42,0.7);border:1px solid var(--border-subtle);text-align:left;">
+                    <div class="muted-sm" style="font-weight:700;margin-bottom:4px;">${isEn ? `Paired Devices (${sessionsList.length})` : `Eşleşmiş Cihazlar (${sessionsList.length})`}</div>
+                    ${sessionsList
+                      .map(
+                        (s) =>
+                          `<div class="muted-sm mono" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:3px 0;">
+                            <span>📱 ${esc(s.device)} (${esc(s.ip)}) · ${fmtTime(s.last_seen)}</span>
+                            <button type="button" class="btn btn-xs btn-danger _remRevokeSess" data-sid="${esc(s.id)}">${isEn ? 'Remove' : 'Kaldır'}</button>
+                          </div>`
+                      )
+                      .join('')}
+                  </div>`
+                : (rem.clients || []).length
                 ? `<div style="width:100%;margin-top:8px;padding:8px 10px;border-radius:8px;background:rgba(15,23,42,0.7);border:1px solid var(--border-subtle);text-align:left;">
                     <div class="muted-sm" style="font-weight:700;margin-bottom:4px;">${isEn ? `Connected Devices (${rem.clients.length})` : `Bağlı Cihazlar (${rem.clients.length})`}</div>
                     ${rem.clients
@@ -8283,8 +8321,36 @@
       };
     }
     if ($('_remCopyUrl')) {
-      $('_remCopyUrl').onclick = () => copyPlainText(rem.url || '', $('_remCopyUrl'));
+      $('_remCopyUrl').onclick = () => copyPlainText(rem.pairing_url || rem.url || '', $('_remCopyUrl'));
     }
+    if ($('_remNewPair')) {
+      $('_remNewPair').onclick = async () => {
+        try {
+          state.remote = await api('/api/remote/pair-code', { method: 'POST', body: {} });
+          syncRemoteAccessPill();
+          toast(isEn ? 'Fresh single-use QR pairing code created.' : 'Yeni tek kullanımlık QR eşleştirme kodu üretildi.', 'ok');
+          openRemoteAccessModal();
+        } catch (err) {
+          toast(err.message, 'err', 5000);
+        }
+      };
+    }
+    document.querySelectorAll('._remRevokeSess').forEach((btn) => {
+      btn.onclick = async () => {
+        const sid = btn.getAttribute('data-sid') || '';
+        if (!sid) return;
+        btn.disabled = true;
+        try {
+          state.remote = await api(`/api/remote/sessions/${encodeURIComponent(sid)}/revoke`, { method: 'POST', body: {} });
+          syncRemoteAccessPill();
+          toast(isEn ? 'Device session revoked immediately.' : 'Cihaz oturumu anında iptal edildi.', 'ok');
+          openRemoteAccessModal();
+        } catch (err) {
+          toast(err.message, 'err', 5000);
+          btn.disabled = false;
+        }
+      };
+    });
     if ($('_btnCreateShortcut')) {
       $('_btnCreateShortcut').onclick = async () => {
         const b = $('_btnCreateShortcut');

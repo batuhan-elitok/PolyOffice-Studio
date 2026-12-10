@@ -351,26 +351,51 @@ class _OfficeActor:
 
 
 class SSEHub:
-    """Thread-safe Server-Sent Events pub/sub broadcaster."""
+    """Thread-safe Server-Sent Events pub/sub broadcaster with per-session LAN revocation."""
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._clients: set[queue.Queue] = set()
+        self._clients: dict[queue.Queue, tuple[bool, str]] = {}
 
-    def subscribe(self) -> queue.Queue:
+    def subscribe(self, *, is_lan: bool = False, session_token: str = "") -> queue.Queue:
         q: queue.Queue = queue.Queue(maxsize=500)
         with self._lock:
-            self._clients.add(q)
+            self._clients[q] = (bool(is_lan), str(session_token or ""))
         return q
 
     def unsubscribe(self, q: queue.Queue) -> None:
         with self._lock:
-            self._clients.discard(q)
+            self._clients.pop(q, None)
+
+    def revoke_lan(self, *, session_token: str | None = None) -> int:
+        """Immediately evict open LAN SSE streams (all LAN streams or one specific device session)."""
+        evicted: list[queue.Queue] = []
+        with self._lock:
+            for q, (is_lan, tok) in list(self._clients.items()):
+                if not is_lan:
+                    continue
+                if session_token is not None and tok != session_token:
+                    continue
+                self._clients.pop(q, None)
+                evicted.append(q)
+        sentinel = {"_close": True}
+        for q in evicted:
+            # Drain queued events so revoked client NEVER receives buffered post-revocation events!
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+            try:
+                q.put_nowait(sentinel)
+            except queue.Full:
+                pass
+        return len(evicted)
 
     def publish(self, event_type: str, data: dict) -> None:
         payload = {"type": event_type, "at": time.time(), **data}
         with self._lock:
-            clients = list(self._clients)
+            clients = list(self._clients.keys())
         for q in clients:
             try:
                 q.put_nowait(payload)
@@ -546,18 +571,27 @@ class StudioBackend:
         self._resuming_messages: set[str] = set()
         self.closed = False
 
-    def _normalize_allowed_root_ids(self, raw_ids) -> list[str] | None:
-        """Return None (all registered roots) or a validated list of currently registered root IDs."""
+    def _normalize_allowed_root_ids(self, raw_ids, *, default_snapshot: bool = True) -> list[str]:
+        """Strictly validate external PC folder scope — NEVER silently broaden on invalid types.
+
+        - If `raw_ids` is None: returns explicit snapshot of currently registered root IDs when
+          `default_snapshot=True` (so folders added AFTER pause never expand a paused task),
+          or `[]` when `default_snapshot=False`.
+        - If `raw_ids` is not a list/tuple/set (e.g. string '*', int, dict): raises ValueError!
+        """
+        valid_ids = [r["id"] for r in self.pc_fs.list_roots()]
+        valid_set = set(valid_ids)
         if raw_ids is None:
-            return None
+            return list(valid_ids) if default_snapshot else []
         if not isinstance(raw_ids, (list, tuple, set)):
-            return None
-        valid_ids = {r["id"] for r in self.pc_fs.list_roots()}
+            raise ValueError("Geçersiz klasör kapsamı: allowed_root_ids bir klasör kimliği listesi olmalıdır.")
         out: list[str] = []
         seen: set[str] = set()
         for item in raw_ids:
-            rid = str(item or "").strip()
-            if rid and rid in valid_ids and rid not in seen:
+            if not isinstance(item, str):
+                raise ValueError("Geçersiz klasör kapsamı öğesi: metin kimlik bekleniyor.")
+            rid = item.strip()
+            if rid and rid in valid_set and rid not in seen:
                 seen.add(rid)
                 out.append(rid)
         return out
@@ -603,13 +637,24 @@ class StudioBackend:
                 tmp_path.unlink(missing_ok=True)
 
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            # 1) Hot-consistent SQLite snapshots
+            # 1) Hot-consistent SQLite snapshots (projects/skills, chats/memory, and Team DAG jobs)
             demo_bytes = self.office_actor.call(lambda o: _sqlite_hot_bytes(o.db))
             _add_bytes(zf, "demo.sqlite", demo_bytes)
 
             with self.memory._lock:
                 mem_bytes = _sqlite_hot_bytes(self.memory.db)
             _add_bytes(zf, "studio-memory.sqlite", mem_bytes)
+
+            orch_db_path = self.base_dir / "multimodel-office.sqlite"
+            if orch_db_path.is_file():
+                try:
+                    src_o = sqlite3.connect(str(orch_db_path))
+                    try:
+                        _add_bytes(zf, "multimodel-office.sqlite", _sqlite_hot_bytes(src_o))
+                    finally:
+                        src_o.close()
+                except Exception:
+                    pass
 
             # 2) Model / Token / Internet policy (contains zero credentials)
             pol_path = self.base_dir / "model_policy.json"
@@ -639,13 +684,74 @@ class StudioBackend:
                     except (OSError, ValueError):
                         continue
 
-            # 4) Signed-style SHA-256 manifest
+            # 4) Project workspace files (credential-screened text/source files, bounded at 15 MB)
+            ws_root = self.workspace.base
+            ws_budget = 15 * 1024 * 1024
+            ws_used = 0
+            skip_ws_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "library", "temp"}
+            if ws_root.is_dir():
+                for fpath in sorted(ws_root.rglob("*")):
+                    if ws_used >= ws_budget:
+                        break
+                    if not fpath.is_file() or fpath.is_symlink():
+                        continue
+                    rel = fpath.relative_to(ws_root)
+                    if any(p.lower() in skip_ws_dirs or _is_sensitive_name(p) for p in rel.parts):
+                        continue
+                    try:
+                        sz = fpath.stat().st_size
+                        if sz > 512_000 or ws_used + sz > ws_budget:
+                            continue
+                        raw = fpath.read_bytes()
+                        if b"\x00" in raw[:4096]:
+                            continue
+                        reject_credentials(raw.decode("utf-8", errors="replace"))
+                        _add_bytes(zf, f"workspaces/{rel.as_posix()}", raw)
+                        ws_used += len(raw)
+                    except (OSError, ValueError):
+                        continue
+
+            # 5) Safe user attachments (bounded at 10 MB; text attachments credential-screened)
+            att_root = self.base_dir / "attachments"
+            att_budget = 10 * 1024 * 1024
+            att_used = 0
+            if att_root.is_dir():
+                for fpath in sorted(att_root.rglob("*")):
+                    if att_used >= att_budget:
+                        break
+                    if not fpath.is_file() or fpath.is_symlink():
+                        continue
+                    rel = fpath.relative_to(att_root)
+                    if any(_is_sensitive_name(p) for p in rel.parts):
+                        continue
+                    try:
+                        sz = fpath.stat().st_size
+                        if sz > 2 * 1024 * 1024 or att_used + sz > att_budget:
+                            continue
+                        raw = fpath.read_bytes()
+                        if b"\x00" not in raw[:4096]:
+                            reject_credentials(raw.decode("utf-8", errors="replace"))
+                        _add_bytes(zf, f"attachments/{rel.as_posix()}", raw)
+                        att_used += len(raw)
+                    except (OSError, ValueError):
+                        continue
+
+            # 6) Signed-style SHA-256 manifest declaring exact included & excluded sections
             manifest = {
                 "app": "PolyOffice Studio",
                 "version": __version__,
                 "exported_at_epoch": int(time.time()),
                 "exported_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "file_count": len(manifest_files),
+                "included_sections": [
+                    "demo.sqlite",
+                    "studio-memory.sqlite",
+                    "multimodel-office.sqlite",
+                    "model_policy.json",
+                    "second_brain",
+                    "workspaces",
+                    "attachments",
+                ],
                 "excluded_for_security": [
                     "provider_vault_dpapi_secrets",
                     "oauth_tokens",
@@ -1632,9 +1738,16 @@ class StudioBackend:
         self.sse.publish("chats_updated", {"project": proj, "chat_id": chat["id"]})
         return chat
 
-    def get_chat(self, chat_id: str, project: str | None = None) -> dict:
+    def get_chat(
+        self,
+        chat_id: str,
+        project: str | None = None,
+        *,
+        limit: int | None = None,
+        before_rowid: int | None = None,
+    ) -> dict:
         proj = self._ensure_project_exists(project) if project else None
-        return self.memory.get_chat(chat_id, project=proj)
+        return self.memory.get_chat(chat_id, project=proj, limit=limit, before_rowid=before_rowid)
 
     def update_chat(self, chat_id: str, body: dict) -> dict:
         proj = self._ensure_project_exists(body.get("project")) if body.get("project") else None
@@ -2023,9 +2136,10 @@ class StudioBackend:
             max_steps = min(max_steps, 12)
         include_files = bool(body.get("include_files", False)) and tok_prof["ref_files_cap"] > 0
         allow_web = bool(body.get("allow_web", False))
+        allow_cmd = bool(body.get("allow_cmd", True))
         allow_paid = bool(body.get("allow_paid_api", False))
         confirmed = bool(body.get("confirmed", False))
-        allowed_root_ids = self._normalize_allowed_root_ids(body.get("allowed_root_ids"))
+        allowed_root_ids = self._normalize_allowed_root_ids(body.get("allowed_root_ids"), default_snapshot=True)
 
         accounts = {a.id: a for a in self.all_accounts()}
         acc = accounts.get(account_id)
@@ -2184,6 +2298,7 @@ class StudioBackend:
                     language=language,
                     use_brain=use_brain,
                     allow_web=allow_web,
+                    allow_cmd=allow_cmd,
                     allowed_root_ids=allowed_root_ids,
                     max_output_tokens=tok_prof["agent_max_output"],
                     start_step=1,
@@ -2223,7 +2338,9 @@ class StudioBackend:
                 if is_paused:
                     meta_obj["agent_checkpoint"] = {
                         "task_id": task_id,
+                        "user_message_id": user_msg["id"],
                         "user_prompt": content[:4000],
+                        "attachment_ids": [a["id"] for a in att_public],
                         "account_id": acc.id,
                         "model": model,
                         "effort": effort,
@@ -2235,6 +2352,7 @@ class StudioBackend:
                         "skills": active_skill_names,
                         "include_files": include_files,
                         "allow_web": allow_web,
+                        "allow_cmd": allow_cmd,
                         "allowed_root_ids": allowed_root_ids,
                         "allow_paid_api": allow_paid,
                         "language": language,
@@ -2372,17 +2490,22 @@ class StudioBackend:
             allow_web = bool(ckpt.get("allow_web", False))
             if "allow_web" in body:
                 allow_web = bool(allow_web and bool(body["allow_web"]))
+            allow_cmd = bool(ckpt.get("allow_cmd", True))
+            if "allow_cmd" in body:
+                allow_cmd = bool(allow_cmd and bool(body["allow_cmd"]))
 
-            # Enforce intersection of checkpoint external-folder scope & current live roots
-            ckpt_roots = self._normalize_allowed_root_ids(ckpt.get("allowed_root_ids")) if "allowed_root_ids" in ckpt else None
-            req_roots = self._normalize_allowed_root_ids(body.get("allowed_root_ids")) if "allowed_root_ids" in body else None
-            if ckpt_roots is not None and req_roots is not None:
+            # Enforce strict intersection of checkpoint external-folder scope & current live roots
+            ckpt_roots = (
+                self._normalize_allowed_root_ids(ckpt.get("allowed_root_ids"), default_snapshot=False)
+                if "allowed_root_ids" in ckpt
+                else []
+            )
+            if "allowed_root_ids" in body and body.get("allowed_root_ids") is not None:
+                req_roots = self._normalize_allowed_root_ids(body.get("allowed_root_ids"), default_snapshot=False)
                 req_set = set(req_roots)
                 allowed_root_ids = [r for r in ckpt_roots if r in req_set]
-            elif ckpt_roots is not None:
-                allowed_root_ids = ckpt_roots
             else:
-                allowed_root_ids = req_roots
+                allowed_root_ids = ckpt_roots
 
             accounts = {a.id: a for a in self.all_accounts()}
             acc = accounts.get(account_id)
@@ -2399,9 +2522,30 @@ class StudioBackend:
             if net_mode_res in ("saver", "limit"):
                 allow_web = False
 
-            base_prompt = str(ckpt.get("user_prompt") or "")
+            # Restore FULL original prompt from durable user_message_id (no 4000-char loss!) + original attachments!
+            orig_msg_id = str(ckpt.get("user_message_id") or "").strip()
+            orig_msg = self.memory.get_message(orig_msg_id, chat_id=chat["id"]) if orig_msg_id else None
+            base_prompt = str((orig_msg.get("content") if orig_msg else "") or ckpt.get("user_prompt") or "")
             if follow_up:
                 base_prompt = f"{base_prompt}\n\n[Devam Notu / Resume Note]: {follow_up}"
+
+            ckpt_att_ids = [str(x).strip() for x in (ckpt.get("attachment_ids") or []) if str(x).strip()]
+            att_prompt_block, att_model_images, _att_pub = "", (), []
+            if ckpt_att_ids:
+                missing_atts: list[str] = []
+                for aid in ckpt_att_ids:
+                    try:
+                        self.attachments.get_file(aid)
+                    except Exception:
+                        missing_atts.append(aid)
+                if missing_atts:
+                    raise ValueError(
+                        f"Bu duraklatılmış görevin özgün dosya eki artık bulunamıyor ({', '.join(missing_atts[:3])}). "
+                        "Devam etmek için dosyayı yeniden yükleyin veya yeni görev başlatın."
+                    )
+                _att_pub, att_prompt_block, att_model_images = self.attachments.resolve_for_turn(
+                    ckpt_att_ids, project=proj
+                )
 
             requested_skills = list(ckpt.get("skills") or [])
             resolved_skills, skipped_skills = self._resolve_approved_skills(requested_skills, project=proj)
@@ -2429,6 +2573,8 @@ class StudioBackend:
                 ctx_parts.append(mem_block)
             if ref_files:
                 ctx_parts.append(f"### [PROJE DOSYALARI — DATA ONLY]\n{ref_files[:14000]}")
+            if att_prompt_block:
+                ctx_parts.append(att_prompt_block)
             base_context = "\n\n".join(ctx_parts)
             skills_notice = (
                 "Kullanıcı bu sohbete onaylı Skill setleri ekledi ([AKTİF ONAYLI SKILL SETLERİ]); "
@@ -2477,8 +2623,10 @@ class StudioBackend:
                         language=language,
                         use_brain=use_brain,
                         allow_web=allow_web,
+                        allow_cmd=allow_cmd,
                         allowed_root_ids=allowed_root_ids,
                         start_step=saved_next_step,
+                        attachments=att_model_images,
                     )
                     is_paused = res.stopped_reason == "paused"
                     auto_cap = self._maybe_auto_capture_brain(
@@ -2527,7 +2675,10 @@ class StudioBackend:
                             "use_brain": use_brain,
                             "include_files": include_files,
                             "allow_web": allow_web,
+                            "allow_cmd": allow_cmd,
                             "allowed_root_ids": allowed_root_ids,
+                            "attachment_ids": ckpt_att_ids,
+                            "user_message_id": orig_msg_id,
                             "skills": active_skill_names,
                             "steps": res.steps[-20:],
                             "scratchpad": res.scratchpad[-10:],
@@ -3585,23 +3736,29 @@ class StudioBackend:
             except Exception:
                 pass
 
-            # Only include Agent backups belonging to the active project workspace or currently allowlisted PC roots
+            # Only include Agent backups belonging strictly to the active project (using real hashed Workspace.root!)
             try:
-                proj_ws_root = (self.workspace.base / project).resolve()
+                proj_ws_root = self.workspace.root(project).resolve()
                 allowed_root_paths = [Path(r["path"]).resolve() for r in pc_roots if r.get("path")]
-                raw_backups = self.pc_fs.list_backups(limit=24)
+                raw_backups = self.pc_fs.list_backups(limit=32)
                 proj_backups = []
                 for b in raw_backups:
                     op_name = str(b.get("op") or "")
+                    b_proj = str(b.get("project") or "").strip()
                     try:
                         bp = Path(str(b.get("path") or "")).resolve()
                     except OSError:
                         continue
-                    if op_name.startswith("ws_"):
+                    if b_proj:
+                        if b_proj == project:
+                            proj_backups.append(b)
+                    elif op_name.startswith("ws_"):
                         if bp == proj_ws_root or proj_ws_root in bp.parents:
                             proj_backups.append(b)
                     elif any(bp == rp or rp in bp.parents for rp in allowed_root_paths):
-                        proj_backups.append(b)
+                        # Legacy untagged external backup: skip if another project's workspace
+                        if not (self.workspace.base.resolve() in bp.parents):
+                            proj_backups.append(b)
                     if len(proj_backups) >= 6:
                         break
             except Exception:
@@ -3769,6 +3926,76 @@ class StudioBackend:
         }
 
 
+_LAN_GET_EXACT = frozenset(
+    {
+        "/",
+        "/index.html",
+        "/favicon.ico",
+        "/api/events",
+        "/api/bootstrap",
+        "/api/remote/status",
+        "/api/policy",
+        "/api/skills",
+        "/api/jobs",
+        "/api/files",
+        "/api/files/read",
+        "/api/observer",
+        "/api/analytics",
+        "/api/chats",
+        "/api/memory",
+        "/api/brain/notes",
+        "/api/brain/graph",
+    }
+)
+_LAN_GET_PREFIXES = (
+    "/assets/",
+    "/api/jobs/",
+    "/api/chats/",
+    "/api/brain/note/",
+    "/api/attachments/",
+)
+_LAN_POST_EXACT = frozenset(
+    {
+        "/api/chats",
+        "/api/observer/ask",
+        "/api/observer/clear",
+        "/api/attachments/upload",
+    }
+)
+
+
+def _is_lan_route_allowed(method: str, path: str) -> bool:
+    """Default-deny explicit allowlist for Phone / LAN companion sessions.
+
+    Any administrative, mutation, Agent, file-write, account, policy, DELETE,
+    or newly added endpoint stays denied (HTTP 403) on LAN unless explicitly
+    allowed here.
+    """
+    m = str(method or "").upper()
+    p = str(path or "")
+    if m == "GET":
+        if p in _LAN_GET_EXACT:
+            return True
+        return any(p.startswith(pref) for pref in _LAN_GET_PREFIXES)
+    if m == "POST":
+        if p in _LAN_POST_EXACT:
+            return True
+        if p.startswith("/api/chats/"):
+            rest = p[len("/api/chats/") :]
+            parts = rest.split("/")
+            if len(parts) == 2 and parts[0] and parts[1] in ("send", "pause", "stop", "update"):
+                return True
+            return False
+        if p.startswith("/api/jobs/"):
+            rest = p[len("/api/jobs/") :]
+            parts = rest.split("/")
+            if len(parts) == 2 and parts[0] and parts[1] in ("pause", "terminate", "stop"):
+                return True
+            return False
+        return False
+    return False
+
+
 def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
     class StudioHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -3830,14 +4057,36 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
             locked, retry_s = backend.remote_controller.auth_guard.is_locked(self._client_ip())
             return retry_s if locked else 0
 
+        def _is_session_token_valid(self, tok: str, *, touch_device: bool = False) -> bool:
+            raw = str(tok or "").strip()
+            if not raw:
+                return False
+            if not lan_mode:
+                return bool(backend.token) and secrets.compare_digest(raw, backend.token)
+            if not backend.remote_token:
+                return False
+            if secrets.compare_digest(raw, backend.remote_token):
+                return True
+            if backend.remote_controller is not None:
+                if touch_device:
+                    return (
+                        backend.remote_controller.validate_device_session(
+                            raw, self._client_ip(), self.headers.get("User-Agent", "")
+                        )
+                        is not None
+                    )
+                return backend.remote_controller.validate_device_session(raw) is not None
+            return False
+
         def _authorized(self, query: dict[str, list[str]]) -> bool:
             if lan_mode and backend.remote_controller is not None:
                 locked, _ = backend.remote_controller.auth_guard.is_locked(self._client_ip())
                 if locked:
                     return False
             tok = self._extract_token(query)
-            expected = backend.remote_token if lan_mode else backend.token
-            ok = bool(tok) and bool(expected) and secrets.compare_digest(tok, expected)
+            ok = self._is_session_token_valid(tok, touch_device=True)
+            if ok:
+                self._active_auth_token = tok
             if lan_mode and backend.remote_controller is not None:
                 ip = self._client_ip()
                 if ok:
@@ -3911,7 +4160,9 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
             extra = []
             if set_cookie:
                 if lan_mode:
-                    extra.append(("Set-Cookie", f"po_remote_session={backend.remote_token}; HttpOnly; SameSite=Strict; Path=/"))
+                    ck_val = str(getattr(self, "_active_auth_token", "") or backend.remote_token or "")
+                    if ck_val:
+                        extra.append(("Set-Cookie", f"po_remote_session={ck_val}; HttpOnly; SameSite=Strict; Path=/"))
                 else:
                     extra.append(("Set-Cookie", f"po_session={backend.token}; HttpOnly; SameSite=Strict; Path=/"))
             self.send_response(200)
@@ -3920,25 +4171,37 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
             self.wfile.write(data)
 
         def _handle_sse(self):
+            self.close_connection = True
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Connection", "keep-alive")
+            self.send_header("Connection", "close")
             self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
-            q = backend.sse.subscribe()
+            sess_tok = str(getattr(self, "_active_auth_token", "") or "")
+            q = backend.sse.subscribe(is_lan=lan_mode, session_token=sess_tok)
             try:
+                if lan_mode and not self._is_session_token_valid(sess_tok):
+                    return
                 hello = json.dumps({"type": "hello", "version": __version__}).encode("utf-8")
                 self.wfile.write(b"event: hello\ndata: " + hello + b"\n\n")
                 self.wfile.flush()
                 while not backend.closed:
+                    if lan_mode and not self._is_session_token_valid(sess_tok):
+                        break
                     try:
                         ev = q.get(timeout=12.0)
+                        if not isinstance(ev, dict) or ev.get("_close"):
+                            break
+                        if lan_mode and not self._is_session_token_valid(sess_tok):
+                            break
                         etype = str(ev.get("type") or "message")
                         chunk = f"event: {etype}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8")
                         self.wfile.write(chunk)
                         self.wfile.flush()
                     except queue.Empty:
+                        if lan_mode and not self._is_session_token_valid(sess_tok):
+                            break
                         self.wfile.write(b": ping\n\n")
                         self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
@@ -3966,6 +4229,41 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
             if path == "/" or path == "/index.html":
                 if self._lan_rate_limited():
                     self._send_error_json("Çok fazla hatalı erişim denemesi; lütfen biraz sonra tekrar deneyin.", 429)
+                    return
+                # Short-lived single-use pairing code -> issues per-device HttpOnly cookie & 302 redirects to clean '/'
+                pair_code = (query.get("pair") or [""])[0].strip()
+                if lan_mode and pair_code:
+                    rec = (
+                        backend.remote_controller.redeem_pairing_code(
+                            pair_code,
+                            self._client_ip(),
+                            self.headers.get("User-Agent", ""),
+                        )
+                        if backend.remote_controller is not None
+                        else None
+                    )
+                    if rec:
+                        self.send_response(302)
+                        self._send_common_headers(
+                            "text/plain; charset=utf-8",
+                            0,
+                            extra_headers=[
+                                ("Location", "/"),
+                                ("Set-Cookie", f"po_remote_session={rec['token']}; HttpOnly; SameSite=Strict; Path=/"),
+                            ],
+                        )
+                        self.end_headers()
+                        return
+                    if backend.remote_controller is not None:
+                        backend.remote_controller.auth_guard.record_failure(self._client_ip())
+                    if self._lan_rate_limited():
+                        self._send_error_json("Çok fazla hatalı erişim denemesi; IP geçici olarak engellendi.", 429)
+                        return
+                    self.send_response(401)
+                    body = b"<h1>401 Unauthorized</h1><p>Pairing code is invalid, expired, or already used. Please scan a fresh QR code on the host PC.</p>"
+                    self._send_common_headers("text/html; charset=utf-8", len(body))
+                    self.end_headers()
+                    self.wfile.write(body)
                     return
                 if not self._authorized(query):
                     if self._lan_rate_limited():
@@ -4000,6 +4298,10 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                 self._send_error_json("Yetkisiz erişim.", 401)
                 return
 
+            if lan_mode and not _is_lan_route_allowed("GET", path):
+                self._send_error_json("Bu okuma uç noktası güvenlik gereği yalnızca masaüstü oturumundan erişilebilir.", 403)
+                return
+
             try:
                 if path == "/api/events":
                     self._handle_sse()
@@ -4007,11 +4309,21 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                 if path == "/api/bootstrap":
                     proj = (query.get("project") or [None])[0]
                     boot = backend.bootstrap(proj)
-                    boot["remote"] = {**backend.remote_status(), "client_is_remote": lan_mode}
+                    rst = {**backend.remote_status(), "client_is_remote": lan_mode}
+                    if lan_mode:
+                        rst["url"] = ""
+                        rst["pairing_url"] = ""
+                        rst["qr_svg"] = ""
+                    boot["remote"] = rst
                     self._send_json(boot)
                     return
                 if path == "/api/remote/status":
-                    self._send_json({**backend.remote_status(), "client_is_remote": lan_mode})
+                    rst = {**backend.remote_status(), "client_is_remote": lan_mode}
+                    if lan_mode:
+                        rst["url"] = ""
+                        rst["pairing_url"] = ""
+                        rst["qr_svg"] = ""
+                    self._send_json(rst)
                     return
                 if path == "/api/policy":
                     self._send_json({"policy": backend.policy_store.load().to_dict()})
@@ -4083,7 +4395,11 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                 if path.startswith("/api/chats/"):
                     cid = urllib.parse.unquote(path[len("/api/chats/"):])
                     proj = (query.get("project") or [None])[0]
-                    self._send_json({"chat": backend.get_chat(cid, proj)})
+                    lim_raw = (query.get("limit") or [""])[0].strip()
+                    bef_raw = (query.get("before_rowid") or [""])[0].strip()
+                    lim = int(lim_raw) if lim_raw.isdigit() else None
+                    bef = int(bef_raw) if bef_raw.isdigit() else None
+                    self._send_json({"chat": backend.get_chat(cid, proj, limit=lim, before_rowid=bef)})
                     return
                 if path == "/api/memory":
                     proj = (query.get("project") or [""])[0]
@@ -4157,19 +4473,40 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
             except Exception as exc:
                 self._send_error_json(str(exc), 400)
 
+        def _drain_small_body(self) -> None:
+            """Drain small unread POST bodies before sending early 401/403/429 to prevent Windows TCP RST."""
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+                if 0 < length <= 65536:
+                    self.rfile.read(length)
+                elif length > 65536:
+                    self.close_connection = True
+            except Exception:
+                self.close_connection = True
+
         def do_POST(self):
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             query = urllib.parse.parse_qs(parsed.query)
 
             if self._lan_rate_limited():
+                self._drain_small_body()
                 self._send_error_json("Çok fazla hatalı erişim denemesi; lütfen biraz sonra tekrar deneyin.", 429)
                 return
             if not self._origin_ok() or not self._authorized(query):
+                self._drain_small_body()
                 if self._lan_rate_limited():
                     self._send_error_json("Çok fazla hatalı erişim denemesi; IP geçici olarak engellendi.", 429)
                     return
                 self._send_error_json("Yetkisiz erişim.", 401)
+                return
+
+            if lan_mode and not _is_lan_route_allowed("POST", path):
+                self._drain_small_body()
+                self._send_error_json(
+                    "Bu işlem güvenlik gereği telefon/LAN oturumuna kapalıdır; yalnızca masaüstü ekranından yapılabilir.",
+                    403,
+                )
                 return
 
             try:
@@ -4544,6 +4881,30 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                     self._send_json({**st, "client_is_remote": False})
                     return
 
+                if path == "/api/remote/pair-code":
+                    if lan_mode:
+                        self._send_error_json("Eşleştirme kodu yalnızca bilgisayar ekranından üretilebilir.", 403)
+                        return
+                    if backend.remote_controller is None or not backend.remote_controller.active:
+                        raise ValueError("Önce Telefon / Uzak Erişim modunu açın.")
+                    backend.remote_controller.create_pairing_code(ttl_sec=int(body.get("ttl_sec") or 180))
+                    st = backend.remote_controller.status()
+                    self._send_json({**st, "client_is_remote": False})
+                    return
+
+                if path.startswith("/api/remote/sessions/") and path.endswith("/revoke"):
+                    if lan_mode:
+                        self._send_error_json("Cihaz oturumu kaldırma yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    if backend.remote_controller is None:
+                        raise ValueError("Uzak erişim denetleyicisi başlatılmamış.")
+                    sid = urllib.parse.unquote(path[len("/api/remote/sessions/") : -len("/revoke")])
+                    revoked = backend.remote_controller.revoke_device_session(sid)
+                    st = backend.remote_controller.status()
+                    backend.sse.publish("remote_updated", {"enabled": st["enabled"], "revoked_session": sid})
+                    self._send_json({"revoked": revoked, **st, "client_is_remote": False})
+                    return
+
                 if path == "/api/desktop/shortcut":
                     if lan_mode:
                         self._send_error_json("Masaüstü kısayolu yalnızca bilgisayardan oluşturulabilir.", 403)
@@ -4672,6 +5033,13 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                     self._send_error_json("Çok fazla hatalı erişim denemesi; IP geçici olarak engellendi.", 429)
                     return
                 self._send_error_json("Yetkisiz erişim.", 401)
+                return
+
+            if lan_mode and not _is_lan_route_allowed("DELETE", path):
+                self._send_error_json(
+                    "Silme işlemleri güvenlik gereği telefon/LAN oturumuna kapalıdır; yalnızca masaüstü ekranından yapılabilir.",
+                    403,
+                )
                 return
 
             try:
@@ -4867,6 +5235,44 @@ def launch_desktop_window(url: str, data_dir: Path) -> subprocess.Popen | None:
     return None
 
 
+_TOKEN_SCRUB_RE = re.compile(r"(?i)([?&](?:token|pair)=|token=|pair=)[^&\s\"']+")
+
+
+def _scrub_startup_secret(text: str) -> str:
+    return _TOKEN_SCRUB_RE.sub(r"\1[REDACTED]", str(text or ""))
+
+
+def _report_startup_error(base: Path | None, title: str, message: str) -> None:
+    """Persist token-scrubbed startup diagnostics and alert the user if running windowless (pythonw.exe)."""
+    clean_msg = _scrub_startup_secret(message)
+    log_path: Path | None = None
+    if base is not None:
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            log_path = base / "startup_error.log"
+            ts = time.strftime("%Y-%m-%d %H:%M:%S")
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(f"[{ts}] {title}: {clean_msg}\n")
+        except OSError:
+            log_path = None
+    if sys.stderr is not None:
+        try:
+            print(f"{title}: {clean_msg}", file=sys.stderr, flush=True)
+        except Exception:
+            pass
+    elif os.name == "nt":
+        # Windowless launch (BASLAT.vbs / pythonw.exe): surface actionable error instead of vanishing silently
+        try:
+            import ctypes
+
+            shown = clean_msg
+            if log_path is not None:
+                shown += f"\n\nGünlük dosyası:\n{log_path}"
+            ctypes.windll.user32.MessageBoxW(0, shown[:1200], f"PolyOffice Studio — {title}", 0x10)
+        except Exception:
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="PolyOffice Studio — Çoklu AI Ofis Masaüstü Uygulaması")
     parser.add_argument("--data-dir", type=Path, help="İzole veri klasörü (test modu)")
@@ -4881,16 +5287,20 @@ def main(argv: list[str] | None = None) -> int:
         else Path.home() / ".local" / "share" / "PolyOfficeDemo"
     )
     enabled = args.data_dir is None
-    base = _directory(base, create=True)
+    try:
+        base = _directory(base, create=True)
+    except Exception as exc:
+        _report_startup_error(None, "Veri Klasörü Hatası", f"Veri klasörü hazırlanamadı: {exc}")
+        return 1
     try:
         lock_ctx = maintenance_lock(base)
         lock_ctx.__enter__()
     except Exception as exc:
-        print(
+        _report_startup_error(
+            base,
+            "Uygulama Zaten Açık",
             f"PolyOffice Studio bu veri klasöründe zaten açık görünüyor ({exc}).\n"
             "Açık olan PolyOffice Studio penceresini kullanın veya kapatıp yeniden başlatın.",
-            file=sys.stderr,
-            flush=True,
         )
         return 1
 
@@ -4906,7 +5316,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"PolyOffice Studio v{__version__} hazır: {server.url}", flush=True)
         if args.lan:
             rst = server.remote.enable()
-            print(f"[Telefon / LAN Erişimi AÇIK] {rst['url']}", flush=True)
+            print(f"[Telefon / LAN Erişimi AÇIK] {rst['pairing_url']}", flush=True)
         proc = None
         t0 = time.monotonic()
         if not args.no_browser:
@@ -4924,6 +5334,9 @@ def main(argv: list[str] | None = None) -> int:
             pass
         finally:
             server.stop()
+    except Exception as exc:
+        _report_startup_error(base, "Başlatma Hatası", f"PolyOffice Studio başlatılamadı: {exc}")
+        return 1
     finally:
         lock_ctx.__exit__(None, None, None)
     return 0

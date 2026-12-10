@@ -83,6 +83,7 @@ SCHEMA = (
         status TEXT NOT NULL DEFAULT 'applied',
         model TEXT NOT NULL DEFAULT '',
         account_label TEXT NOT NULL DEFAULT '',
+        project TEXT NOT NULL DEFAULT '',
         created_at INTEGER NOT NULL,
         undone_at INTEGER NOT NULL DEFAULT 0
     )""",
@@ -380,6 +381,8 @@ class PCFilesystemGuard:
             cols = {r[1] for r in self.db.execute("PRAGMA table_info(fs_backup)").fetchall()}
             if "status" not in cols:
                 self.db.execute("ALTER TABLE fs_backup ADD COLUMN status TEXT NOT NULL DEFAULT 'applied'")
+            if "project" not in cols:
+                self.db.execute("ALTER TABLE fs_backup ADD COLUMN project TEXT NOT NULL DEFAULT ''")
             self.db.commit()
         self._reconcile_pending_backups()
 
@@ -801,6 +804,7 @@ class PCFilesystemGuard:
         run_id: str = "",
         model: str = "",
         account_label: str = "",
+        project: str = "",
     ) -> dict:
         if "\x00" in new_text:
             raise ValueError("İkili NUL karakteri yazılamaz.")
@@ -850,8 +854,8 @@ class PCFilesystemGuard:
                 conn.execute(
                     """INSERT INTO fs_backup(
                            id, run_id, path, op, existed_before, backup_file, old_sha256, new_sha256,
-                           diff_text, undone, status, model, account_label, created_at, undone_at
-                       ) VALUES(?,?,?,?,?,?,?,?,?,0,'pending',?,?,?,0)""",
+                           diff_text, undone, status, model, account_label, project, created_at, undone_at
+                       ) VALUES(?,?,?,?,?,?,?,?,?,0,'pending',?,?,?,?,0)""",
                     (
                         bid,
                         run_id[:60],
@@ -864,6 +868,7 @@ class PCFilesystemGuard:
                         diff_text,
                         str(model)[:120],
                         str(account_label)[:120],
+                        str(project)[:120],
                         now,
                     ),
                 )
@@ -895,6 +900,7 @@ class PCFilesystemGuard:
         run_id: str = "",
         model: str = "",
         account_label: str = "",
+        project: str = "",
     ) -> dict:
         with self._path_lock(target):
             if not target.exists() or not target.is_file():
@@ -926,8 +932,8 @@ class PCFilesystemGuard:
                 conn.execute(
                     """INSERT INTO fs_backup(
                            id, run_id, path, op, existed_before, backup_file, old_sha256, new_sha256,
-                           diff_text, undone, status, model, account_label, created_at, undone_at
-                       ) VALUES(?,?,?,?,1,?,?,?,?,0,'pending',?,?,?,0)""",
+                           diff_text, undone, status, model, account_label, project, created_at, undone_at
+                       ) VALUES(?,?,?,?,1,?,?,?,?,0,'pending',?,?,?,?,0)""",
                     (
                         bid,
                         run_id[:60],
@@ -939,6 +945,7 @@ class PCFilesystemGuard:
                         diff_text,
                         str(model)[:120],
                         str(account_label)[:120],
+                        str(project)[:120],
                         now,
                     ),
                 )
@@ -971,6 +978,7 @@ class PCFilesystemGuard:
         run_id: str = "",
         model: str = "",
         account_label: str = "",
+        project: str = "",
         allowed_root_ids: list[str] | set[str] | tuple[str, ...] | None = None,
     ) -> dict:
         try:
@@ -1002,7 +1010,7 @@ class PCFilesystemGuard:
             if has_bom:
                 updated = "\ufeff" + updated
             res = self._record_backup_and_write(
-                target, updated, op="fs_edit", run_id=run_id, model=model, account_label=account_label
+                target, updated, op="fs_edit", run_id=run_id, model=model, account_label=account_label, project=project
             )
             res["replacements"] = count if replace_all else 1
             return res
@@ -1018,12 +1026,13 @@ class PCFilesystemGuard:
         run_id: str = "",
         model: str = "",
         account_label: str = "",
+        project: str = "",
         allowed_root_ids: list[str] | set[str] | tuple[str, ...] | None = None,
     ) -> dict:
         try:
             target, _ = self.resolve_allowed_path(raw_path, write=True, allowed_root_ids=allowed_root_ids)
             return self._record_backup_and_write(
-                target, str(content or ""), op="fs_write", run_id=run_id, model=model, account_label=account_label
+                target, str(content or ""), op="fs_write", run_id=run_id, model=model, account_label=account_label, project=project
             )
         except Exception as exc:
             self._log_audit("fs_write", raw_path, "blocked", str(exc), run_id=run_id, model=model)
@@ -1073,6 +1082,7 @@ class PCFilesystemGuard:
                     "status": r["status"] if "status" in r.keys() else "applied",
                     "model": r["model"],
                     "account_label": r["account_label"],
+                    "project": r["project"] if "project" in r.keys() else "",
                     "created_at": r["created_at"],
                     "undone_at": r["undone_at"],
                 }

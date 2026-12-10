@@ -493,6 +493,98 @@ class RemoteAccessController:
         self._port: int = 0
         self._started_at: int = 0
         self.auth_guard = LanAuthGuard()
+        self._pairing_codes: dict[str, float] = {}  # code -> expires_monotonic
+        self._device_sessions: dict[str, dict] = {}  # session_token -> device record
+
+    def create_pairing_code(self, *, ttl_sec: int = 180) -> tuple[str, int]:
+        """Mint a short-lived, single-use pairing code for onboarding one phone/browser."""
+        now = time.monotonic()
+        with self._lock:
+            self._pairing_codes = {c: exp for c, exp in self._pairing_codes.items() if exp > now}
+            code = secrets.token_urlsafe(12)
+            self._pairing_codes[code] = now + max(15, int(ttl_sec))
+            return code, max(15, int(ttl_sec))
+
+    def redeem_pairing_code(self, code: str, ip: str, user_agent: str = "", *, session_ttl_sec: int = 43_200) -> dict | None:
+        """Atomically consume a single-use pairing code and issue a per-device revocable session."""
+        raw = str(code or "").strip()
+        if not raw:
+            return None
+        now_m = time.monotonic()
+        wall = int(time.time())
+        with self._lock:
+            exp = self._pairing_codes.pop(raw, None)
+            if exp is None or exp <= now_m:
+                return None
+            sess_tok = "dev-" + secrets.token_urlsafe(24)
+            sess_id = "d-" + secrets.token_hex(4)
+            rec = {
+                "id": sess_id,
+                "token": sess_tok,
+                "ip": str(ip or "unknown"),
+                "device": _short_ua(user_agent),
+                "created_at": wall,
+                "last_seen": wall,
+                "expires_at": wall + max(300, int(session_ttl_sec)),
+            }
+            self._device_sessions[sess_tok] = rec
+            self.auth_guard.record_success(ip, user_agent)
+            return dict(rec)
+
+    def validate_device_session(self, token: str, ip: str = "", user_agent: str = "") -> dict | None:
+        raw = str(token or "").strip()
+        if not raw:
+            return None
+        wall = int(time.time())
+        with self._lock:
+            rec = self._device_sessions.get(raw)
+            if not rec:
+                return None
+            if int(rec.get("expires_at") or 0) <= wall:
+                self._device_sessions.pop(raw, None)
+                return None
+            rec["last_seen"] = wall
+            if ip:
+                rec["ip"] = str(ip)
+            if user_agent:
+                new_dev = _short_ua(user_agent)
+                if not rec.get("device") or rec["device"] == "Bilinmeyen Cihaz" or new_dev in ("iPhone", "iPad", "Android", "Windows Tarayıcı", "Mac Tarayıcı"):
+                    rec["device"] = new_dev
+            return dict(rec)
+
+    def list_device_sessions(self) -> list[dict]:
+        wall = int(time.time())
+        with self._lock:
+            expired = [k for k, v in self._device_sessions.items() if int(v.get("expires_at") or 0) <= wall]
+            for k in expired:
+                self._device_sessions.pop(k, None)
+            return [
+                {
+                    "id": v["id"],
+                    "ip": v["ip"],
+                    "device": v["device"],
+                    "created_at": v["created_at"],
+                    "last_seen": v["last_seen"],
+                    "expires_at": v["expires_at"],
+                }
+                for v in sorted(self._device_sessions.values(), key=lambda x: x["last_seen"], reverse=True)
+            ]
+
+    def revoke_device_session(self, session_id: str) -> bool:
+        sid = str(session_id or "").strip()
+        removed_tok = ""
+        with self._lock:
+            for tok, rec in list(self._device_sessions.items()):
+                if rec.get("id") == sid or tok == sid:
+                    self._device_sessions.pop(tok, None)
+                    removed_tok = tok
+                    break
+        if removed_tok:
+            sse = getattr(self._backend, "sse", None)
+            if sse is not None and hasattr(sse, "revoke_lan"):
+                sse.revoke_lan(session_token=removed_tok)
+            return True
+        return False
 
     @property
     def active(self) -> bool:
@@ -520,6 +612,7 @@ class RemoteAccessController:
             self._started_at = int(time.time())
             self._thread = threading.Thread(target=httpd.serve_forever, daemon=True, name="polyoffice-lan-http")
             self._thread.start()
+            self.create_pairing_code(ttl_sec=180)
             return self.status()
 
     def rotate_token(self) -> dict:
@@ -527,8 +620,14 @@ class RemoteAccessController:
             if self._httpd is None:
                 raise ValueError("Önce Telefon / Uzak Erişim modunu açın.")
             self._backend.remote_token = secrets.token_urlsafe(24)
+            self._pairing_codes.clear()
+            self._device_sessions.clear()
             self.auth_guard.clear_clients()
-            return self.status()
+            self.create_pairing_code(ttl_sec=180)
+        sse = getattr(self._backend, "sse", None)
+        if sse is not None and hasattr(sse, "revoke_lan"):
+            sse.revoke_lan()
+        return self.status()
 
     def disable(self) -> dict:
         with self._lock:
@@ -537,7 +636,12 @@ class RemoteAccessController:
             self._port = 0
             self._started_at = 0
             self._backend.remote_token = ""
+            self._pairing_codes.clear()
+            self._device_sessions.clear()
             self.auth_guard.clear_clients()
+        sse = getattr(self._backend, "sse", None)
+        if sse is not None and hasattr(sse, "revoke_lan"):
+            sse.revoke_lan()
         if httpd is not None:
             try:
                 httpd.shutdown()
@@ -549,11 +653,15 @@ class RemoteAccessController:
     def status(self) -> dict:
         ips = detect_lan_ipv4()
         primary_ip = ips[0] if ips else "127.0.0.1"
+        now_m = time.monotonic()
         with self._lock:
             enabled = self._httpd is not None
             port = self._port
             started_at = self._started_at
             tok = str(getattr(self._backend, "remote_token", "") or "")
+            self._pairing_codes = {c: exp for c, exp in self._pairing_codes.items() if exp > now_m}
+            active_pair_code = next(iter(self._pairing_codes.keys()), "")
+            pair_rem = int(max(0, self._pairing_codes[active_pair_code] - now_m)) if active_pair_code else 0
         if not enabled or not port or not tok:
             return {
                 "enabled": False,
@@ -561,22 +669,31 @@ class RemoteAccessController:
                 "ips": ips,
                 "port": 0,
                 "url": "",
+                "pairing_url": "",
+                "pairing_expires_in": 0,
                 "qr_svg": "",
                 "started_at": 0,
                 "clients": [],
+                "sessions": [],
                 "blocked_ips": 0,
             }
+        if not active_pair_code:
+            active_pair_code, pair_rem = self.create_pairing_code(ttl_sec=180)
         url = f"http://{primary_ip}:{port}/?token={tok}"
-        svg = qr_svg(url)
+        pairing_url = f"http://{primary_ip}:{port}/?pair={active_pair_code}"
+        svg = qr_svg(pairing_url)
         return {
             "enabled": True,
             "ip": primary_ip,
             "ips": ips,
             "port": port,
             "url": url,
+            "pairing_url": pairing_url,
+            "pairing_expires_in": pair_rem,
             "base_url": f"http://{primary_ip}:{port}",
             "qr_svg": svg,
             "started_at": started_at,
             "clients": self.auth_guard.list_clients(),
+            "sessions": self.list_device_sessions(),
             "blocked_ips": self.auth_guard.blocked_count(),
         }

@@ -12,9 +12,11 @@ Security invariants:
 from __future__ import annotations
 
 from html.parser import HTMLParser
+import http.client
 import ipaddress
 import re
 import socket
+import ssl
 from typing import Callable
 import urllib.error
 import urllib.parse
@@ -186,18 +188,120 @@ def _extract_readable_text(raw_bytes: bytes, content_type: str) -> tuple[str, st
     return "", text.strip()
 
 
+def _connect_pinned_socket(
+    host: str,
+    port: int,
+    timeout: float,
+    pinned_map: dict[tuple[str, int], list[str]],
+    *,
+    source_address=None,
+    dialer: Callable | None = None,
+) -> socket.socket:
+    """Open a TCP socket strictly to a previously validated public IP (defeats DNS rebinding)."""
+    key = (host.strip().lower().rstrip("."), int(port))
+    ips = list(pinned_map.get(key) or [])
+    if not ips:
+        raise PermissionError(f"SSRF engeli: '{host}' için doğrulanmış genel IP eşleşmesi bulunamadı.")
+    connect_fn = dialer or socket.create_connection
+    last_err: Exception | None = None
+    for ip_str in ips:
+        if not _is_public_ip(ip_str):
+            raise PermissionError(f"SSRF engeli: Doğrulanmayan özel/yerel IP hedefine bağlantı engellendi ({ip_str}).")
+        try:
+            sock = connect_fn((ip_str, int(port)), timeout, source_address) if source_address else connect_fn((ip_str, int(port)), timeout)
+        except OSError as exc:
+            last_err = exc
+            continue
+        # Double-verify actual connected peer IP before transmitting a single HTTP byte!
+        try:
+            peer = sock.getpeername()
+            peer_ip = str(peer[0]) if peer else ""
+        except OSError:
+            peer_ip = ip_str
+        if peer_ip and (not _is_public_ip(peer_ip) or peer_ip != ip_str):
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise PermissionError(
+                f"SSRF engeli: Gerçek bağlantı hedefi ({peer_ip}) doğrulanmış IP ({ip_str}) ile uyuşmuyor."
+            )
+        return sock
+    raise ConnectionError(f"Doğrulanmış genel IP üzerinden bağlanılamadı ({host}): {last_err}")
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, *, pinned_map=None, dialer=None, **_kw):
+        super().__init__(host, port=port, timeout=timeout, source_address=source_address)
+        self._pinned_map = pinned_map if pinned_map is not None else {}
+        self._dialer = dialer
+
+    def connect(self):
+        eff_port = int(self.port or 80)
+        self.sock = _connect_pinned_socket(
+            self.host, eff_port, self.timeout, self._pinned_map, source_address=self.source_address, dialer=self._dialer
+        )
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, context=None, *, pinned_map=None, dialer=None, **_kw):
+        super().__init__(host, port=port, timeout=timeout, source_address=source_address, context=context or ssl.create_default_context())
+        self._pinned_map = pinned_map if pinned_map is not None else {}
+        self._dialer = dialer
+
+    def connect(self):
+        eff_port = int(self.port or 443)
+        raw_sock = _connect_pinned_socket(
+            self.host, eff_port, self.timeout, self._pinned_map, source_address=self.source_address, dialer=self._dialer
+        )
+        # Preserve original domain SNI & TLS certificate hostname verification over the pinned IP socket!
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, pinned_map: dict, dialer: Callable | None = None):
+        super().__init__()
+        self._pinned_map = pinned_map
+        self._dialer = dialer
+
+    def http_open(self, req):
+        return self.do_open(
+            lambda host, **kw: _PinnedHTTPConnection(host, pinned_map=self._pinned_map, dialer=self._dialer, **kw),
+            req,
+        )
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, pinned_map: dict, dialer: Callable | None = None):
+        super().__init__(context=ssl.create_default_context())
+        self._pinned_map = pinned_map
+        self._dialer = dialer
+
+    def https_open(self, req):
+        return self.do_open(
+            lambda host, **kw: _PinnedHTTPSConnection(host, pinned_map=self._pinned_map, dialer=self._dialer, **kw),
+            req,
+            context=self._context,
+        )
+
+
 class _SSRFCheckedRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def __init__(self, *, resolver: Callable | None = None):
+    def __init__(self, *, resolver: Callable | None = None, pinned_map: dict | None = None):
         super().__init__()
         self._resolver = resolver
+        self._pinned_map = pinned_map if pinned_map is not None else {}
         self._hops = 0
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         self._hops += 1
         if self._hops > MAX_REDIRECTS:
             raise urllib.error.HTTPError(newurl, code, "Çok fazla HTTP yönlendirmesi.", headers, fp)
-        validate_public_url(newurl, resolver=self._resolver)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        clean_next, next_ips = validate_public_url(newurl, resolver=self._resolver)
+        parsed = urllib.parse.urlsplit(clean_next)
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        port = parsed.port or (443 if (parsed.scheme or "").lower() == "https" else 80)
+        self._pinned_map[(host, int(port))] = next_ips
+        return super().redirect_request(req, fp, code, msg, headers, clean_next)
 
 
 def fetch_web_page(
@@ -206,20 +310,30 @@ def fetch_web_page(
     timeout: int = DEFAULT_FETCH_TIMEOUT,
     opener=None,
     resolver: Callable | None = None,
+    dialer: Callable | None = None,
 ) -> dict:
-    """Fetch a public web page safely (read-only GET) and return bounded readable text."""
+    """Fetch a public web page safely (read-only GET) with DNS-rebinding IP pinning."""
     clean_url, resolved_ips = validate_public_url(url, resolver=resolver)
     eff_timeout = max(3, min(MAX_FETCH_TIMEOUT, int(timeout or DEFAULT_FETCH_TIMEOUT)))
+    parsed = urllib.parse.urlsplit(clean_url)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    port = parsed.port or (443 if (parsed.scheme or "").lower() == "https" else 80)
+    pinned_map: dict[tuple[str, int], list[str]] = {(host, int(port)): list(resolved_ips)}
+
     req = urllib.request.Request(
         clean_url,
         headers={
-            "User-Agent": "PolyOfficeStudio/2.0 (ReadOnlyWebFetch; +https://localhost)",
+            "User-Agent": "PolyOfficeStudio/2.4 (ReadOnlyWebFetch; +https://localhost)",
             "Accept": "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.1",
             "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
         },
         method="GET",
     )
-    http_opener = opener or urllib.request.build_opener(_SSRFCheckedRedirectHandler(resolver=resolver))
+    http_opener = opener or urllib.request.build_opener(
+        _PinnedHTTPHandler(pinned_map, dialer=dialer),
+        _PinnedHTTPSHandler(pinned_map, dialer=dialer),
+        _SSRFCheckedRedirectHandler(resolver=resolver, pinned_map=pinned_map),
+    )
     try:
         with http_opener.open(req, timeout=eff_timeout) as resp:
             final_url = str(getattr(resp, "geturl", lambda: clean_url)() or clean_url)
@@ -237,6 +351,8 @@ def fetch_web_page(
             pass
         raise RuntimeError(f"Web sayfası HTTP {code} hatası döndürdü.") from None
     except urllib.error.URLError as exc:
+        if isinstance(exc.reason, ValueError) or "SSRF engeli" in str(exc.reason):
+            raise ValueError(str(exc.reason)) from None
         raise ConnectionError(f"Web sayfasına bağlanılamadı: {exc.reason}") from None
 
     truncated_raw = len(raw) > MAX_FETCH_RAW_BYTES

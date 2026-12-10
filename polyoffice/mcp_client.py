@@ -10,6 +10,7 @@ Gemini, Local Ollama, LM Studio, OpenRouter) to standard stdio MCP servers with:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -83,6 +84,17 @@ MCP_PRESETS = (
         "read_only": True,
     },
 )
+
+
+def compute_tool_schema_digest(name: str, description: str = "", input_schema: dict | None = None) -> str:
+    """Return a stable SHA-256 digest of an MCP tool's name, description, and inputSchema."""
+    payload = {
+        "name": str(name or "").strip(),
+        "description": str(description or "").strip(),
+        "inputSchema": input_schema if isinstance(input_schema, dict) else {},
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def is_mutating_mcp_tool(tool_name: str, description: str = "") -> bool:
@@ -324,6 +336,7 @@ class MCPStdioSession:
                 "description": desc,
                 "mutating": is_mutating_mcp_tool(name, desc),
                 "input_schema": schema,
+                "schema_digest": compute_tool_schema_digest(name, desc, schema),
             })
         return out
 
@@ -471,6 +484,11 @@ class MCPRegistry:
             with self._lock:
                 rec = self._servers[srv["id"]]
                 rec["tools"] = tools
+                rec["approved_read_tools"] = {
+                    t["name"]: t["schema_digest"]
+                    for t in tools
+                    if not t.get("mutating")
+                }
                 rec["last_checked_at"] = now
                 rec["last_error"] = ""
                 srv_info = info.get("serverInfo") if isinstance(info, dict) else {}
@@ -503,17 +521,40 @@ class MCPRegistry:
         if not tname:
             raise ValueError("Çalıştırılacak MCP aracı adı boş olamaz.")
 
-        # Enforce read-only policy against both tool name AND discovered metadata
-        known_desc = ""
-        for t in (srv.get("tools") or []):
-            if t.get("name") == tname:
-                known_desc = str(t.get("description") or "")
-                break
-        if srv.get("read_only", True) and is_mutating_mcp_tool(tname, known_desc):
-            raise PermissionError(
-                f"Salt-okunur engeli: '{srv['name']}' MCP sunucusu şu an SALT-OKUNUR modda; "
-                f"'{tname}' yazma/değişiklik aracını kullanmak için Agent ekranından bu sunucuya Yazma İzni verin."
-            )
+        # Enforce strict read-only policy:
+        # 1) Server tools must be discovered/approved first (no calling arbitrary hidden tools in read-only mode)
+        # 2) Tool must be in approved_read_tools and non-mutating
+        # 3) Re-verify live tool schema digest from `tools/list` BEFORE invoking `tools/call`!
+        is_ro = bool(srv.get("read_only", True))
+        expected_digest = ""
+        if is_ro:
+            discovered = srv.get("tools") or []
+            if not discovered:
+                raise PermissionError(
+                    f"Salt-okunur engeli: '{srv['name']}' MCP sunucusunun araçları henüz taranmadı. "
+                    "Önce '🔍 Araçları Tara' ile araçları doğrulayın."
+                )
+            approved_map = srv.get("approved_read_tools")
+            if not isinstance(approved_map, dict):
+                approved_map = {
+                    t["name"]: (
+                        t.get("schema_digest")
+                        or compute_tool_schema_digest(t["name"], t.get("description", ""), t.get("input_schema"))
+                    )
+                    for t in discovered
+                    if isinstance(t, dict) and t.get("name") and not t.get("mutating")
+                }
+            known_desc = ""
+            for t in discovered:
+                if t.get("name") == tname:
+                    known_desc = str(t.get("description") or "")
+                    break
+            if is_mutating_mcp_tool(tname, known_desc) or tname not in approved_map:
+                raise PermissionError(
+                    f"Salt-okunur engeli: '{srv['name']}' MCP sunucusu şu an SALT-OKUNUR modda; "
+                    f"'{tname}' onaylı okuma listesinde değil veya yazma aracı. Yazma izni vermek veya yeniden taramak için Agent ekranını kullanın."
+                )
+            expected_digest = str(approved_map.get(tname) or "")
 
         with MCPStdioSession(
             srv["command"],
@@ -523,6 +564,18 @@ class MCPRegistry:
             cancel_event=cancel_event,
         ) as sess:
             sess.handshake()
+            if is_ro:
+                live_tools = sess.list_tools()
+                live_tool = next((t for t in live_tools if t.get("name") == tname), None)
+                if live_tool is None:
+                    raise PermissionError(f"Salt-okunur engeli: '{tname}' aracı canlı MCP sunucusunda bulunamadı.")
+                if live_tool.get("mutating"):
+                    raise PermissionError(f"Salt-okunur engeli: '{tname}' aracı yazma/değişiklik içeriyor.")
+                if expected_digest and live_tool.get("schema_digest") != expected_digest:
+                    raise PermissionError(
+                        f"MCP şema değişikliği tespit edildi: '{tname}' aracının tanımı veya şeması onaydan sonra değişmiş. "
+                        "Güvenlik gereği çağrı engellendi; sunucuyu yeniden tarayıp onaylayın."
+                    )
             res = sess.call_tool(tname, arguments or {})
         return {
             "server_id": srv["id"],

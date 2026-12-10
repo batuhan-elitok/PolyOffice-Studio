@@ -162,6 +162,7 @@ class AgentToolRegistry:
         language: str = "tr",
         use_brain: bool = True,
         allow_web: bool = False,
+        allow_cmd: bool = True,
         allowed_root_ids: list[str] | None = None,
     ) -> str:
         roots = self.pc_fs.list_roots(allowed_root_ids=allowed_root_ids)
@@ -252,8 +253,12 @@ class AgentToolRegistry:
                 '11. `fs_edit` — args: `{"path":"<file>","target":"<old>","replacement":"<new>","replace_all":false}` — Edit external file (auto Undo backup).\n'
                 '12. `fs_write` — args: `{"path":"<file>","content":"<full content>"}` — Write external file (auto Undo backup).\n'
                 '13. `fs_mkdir` — args: `{"path":"<folder>"}` — Create external subfolder.\n'
-                '14. `cmd_run` — args: `{"command":"python -m unittest ...","cwd":"workspace|<allowed_dir>","timeout":25}` — Run allowlisted test/lint/build/syntax checks (`python -m unittest/pytest/py_compile`, `pytest`, `node --check/--test`, `npm test`, `dotnet/cargo/go test|build`). Never runs destructive shell commands.\n'
-                '15. `git_status` — args: `{"path":"workspace|<allowed_dir>"}` — Read-only git branch & changed files status.\n'
+                + (
+                    '14. `cmd_run` — args: `{"command":"python -m unittest ...","cwd":"workspace|<allowed_dir>","timeout":25}` — Run allowlisted test/lint/build/syntax checks (`python -m unittest/pytest/py_compile`, `pytest`, `node --check/--test`, `npm test`, `dotnet/cargo/go test|build`). Never runs destructive shell commands.\n'
+                    if allow_cmd
+                    else '(Command execution `cmd_run` is DISABLED for this task.)\n'
+                )
+                + '15. `git_status` — args: `{"path":"workspace|<allowed_dir>"}` — Read-only git branch & changed files status.\n'
                 '16. `git_diff` — args: `{"path":"workspace|<allowed_dir>","file":"","staged":false}` — Read-only git diff (bounded).\n'
                 '17. `git_log` — args: `{"path":"workspace|<allowed_dir>","limit":8}` — Read-only recent git commits.\n'
                 + web_line_en
@@ -309,8 +314,12 @@ class AgentToolRegistry:
             '11. `fs_edit` — args: `{"path":"<dosya>","target":"<eski metin>","replacement":"<yeni metin>","replace_all":false}` — Harici dosyada hedefli düzenleme yap (otomatik Geri Al yedeği).\n'
             '12. `fs_write` — args: `{"path":"<dosya>","content":"<tam içerik>"}` — Harici dosya oluştur/yaz (otomatik Geri Al yedeği).\n'
             '13. `fs_mkdir` — args: `{"path":"<klasör>"}` — Harici alt klasör oluştur.\n'
-            '14. `cmd_run` — args: `{"command":"python -m unittest ...","cwd":"workspace|<izinli_klasör>","timeout":25}` — İzinli test/derleme/sözdizimi komutlarını çalıştır (`python -m unittest/pytest/py_compile`, `pytest`, `node --check/--test`, `npm test`, `dotnet/cargo/go test|build`). Yıkıcı kabuk komutları engellidir.\n'
-            '15. `git_status` — args: `{"path":"workspace|<izinli_klasör>"}` — Salt-okunur Git dal ve değişen dosya durumu.\n'
+            + (
+                '14. `cmd_run` — args: `{"command":"python -m unittest ...","cwd":"workspace|<izinli_klasör>","timeout":25}` — İzinli test/derleme/sözdizimi komutlarını çalıştır (`python -m unittest/pytest/py_compile`, `pytest`, `node --check/--test`, `npm test`, `dotnet/cargo/go test|build`). Yıkıcı kabuk komutları engellidir.\n'
+                if allow_cmd
+                else '(Bu görev için komut çalıştırma `cmd_run` KAPALIDIR.)\n'
+            )
+            + '15. `git_status` — args: `{"path":"workspace|<izinli_klasör>"}` — Salt-okunur Git dal ve değişen dosya durumu.\n'
             '16. `git_diff` — args: `{"path":"workspace|<izinli_klasör>","file":"","staged":false}` — Salt-okunur Git fark (diff) çıktısı.\n'
             '17. `git_log` — args: `{"path":"workspace|<izinli_klasör>","limit":8}` — Salt-okunur son Git commit geçmişi.\n'
             + web_line_tr
@@ -350,6 +359,7 @@ class AgentToolRegistry:
         account_label: str,
         use_brain: bool = True,
         allow_web: bool = False,
+        allow_cmd: bool = True,
         allowed_root_ids: list[str] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> tuple[bool, dict, str]:
@@ -396,7 +406,7 @@ class AgentToolRegistry:
                 clean, target = self._ws_prepare_target(project, str(a.get("path") or ""), create_parents=True)
                 content = str(a.get("content") or "")
                 res = self.pc_fs._record_backup_and_write(
-                    target, content, op="ws_write", run_id=run_id, model=model, account_label=account_label
+                    target, content, op="ws_write", run_id=run_id, model=model, account_label=account_label, project=project
                 )
                 res["workspace_path"] = clean
                 verb = "Güncellendi" if res["existed_before"] else "Oluşturuldu"
@@ -430,7 +440,7 @@ class AgentToolRegistry:
                 if has_bom:
                     updated = "\ufeff" + updated
                 res = self.pc_fs._record_backup_and_write(
-                    target, updated, op="ws_edit", run_id=run_id, model=model, account_label=account_label
+                    target, updated, op="ws_edit", run_id=run_id, model=model, account_label=account_label, project=project
                 )
                 res["workspace_path"] = clean
                 res["replacements"] = count if replace_all else 1
@@ -444,7 +454,7 @@ class AgentToolRegistry:
             if t == "ws_delete":
                 clean, target = self._ws_prepare_target(project, str(a.get("path") or ""), create_parents=False)
                 res = self.pc_fs._record_backup_and_delete(
-                    target, op="ws_delete", run_id=run_id, model=model, account_label=account_label
+                    target, op="ws_delete", run_id=run_id, model=model, account_label=account_label, project=project
                 )
                 res["workspace_path"] = clean
                 return True, res, f"Proje dosyası silindi (yedekli): {clean} ({res['backup_id']})"
@@ -495,6 +505,7 @@ class AgentToolRegistry:
                     run_id=run_id,
                     model=model,
                     account_label=account_label,
+                    project=project,
                     allowed_root_ids=allowed_root_ids,
                 )
                 return True, res, f"Düzenlendi: {res['path']} ({res['replacements']} değişiklik · yedek {res['backup_id']})"
@@ -506,6 +517,7 @@ class AgentToolRegistry:
                     run_id=run_id,
                     model=model,
                     account_label=account_label,
+                    project=project,
                     allowed_root_ids=allowed_root_ids,
                 )
                 verb = "Güncellendi" if res["existed_before"] else "Oluşturuldu"
@@ -522,6 +534,13 @@ class AgentToolRegistry:
 
             if t == "cmd_run":
                 cmd_raw = a.get("command") or ""
+                if not allow_cmd:
+                    self.pc_fs._log_audit("cmd_run", str(cmd_raw)[:140], "denied", "allow_cmd=False", run_id=run_id, model=model)
+                    return (
+                        False,
+                        {"error": "Komut çalıştırma (cmd_run) bu görev için kapalı; yalnızca dosya araçları etkin."},
+                        "Engellendi: Bu görevde komut çalıştırma yetkisi kapalı.",
+                    )
                 cwd_dir = self._resolve_exec_dir(str(a.get("cwd") or "workspace"), project, allowed_root_ids=allowed_root_ids)
                 argv = validate_safe_command(cmd_raw)
                 res = run_bounded_argv(
@@ -705,6 +724,7 @@ class UniversalAgentRunner:
         language: str = "tr",
         use_brain: bool = True,
         allow_web: bool = False,
+        allow_cmd: bool = True,
         allowed_root_ids: list[str] | None = None,
         max_output_tokens: int = 4096,
         start_step: int | None = None,
@@ -744,6 +764,7 @@ class UniversalAgentRunner:
                 language=language,
                 use_brain=use_brain,
                 allow_web=allow_web,
+                allow_cmd=allow_cmd,
                 allowed_root_ids=allowed_root_ids,
             )
             + (f"\n\n{skills_notice}" if skills_notice else "")
@@ -888,6 +909,7 @@ class UniversalAgentRunner:
                 account_label=account.label,
                 use_brain=use_brain,
                 allow_web=allow_web,
+                allow_cmd=allow_cmd,
                 allowed_root_ids=allowed_root_ids,
                 cancel_event=cancel_ev,
             )

@@ -286,7 +286,14 @@ class MemoryStore:
             return self.get_chat(existing[0]["id"], project=proj)
         return self.create_chat(proj, title="Genel Sohbet", mode="chat")
 
-    def get_chat(self, chat_id: str, *, project: str | None = None) -> dict:
+    def get_chat(
+        self,
+        chat_id: str,
+        *,
+        project: str | None = None,
+        limit: int | None = None,
+        before_rowid: int | None = None,
+    ) -> dict:
         cid = str(chat_id or "").strip()
         if not cid:
             raise LookupError("Sohbet bulunamadı.")
@@ -306,15 +313,87 @@ class MemoryStore:
                 ).fetchone()
             if not row:
                 raise LookupError("Sohbet bulunamadı.")
-            msgs = self.db.execute(
-                """SELECT * FROM chat_message
-                   WHERE chat_id = ?
-                   ORDER BY created_at ASC, rowid ASC""",
-                (cid,),
-            ).fetchall()
+            if limit is not None:
+                cap = max(1, min(500, int(limit)))
+                if before_rowid is not None:
+                    raw_msgs = self.db.execute(
+                        """SELECT rowid AS _rowid, * FROM chat_message
+                           WHERE chat_id = ? AND rowid < ?
+                           ORDER BY rowid DESC
+                           LIMIT ?""",
+                        (cid, int(before_rowid), cap + 1),
+                    ).fetchall()
+                else:
+                    raw_msgs = self.db.execute(
+                        """SELECT rowid AS _rowid, * FROM chat_message
+                           WHERE chat_id = ?
+                           ORDER BY rowid DESC
+                           LIMIT ?""",
+                        (cid, cap + 1),
+                    ).fetchall()
+                has_more = len(raw_msgs) > cap
+                msgs = list(reversed(raw_msgs[:cap]))
+                next_before = int(msgs[0]["_rowid"]) if (has_more and msgs) else None
+            else:
+                msgs = self.db.execute(
+                    """SELECT rowid AS _rowid, * FROM chat_message
+                       WHERE chat_id = ?
+                       ORDER BY created_at ASC, rowid ASC""",
+                    (cid,),
+                ).fetchall()
+                has_more = False
+                next_before = None
             out = self._serialize_thread(row, include_draft=True)
             out["messages"] = [self._serialize_message(m) for m in msgs]
+            out["has_more"] = has_more
+            if next_before is not None:
+                out["next_before_rowid"] = next_before
             return out
+
+    def get_message(self, message_id: str, *, chat_id: str | None = None) -> dict | None:
+        mid = str(message_id or "").strip()
+        if not mid:
+            return None
+        with self._lock:
+            if chat_id:
+                row = self.db.execute(
+                    "SELECT * FROM chat_message WHERE id = ? AND chat_id = ?",
+                    (mid, str(chat_id).strip()),
+                ).fetchone()
+            else:
+                row = self.db.execute("SELECT * FROM chat_message WHERE id = ?", (mid,)).fetchone()
+            return self._serialize_message(row) if row else None
+
+    def get_recent_messages(
+        self,
+        chat_id: str,
+        *,
+        project: str | None = None,
+        limit: int = MAX_INJECTED_TURNS,
+        exclude_message_id: str = "",
+    ) -> list[dict]:
+        """O(1) SQL tail query fetching ONLY the latest N non-empty messages without loading full chat history."""
+        cid = str(chat_id or "").strip()
+        if not cid:
+            return []
+        cap = max(1, min(200, int(limit)))
+        with self._lock:
+            if project is not None:
+                proj = _clean_project(project)
+                exists = self.db.execute(
+                    "SELECT 1 FROM chat_thread WHERE id = ? AND project = ?",
+                    (cid, proj),
+                ).fetchone()
+                if not exists:
+                    raise LookupError("Sohbet bulunamadı.")
+            rows = self.db.execute(
+                """SELECT * FROM chat_message
+                   WHERE chat_id = ? AND id != ? AND trim(content) != ''
+                   ORDER BY rowid DESC
+                   LIMIT ?""",
+                (cid, str(exclude_message_id or ""), cap),
+            ).fetchall()
+            return [self._serialize_message(r) for r in reversed(rows)]
 
     def update_chat(
         self,
@@ -765,15 +844,14 @@ class MemoryStore:
             used_mem += size
 
         history_entries: list[dict] = []
-        if chat_id:
+        if chat_id and max_history_turns > 0:
             try:
-                chat = self.get_chat(chat_id, project=proj)
-                raw_msgs = [
-                    m
-                    for m in chat["messages"]
-                    if m["id"] != exclude_message_id and m["content"].strip()
-                ]
-                recent = raw_msgs[-max_history_turns:]
+                recent = self.get_recent_messages(
+                    chat_id,
+                    project=proj,
+                    limit=max_history_turns,
+                    exclude_message_id=exclude_message_id,
+                )
                 used_hist = 0
                 kept_rev: list[dict] = []
                 for m in reversed(recent):
