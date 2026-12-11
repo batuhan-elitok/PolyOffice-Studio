@@ -73,8 +73,13 @@ class ProviderPanel:
         self.message.set('Resmî bağlantı işlemi yürütülüyor…')
         self.output=tempfile.TemporaryFile()
         try:
-            self.process=subprocess.Popen(command(action,account),stdin=subprocess.DEVNULL,stdout=self.output,stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0) if os.name=='nt' else 0)
+            _win_kw = {}
+            if os.name == 'nt':
+                _si = subprocess.STARTUPINFO()
+                _si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                _si.wShowWindow = 0
+                _win_kw = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000), 'startupinfo': _si}
+            self.process=subprocess.Popen(command(action,account),stdin=subprocess.DEVNULL,stdout=self.output,stderr=subprocess.DEVNULL,**_win_kw)
         except OSError:
             self.output.close();self.output=None;self.message.set('Tanılama başlatılamadı.');return
         self.deadline=time.monotonic()+(240 if action in ('connect','renew') else 130 if action=='codex-check' else 100)

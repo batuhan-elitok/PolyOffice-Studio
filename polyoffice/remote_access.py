@@ -552,6 +552,7 @@ def ensure_local_tls_cert(tls_dir: Path, ips: list[str] | None = None) -> tuple[
     ]
     res = subprocess.run(
         cmd,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=20,

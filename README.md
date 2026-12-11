@@ -77,8 +77,8 @@ Most people jump between separate browser tabs for ChatGPT, Gemini, Claude, and 
    ```
 
 2. **Launch PolyOffice Studio**
-   - **Standalone Desktop App Icon (recommended):** Double-click **`MASAUSTU_KISAYOL_OLUSTUR.bat`** once (or click **`📱 Phone → Create Desktop Icon`** inside the app) to add a real **`PolyOffice Studio`** shortcut on your Desktop that launches cleanly with no terminal window.
-   - **Quick launch:** Double-click **`BASLAT.bat`** (or **`BASLAT_TELEFON.bat`** to start directly with Wi-Fi Phone Access enabled).
+   - **Console-Free Desktop Launch (recommended):** Double-click **`BASLAT.vbs`**, or run **`MASAUSTU_KISAYOL_OLUSTUR.bat`** once (or click **`📱 Phone → Create Desktop Icon`** inside the app) to add a **`PolyOffice Studio`** Desktop shortcut that launches directly via `wscript.exe //nologo BASLAT.vbs` (`pythonw`) with **zero CMD window**.
+   - **Console Debug Mode:** Run **`BASLAT.bat --console`** whenever you explicitly want live terminal logs (or **`BASLAT_TELEFON.bat`** for console + Wi-Fi Phone Access).
    - **Safe Sandbox / Test Mode** *(separate test profile, external AI calls disabled)*: Double-click **`BASLAT_TEST.bat`**.
 
 3. **Monitor & Reply from Your Phone (Optional, Same Wi-Fi)**
@@ -161,8 +161,8 @@ Günümüzde çoğu kişi ChatGPT, Gemini, Claude ve yerel yapay zeka modelleri 
    cd PolyOffice-Studio
    ```
 2. **Uygulamayı başlat:**
-   - **Masaüstü Uygulaması İkonu (önerilen):** Bir kez **`MASAUSTU_KISAYOL_OLUSTUR.bat`** çalıştır (veya uygulama içinden **`📱 Telefon → Masaüstü Kısayolu Oluştur`**) — siyah CMD penceresi olmadan doğrudan masaüstünden açılan gerçek **`PolyOffice Studio`** ikonu oluşur.
-   - **Hızlı başlatma:** **`BASLAT.bat`** (veya Wi-Fi telefon erişimi açık başlatmak için **`BASLAT_TELEFON.bat`**).
+   - **Konsolsuz Masaüstü Başlatma (önerilen):** Doğrudan **`BASLAT.vbs`** dosyasına çift tıkla veya bir kez **`MASAUSTU_KISAYOL_OLUSTUR.bat`** çalıştır (ya da uygulama içinden **`📱 Telefon → Masaüstü Kısayolu Oluştur`**) — `wscript.exe //nologo BASLAT.vbs` (`pythonw`) üzerinden hiç siyah CMD penceresi açmadan başlar.
+   - **Konsollu Hata Ayıklama Modu:** Canlı terminal çıktısı görmek istediğinde **`BASLAT.bat --console`** (veya konsol + Wi-Fi telefon erişimi için **`BASLAT_TELEFON.bat`**) çalıştır.
    - **İzole test / deneme modu:** **`BASLAT_TEST.bat`**.
 3. **Telefondan Takip Et & Yanıt Ver (İsteğe Bağlı, Aynı Wi-Fi):**
    - Üst çubuktan **`📱 Telefon`** → **`Telefon Erişimini Aç & QR Kod Üret`** tıkla, QR kodu telefon kamerasıyla okut. Canlı görevleri, kotaları ve yanıtları telefondan görüp yeni mesaj gönder; istediğin an tek tıkla kapat.

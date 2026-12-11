@@ -10,6 +10,8 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
+import time
 
 from ..budget_guard import AccountProfile, ProviderKind
 from .base import (
@@ -187,10 +189,37 @@ class AntigravityCliAdapter:
     """Official Google Antigravity CLI (`agy`) adapter supporting Gemini 4 Neon and Claude 5.5."""
 
     kind = ProviderKind.ANTIGRAVITY_CLI
+    META_CACHE_TTL = 25.0
 
     def __init__(self, *, runner=run_streaming_cli, subcmd_runner=_run_agy_subcommand):
         self._runner = runner
         self._subcmd_runner = subcmd_runner
+        self._cache_lock = threading.Lock()
+        self._meta_cache: dict[tuple[tuple[str, ...], str], tuple[float, dict]] = {}
+
+    def _cache_key(self, cmd: list[str], profile: AccountProfile) -> tuple[tuple[str, ...], str]:
+        pdir = str(getattr(profile, "profile_dir", "") or "").strip()
+        return (tuple(cmd), pdir)
+
+    def invalidate_cache(self, profile: AccountProfile | None = None) -> None:
+        with self._cache_lock:
+            if profile is None:
+                self._meta_cache.clear()
+                return
+            pdir = str(getattr(profile, "profile_dir", "") or "").strip()
+            for key in [k for k in self._meta_cache if k[1] == pdir]:
+                self._meta_cache.pop(key, None)
+
+    def get_cached_email(self, profile: AccountProfile, *, max_age: float = 300.0) -> str:
+        cmd = resolve_cli_command(self.kind, profile.cli_path)
+        if not cmd:
+            return ""
+        key = self._cache_key(cmd, profile)
+        with self._cache_lock:
+            entry = self._meta_cache.get(key)
+        if entry and (time.monotonic() - entry[0]) < max_age:
+            return str(entry[1].get("active_email") or "").strip()
+        return ""
 
     def _command(self, profile: AccountProfile) -> list[str]:
         cmd = resolve_cli_command(self.kind, profile.cli_path)
@@ -209,7 +238,13 @@ class AntigravityCliAdapter:
                 self.kind,
                 f"Antigravity CLI (agy) kurulu değil. Kurulum: {INSTALL_HINTS[self.kind]}",
             )
-        ver = probe_cli_version(cmd)
+        key = self._cache_key(cmd, profile)
+        cached_ver = ""
+        with self._cache_lock:
+            prev = self._meta_cache.get(key)
+            if prev and (time.monotonic() - prev[0]) < 120.0:
+                cached_ver = str(prev[1].get("version") or "")
+        ver = cached_ver or probe_cli_version(cmd)
         rc_m, out_m = self._subcmd_runner(cmd, "models")
         live_models = parse_agy_models_output(out_m) if rc_m == 0 else []
         rc_u, out_u = self._subcmd_runner(cmd, "usage")
@@ -222,6 +257,16 @@ class AntigravityCliAdapter:
         except TypeError:
             # Backward compatibility for 2-arg test stubs `(cmd, subcmd)`
             active_email = ""
+        with self._cache_lock:
+            self._meta_cache[key] = (
+                time.monotonic(),
+                {
+                    "version": ver,
+                    "models": list(live_models),
+                    "usage": list(usage_rows),
+                    "active_email": active_email,
+                },
+            )
         quota_summary = " · ".join(f"{r['bucket']} ({r['window']}): {r['remaining']}" for r in usage_rows[:2])
         if live_models:
             detail = f"Antigravity CLI {ver} hazır · {len(live_models)} canlı model"
@@ -254,13 +299,25 @@ class AntigravityCliAdapter:
             diagnostics=diag_fail,
         )
 
-    def list_models(self, profile: AccountProfile, secret: str | None = None) -> list[ModelSpec]:
+    def list_models(self, profile: AccountProfile, secret: str | None = None, *, force: bool = False) -> list[ModelSpec]:
         cmd = resolve_cli_command(self.kind, profile.cli_path)
         if cmd:
+            key = self._cache_key(cmd, profile)
+            if not force:
+                with self._cache_lock:
+                    cached = self._meta_cache.get(key)
+                if cached and (time.monotonic() - cached[0]) < self.META_CACHE_TTL:
+                    cached_models = cached[1].get("models")
+                    if cached_models:
+                        return list(cached_models)
             rc, out = self._subcmd_runner(cmd, "models")
             if rc == 0:
                 live = parse_agy_models_output(out)
                 if live:
+                    with self._cache_lock:
+                        prev_data = dict(self._meta_cache.get(key, (0.0, {}))[1])
+                        prev_data["models"] = list(live)
+                        self._meta_cache[key] = (time.monotonic(), prev_data)
                     return live
         models = [
             ModelSpec(
@@ -437,7 +494,7 @@ class AntigravityCliAdapter:
             cwd = request.workdir or tmpdir
             argv = self.build_argv(cmd_prefix, request)
             env = sanitized_cli_env(strip_api_keys=True)
-            returncode, stderr_text, _ = self._runner(
+            returncode, stderr_text, job_protected = self._runner(
                 argv,
                 stdin_payload,
                 cwd=cwd,
@@ -474,5 +531,5 @@ class AntigravityCliAdapter:
             provider_kind=self.kind,
             thinking="".join(state["thinking"]),
             stop_reason="completed",
-            diagnostics={"engine": "antigravity_cli"},
+            diagnostics={"engine": "antigravity_cli", "job_object_active": bool(job_protected)},
         )

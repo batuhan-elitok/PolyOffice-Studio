@@ -259,7 +259,7 @@ class ClaudeCliAdapter:
             cwd = request.workdir or tmpdir
             argv = self.build_argv(cmd_prefix, request)
             env = sanitized_cli_env(extra=profile_env_for_account(profile), strip_api_keys=True)
-            returncode, stderr_text, _ = self._runner(
+            returncode, stderr_text, job_protected = self._runner(
                 argv,
                 combined,
                 cwd=cwd,
@@ -294,5 +294,5 @@ class ClaudeCliAdapter:
             provider_kind=self.kind,
             thinking="".join(state["thinking_parts"]),
             stop_reason="completed",
-            diagnostics={"engine": "claude_cli"},
+            diagnostics={"engine": "claude_cli", "job_object_active": bool(job_protected)},
         )

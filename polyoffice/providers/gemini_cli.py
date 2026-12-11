@@ -269,7 +269,7 @@ class GeminiCliAdapter:
             cwd = request.workdir or tmpdir
             argv = self.build_argv(cmd_prefix, request)
             env = sanitized_cli_env(extra=profile_env_for_account(profile), strip_api_keys=True)
-            returncode, stderr_text, _ = self._runner(
+            returncode, stderr_text, job_protected = self._runner(
                 argv,
                 combined,
                 cwd=cwd,
@@ -311,5 +311,5 @@ class GeminiCliAdapter:
             model=state["model"],
             provider_kind=self.kind,
             stop_reason="completed",
-            diagnostics={"engine": "gemini_cli"},
+            diagnostics={"engine": "gemini_cli", "job_object_active": bool(job_protected)},
         )

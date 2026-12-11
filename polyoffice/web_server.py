@@ -77,7 +77,13 @@ from .orchestrator import AgentBinding, MultiAgentOrchestrator
 from .safe_cmd_tool import probe_cmd_isolation
 from .pc_fs_tool import PCFilesystemGuard, UndoConflictError, _path_within
 from .providers import INSTALL_HINTS, ModelSpec, ProviderRegistry, TurnEvent, TurnRequest, TurnResult
-from .providers.process_guard import cli_login_command, profile_env_for_account, sanitized_cli_env, silent_windows_popen_kwargs
+from .providers.process_guard import (
+    ProcessTreeGuard,
+    cli_login_command,
+    profile_env_for_account,
+    sanitized_cli_env,
+    silent_windows_popen_kwargs,
+)
 from .remote_access import RemoteAccessController, is_private_lan_host
 from .safe_cmd_tool import run_git_readonly
 from .second_brain import (
@@ -897,6 +903,8 @@ class StudioBackend:
         self.chat_cancels: dict[str, threading.Event] = {}
         self.chat_pause_flags: dict[str, threading.Event] = {}
         self._resuming_messages: set[str] = set()
+        self._oauth_procs: dict[str, tuple[subprocess.Popen, ProcessTreeGuard]] = {}
+        self._oauth_login_timeout: float = 300.0
         self.closed = False
 
     def _normalize_allowed_root_ids(self, raw_ids, *, default_snapshot: bool = True) -> list[str]:
@@ -1222,40 +1230,54 @@ class StudioBackend:
 
         threading.Thread(target=worker, daemon=True, name="polyoffice-discovery").start()
 
-    def create_desktop_shortcut(self) -> dict:
-        """Create a standalone Windows Desktop shortcut (.lnk) launching PolyOffice without a CMD box."""
+    def create_desktop_shortcut(self, *, desktop_dir: Path | None = None, repo_dir: Path | None = None) -> dict:
+        """Create a standalone Windows Desktop shortcut (.lnk) launching PolyOffice directly via BASLAT.vbs (zero CMD)."""
         if os.name != "nt":
             raise ValueError("Masaüstü kısayolu yalnızca Windows üzerinde desteklenir.")
-        repo_dir = Path(__file__).resolve().parent.parent
-        vbs = repo_dir / "BASLAT.vbs"
+        base_repo = (Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parent.parent).resolve()
+        vbs = base_repo / "BASLAT.vbs"
         if not vbs.is_file():
-            bat = repo_dir / "BASLAT.bat"
-            if not bat.is_file():
-                raise FileNotFoundError("BASLAT.bat / BASLAT.vbs bulunamadı.")
-            vbs = repo_dir / "BASLAT_UYGULAMA.vbs"
-            vbs_body = (
-                'Set WshShell = CreateObject("WScript.Shell")\r\n'
-                f'WshShell.CurrentDirectory = "{repo_dir}"\r\n'
-                f'WshShell.Run "cmd.exe /c ""{bat}""", 0, False\r\n'
-            )
-            vbs.write_text(vbs_body, encoding="utf-8")
-        ico = WEB_UI_DIR / "favicon.ico"
+            raise FileNotFoundError(f"Konsolsuz başlatıcı bulunamadı: {vbs}")
+        # Upgrade any stale legacy BASLAT_UYGULAMA.vbs (older cmd.exe /c BASLAT.bat wrapper) in-place
+        legacy_vbs = base_repo / "BASLAT_UYGULAMA.vbs"
+        if legacy_vbs.is_file():
+            try:
+                legacy_body = (
+                    "' Upgraded legacy launcher shim: delegates directly to BASLAT.vbs without cmd.exe\r\n"
+                    'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
+                    'Set sh = CreateObject("WScript.Shell")\r\n'
+                    'vbs = fso.GetParentFolderName(WScript.ScriptFullName) & "\\BASLAT.vbs"\r\n'
+                    'sh.Run "wscript.exe //nologo """ & vbs & """", 0, False\r\n'
+                )
+                legacy_vbs.write_text(legacy_body, encoding="utf-8")
+            except OSError:
+                pass
+        ico = base_repo / "polyoffice" / "web_ui" / "favicon.ico"
+        if not ico.is_file():
+            ico = WEB_UI_DIR / "favicon.ico"
         ps_cmd = (
             "$ws = New-Object -ComObject WScript.Shell; "
-            "$desk = [Environment]::GetFolderPath('Desktop'); "
+            "$desk = if ($env:PO_DESK) { $env:PO_DESK } else { [Environment]::GetFolderPath('Desktop') }; "
             "$out = Join-Path $desk 'PolyOffice Studio.lnk'; "
             "$lnk = $ws.CreateShortcut($out); "
             "$lnk.TargetPath = 'wscript.exe'; "
-            f"$lnk.Arguments = '\"{vbs}\"'; "
-            f"$lnk.WorkingDirectory = '{repo_dir}'; "
-            + (f"$lnk.IconLocation = '{ico},0'; " if ico.is_file() else "")
-            + "$lnk.Description = 'PolyOffice Studio - Coklu AI Masaustu Calisma Alani'; "
+            "$lnk.Arguments = '//nologo \"' + $env:PO_VBS + '\"'; "
+            "$lnk.WorkingDirectory = $env:PO_DIR; "
+            "if ($env:PO_ICO -and (Test-Path -LiteralPath $env:PO_ICO)) { $lnk.IconLocation = $env:PO_ICO + ',0' }; "
+            "$lnk.Description = 'PolyOffice Studio - Coklu AI Masaustu Calisma Alani'; "
             "$lnk.Save(); Write-Output $out"
         )
+        env = dict(os.environ)
+        env["PO_VBS"] = str(vbs)
+        env["PO_DIR"] = str(base_repo)
+        env["PO_ICO"] = str(ico) if ico.is_file() else ""
+        env["PO_DESK"] = str(Path(desktop_dir).resolve()) if desktop_dir is not None else ""
         proc = subprocess.run(
             ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            env=env,
             timeout=15,
             **silent_windows_popen_kwargs(),
         )
@@ -1278,6 +1300,17 @@ class StudioBackend:
                 + list(self.chat_cancels.values())
             ):
                 ev.set()
+            oauth_active = list(self._oauth_procs.values())
+            self._oauth_procs.clear()
+        for proc, guard in oauth_active:
+            try:
+                guard.terminate(proc)
+            except Exception:
+                pass
+            try:
+                guard.close()
+            except Exception:
+                pass
         self.orchestrator.close()
         self.pc_fs.close()
         self.brain.close()
@@ -1307,7 +1340,7 @@ class StudioBackend:
                     self._email_cache[acc.id] = (time.monotonic(), hem)
                     return hem
             cached = self._email_cache.get(acc.id)
-            if cached and (time.monotonic() - cached[0]) < 45.0:
+            if cached and (time.monotonic() - cached[0]) < 300.0:
                 return cached[1]
 
         if acc.kind not in (
@@ -1358,20 +1391,25 @@ class StudioBackend:
                             email = em
                             break
             elif acc.kind is ProviderKind.ANTIGRAVITY_CLI:
-                from .providers.antigravity_cli import parse_agy_login_status_email
-                from .providers.process_guard import resolve_cli_command
+                agy_adapter = self.registry._adapters.get(ProviderKind.ANTIGRAVITY_CLI)
+                if agy_adapter is not None and hasattr(agy_adapter, "get_cached_email"):
+                    email = agy_adapter.get_cached_email(acc)
+                if not email and self._network_mode() != "offline":
+                    from .providers.antigravity_cli import parse_agy_login_status_email
+                    from .providers.process_guard import resolve_cli_command
 
-                cmd = resolve_cli_command(ProviderKind.ANTIGRAVITY_CLI, acc.cli_path)
-                if cmd:
-                    res = subprocess.run(
-                        [*cmd, "login", "--status"],
-                        capture_output=True,
-                        text=True,
-                        timeout=6,
-                        env=sanitized_cli_env(strip_api_keys=True),
-                        **(silent_windows_popen_kwargs() if os.name == "nt" else {}),
-                    )
-                    email = parse_agy_login_status_email((res.stdout or "") + "\n" + (res.stderr or ""))
+                    cmd = resolve_cli_command(ProviderKind.ANTIGRAVITY_CLI, acc.cli_path)
+                    if cmd:
+                        res = subprocess.run(
+                            [*cmd, "login", "--status"],
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            timeout=6,
+                            env=sanitized_cli_env(strip_api_keys=True),
+                            **(silent_windows_popen_kwargs() if os.name == "nt" else {}),
+                        )
+                        email = parse_agy_login_status_email((res.stdout or "") + "\n" + (res.stderr or ""))
         except Exception:
             email = ""
 
@@ -2113,31 +2151,78 @@ class StudioBackend:
         launched = self._spawn_cli_login(acc, login_cmd)
         return {"installed": True, "launched": launched, "account": self.serialize_account(acc)}
 
-    def _spawn_cli_login(self, acc: AccountProfile, login_cmd: list[str]) -> bool:
+    def _spawn_cli_login(self, acc: AccountProfile, login_cmd: list[str], *, timeout: float | None = None) -> bool:
         if not self.enabled:
             return False
         env = sanitized_cli_env(extra=profile_env_for_account(acc), strip_api_keys=True)
-        creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) if os.name == "nt" else 0
-        proc = subprocess.Popen(
-            login_cmd,
-            env=env,
-            creationflags=creationflags,
-        )
+        popen_kwargs: dict = {"env": env}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+        else:
+            popen_kwargs["start_new_session"] = True
+        guard = ProcessTreeGuard()
+        try:
+            proc = subprocess.Popen(login_cmd, **popen_kwargs)
+        except Exception:
+            guard.close()
+            raise
+        guard.assign(proc)
+        run_key = f"{acc.id}:{uuid4().hex[:8]}"
+        wait_timeout = float(self._oauth_login_timeout if timeout is None else timeout)
+        with self._lock:
+            if self.closed:
+                guard.terminate(proc)
+                guard.close()
+                return False
+            self._oauth_procs[run_key] = (proc, guard)
 
         def _watch():
+            timed_out = False
+            rc = -1
             try:
-                rc = proc.wait(timeout=300)
+                deadline = time.monotonic() + max(0.05, wait_timeout)
+                while True:
+                    if self.closed:
+                        guard.terminate(proc)
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        timed_out = True
+                        guard.terminate(proc)
+                        break
+                    try:
+                        rc = proc.wait(timeout=min(0.25, rem))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
             except Exception:
+                guard.terminate(proc)
                 rc = -1
+            finally:
+                if proc.poll() is None:
+                    guard.terminate(proc)
+                with self._lock:
+                    self._oauth_procs.pop(run_key, None)
+                    self._email_cache.pop(acc.id, None)
+                guard.close()
+            if self.closed:
+                return
+            agy_adapter = self.registry._adapters.get(ProviderKind.ANTIGRAVITY_CLI)
+            if acc.kind is ProviderKind.ANTIGRAVITY_CLI and agy_adapter is not None and hasattr(agy_adapter, "invalidate_cache"):
+                agy_adapter.invalidate_cache(acc)
             health_ok = False
-            try:
-                # Re-check health even if the user closed the interactive CLI window (non-zero rc),
-                # because interactive CLIs like `gemini` persist OAuth tokens before exit.
-                res = self.check_account_health(acc.id, publish=False)
-                health_ok = bool((res.get("health") or {}).get("authenticated") is True)
-            except Exception:
-                pass
-            self.sse.publish("oauth_login_done", {"account_id": acc.id, "label": acc.label, "ok": rc == 0 or health_ok})
+            if not timed_out:
+                try:
+                    # Re-check health even if the user closed the interactive CLI window (non-zero rc),
+                    # because interactive CLIs like `gemini` persist OAuth tokens before exit.
+                    res = self.check_account_health(acc.id, publish=False)
+                    health_ok = bool((res.get("health") or {}).get("authenticated") is True)
+                except Exception:
+                    pass
+            self.sse.publish(
+                "oauth_login_done",
+                {"account_id": acc.id, "label": acc.label, "ok": (not timed_out) and (rc == 0 or health_ok), "timed_out": timed_out},
+            )
             self.sse.publish("providers_updated", {"account_id": acc.id})
 
         threading.Thread(target=_watch, daemon=True, name=f"polyoffice-oauth-{acc.id[:8]}").start()
@@ -2162,6 +2247,7 @@ class StudioBackend:
             raise ValueError("Node.js / npm bulunamadı. Önce https://nodejs.org üzerinden Node.js kurun.")
         proc = subprocess.run(
             [npm_bin, "install", "-g", pkg],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -3705,6 +3791,7 @@ class StudioBackend:
         )
         proc = subprocess.run(
             ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -6438,7 +6525,7 @@ def _suppress_edge_compose_prefs(profile_dir: Path) -> None:
         pass
 
 
-def launch_desktop_window(url: str, data_dir: Path) -> subprocess.Popen | None:
+def launch_desktop_window(url: str, data_dir: Path, *, disable_gpu: bool = False) -> subprocess.Popen | None:
     """Open PolyOffice Studio in a clean, maximized standalone desktop app window (no Edge Compose popups)."""
     browser = _find_chromium_app_browser()
     if browser:
@@ -6447,6 +6534,7 @@ def launch_desktop_window(url: str, data_dir: Path) -> subprocess.Popen | None:
         is_edge = Path(browser).name.lower().startswith("msedge")
         if is_edge:
             _suppress_edge_compose_prefs(profile_dir)
+        env_disable_gpu = str(os.environ.get("POLYOFFICE_DISABLE_GPU", "")).strip().lower() in ("1", "true", "yes", "on")
         args = [
             browser,
             f"--app={url}",
@@ -6457,6 +6545,8 @@ def launch_desktop_window(url: str, data_dir: Path) -> subprocess.Popen | None:
             "--disable-extensions",
             "--disable-features=msEdgeCompose,msComposeTextArea,msEdgeTextPrediction,msEdgeMiniMenu,msEdgeSidebarV2,msEdgeHoverCard,ComposeProactiveNudge",
         ]
+        if disable_gpu or env_disable_gpu:
+            args.extend(["--disable-gpu", "--disable-gpu-compositing"])
         kwargs: dict = {}
         if os.name == "nt":
             si = subprocess.STARTUPINFO()
@@ -6516,6 +6606,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-browser", action="store_true", help="Tarayıcı penceresi açmadan yalnız sunucuyu başlat")
     parser.add_argument("--lan", action="store_true", help="Aynı Wi-Fi/LAN üzerinden güvenli HTTPS (TLS 1.2+) telefon erişimini aç")
     parser.add_argument("--lan-insecure-http", action="store_true", help="LAN erişiminde açıkça şifresiz HTTP kullan (yalnızca güvenilir yerel ağda)")
+    parser.add_argument("--disable-gpu", action="store_true", help="PolyOffice masaüstü penceresinde GPU donanım hızlandırmasını kapat (siyah ekran/TDR tanısı için)")
     args = parser.parse_args(argv)
 
     base = args.data_dir or (
@@ -6558,7 +6649,7 @@ def main(argv: list[str] | None = None) -> int:
         proc = None
         t0 = time.monotonic()
         if not args.no_browser:
-            proc = launch_desktop_window(server.url, base)
+            proc = launch_desktop_window(server.url, base, disable_gpu=bool(args.disable_gpu))
         try:
             if proc is not None:
                 proc.wait()

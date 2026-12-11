@@ -181,9 +181,14 @@ class ProbeError(RuntimeError):
 
 def _bounded_command(argv, env, timeout, limit=OUTPUT_LIMIT):
     """Bound output/time even on noisy or silent children; never use a shell."""
+    _win_kw = {}
+    if os.name == 'nt':
+        _si = subprocess.STARTUPINFO()
+        _si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        _si.wShowWindow = 0
+        _win_kw = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000), 'startupinfo': _si}
     proc = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, shell=False,
-                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                            stderr=subprocess.STDOUT, shell=False, **_win_kw)
     data = bytearray(); overflow = threading.Event(); read_failed = threading.Event()
     def read():
         try:

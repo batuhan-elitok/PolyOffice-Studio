@@ -142,7 +142,7 @@ class TestV251AccountEmailAndTeamScan(unittest.TestCase):
                 deadline = _time.monotonic() + 8.0
                 while _time.monotonic() < deadline:
                     j = backend.orchestrator.get_job(job_id)
-                    if j["state"] in ("completed", "failed", "needs_review", "cancelled"):
+                    if j["state"] in ("completed", "failed", "needs_review", "cancelled") and job_id not in backend.job_cancels:
                         break
                     _time.sleep(0.1)
             finally:

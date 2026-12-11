@@ -424,6 +424,7 @@ def run_bounded_argv(
 
     timed_out = False
     cancelled = False
+    job_protected = False
     stdout_chunks: list[bytes] = []
     stderr_chunks: list[bytes] = []
 
@@ -443,9 +444,11 @@ def run_bounded_argv(
                     "stderr": "",
                     "isolated": False,
                     "isolation_backend": "failed_start" if require_isolation else iso_backend,
+                    "job_object_active": False,
                     "error": f"Yalıtılmış işçi başlatılamadı ({exc}). Agent dosya araçları çalışmaya devam eder.",
                 }
-            guard.assign(proc)
+            job_assigned = guard.assign(proc)
+            job_protected = bool(guard.active_job_object and job_assigned)
             done = threading.Event()
 
             def _read(stream, sink: list[bytes]):
@@ -515,6 +518,7 @@ def run_bounded_argv(
         "stderr": err_txt,
         "isolated": isolated,
         "isolation_backend": iso_backend,
+        "job_object_active": job_protected,
     }
 
 

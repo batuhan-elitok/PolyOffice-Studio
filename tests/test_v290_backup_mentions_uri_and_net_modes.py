@@ -384,7 +384,8 @@ class TestV290BackupMentionsUriAndNetModes(unittest.TestCase):
                 backend.close()
 
     def test_version_v290(self):
-        self.assertEqual(__version__, "2.9.0-dev.1")
+        parts = tuple(int(x) for x in __version__.split("-")[0].split(".")[:3])
+        self.assertGreaterEqual(parts, (2, 9, 0))
 
 
 if __name__ == "__main__":

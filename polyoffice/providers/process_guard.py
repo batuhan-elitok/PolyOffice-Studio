@@ -66,13 +66,24 @@ class ProcessTreeGuard:
 
     def __init__(self):
         self._job_handle = None
+        self._job_created = False
+        self._assigned = False
+        self._assign_error = 0
+        self._k32 = None
         if os.name == "nt":
             try:
-                k32 = ctypes.windll.kernel32
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
                 k32.CreateJobObjectW.restype = wintypes.HANDLE
                 k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
                 k32.SetInformationJobObject.restype = wintypes.BOOL
                 k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+                k32.AssignProcessToJobObject.restype = wintypes.BOOL
+                k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+                k32.TerminateJobObject.restype = wintypes.BOOL
+                k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+                k32.CloseHandle.restype = wintypes.BOOL
+                k32.CloseHandle.argtypes = [wintypes.HANDLE]
+                self._k32 = k32
                 handle = k32.CreateJobObjectW(None, None)
                 if handle:
                     info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
@@ -85,8 +96,12 @@ class ProcessTreeGuard:
                     )
                     if ok:
                         self._job_handle = handle
+                        self._job_created = True
                     else:
+                        self._assign_error = ctypes.get_last_error()
                         k32.CloseHandle(handle)
+                else:
+                    self._assign_error = ctypes.get_last_error()
             except (AttributeError, OSError):
                 self._job_handle = None
 
@@ -94,24 +109,62 @@ class ProcessTreeGuard:
     def active_job_object(self) -> bool:
         return self._job_handle is not None
 
+    @property
+    def assigned(self) -> bool:
+        return self._assigned
+
+    @property
+    def assign_error(self) -> int:
+        return self._assign_error
+
+    @property
+    def job_protected(self) -> bool:
+        """True iff a Windows Job Object was created AND the child process was successfully assigned to it."""
+        return bool(self._job_created and self._assigned)
+
     def assign(self, proc: subprocess.Popen) -> bool:
         if os.name != "nt" or not self._job_handle:
+            self._assigned = False
             return False
         try:
-            k32 = ctypes.windll.kernel32
+            k32 = self._k32 or ctypes.WinDLL("kernel32", use_last_error=True)
             k32.AssignProcessToJobObject.restype = wintypes.BOOL
             k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-            return bool(k32.AssignProcessToJobObject(self._job_handle, wintypes.HANDLE(int(proc._handle))))
+            ctypes.set_last_error(0)
+            ok = bool(k32.AssignProcessToJobObject(self._job_handle, wintypes.HANDLE(int(proc._handle))))
+            if ok:
+                self._assigned = True
+                self._assign_error = 0
+            else:
+                self._assigned = False
+                self._assign_error = ctypes.get_last_error()
+            return ok
         except (AttributeError, OSError, ValueError):
+            self._assigned = False
             return False
 
     def terminate(self, proc: subprocess.Popen | None = None) -> None:
-        if os.name == "nt" and self._job_handle:
+        if os.name == "nt" and self._job_handle and self._assigned:
             try:
-                k32 = ctypes.windll.kernel32
-                k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+                k32 = self._k32 or ctypes.WinDLL("kernel32", use_last_error=True)
                 k32.TerminateJobObject(self._job_handle, 1)
             except (AttributeError, OSError):
+                pass
+        elif os.name == "nt" and proc is not None and proc.poll() is None:
+            # Fallback tree kill when Job Object assignment was unavailable (never flashes a console)
+            try:
+                tk = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+                if tk.is_file():
+                    subprocess.run(
+                        [str(tk), "/PID", str(int(proc.pid)), "/T", "/F"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                        check=False,
+                        **silent_windows_popen_kwargs(),
+                    )
+            except (OSError, subprocess.TimeoutExpired, ValueError):
                 pass
         if proc is not None and proc.poll() is None:
             try:
@@ -124,11 +177,17 @@ class ProcessTreeGuard:
                     proc.kill()
                 except OSError:
                     pass
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
 
     def close(self) -> None:
         if os.name == "nt" and self._job_handle:
             try:
-                ctypes.windll.kernel32.CloseHandle(self._job_handle)
+                k32 = self._k32 or ctypes.WinDLL("kernel32", use_last_error=True)
+                k32.CloseHandle(self._job_handle)
             except (AttributeError, OSError):
                 pass
             self._job_handle = None
@@ -170,17 +229,40 @@ def _resolve_node_entrypoint(package_rel: tuple[str, ...], hint_path: str | None
 
 
 def _resolve_cmd_shim(shim_path: Path) -> list[str] | None:
-    """Safely inspect an npm .cmd shim to launch node.exe directly without cmd.exe."""
+    """Safely unwrap simple Windows .cmd shims to launch node.exe or native .exe directly without cmd.exe."""
     try:
         text = shim_path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return None
-    match = re.search(r'"%dp0%\\([^"]+\.m?js)"', text, re.I)
+    # 1. npm / Node.js shims: "%dp0%\...\entry.js" or "%~dp0\...\entry.mjs/.cjs"
+    match = re.search(r'"(?:%~dp0|%dp0%)(?:\\)?([^"]+\.(?:m|c)?js)"', text, re.I)
     if match:
         target = (shim_path.parent / match.group(1)).resolve()
         node = shutil.which("node.exe" if os.name == "nt" else "node")
         if node and target.is_file():
             return [str(Path(node).resolve()), str(target)]
+    # 2. Simple pass-through native .exe launcher (.cmd containing only boilerplate + single "<exe>" %*)
+    exec_lines = []
+    for raw in text.splitlines():
+        ln = raw.strip()
+        if not ln:
+            continue
+        low = ln.lower()
+        if low.startswith(("@echo", "echo off", "rem ", "::", "setlocal", "endlocal", "chcp ")):
+            continue
+        exec_lines.append(ln)
+    if len(exec_lines) == 1:
+        line = exec_lines[0]
+        m_rel = re.fullmatch(r'(?:call\s+)?"(?:%~dp0|%dp0%)(?:\\)?([^"]+\.exe)"(?:\s+%\*)?', line, re.I)
+        if m_rel:
+            target = (shim_path.parent / m_rel.group(1)).resolve()
+            if target.is_file():
+                return [str(target)]
+        m_abs = re.fullmatch(r'(?:call\s+)?"([A-Za-z]:\\[^"]+\.exe)"(?:\s+%\*)?', line, re.I)
+        if m_abs:
+            target = Path(m_abs.group(1)).resolve()
+            if target.is_file():
+                return [str(target)]
     return None
 
 
@@ -451,6 +533,7 @@ def run_streaming_cli(
 
     timed_out = False
     cancelled = False
+    job_protected = False
     stderr_chunks: list[bytes] = []
     stderr_bytes = 0
 
@@ -463,7 +546,8 @@ def run_streaming_cli(
                 reason="cli_spawn_failed",
             ) from None
 
-        guard.assign(proc)
+        job_assigned = guard.assign(proc)
+        job_protected = bool(guard.active_job_object and job_assigned)
         done_event = threading.Event()
 
         def write_stdin():
@@ -548,4 +632,4 @@ def run_streaming_cli(
         raise ProviderCancelledError("CLI turu kullanıcı tarafından durduruldu.", reason="user_cancelled")
     if timed_out:
         raise ProviderUncertainError("CLI turu zaman aşımına uğradı; otomatik tekrar yok.", reason="cli_timeout")
-    return returncode, stderr_text, guard.active_job_object
+    return returncode, stderr_text, job_protected

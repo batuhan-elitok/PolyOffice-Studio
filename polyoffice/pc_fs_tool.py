@@ -256,6 +256,7 @@ def _verify_selfdev_integrity(target: Path, new_text: str) -> None:
                     fh.write(new_text)
                 proc = subprocess.run(
                     [node_exe, "--check", tmp_js],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     timeout=8,

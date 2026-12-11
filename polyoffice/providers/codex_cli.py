@@ -338,7 +338,7 @@ class CodexCliAdapter:
             cwd = request.workdir or tmpdir
             argv = self.build_argv(cmd_prefix, request, cwd)
             env = sanitized_cli_env(extra=profile_env_for_account(profile), strip_api_keys=True)
-            returncode, stderr_text, _ = self._runner(
+            returncode, stderr_text, job_protected = self._runner(
                 argv,
                 combined,
                 cwd=cwd,
@@ -373,5 +373,5 @@ class CodexCliAdapter:
             provider_kind=self.kind,
             thinking="\n".join(state["thinking_parts"]),
             stop_reason="completed",
-            diagnostics={"engine": "codex_cli", "diagnostic": diag_label},
+            diagnostics={"engine": "codex_cli", "diagnostic": diag_label, "job_object_active": bool(job_protected)},
         )

@@ -51,7 +51,7 @@ try {
     }
 
     # Verify required launchers & bundled skills exist in package
-    foreach ($req in @("BASLAT.bat", "_find_python.bat", "polyoffice\web_server.py", "samples\skills")) {
+    foreach ($req in @("BASLAT.vbs", "BASLAT.bat", "MASAUSTU_KISAYOL_OLUSTUR.bat", "_find_python.bat", "polyoffice\web_server.py", "samples\skills")) {
         if (-not (Test-Path (Join-Path $StageRoot $req))) {
             throw "Missing required portable file: $req"
         }
