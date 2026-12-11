@@ -336,10 +336,15 @@ class AgentToolRegistry:
         roots = self.pc_fs.list_roots(allowed_root_ids=allowed_root_ids)
         is_en = (language or "tr").lower().startswith("en")
         if full_access:
+            from . import __version__ as _po_version
+
+            app_root = str(Path(__file__).resolve().parent.parent)
             roots_lines = (
-                "  - ⚡ FULL DESKTOP ACCESS ENABLED: You can access ANY user PC folder directly via full path in `fs_*` (OS system folders, browser profiles, `.ssh` and vault remain protected; every write takes an automatic SHA-256 Undo backup)."
+                "  - ⚡ FULL DESKTOP ACCESS ENABLED: You can access ANY user PC folder directly via full path in `fs_*` (OS system folders, browser profiles, `.ssh` and vault remain protected; every write takes an automatic SHA-256 Undo backup).\n"
+                f"  - 🏠 Running PolyOffice Studio Source (v{_po_version}): {app_root} — If the user asks to audit or improve PolyOffice itself, inspect THIS exact directory with `fs_list`/`fs_search`/`fs_read` (do NOT search `%TEMP%` or old unpacked folders)."
                 if is_en
-                else "  - ⚡ TAM YETKİ (MASAÜSTÜ GELİŞTİRİCİ MODU) AÇIK: `fs_*` araçlarıyla bilgisayarındaki herhangi bir kullanıcı klasörüne doğrudan tam yol vererek erişebilirsin (Windows sistem klasörleri, tarayıcı profilleri, `.ssh` ve şifre kasası korunur; her düzenlemede otomatik SHA-256 Geri Al yedeği alınır)."
+                else "  - ⚡ TAM YETKİ (MASAÜSTÜ GELİŞTİRİCİ MODU) AÇIK: `fs_*` araçlarıyla bilgisayarındaki herhangi bir kullanıcı klasörüne doğrudan tam yol vererek erişebilirsin (Windows sistem klasörleri, tarayıcı profilleri, `.ssh` ve şifre kasası korunur; her düzenlemede otomatik SHA-256 Geri Al yedeği alınır).\n"
+                f"  - 🏠 Çalışan PolyOffice Studio Kaynak Dizini (v{_po_version}): {app_root} — Kullanıcı içinde çalıştığımız PolyOffice uygulamasını taramanı/geliştirmeni isterse doğrudan BU gerçek klasörü `fs_list`/`fs_search`/`fs_read` ile incele (`%TEMP%` veya eski kopyaları arama)."
             )
             if roots:
                 roots_lines += "\n" + "\n".join(f"  - [Kısayol] {r['label']}: {r['path']}" for r in roots)
@@ -813,9 +818,15 @@ class AgentToolRegistry:
 
             if t == "fs_roots":
                 roots = self.pc_fs.list_roots(allowed_root_ids=allowed_root_ids)
+                payload: dict = {"roots": roots, "full_access": bool(full_access)}
+                if full_access:
+                    from . import __version__ as _po_version
+
+                    payload["running_polyoffice_root"] = str(Path(__file__).resolve().parent.parent)
+                    payload["running_polyoffice_version"] = _po_version
                 return (
                     True,
-                    {"roots": roots, "full_access": bool(full_access)},
+                    payload,
                     f"{len(roots)} izinli klasör" + (" · ⚡ Tam Yetki açık" if full_access else " listelendi"),
                 )
 

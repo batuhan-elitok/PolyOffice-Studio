@@ -297,6 +297,33 @@ console.log('JS_SANITIZER_OK');
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("JS_SANITIZER_OK", proc.stdout)
 
+    def test_full_access_exposes_running_polyoffice_root_and_safe_mode_hides_it(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            backend = StudioBackend(root / "data", enabled=False)
+            try:
+                # Safe / Project mode MUST NOT expose host PolyOffice source root
+                safe_prompt = backend.agent_tools.catalog_prompt(project="SUBÜ ASIC", full_access=False)
+                self.assertNotIn("Çalışan PolyOffice Studio Kaynak Dizini", safe_prompt)
+                ok_s, res_s, _ = backend.agent_tools.execute(
+                    "fs_roots", {}, project="SUBÜ ASIC", run_id="r1", model="mock", account_label="Mock", full_access=False
+                )
+                self.assertTrue(ok_s)
+                self.assertNotIn("running_polyoffice_root", res_s)
+
+                # Full Access mode exposes the exact running repo root + version (no %TEMP% guessing!)
+                full_prompt = backend.agent_tools.catalog_prompt(project="SUBÜ ASIC", full_access=True)
+                self.assertIn(str(REPO_ROOT), full_prompt)
+                self.assertIn(__version__, full_prompt)
+                ok_f, res_f, _ = backend.agent_tools.execute(
+                    "fs_roots", {}, project="SUBÜ ASIC", run_id="r1", model="mock", account_label="Mock", full_access=True
+                )
+                self.assertTrue(ok_f)
+                self.assertEqual(Path(res_f["running_polyoffice_root"]).resolve(), REPO_ROOT.resolve())
+                self.assertEqual(res_f["running_polyoffice_version"], __version__)
+            finally:
+                backend.close()
+
 
 if __name__ == "__main__":
     unittest.main()
