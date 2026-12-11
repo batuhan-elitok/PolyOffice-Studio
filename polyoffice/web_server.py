@@ -3951,6 +3951,9 @@ class StudioBackend:
             tags=body.get("tags"),
             pinned=bool(body.get("pinned", False)),
             slug=body.get("slug"),
+            status=str(body.get("status") or "active"),
+            use_when=str(body.get("use_when") or ""),
+            supersedes=body.get("supersedes") or "",
             source_model=str(body.get("source_model") or ""),
             source_chat_id=str(body.get("source_chat_id") or ""),
         )
@@ -3959,7 +3962,7 @@ class StudioBackend:
 
     def brain_update(self, note_id: str, body: dict) -> dict:
         kwargs: dict = {}
-        for k in ("title", "content", "para", "tags"):
+        for k in ("title", "content", "para", "tags", "status", "use_when", "supersedes"):
             if k in body:
                 kwargs[k] = body[k]
         if "pinned" in body:
@@ -3976,6 +3979,48 @@ class StudioBackend:
         note = self.brain.update_note(note_id, **kwargs)
         self.sse.publish("brain_updated", {"note_id": note["id"], "scope": note["scope"], "project": note["project"]})
         return {"note": note, "stats": self.brain.stats(project=note["project"] or None)}
+
+    def brain_feedback(self, note_id: str, body: dict) -> dict:
+        verdict = str(body.get("verdict") or "").strip().lower()
+        note = self.brain.record_feedback(note_id, verdict)
+        self.sse.publish("brain_updated", {"note_id": note["id"], "verdict": verdict, "status": note["status"]})
+        return {"note": note, "stats": self.brain.stats(project=note["project"] or None)}
+
+    def brain_hygiene(self, *, project: str = "", stale_days: int = 45) -> dict:
+        proj = self._ensure_project_exists(project) if project else None
+        rep = self.brain.hygiene_report(project=proj, stale_days=stale_days)
+        rep["stats"] = self.brain.stats(project=proj)
+        return rep
+
+    def brain_harvest_chats(self, *, project: str = "", all_projects: bool = False, limit: int = 600) -> dict:
+        """Zero-token local harvester extracting preferences, taste, and decisions from past chats."""
+        proj = None if (all_projects or not project) else self._ensure_project_exists(project)
+        msgs = self.memory.list_user_messages_for_harvest(project=proj, limit=limit)
+        captured = 0
+        updated = 0
+        superseded = 0
+        chats_seen: set[str] = set()
+        for m in msgs:
+            chats_seen.add(m["chat_id"])
+            res = self.brain.auto_capture_from_turn(
+                m["content"],
+                project=m["project"],
+                model="chat-harvest",
+                chat_id=m["chat_id"],
+                timestamp=int(m["created_at"] or 0) or None,
+            )
+            captured += int(res.get("captured") or 0)
+            updated += int(res.get("updated") or 0)
+            superseded += int(res.get("superseded") or 0)
+        self.sse.publish("brain_updated", {"harvested": captured + updated, "project": proj or ""})
+        return {
+            "scanned_messages": len(msgs),
+            "scanned_chats": len(chats_seen),
+            "captured": captured,
+            "updated": updated,
+            "superseded": superseded,
+            "stats": self.brain.stats(project=proj),
+        }
 
     def brain_delete(self, note_id: str) -> dict:
         ok = self.brain.delete_note(note_id)
@@ -5840,6 +5885,14 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                     proj = (query.get("project") or [""])[0]
                     self._send_json(backend.brain_graph(project=proj))
                     return
+                if path == "/api/brain/hygiene":
+                    proj = (query.get("project") or [""])[0]
+                    try:
+                        stale_days = int((query.get("stale_days") or ["45"])[0])
+                    except ValueError:
+                        stale_days = 45
+                    self._send_json(backend.brain_hygiene(project=proj, stale_days=stale_days))
+                    return
                 if path.startswith("/api/brain/note/"):
                     key = urllib.parse.unquote(path[len("/api/brain/note/"):])
                     proj = (query.get("project") or [None])[0]
@@ -6295,6 +6348,17 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                 if path.startswith("/api/brain/notes/") and path.endswith("/update"):
                     nid = urllib.parse.unquote(path[len("/api/brain/notes/") : -len("/update")])
                     self._send_json(backend.brain_update(nid, body))
+                    return
+
+                if path.startswith("/api/brain/notes/") and path.endswith("/feedback"):
+                    nid = urllib.parse.unquote(path[len("/api/brain/notes/") : -len("/feedback")])
+                    self._send_json(backend.brain_feedback(nid, body))
+                    return
+
+                if path == "/api/brain/harvest-chats":
+                    proj = str(body.get("project") or "").strip()
+                    all_proj = bool(body.get("all_projects", not proj))
+                    self._send_json(backend.brain_harvest_chats(project=proj, all_projects=all_proj))
                     return
 
                 if path == "/api/brain/sync":

@@ -738,9 +738,9 @@ class AgentToolRegistry:
                     f"Enabled MCP Servers: {srv_summ}\n"
                 )
             brain_lines = (
-                '21. `brain_search` — args: `{"query":"<query>"}` — Search Second Brain (Global + project) notes.\n'
-                '22. `brain_read` — args: `{"slug":"<note-slug>"}` — Read full Second Brain note.\n'
-                '23. `brain_save` — args: `{"title":"<title>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","tags":["tag"]}` — Save note to Second Brain.\n\n'
+                '21. `brain_search` — args: `{"query":"<query or empty for roadmap>"}` — Search active Second Brain notes (or pass `""` to view the Roadmap index of available notes & when to open them).\n'
+                '22. `brain_read` — args: `{"slug":"<note-slug>"}` — Read full Second Brain note (treat preferences/taste as creative direction, not rigid bans).\n'
+                '23. `brain_save` — args: `{"title":"<title>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<when to open cue>","tags":["tag"]}` — Save note to Second Brain.\n\n'
                 if use_brain
                 else "(Second Brain is DISABLED for this task — do not attempt to read or write Second Brain memory notes.)\n\n"
             )
@@ -819,9 +819,9 @@ class AgentToolRegistry:
                 f"Aktif MCP Sunucuları: {srv_summ_tr}\n"
             )
         brain_lines_tr = (
-            '21. `brain_search` — args: `{"query":"<sorgu>"}` — 2. Beyin (Global + proje) notlarında ara.\n'
-            '22. `brain_read` — args: `{"slug":"<not-slug>"}` — 2. Beyin notunun tam içeriğini oku.\n'
-            '23. `brain_save` — args: `{"title":"<başlık>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","tags":["etiket"]}` — 2. Beyin\'e kalıcı not ekle.\n\n'
+            '21. `brain_search` — args: `{"query":"<sorgu veya yol haritası için boş>"}` — Aktif 2. Beyin notlarında ara (boş sorgu verirsen Yol Haritası indeksini döndürür).\n'
+            '22. `brain_read` — args: `{"slug":"<not-slug>"}` — 2. Beyin notunun tam içeriğini oku (tercih/zevk notlarını katı yasak değil yön pusulası olarak kullan).\n'
+            '23. `brain_save` — args: `{"title":"<başlık>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<ne zaman aç ipucu>","tags":["etiket"]}` — 2. Beyin\'e kalıcı not ekle.\n\n'
             if use_brain
             else "(Bu görev için 2. Beyin KAPALI — hafıza notlarını okuma veya kaydetme araçları devre dışıdır.)\n\n"
         )
@@ -1432,13 +1432,18 @@ class AgentToolRegistry:
 
             if t == "brain_search":
                 q = str(a.get("query") or "").strip()
-                notes = self.brain.list_notes(project=project, query=q, limit=8)
+                if not q:
+                    rm = self.brain.roadmap_entries(project=project, limit=15)
+                    return True, {"roadmap": rm, "notes": rm}, f"2. Beyin Yol Haritası: {len(rm)} aktif not"
+                notes = self.brain.list_notes(project=project, query=q, active_only=True, limit=8)
                 compact = [
                     {
                         "slug": n["slug"],
                         "title": n["title"],
                         "scope": n["scope"],
                         "para": n["para"],
+                        "use_when": n.get("use_when", ""),
+                        "updated_date": n.get("updated_date", ""),
                         "tags": n["tags"],
                         "excerpt": n["content"][:320],
                     }
@@ -1461,6 +1466,8 @@ class AgentToolRegistry:
                     project=project if sc == "project" else "",
                     tags=a.get("tags"),
                     pinned=bool(a.get("pinned", False)),
+                    use_when=str(a.get("use_when") or ""),
+                    supersedes=a.get("supersedes") or "",
                     source_model=model,
                 )
                 return True, {"id": note["id"], "slug": note["slug"], "title": note["title"], "scope": note["scope"]}, f"2. Beyin'e kaydedildi: {note['title']}"

@@ -6863,15 +6863,22 @@
           : `<span class="pill pill-violet">📁 ${esc(n.project)}</span>`;
         const linkTotal = (n.outgoing_links?.length || 0) + (n.backlinks?.length || 0);
         const tagsHtml = (n.tags || []).slice(0, 3).map((t) => `<span class="brain-tag-chip">#${esc(t)}</span>`).join('');
+        const stBadge = n.status === 'stale'
+          ? '<span class="pill pill-amber" title="Eskidi — otomatik enjeksiyondan hariç">⏳ Eskidi</span>'
+          : n.status === 'rejected'
+          ? '<span class="pill pill-rose" title="Reddedildi — otomatik enjeksiyondan hariç">✕ Reddedildi</span>'
+          : '';
         return `
-          <div class="brain-note-card ${isSel ? 'active' : ''}" data-bnid="${esc(n.id)}">
+          <div class="brain-note-card ${isSel ? 'active' : ''}" data-bnid="${esc(n.id)}" style="${n.status && n.status !== 'active' ? 'opacity:0.72;' : ''}">
             <div class="brain-note-card-top">
               <span class="brain-note-title">${n.pinned ? '📌 ' : ''}${esc(n.title)}</span>
               <span style="display:inline-flex;gap:4px;align-items:center;">
+                ${stBadge}
                 ${n.auto_learned ? `<span class="pill pill-emerald" title="Sohbetlerden otomatik öğrenildi">${esc(t('brain.auto_badge'))}${n.hits ? ` · ${n.hits}` : ''}</span>` : ''}
                 <span class="pill pill-muted">${esc(n.para_label)}</span>
               </span>
             </div>
+            ${n.use_when ? `<div class="muted-sm" style="font-size:11px;margin:2px 0 4px;color:var(--accent-sky,#38bdf8);">🧭 ${esc(n.use_when)}</div>` : ''}
             <div class="brain-note-snippet">${esc(n.content.replace(/\s+/g, ' ').slice(0, 140))}</div>
             <div class="brain-note-foot">
               ${scopeTag}
@@ -6925,12 +6932,19 @@
       return `<button type="button" class="wikilink-btn" data-wlink="${esc(clean)}">[[${esc(rawTarget)}]]</button>`;
     });
 
+    const statusPill = note.status === 'stale'
+      ? '<span class="pill pill-amber">⏳ Eskidi (Enjeksiyondan Hariç)</span>'
+      : note.status === 'rejected'
+      ? '<span class="pill pill-rose">✕ Reddedildi (Enjeksiyondan Hariç)</span>'
+      : '<span class="pill pill-emerald">✓ Aktif Yön Notu</span>';
+
     pane.innerHTML = `
       <div class="brain-detail-header">
         <div>
           <h2 class="brain-detail-title">${note.pinned ? '📌 ' : ''}${esc(note.title)}</h2>
           <div class="brain-detail-meta">
             ${scopePill}
+            ${statusPill}
             <span class="pill pill-sky">${esc(note.para_label)}</span>
             <span class="mono">[[${esc(note.slug)}]]</span>
             <span>·</span>
@@ -6938,6 +6952,7 @@
             ${note.source_model ? `<span>· Kaynak: ${esc(note.source_model)}</span>` : ''}
             <span>· ${fmtTime(note.updated_at)}</span>
           </div>
+          ${note.use_when ? `<div class="muted-sm" style="margin-top:6px;font-size:12px;"><strong>🧭 Ne zaman aç:</strong> ${esc(note.use_when)}</div>` : ''}
           ${tagsHtml ? `<div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:8px;">${tagsHtml}</div>` : ''}
         </div>
         <div style="display:inline-flex;gap:6px;flex-wrap:wrap;">
@@ -6946,6 +6961,18 @@
           <button type="button" id="btnBrainEditNote" class="btn btn-sm btn-secondary">✎ Düzenle</button>
           <button type="button" id="btnBrainDelNote" class="btn btn-sm btn-danger">Sil</button>
         </div>
+      </div>
+
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0 12px;padding:8px 10px;border-radius:10px;background:rgba(148,163,184,0.06);border:1px solid rgba(148,163,184,0.14);">
+        <span class="muted-sm" style="font-size:12px;">Geçerlilik &amp; Hijyen:</span>
+        ${
+          note.status === 'active'
+            ? `<button type="button" class="btn btn-xs btn-ghost" data-bfb="ok" title="Notun hâlâ güncel ve işe yarar olduğunu onayla">✓ Güncel${note.feedback_ok ? ` (${note.feedback_ok})` : ''}</button>
+               <button type="button" class="btn btn-xs btn-ghost" data-bfb="stale" title="Artık eskidi — silmeden otomatik enjeksiyondan çıkar">⏳ Eskidi</button>
+               <button type="button" class="btn btn-xs btn-ghost" data-bfb="wrong" title="Yanlış veya istenmeyen not — otomatik enjeksiyondan çıkar">✕ Reddet</button>`
+            : `<button type="button" class="btn btn-xs btn-emerald" data-bfb="ok">↺ Yeniden Aktifleştir</button>
+               <span class="muted-sm" style="font-size:11px;">Bu not artık modellere otomatik enjekte edilmiyor.</span>`
+        }
       </div>
 
       <div class="brain-detail-body output-block-body">${bodyHtml}</div>
@@ -7036,6 +7063,27 @@
         if (ok) openBrainNoteModal({ title: key.replace(/-/g, ' '), slug: key, scope: note.scope, para: 'resources' });
       }
     };
+    pane.querySelectorAll('[data-bfb]').forEach((btn) => {
+      btn.onclick = async () => {
+        const verdict = btn.dataset.bfb;
+        try {
+          await api(`/api/brain/notes/${encodeURIComponent(note.id)}/feedback`, {
+            method: 'POST',
+            body: { verdict },
+          });
+          await loadBrain(note.id);
+          const msg =
+            verdict === 'ok'
+              ? 'Not aktif/güncel olarak işaretlendi.'
+              : verdict === 'stale'
+              ? 'Not eskidi olarak işaretlendi — artık modellere otomatik enjekte edilmeyecek.'
+              : 'Not reddedildi — artık modellere otomatik enjekte edilmeyecek.';
+          toast(msg, 'ok', 3400);
+        } catch (err) {
+          toast(err.message, 'err', 5000);
+        }
+      };
+    });
     pane.querySelectorAll('[data-wlink]').forEach((b) => {
       b.onclick = () => jumpToLink(b.dataset.wlink);
     });
@@ -7190,6 +7238,10 @@
           </div>
         </div>
         <div class="form-field">
+          <label>Ne zaman aç? (Yol Haritası yön ipucu — isteğe bağlı)</label>
+          <input id="bnUseWhen" class="input-dark" value="${esc(prefill.use_when || '')}" placeholder="Örn: Arayüz tasarımı veya ton kararı verirken yön pusulası olarak aç" maxlength="160" />
+        </div>
+        <div class="form-field">
           <label>Etiketler (virgülle ayır — örn: unity, mimari, csharp)</label>
           <input id="bnTags" class="input-dark mono" value="${esc(curTags)}" placeholder="unity, mimari, performans" />
         </div>
@@ -7214,6 +7266,7 @@
       const scope = $('bnScope').value;
       const para = $('bnPara').value;
       const tags = $('bnTags').value.trim();
+      const use_when = ($('bnUseWhen')?.value || '').trim();
       const pinned = $('bnPinned').checked;
       if (!title || !content) return toast('Başlık ve içerik gerekli.', 'warn');
       try {
@@ -7221,7 +7274,7 @@
         if (isEdit && prefill.id) {
           res = await api(`/api/brain/notes/${encodeURIComponent(prefill.id)}/update`, {
             method: 'POST',
-            body: { title, content, scope, project: scope === 'project' ? state.project : '', para, tags, pinned },
+            body: { title, content, scope, project: scope === 'project' ? state.project : '', para, tags, use_when, pinned },
           });
         } else {
           res = await api('/api/brain/notes', {
@@ -7233,6 +7286,7 @@
               project: scope === 'project' ? state.project : '',
               para,
               tags,
+              use_when,
               pinned,
               slug: prefill.slug || undefined,
               source_chat_id: prefill.source_chat_id || state.activeChatId || '',
@@ -9189,6 +9243,94 @@
         $('brainNoteDetail').classList.toggle('hidden', state.brainGraphMode);
         if (state.brainGraphMode) await renderBrainGraph();
         else renderBrainNoteDetail();
+      };
+    }
+    if ($('btnBrainHygiene')) {
+      $('btnBrainHygiene').onclick = async () => {
+        try {
+          const rep = await api(`/api/brain/hygiene?project=${encodeURIComponent(state.project || '')}`);
+          const flagged = rep.flagged || [];
+          const roadmap = rep.roadmap || [];
+          const flagHtml = flagged.length
+            ? flagged
+                .map(
+                  (f) => `
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.16);margin-bottom:6px;">
+                    <div style="min-width:0;">
+                      <strong>${esc(f.title)}</strong> <span class="mono muted-sm">[[${esc(f.slug)}]]</span>
+                      <div class="muted-sm" style="font-size:11px;">Durum: ${esc(f.status_label)} · Neden: ${esc((f.reasons || []).join(', '))} · ${esc(f.updated_date || '')}</div>
+                    </div>
+                    <div style="display:inline-flex;gap:5px;flex-shrink:0;">
+                      <button type="button" class="btn btn-xs btn-ghost" data-hyg-open="${esc(f.id)}">Aç</button>
+                      ${f.status !== 'active' ? `<button type="button" class="btn btn-xs btn-emerald" data-hyg-ok="${esc(f.id)}">Aktifleştir</button>` : ''}
+                    </div>
+                  </div>`
+                )
+                .join('')
+            : '<p class="muted-sm">Tebrikler! Eskimiş, reddedilmiş veya çakışan not tespit edilmedi.</p>';
+          const rmHtml = roadmap.length
+            ? roadmap
+                .slice(0, 12)
+                .map(
+                  (r) =>
+                    `<div style="font-size:12px;padding:4px 0;border-bottom:1px solid rgba(148,163,184,0.1);"><strong>${r.pinned ? '📌 ' : ''}${esc(r.title)}</strong> <span class="mono muted-sm">[[${esc(r.slug)}]]</span> — <span class="muted-sm">${esc(r.use_when)}</span></div>`
+                )
+                .join('')
+            : '<p class="muted-sm">Henüz aktif yol haritası notu yok.</p>';
+
+          openModal(
+            '🩺 2. Beyin Hijyen & Yol Haritası',
+            `
+              <p class="muted-sm" style="margin:0 0 10px;">Toplam incelenen: <strong>${rep.total_inspected || 0}</strong> · Sağlıklı aktif: <strong>${rep.healthy_active || 0}</strong> · Dikkat gerektiren: <strong>${rep.flagged_count || 0}</strong><br>Obsidian Yol Haritası: <span class="mono">${esc(rep.roadmap_file || '00_Yol_Haritasi.md')}</span></p>
+              <h4 style="margin:8px 0 6px;">Eskimiş / Reddedilmiş / İncelenecek Notlar</h4>
+              ${flagHtml}
+              <h4 style="margin:14px 0 6px;">Aktif Yol Haritası (İlk ${Math.min(12, roadmap.length)})</h4>
+              <div>${rmHtml}</div>
+            `,
+            '<button class="btn btn-primary" id="_hygClose">Kapat</button>'
+          );
+          if ($('_hygClose')) $('_hygClose').onclick = closeModal;
+          document.querySelectorAll('[data-hyg-open]').forEach((b) => {
+            b.onclick = async () => {
+              closeModal();
+              await loadBrain(b.dataset.hygOpen);
+            };
+          });
+          document.querySelectorAll('[data-hyg-ok]').forEach((b) => {
+            b.onclick = async () => {
+              await api(`/api/brain/notes/${encodeURIComponent(b.dataset.hygOk)}/feedback`, {
+                method: 'POST',
+                body: { verdict: 'ok' },
+              });
+              closeModal();
+              await loadBrain(b.dataset.hygOk);
+              toast('Not yeniden aktifleştirildi.', 'ok');
+            };
+          });
+        } catch (err) {
+          toast(err.message, 'err', 5000);
+        }
+      };
+    }
+    if ($('btnBrainHarvestChats')) {
+      $('btnBrainHarvestChats').onclick = async () => {
+        try {
+          const res = await api('/api/brain/harvest-chats', {
+            method: 'POST',
+            body: { project: state.project || '', all_projects: !state.project },
+          });
+          await loadBrain();
+          const total = (res.captured || 0) + (res.updated || 0);
+          toast(
+            total
+              ? `${res.scanned_messages} mesaj tarandı (0 token): ${res.captured} yeni düğüm, ${res.updated} güncelleme${res.superseded ? `, ${res.superseded} eski karar güncellendi` : ''}.`
+              : `${res.scanned_messages} geçmiş mesaj tarandı — eklenecek yeni tercih/karar bulunmadı.`,
+            'ok',
+            4600
+          );
+        } catch (err) {
+          toast(err.message, 'err', 5000);
+        }
       };
     }
     if ($('btnBrainSyncVault')) {

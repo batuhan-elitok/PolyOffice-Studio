@@ -279,8 +279,10 @@
       'mp.failover_short': '🔁 Kota Dolunca Oto Hesap Değiş',
 
       // Second Brain Screen
-      'brain.title': '2. Beyin — Uygulama Geneli Bilgi Kasası',
-      'brain.subtitle': 'Obsidian uyumlu yerel .md kasası, FTS5 arama ve 1-hop [[wikilink]] grafiği. Tüm modellerde ve projelerde ortak çalışır.',
+      'brain.title': '2. Beyin — Yol Haritası ve Bilgi Kasası',
+      'brain.subtitle': 'Katı yasaklar yerine Yol Haritası & yön pusulası: Obsidian .md kasası, Türkçe köklü FTS5 arama ve [[wikilink]] grafiği.',
+      'brain.hygiene': '🩺 Hijyen',
+      'brain.harvest': '✦ Sohbetlerden Öğren',
       'brain.sync': '↻ Obsidian Senkron',
       'brain.import_mem': '← Hafızadan Aktar',
       'brain.new_note': '+ Yeni Not',
@@ -678,8 +680,10 @@
       'mp.failover_short': '🔁 Auto-Switch on Quota',
 
       // Second Brain Screen
-      'brain.title': 'Second Brain — App-Wide Knowledge Vault',
-      'brain.subtitle': 'Obsidian-compatible local .md vault, SQLite FTS5 search, and 1-hop [[wikilink]] graph shared across all models.',
+      'brain.title': 'Second Brain — Roadmap & Knowledge Vault',
+      'brain.subtitle': 'Direction & Roadmap over rigid bans: Obsidian .md vault, stemmed FTS5 passages, and [[wikilink]] graph across all models.',
+      'brain.hygiene': '🩺 Hygiene',
+      'brain.harvest': '✦ Learn from Chats',
       'brain.sync': '↻ Sync Obsidian',
       'brain.import_mem': '← Import Memory',
       'brain.new_note': '+ New Note',

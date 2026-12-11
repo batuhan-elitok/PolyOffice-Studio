@@ -247,6 +247,38 @@ class MemoryStore:
             ).fetchall()
             return [self._serialize_thread(r, include_draft=False) for r in rows]
 
+    def list_user_messages_for_harvest(
+        self,
+        *,
+        project: str | None = None,
+        limit: int = 500,
+    ) -> list[dict]:
+        """Return chronological user messages across a project (or all projects) for zero-token Second Brain harvesting."""
+        cap = max(1, min(2000, int(limit)))
+        with self._lock:
+            if project:
+                proj = _clean_project(project)
+                rows = self.db.execute(
+                    """SELECT m.chat_id, t.project, m.content, m.created_at
+                       FROM chat_message m
+                       JOIN chat_thread t ON t.id = m.chat_id
+                       WHERE m.role = 'user' AND t.project = ? AND length(trim(m.content)) >= 16
+                       ORDER BY m.created_at ASC, m.rowid ASC
+                       LIMIT ?""",
+                    (proj, cap),
+                ).fetchall()
+            else:
+                rows = self.db.execute(
+                    """SELECT m.chat_id, t.project, m.content, m.created_at
+                       FROM chat_message m
+                       JOIN chat_thread t ON t.id = m.chat_id
+                       WHERE m.role = 'user' AND length(trim(m.content)) >= 16
+                       ORDER BY m.created_at ASC, m.rowid ASC
+                       LIMIT ?""",
+                    (cap,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
     def create_chat(
         self,
         project: str,
