@@ -2567,6 +2567,32 @@ class StudioBackend:
             raise LookupError("Proje bulunamadı.")
         return proj
 
+    def _summarize_team_execution(self, detail: dict) -> dict:
+        """Return compact execution facts: specialist count, QA status, final synthesis & error counts."""
+        nodes = detail.get("nodes") or []
+        worker_bases = {
+            str(n.get("node_id") or "").split("__r")[0]
+            for n in nodes
+            if n.get("kind") in ("worker", "single")
+        }
+        qa_nodes = [n for n in nodes if n.get("kind") == "qa" and n.get("state") != "skipped"]
+        latest_qa = sorted(qa_nodes, key=lambda x: int(x.get("round") or 0))[-1] if qa_nodes else None
+        qa_verdict = str((latest_qa or {}).get("verdict") or ("none" if not qa_nodes else "pending")).strip().lower()
+        final_ran = any(n.get("kind") == "final" and n.get("state") == "completed" for n in nodes)
+        failed_nodes = sum(1 for n in nodes if n.get("state") == "failed")
+        needs_review_nodes = sum(1 for n in nodes if n.get("state") == "needs_review")
+        worker_count = len(worker_bases)
+        return {
+            "worker_count": worker_count,
+            "qa_ran": bool(qa_nodes),
+            "qa_verdict": qa_verdict,
+            "final_ran": final_ran,
+            "single_specialist": (worker_count == 1 and not qa_nodes and not final_ran),
+            "failed_nodes": failed_nodes,
+            "needs_review_nodes": needs_review_nodes,
+            "state": str(detail.get("state") or ""),
+        }
+
     def _extract_job_primary_reply(self, detail: dict) -> tuple[str, str, str, str, str, dict]:
         """Extract best readable reply text, model, effort, account_id, account_label and usage summary."""
         nodes = detail.get("nodes") or []
@@ -2582,8 +2608,11 @@ class StudioBackend:
             total_usage["total_tokens"] = int(detail.get("total_tokens") or 0)
 
         def _pack(node: dict, text: str):
-            aid = node.get("account_id", "")
-            return text, node.get("model", ""), node.get("effort", ""), aid, acc_labels.get(aid, ""), total_usage
+            aid = str(node.get("executed_account_id") or node.get("account_id") or "")
+            rep_mod = str(node.get("reported_model") or "").strip()
+            eff_mod = rep_mod if node.get("model_confirmed") else str(node.get("planned_model") or node.get("model") or "")
+            lbl = node.get("account_label") or acc_labels.get(aid, "")
+            return text, eff_mod, node.get("effort", ""), aid, lbl, total_usage
 
         final_node = next((n for n in nodes if n.get("kind") == "final" and (n.get("answer") or "").strip()), None)
         if final_node:
@@ -2597,17 +2626,58 @@ class StudioBackend:
                 body_text = latest[0]["answer"]
             else:
                 body_text = "\n\n---\n\n".join(f"## {n.get('agent_name', n.get('node_id'))}\n\n{n['answer']}" for n in latest)
-            if detail.get("state") == "needs_review":
+            if detail.get("state") == "failed":
+                err_hdr = detail.get("detail") or "Uzman adımı hata nedeniyle tamamlanamadı."
+                body_text = f"> **⚠ Ekip Görevi Başarısız:** {err_hdr}\n\n{body_text}"
+            elif detail.get("state") == "needs_review":
                 qa_nodes = [n for n in nodes if n.get("kind") == "qa" and n.get("state") == "completed"]
                 if qa_nodes:
                     last_qa = sorted(qa_nodes, key=lambda x: int(x.get("round") or 0))[-1]
                     qa_findings = [str(f).strip() for f in (last_qa.get("findings") or []) if str(f).strip()][:5]
-                    if qa_findings:
+                    if last_qa.get("verdict") == "unknown":
+                        qa_excerpt = str(last_qa.get("answer") or "").strip()[:300]
+                        body_text += (
+                            "\n\n---\n> **⚠ QA Kararı Belirsiz (`unknown`):** "
+                            "QA yapısal onay/red kararı üretmedi; sonuç kullanıcı incelemesi gerektiriyor."
+                            + (f"\n> {qa_excerpt}" if qa_excerpt else "")
+                        )
+                    elif qa_findings:
                         notes = "\n".join(f"> - {f}" for f in qa_findings)
                         body_text += f"\n\n---\n> **⚠ QA İnceleme Notları:**\n{notes}"
+                else:
+                    nr_hdr = detail.get("detail") or "Görev kısmi sonuçla durdu; kullanıcı incelemesi gerekli."
+                    body_text = f"> **⚠ İnceleme Gerekli:** {nr_hdr}\n\n{body_text}"
             return _pack(latest[0], body_text)
 
         return detail.get("detail") or "Görev tamamlandı.", "", "", "", "", total_usage
+
+    def _extract_job_message_meta(self, detail: dict, state: str) -> dict:
+        """Build truthful model, failover & team-composition metadata for the linked chat message."""
+        nodes = detail.get("nodes") or []
+        primary = next((n for n in nodes if n.get("kind") == "final" and (n.get("answer") or "").strip()), None)
+        if primary is None:
+            non_qa = [n for n in nodes if n.get("kind") not in ("qa", "plan", "final") and (n.get("answer") or "").strip()]
+            if non_qa:
+                max_r = max(int(n.get("round") or 0) for n in non_qa)
+                primary = [n for n in non_qa if int(n.get("round") or 0) == max_r][0]
+        team_summary = detail.get("team_summary") or self._summarize_team_execution(detail)
+        meta: dict = {
+            "state": state,
+            "node_count": len(nodes),
+            "artifact_count": len(detail.get("artifacts") or []),
+            "team_summary": team_summary,
+        }
+        if primary is not None:
+            meta["planned_model"] = str(primary.get("planned_model") or primary.get("model") or "")
+            meta["reported_model"] = str(primary.get("reported_model") or "")
+            meta["model_confirmed"] = bool(primary.get("model_confirmed"))
+            meta["model_changed"] = bool(primary.get("model_changed"))
+            fo = primary.get("failover") if isinstance(primary.get("failover"), dict) else None
+            if fo:
+                meta["failover_from"] = str(fo.get("from") or "")
+                meta["failover_to"] = str(fo.get("to") or "")
+                meta["failover_requested_model"] = str(fo.get("requested_model") or "")
+        return meta
 
     def _bootstrap_project_chats(self, project: str) -> list[dict]:
         """Ensure project has chat threads; backfill recent existing DAG jobs once if brand-new."""
@@ -4320,11 +4390,7 @@ class StudioBackend:
                     model=mod,
                     effort=eff,
                     usage=usage,
-                    meta={
-                        "state": state,
-                        "node_count": len(detail.get("nodes") or []),
-                        "artifact_count": len(detail.get("artifacts") or []),
-                    },
+                    meta=self._extract_job_message_meta(detail, state),
                 )
                 self.sse.publish("chats_updated", {"project": detail.get("project", ""), "chat_id": linked_chat_id, "job_id": job_id})
             except Exception:
@@ -4480,20 +4546,32 @@ class StudioBackend:
                 self.sse.publish("files_updated", {"project": proj, "paths": res.workspace_files})
 
             out_text = (res.text or "").strip()
-            if node_kind != "qa" and not out_text.rstrip().endswith("}"):
+            if res.stopped_reason == "completed" and node_kind != "qa" and not out_text.rstrip().endswith("}"):
                 if res.backups:
                     edits_list = ", ".join(b.get("path", "") for b in res.backups[:8] if b.get("path"))
                     out_text += f"\n\n> **Canlı Araç Kanıtı ({len(res.steps)} adım · {len(res.backups)} yedekli değişiklik):** {edits_list}"
                 elif res.steps:
                     tools_used = ", ".join(sorted({s.get("tool", "") for s in res.steps if s.get("tool")}))
                     out_text += f"\n\n> **Canlı Araç Kanıtı ({len(res.steps)} adım):** {tools_used}"
+            diag_out: dict = {
+                "agent_stopped_reason": res.stopped_reason,
+                "reported_model": res.reported_model,
+                "planned_model": node["model"],
+            }
+            if res.failover_account_id or res.failover_to:
+                diag_out["failover_account_id"] = res.failover_account_id
+                diag_out["failover_from"] = res.failover_from
+                diag_out["failover_to"] = res.failover_to
+                diag_out["failover_requested_model"] = res.failover_requested_model
             return TurnResult(
                 text=out_text,
                 usage=res.usage or {},
                 session_id=res.run_id,
-                model=res.model or node["model"],
+                model=res.reported_model,
                 provider_kind=acc.kind,
                 thinking=res.thinking or "",
+                stop_reason=res.stopped_reason,
+                diagnostics=diag_out,
             )
 
         return run_node
@@ -4559,11 +4637,7 @@ class StudioBackend:
                             model=mod,
                             effort=eff,
                             usage=usage,
-                            meta={
-                                "state": state,
-                                "node_count": len(detail.get("nodes") or []),
-                                "artifact_count": len(detail.get("artifacts") or []),
-                            },
+                            meta=self._extract_job_message_meta(detail, state),
                         )
                         self.sse.publish("chats_updated", {"project": detail.get("project", ""), "chat_id": linked_chat_id, "job_id": job_id})
                     except Exception:
@@ -4631,12 +4705,28 @@ class StudioBackend:
         total_usd = 0.0
         for n in raw_nodes:
             ag = agents_by_id.get(n["agent_id"], {})
-            acc = acc_by_id.get(n["account_id"])
+            planned_acc = acc_by_id.get(n["account_id"])
+            exec_acc_id = str(n.get("executed_account_id") or "").strip()
+            exec_acc = acc_by_id.get(exec_acc_id) if exec_acc_id else planned_acc
             usage = json.loads(n["usage"] or "{}")
             findings = json.loads(n["findings"] or "[]")
             if isinstance(usage.get("total_tokens"), int):
                 total_tokens += usage["total_tokens"]
             total_usd += float(n["estimated_usd"] or 0.0)
+            planned_model = str(n["model"] or "")
+            reported_model = str(n.get("reported_model") or "").strip()
+            model_confirmed = bool(reported_model)
+            model_changed = bool(reported_model and reported_model.lower() != planned_model.strip().lower())
+            display_model = reported_model or planned_model
+            fo_obj = None
+            raw_fo = str(n.get("failover_detail") or "").strip()
+            if raw_fo:
+                try:
+                    parsed_fo = json.loads(raw_fo)
+                    if isinstance(parsed_fo, dict) and parsed_fo:
+                        fo_obj = parsed_fo
+                except ValueError:
+                    fo_obj = None
             nodes_out.append(
                 {
                     "node_id": n["node_id"],
@@ -4647,9 +4737,15 @@ class StudioBackend:
                     "role": ag.get("role", ""),
                     "department": ag.get("department", ""),
                     "account_id": n["account_id"],
-                    "account_label": acc.label if acc else n["account_id"],
-                    "family": infer_model_family(n["model"], acc.kind) if acc else "unknown",
-                    "model": n["model"],
+                    "executed_account_id": exec_acc_id or n["account_id"],
+                    "account_label": (exec_acc.label if exec_acc else (exec_acc_id or n["account_id"])),
+                    "family": infer_model_family(display_model, exec_acc.kind) if exec_acc else "unknown",
+                    "model": display_model,
+                    "planned_model": planned_model,
+                    "reported_model": reported_model,
+                    "model_confirmed": model_confirmed,
+                    "model_changed": model_changed,
+                    "failover": fo_obj,
                     "effort": n["effort"],
                     "task": n["task"],
                     "depends_on": json.loads(n["depends_on"] or "[]"),
@@ -4685,7 +4781,7 @@ class StudioBackend:
             is_active = job_id in self.job_cancels
             buf = list(self.stream_buffers.get(job_id, [])) if include_buffers else []
 
-        return {
+        detail_out = {
             "id": job["id"],
             "project": job["project"],
             "goal": job["goal"],
@@ -4704,6 +4800,8 @@ class StudioBackend:
             "events": self.orchestrator.events(job_id)[-80:],
             "stream_buffer": buf[-400:],
         }
+        detail_out["team_summary"] = self._summarize_team_execution(detail_out)
+        return detail_out
 
     # ---- Skills ----
 

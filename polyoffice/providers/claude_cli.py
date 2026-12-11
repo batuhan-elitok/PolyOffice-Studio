@@ -184,6 +184,7 @@ class ClaudeCliAdapter:
         state = {
             "session_id": request.session_id or "",
             "model": request.model,
+            "model_reported": False,
             "delta_parts": [],
             "thinking_parts": [],
             "assistant_text": "",
@@ -210,8 +211,9 @@ class ClaudeCliAdapter:
                 state["session_id"] = sid
                 safe_emit(on_event, TurnEvent("session", session_id=sid))
 
-            if etype == "system" and isinstance(ev.get("model"), str):
+            if etype == "system" and isinstance(ev.get("model"), str) and ev["model"]:
                 state["model"] = ev["model"]
+                state["model_reported"] = True
             elif etype == "stream_event":
                 inner = ev.get("event") if isinstance(ev.get("event"), dict) else {}
                 if inner.get("type") == "content_block_delta":
@@ -226,6 +228,7 @@ class ClaudeCliAdapter:
                 msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
                 if isinstance(msg.get("model"), str) and msg["model"]:
                     state["model"] = msg["model"]
+                    state["model_reported"] = True
                 blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
                 texts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)]
                 if texts:
@@ -294,5 +297,9 @@ class ClaudeCliAdapter:
             provider_kind=self.kind,
             thinking="".join(state["thinking_parts"]),
             stop_reason="completed",
-            diagnostics={"engine": "claude_cli", "job_object_active": bool(job_protected)},
+            diagnostics={
+                "engine": "claude_cli",
+                "job_object_active": bool(job_protected),
+                "reported_model": state["model"] if state["model_reported"] else "",
+            },
         )

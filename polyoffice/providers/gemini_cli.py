@@ -200,6 +200,7 @@ class GeminiCliAdapter:
         state = {
             "session_id": request.session_id or "",
             "model": request.model,
+            "model_reported": False,
             "chunks": [],
             "result_text": "",
             "usage": {},
@@ -227,6 +228,7 @@ class GeminiCliAdapter:
                     safe_emit(on_event, TurnEvent("session", session_id=sid))
                 if isinstance(ev.get("model"), str) and ev["model"]:
                     state["model"] = ev["model"]
+                    state["model_reported"] = True
             elif etype == "message":
                 role = ev.get("role")
                 content = ev.get("content")
@@ -311,5 +313,9 @@ class GeminiCliAdapter:
             model=state["model"],
             provider_kind=self.kind,
             stop_reason="completed",
-            diagnostics={"engine": "gemini_cli", "job_object_active": bool(job_protected)},
+            diagnostics={
+                "engine": "gemini_cli",
+                "job_object_active": bool(job_protected),
+                "reported_model": state["model"] if state["model_reported"] else "",
+            },
         )

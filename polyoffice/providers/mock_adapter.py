@@ -1,4 +1,5 @@
 """Deterministic offline streaming mock adapter for tests and local simulation."""
+import json
 import threading
 import time
 from uuid import uuid4
@@ -82,7 +83,17 @@ class MockProviderAdapter:
                 return response
             text = str(response)
         else:
-            text = f"[SİMÜLASYON · {request.model}/{request.effort}] Görev alındı: {request.prompt[:240]}"
+            if (request.metadata or {}).get("role") in ("QA", "Critic"):
+                text = json.dumps(
+                    {
+                        "decision": "approve",
+                        "summary": f"[SİMÜLASYON · {request.model}/{request.effort}] Çevrimdışı QA incelemesi onaylandı.",
+                        "findings": [],
+                    },
+                    ensure_ascii=False,
+                )
+            else:
+                text = f"[SİMÜLASYON · {request.model}/{request.effort}] Görev alındı: {request.prompt[:240]}"
 
         text = check_output_safety(text)
         for idx in range(0, len(text), 40):

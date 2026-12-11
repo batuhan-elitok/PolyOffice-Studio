@@ -263,6 +263,7 @@ class CodexCliAdapter:
 
         state = {
             "thread": None,
+            "reported_model": "",
             "started": False,
             "done": False,
             "failure": False,
@@ -285,6 +286,8 @@ class CodexCliAdapter:
             if not isinstance(ev, dict):
                 return
             kind = ev.get("type")
+            if isinstance(ev.get("model"), str) and ev["model"].strip():
+                state["reported_model"] = ev["model"].strip()
             if kind == "thread.started":
                 tid = ev.get("thread_id")
                 if isinstance(tid, str):
@@ -369,9 +372,14 @@ class CodexCliAdapter:
             text=final_text,
             usage=state["usage"],
             session_id=session_id,
-            model=request.model,
+            model=state["reported_model"] or request.model,
             provider_kind=self.kind,
             thinking="\n".join(state["thinking_parts"]),
             stop_reason="completed",
-            diagnostics={"engine": "codex_cli", "diagnostic": diag_label, "job_object_active": bool(job_protected)},
+            diagnostics={
+                "engine": "codex_cli",
+                "diagnostic": diag_label,
+                "job_object_active": bool(job_protected),
+                "reported_model": state["reported_model"],
+            },
         )

@@ -392,6 +392,7 @@ class AntigravityCliAdapter:
         state = {
             "session_id": request.session_id or "",
             "model": resolved_model,
+            "model_reported": False,
             "chunks": [],
             "thinking": [],
             "result_text": "",
@@ -435,6 +436,7 @@ class AntigravityCliAdapter:
             _capture_session(ev.get("session_id") or ev.get("conversation_id"))
             if isinstance(ev.get("model"), str) and ev["model"]:
                 state["model"] = ev["model"]
+                state["model_reported"] = True
 
             etype = str(ev.get("event") or ev.get("type") or "").lower()
 
@@ -443,6 +445,7 @@ class AntigravityCliAdapter:
                 _capture_session(init_obj.get("conversation_id"))
                 if isinstance(init_obj.get("model"), str) and init_obj["model"]:
                     state["model"] = init_obj["model"]
+                    state["model_reported"] = True
                 safe_emit(on_event, TurnEvent("progress", detail="agy_init", model=state["model"]))
             elif etype == "step_update":
                 su = ev.get("step_update") if isinstance(ev.get("step_update"), dict) else ev
@@ -531,5 +534,9 @@ class AntigravityCliAdapter:
             provider_kind=self.kind,
             thinking="".join(state["thinking"]),
             stop_reason="completed",
-            diagnostics={"engine": "antigravity_cli", "job_object_active": bool(job_protected)},
+            diagnostics={
+                "engine": "antigravity_cli",
+                "job_object_active": bool(job_protected),
+                "reported_model": state["model"] if state["model_reported"] else "",
+            },
         )

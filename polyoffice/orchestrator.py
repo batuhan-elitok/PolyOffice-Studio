@@ -312,6 +312,9 @@ SCHEMA = (
         verdict TEXT,
         findings TEXT,
         estimated_usd REAL,
+        reported_model TEXT NOT NULL DEFAULT '',
+        executed_account_id TEXT NOT NULL DEFAULT '',
+        failover_detail TEXT NOT NULL DEFAULT '',
         started_at INTEGER,
         finished_at INTEGER,
         PRIMARY KEY(job_id, node_id)
@@ -368,6 +371,13 @@ class MultiAgentOrchestrator:
             cols = {r[1] for r in self.db.execute("PRAGMA table_info(dag_job)").fetchall()}
             if "tool_config" not in cols:
                 self.db.execute("ALTER TABLE dag_job ADD COLUMN tool_config TEXT NOT NULL DEFAULT '{}'")
+            node_cols = {r[1] for r in self.db.execute("PRAGMA table_info(dag_node)").fetchall()}
+            if "reported_model" not in node_cols:
+                self.db.execute("ALTER TABLE dag_node ADD COLUMN reported_model TEXT NOT NULL DEFAULT ''")
+            if "executed_account_id" not in node_cols:
+                self.db.execute("ALTER TABLE dag_node ADD COLUMN executed_account_id TEXT NOT NULL DEFAULT ''")
+            if "failover_detail" not in node_cols:
+                self.db.execute("ALTER TABLE dag_node ADD COLUMN failover_detail TEXT NOT NULL DEFAULT ''")
 
     def close(self):
         with self._db_lock:
@@ -1072,10 +1082,34 @@ class MultiAgentOrchestrator:
                             self._event(job_id, "uncertain", str(exc), nid)
                         return nid, "uncertain", str(exc)
 
+                    res_diag = dict(result.diagnostics or {})
+                    if "reported_model" in res_diag:
+                        rep_model = str(res_diag.get("reported_model") or "").strip()
+                    else:
+                        rep_model = str(result.model or "").strip()
+                    exec_acc_id = str(res_diag.get("failover_account_id") or "").strip()
+                    fo_info: dict = {}
+                    if exec_acc_id or res_diag.get("failover_to"):
+                        fo_info = {
+                            "from": str(res_diag.get("failover_from") or ""),
+                            "to": str(res_diag.get("failover_to") or ""),
+                            "account_id": exec_acc_id,
+                            "requested_model": str(res_diag.get("failover_requested_model") or ""),
+                        }
+                    fo_json = json.dumps(fo_info, ensure_ascii=False) if fo_info else ""
+                    ag_stop = str(res_diag.get("agent_stopped_reason") or "").strip().lower()
+
+                    if ag_stop in ("repeated_failure", "protocol_error"):
+                        node_final_state = "failed"
+                    elif ag_stop == "max_steps":
+                        node_final_state = "needs_review"
+                    else:
+                        node_final_state = "completed"
+
                     verdict_label = None
                     findings_json = None
                     verdict_obj = None
-                    if node["kind"] == "qa":
+                    if node["kind"] == "qa" and node_final_state == "completed":
                         verdict_obj = parse_qa_verdict(result.text)
                         verdict_label = verdict_obj["decision"]
                         findings_json = json.dumps(verdict_obj["findings"], ensure_ascii=False)
@@ -1083,10 +1117,12 @@ class MultiAgentOrchestrator:
                     with self.tx():
                         self.db.execute(
                             """UPDATE dag_node
-                               SET state='completed', answer=?, thinking=?, usage=?, session_id=?,
-                                   verdict=?, findings=?, estimated_usd=?, finished_at=?
+                               SET state=?, answer=?, thinking=?, usage=?, session_id=?,
+                                   verdict=?, findings=?, estimated_usd=?, reported_model=?,
+                                   executed_account_id=?, failover_detail=?, finished_at=?
                                WHERE job_id=? AND node_id=?""",
                             (
+                                node_final_state,
                                 result.text,
                                 result.thinking,
                                 json.dumps(result.usage, ensure_ascii=False),
@@ -1094,13 +1130,16 @@ class MultiAgentOrchestrator:
                                 verdict_label,
                                 findings_json,
                                 result.estimated_usd,
+                                rep_model,
+                                exec_acc_id,
+                                fo_json,
                                 int(time.time()),
                                 job_id,
                                 nid,
                             ),
                         )
                         self.db.execute("DELETE FROM dag_claim WHERE job_id=? AND node_id=?", (job_id, nid))
-                        if node["kind"] in ("worker", "single"):
+                        if node_final_state == "completed" and node["kind"] in ("worker", "single"):
                             for fpath, fcontent in extract_file_artifacts(result.text):
                                 self.db.execute(
                                     """INSERT OR REPLACE INTO dag_artifact(
@@ -1108,7 +1147,15 @@ class MultiAgentOrchestrator:
                                     ) VALUES(?,?,?,?,?,?,0,?)""",
                                     (job_id, fpath, nid, agent.id, fcontent, sha(fcontent), int(time.time())),
                                 )
-                        self._event(job_id, "node_completed", f"{agent.name} ({result.model})", nid)
+                        ev_kind = "node_completed" if node_final_state == "completed" else f"node_{node_final_state}"
+                        model_note = rep_model or "model bildirilmedi"
+                        self._event(job_id, ev_kind, f"{agent.name} ({model_note})", nid)
+
+                    if node_final_state == "failed":
+                        reason_lbl = "tekrarlanan araç hatası" if ag_stop == "repeated_failure" else "araç protokolü hatası"
+                        return nid, "failed", f"{agent.name} tamamlanamadı ({reason_lbl})."
+                    if node_final_state == "needs_review":
+                        return nid, "needs_review", f"{agent.name} maksimum adım sınırına ulaştı (kısmi sonuç — inceleme gerekli)."
 
                     if node["kind"] == "plan":
                         ok, err = self._handle_plan_completion(job_id, result.text, team)
@@ -1119,6 +1166,12 @@ class MultiAgentOrchestrator:
                             st, msg = self._handle_qa_rejection(self.get_job(job_id), node, verdict_obj, team)
                             if st == "needs_review":
                                 return nid, "needs_review", msg
+                        elif verdict_obj["decision"] != "approve":
+                            return (
+                                nid,
+                                "needs_review",
+                                f"QA yapısal onay/red kararı üretemedi (karar: {verdict_obj['decision']}); kullanıcı incelemesi gerekli.",
+                            )
                     return nid, "completed", ""
 
             pool_size = max(1, min(max_workers, len(team)))
@@ -1180,6 +1233,8 @@ class MultiAgentOrchestrator:
                 job_state, job_detail = "uncertain", "Belirsiz adım var; otomatik tekrar yapılmadı."
             elif "failed" in states:
                 job_state, job_detail = "failed", "Bir veya daha fazla adım başarısız oldu."
+            elif "needs_review" in states:
+                job_state, job_detail = "needs_review", "Bir veya daha fazla adım doğrulama/inceleme gerektiriyor."
             elif "quota_paused" in states:
                 job_state, job_detail = "quota_paused", "Bazı sağlayıcı hesapları kota beklemesinde; diğer bağımsız adımlar tamamlandı."
             elif all(n["state"] in ("completed", "skipped") for n in final_nodes):

@@ -333,6 +333,7 @@ class ProviderRegistry:
                     diag["failover_from"] = primary_profile.label
                     diag["failover_to"] = backup.label
                     diag["failover_account_id"] = backup.id
+                    diag["failover_requested_model"] = backup_model
                     return dc_replace(res, diagnostics=diag)
                 except (ProviderQuotaError, PoolPausedError) as next_exc:
                     last_exc = next_exc

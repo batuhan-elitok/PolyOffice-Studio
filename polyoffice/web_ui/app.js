@@ -1844,6 +1844,54 @@
       </div>`;
   }
 
+  function formatQaVerdictPill(verdict) {
+    if (!verdict) return '';
+    const isEn = curLang() === 'en';
+    if (verdict === 'approve') return `<span class="pill pill-emerald">${isEn ? 'APPROVED' : 'ONAY'}</span>`;
+    if (verdict === 'reject') return `<span class="pill pill-red">${isEn ? 'REVISE' : 'REVİZYON'}</span>`;
+    if (verdict === 'unknown') return `<span class="pill pill-amber">${isEn ? 'QA UNVERIFIED' : 'QA BELİRSİZ'}</span>`;
+    return `<span class="pill pill-muted">${esc(verdict)}</span>`;
+  }
+
+  function formatNodeModelLabel(n) {
+    const isEn = curLang() === 'en';
+    const planned = String(n.planned_model || n.model || '').trim();
+    const reported = String(n.reported_model || '').trim();
+    const finished = n.state && n.state !== 'ready' && n.state !== 'running';
+    if (reported && planned && reported.toLowerCase() !== planned.toLowerCase()) {
+      return `${reported} (${isEn ? 'planned' : 'plan'}: ${planned})`;
+    }
+    if (reported) return reported;
+    if (finished && n.model_confirmed === false) {
+      return planned
+        ? `${planned} (${isEn ? 'model unreported' : 'model bildirilmedi'})`
+        : isEn ? 'Model unreported' : 'Model bildirilmedi';
+    }
+    return planned || '—';
+  }
+
+  function formatTeamSummaryTag(meta, job) {
+    const isEn = curLang() === 'en';
+    const ts = (meta && meta.team_summary) || (job && job.team_summary) || null;
+    if (!ts) return t('turn.mode_team');
+    const w = Number(ts.worker_count || 0);
+    const wLbl = isEn ? `${w} Specialist${w === 1 ? '' : 's'}` : `${w} Uzman`;
+    let qaLbl = '';
+    if (!ts.qa_ran) qaLbl = isEn ? 'No QA' : 'QA Yok';
+    else if (ts.qa_verdict === 'approve') qaLbl = isEn ? 'QA Approved' : 'QA Onay';
+    else if (ts.qa_verdict === 'reject') qaLbl = isEn ? 'QA Revise' : 'QA Red';
+    else if (ts.qa_verdict === 'unknown') qaLbl = isEn ? 'QA Unverified' : 'QA Belirsiz';
+    else qaLbl = 'QA';
+    const st = String(ts.state || (meta && meta.state) || (job && job.state) || '');
+    const stSuffix =
+      st === 'failed'
+        ? isEn ? ' · Failed' : ' · Hata'
+        : st === 'needs_review'
+        ? isEn ? ' · Review' : ' · İnceleme'
+        : '';
+    return w > 0 ? `${wLbl} · ${qaLbl}${stSuffix}` : `${t('turn.mode_team')}${stSuffix}`;
+  }
+
   function renderTeamProgressCard(j, liveMap, actMap, tb) {
     const isEn = curLang() === 'en';
     const nodes = j.nodes || [];
@@ -1877,16 +1925,10 @@
         const cleanAnswer = stripToolCallProtocol(n.answer || '');
         const nText = cleanAnswer || cleanLive || '';
         const nTok = n.usage?.total_tokens ? `${fmtNum(n.usage.total_tokens)} tok` : '';
-        const qaCls = n.verdict === 'approve' ? 'pill-emerald' : n.verdict === 'reject' ? 'pill-red' : 'pill-muted';
-        const qaLbl =
-          n.verdict === 'approve'
-            ? isEn ? 'APPROVED' : 'ONAY'
-            : n.verdict === 'reject'
-            ? isEn ? 'REVISE' : 'REVİZYON'
-            : isEn ? 'REVIEWED' : 'İNCELEME';
-        const qa = n.verdict ? `<span class="pill ${qaCls}">${esc(qaLbl)}</span>` : '';
+        const qa = formatQaVerdictPill(n.verdict);
+        const nodeModelDisp = formatNodeModelLabel(n);
         const checkIcon =
-          n.state === 'completed' ? '✓' : n.state === 'running' ? '◉' : n.state === 'failed' ? '✕' : n.state === 'skipped' ? '–' : '○';
+          n.state === 'completed' ? '✓' : n.state === 'running' ? '◉' : n.state === 'failed' ? '✕' : n.state === 'needs_review' ? '!' : n.state === 'skipped' ? '–' : '○';
         const checkCls =
           n.state === 'completed' ? 'is-ok' : n.state === 'running' ? 'is-running' : n.state === 'failed' ? 'is-err' : 'is-pending';
         const taskSnippet = n.task ? (n.task.length > 110 ? `${n.task.slice(0, 109)}…` : n.task) : '';
@@ -1915,7 +1957,7 @@
                   <div class="ag-plan-node-title">
                     <span class="dag-task-id">${esc(n.node_id)}</span>
                     <strong>${esc(n.agent_name)}</strong>
-                    <span class="mono muted-sm">${esc(n.model)}</span>
+                    <span class="mono muted-sm">${esc(nodeModelDisp)}</span>
                     ${nTok ? `<span class="muted-sm">· ${esc(nTok)}</span>` : ''}
                   </div>
                   ${taskSnippet ? `<div class="ag-plan-node-task">${esc(taskSnippet)}</div>` : ''}
@@ -1933,8 +1975,8 @@
       .join('');
 
     const qaRejectBanner =
-      !j.is_active && j.state === 'needs_review'
-        ? `<div class="output-note-banner" style="margin:8px 16px 0;"><strong>⚠ ${esc(stateLabel('needs_review'))}:</strong> ${esc(j.detail || '')}</div>`
+      !j.is_active && (j.state === 'needs_review' || j.state === 'failed')
+        ? `<div class="output-note-banner" style="margin:8px 16px 0;"><strong>⚠ ${esc(stateLabel(j.state))}:</strong> ${esc(j.detail || '')}</div>`
         : '';
 
     return (
@@ -3839,9 +3881,21 @@
         }
 
         rawByMsg[m.id] = displayContent;
-        const fam = inferModelFamily(m.model, 'gemini');
-        const { base } = stripTierSuffix(m.model || '');
+        const mMeta = m.meta || {};
+        const repMod = String(mMeta.reported_model || '').trim();
+        const planMod = String(mMeta.planned_model || m.model || '').trim();
+        const dispModId = repMod || m.model || planMod;
+        const fam = inferModelFamily(dispModId, 'gemini');
+        const { base } = stripTierSuffix(dispModId || '');
         const modelTitle = base ? prettyModelName(base) : m.mode === 'team' ? t('turn.mode_team') : 'AI';
+        const isEnMsg = curLang() === 'en';
+        let modelNoteHtml = '';
+        if (mMeta.model_changed && planMod) {
+          modelNoteHtml = `<span class="pill pill-sky mono" title="${esc(planMod)} → ${esc(repMod)}">${isEnMsg ? 'planned' : 'plan'}: ${esc(planMod)}</span>`;
+        } else if (mMeta.model_confirmed === false && m.mode === 'team') {
+          modelNoteHtml = `<span class="pill pill-amber">${isEnMsg ? 'Model unreported' : 'Model bildirilmedi'}</span>`;
+        }
+        const teamModeLabel = m.mode === 'team' ? formatTeamSummaryTag(mMeta, m.job_id ? state.jobDetails[m.job_id] : null) : '';
         const thinkHtml = m.thinking
           ? `<details class="thinking-details" style="margin:10px 16px 0;"><summary>${esc(t('turn.thinking'))}</summary><pre>${esc(m.thinking)}</pre></details>`
           : '';
@@ -3857,8 +3911,9 @@
             <div class="chat-turn-head">
               <div class="chat-turn-id">
                 <span class="chat-model-badge"><span class="mp-dot fam-${esc(fam)}"></span>${esc(modelTitle)}</span>
+                ${modelNoteHtml}
                 ${m.account_label ? `<span class="muted-sm">· ${esc(m.account_label)}</span>` : ''}
-                <span class="chat-mode-tag ${m.mode === 'chat' ? 'mode-chat' : m.mode === 'agent' ? 'mode-agent' : 'mode-team'}">${esc(m.mode === 'chat' ? t('turn.mode_chat') : m.mode === 'agent' ? t('turn.mode_agent') : t('turn.mode_team'))}</span>
+                <span class="chat-mode-tag ${m.mode === 'chat' ? 'mode-chat' : m.mode === 'agent' ? 'mode-agent' : 'mode-team'}">${esc(m.mode === 'chat' ? t('turn.mode_chat') : m.mode === 'agent' ? t('turn.mode_agent') : teamModeLabel)}</span>
                 ${agentPaused ? `<span class="pill pill-amber">${esc(t('turn.agent_paused_badge'))}</span>` : ''}
                 ${failoverBadgeHtml}
                 ${msgSkillsHtml}
@@ -4583,9 +4638,8 @@
     $('liveDagStrip').innerHTML = (j.nodes || [])
       .map((n) => {
         const tok = n.usage?.total_tokens ? `${fmtNum(n.usage.total_tokens)} tok` : '—';
-        const qaCls = n.verdict === 'approve' ? 'pill-emerald' : n.verdict === 'reject' ? 'pill-red' : 'pill-muted';
-        const qaLbl = n.verdict === 'approve' ? (curLang() === 'en' ? 'APPROVED' : 'ONAY') : n.verdict === 'reject' ? (curLang() === 'en' ? 'REVISE' : 'REVİZYON') : (curLang() === 'en' ? 'REVIEWED' : 'İNCELEME');
-        const qa = n.verdict ? `<span class="pill ${qaCls}">${esc(qaLbl)}</span>` : '';
+        const qa = formatQaVerdictPill(n.verdict);
+        const nodeModelDisp = formatNodeModelLabel(n);
         return `
           <div class="live-node-card state-${esc(n.state)} ${state.selectedNodeTab === n.node_id ? 'selected' : ''}" data-nid="${esc(n.node_id)}">
             <div class="live-node-top">
@@ -4593,7 +4647,7 @@
               <span class="pill ${statePillClass(n.state)}">${esc(stateLabel(n.state))}</span>
             </div>
             <div style="font-weight:700;font-size:13px;">${esc(n.agent_name)}</div>
-            <div class="mono muted-sm" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(n.model)}</div>
+            <div class="mono muted-sm" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(nodeModelDisp)}">${esc(nodeModelDisp)}</div>
             <div class="live-node-meta">
               <span>Dalga ${(n.wave ?? 0) + 1} · Tur ${n.round}</span>
               <span>${tok}</span>
@@ -4922,11 +4976,8 @@
             : 'Henüz çıktı yok.';
         const bodyText = rawText || fallback;
         const tokLabel = n.usage?.total_tokens ? `${fmtNum(n.usage.total_tokens)} tok` : '';
-        const qaCls = n.verdict === 'approve' ? 'pill-emerald' : n.verdict === 'reject' ? 'pill-red' : 'pill-muted';
-        const qaLbl = n.verdict === 'approve' ? (curLang() === 'en' ? 'APPROVED' : 'ONAY') : n.verdict === 'reject' ? (curLang() === 'en' ? 'REVISE' : 'REVİZYON') : (curLang() === 'en' ? 'REVIEWED' : 'İNCELEME');
-        const qaPill = n.verdict
-          ? `<span class="pill ${qaCls}">${esc(qaLbl)}</span>`
-          : '';
+        const qaPill = formatQaVerdictPill(n.verdict);
+        const nodeModelDisp = formatNodeModelLabel(n);
         const copyBtn = rawText
           ? `<button type="button" class="copy-out-btn" data-copy-node="${esc(n.node_id)}">Kopyala</button>`
           : '';
@@ -4949,7 +5000,7 @@
               <div>
                 <span class="dag-task-id">${esc(n.node_id)}</span>
                 <strong style="margin-left:6px;">${esc(n.agent_name)}</strong>
-                <span class="muted-sm mono" style="margin-left:6px;">${esc(n.model)}</span>
+                <span class="muted-sm mono" style="margin-left:6px;">${esc(nodeModelDisp)}</span>
                 ${tokLabel ? `<span class="muted-sm" style="margin-left:8px;">· ${esc(tokLabel)}</span>` : ''}
               </div>
               <div class="output-block-actions">

@@ -250,6 +250,10 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     return raw[:max_bytes].decode("utf-8", "ignore").rstrip() + "\n…[kırpıldı]"
 
 
+def _utf8_len(text: str) -> int:
+    return len((text or "").encode("utf-8"))
+
+
 def _compact_tool_result_for_llm(tool_name: str, tool_res: dict) -> dict:
     """Strip repetitive path prefixes & verbose entry boilerplate before feeding results back to the LLM.
 
@@ -289,7 +293,160 @@ def _compact_tool_result_for_llm(tool_name: str, tool_res: dict) -> dict:
         out = {k: v for k, v in tool_res.items() if k != "hits"}
         out["hits"] = compact_hits
         return out
-    return tool_res
+    return dict(tool_res)
+
+
+def _serialize_tool_result_for_llm(tool_name: str, tool_res: dict, max_bytes: int) -> str:
+    """Serialize a tool result as ALWAYS-VALID UTF-8 JSON within `max_bytes`.
+
+    Instead of slicing raw JSON strings mid-token, shrinks `content` (at exact line boundaries
+    for `ws_read`/`fs_read`, updating `end_line`, `delivered_end_line`, `truncated`, and
+    `next_start_line`), lists (`entries`/`hits`), or long text fields BEFORE `json.dumps`.
+    """
+    cap = max(512, int(max_bytes or MAX_TOOL_RESULT_BYTES))
+    compact = _compact_tool_result_for_llm(tool_name, tool_res)
+    raw = json.dumps(compact, ensure_ascii=False)
+    if _utf8_len(raw) <= cap:
+        return raw
+
+    t = (tool_name or "").strip().lower()
+
+    # 1. Line-numbered file reads (`ws_read` / `fs_read`): trim by whole lines and report exact continuation line
+    if t in ("ws_read", "fs_read") and isinstance(compact.get("content"), str):
+        lines = compact["content"].splitlines()
+        orig_start = max(1, int(compact.get("start_line") or 1))
+        orig_end = max(orig_start, int(compact.get("end_line") or (orig_start + max(0, len(lines) - 1))))
+        total_lines = max(orig_end, int(compact.get("total_lines") or orig_end))
+        base_meta = {k: v for k, v in compact.items() if k != "content"}
+        base_meta["requested_end_line"] = orig_end
+        base_meta["truncated"] = True
+        base_meta["output_truncated"] = True
+
+        def _pack_lines(k: int) -> str:
+            cand = dict(base_meta)
+            deliv_end = orig_start + k - 1 if k > 0 else orig_start - 1
+            next_start = (deliv_end + 1) if k > 0 else orig_start
+            cand["end_line"] = max(orig_start, deliv_end) if k > 0 else orig_start
+            cand["delivered_end_line"] = deliv_end
+            cand["next_start_line"] = next_start
+            cand["truncation_notice"] = (
+                f"Çıktı {cap} B sınırı nedeniyle satır {orig_start}-{deliv_end}/{total_lines} aralığında kısaltıldı; "
+                f"devamı için start_line={next_start} ile tekrar oku."
+                if k > 0
+                else f"İlk satır tek başına {cap} B sınırını aşıyor; kısaltılmış önizleme sunuldu, devamı için start_line={orig_start + 1} kullan."
+            )
+            cand["content"] = "\n".join(lines[:k])
+            return json.dumps(cand, ensure_ascii=False)
+
+        lo, hi, best_k = 0, len(lines), 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if _utf8_len(_pack_lines(mid)) <= cap:
+                best_k = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+
+        if best_k > 0:
+            return _pack_lines(best_k)
+
+        # Single line alone exceeded `cap`: binary-search characters of line 1 inside valid JSON
+        first_line = lines[0] if lines else ""
+        lo_c, hi_c, best_c = 0, len(first_line), 0
+        while lo_c <= hi_c:
+            mid_c = (lo_c + hi_c) // 2
+            cand = dict(base_meta)
+            cand["end_line"] = orig_start
+            cand["delivered_end_line"] = orig_start
+            cand["line_truncated"] = True
+            cand["next_start_line"] = orig_start + 1
+            cand["truncation_notice"] = (
+                f"Satır {orig_start} tek başına {cap} B sınırını aştığı için kısaltıldı; devamı için start_line={orig_start + 1} ile tekrar oku."
+            )
+            cand["content"] = first_line[:mid_c] + "…[satır kırpıldı]"
+            if _utf8_len(json.dumps(cand, ensure_ascii=False)) <= cap:
+                best_c = mid_c
+                lo_c = mid_c + 1
+            else:
+                hi_c = mid_c - 1
+        cand = dict(base_meta)
+        cand["end_line"] = orig_start
+        cand["delivered_end_line"] = orig_start
+        cand["line_truncated"] = True
+        cand["next_start_line"] = orig_start + 1
+        cand["truncation_notice"] = (
+            f"Satır {orig_start} tek başına {cap} B sınırını aştığı için kısaltıldı; devamı için start_line={orig_start + 1} ile tekrar oku."
+        )
+        cand["content"] = first_line[:best_c] + "…[satır kırpıldı]"
+        out_str = json.dumps(cand, ensure_ascii=False)
+        if _utf8_len(out_str) <= cap:
+            return out_str
+
+    # 2. List-oriented results (`entries` / `hits` / `notes` / `files`)
+    out = dict(compact)
+    for list_key in ("entries", "hits", "notes", "files"):
+        if isinstance(out.get(list_key), list) and out[list_key]:
+            full_list = out[list_key]
+            total_n = len(full_list)
+            lo, hi, best_k = 0, total_n, 0
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand = dict(out)
+                cand[list_key] = full_list[:mid]
+                cand["truncated"] = True
+                cand["output_truncated"] = True
+                cand["delivered_count"] = mid
+                cand["total_count"] = total_n
+                if _utf8_len(json.dumps(cand, ensure_ascii=False)) <= cap:
+                    best_k = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            out[list_key] = full_list[:best_k]
+            out["truncated"] = True
+            out["output_truncated"] = True
+            out["delivered_count"] = best_k
+            out["total_count"] = total_n
+            res_s = json.dumps(out, ensure_ascii=False)
+            if _utf8_len(res_s) <= cap:
+                return res_s
+
+    # 3. Text-heavy results (`content`, `stdout`, `stderr`, `diff`, `text`, `body`, or any long str field)
+    str_keys = sorted(
+        (k for k, v in out.items() if isinstance(v, str) and len(v) > 80),
+        key=lambda k: len(out[k]),
+        reverse=True,
+    )
+    for sk in str_keys:
+        full_s = out[sk]
+        lo_c, hi_c, best_c = 0, len(full_s), 0
+        while lo_c <= hi_c:
+            mid_c = (lo_c + hi_c) // 2
+            cand = dict(out)
+            cand[sk] = full_s[:mid_c] + "\n…[kırpıldı]"
+            cand["truncated"] = True
+            cand["output_truncated"] = True
+            if _utf8_len(json.dumps(cand, ensure_ascii=False)) <= cap:
+                best_c = mid_c
+                lo_c = mid_c + 1
+            else:
+                hi_c = mid_c - 1
+        out[sk] = full_s[:best_c] + "\n…[kırpıldı]"
+        out["truncated"] = True
+        out["output_truncated"] = True
+        res_s = json.dumps(out, ensure_ascii=False)
+        if _utf8_len(res_s) <= cap:
+            return res_s
+
+    # 4. Guaranteed valid-JSON fallback even under extreme metadata bloat
+    minimal = {
+        "truncated": True,
+        "output_truncated": True,
+        "tool": tool_name,
+        "path": str(compact.get("path") or compact.get("workspace_path") or "")[:180],
+        "truncation_notice": f"Araç çıktısı {cap} B sınırını aştığı için özetlendi.",
+    }
+    return json.dumps(minimal, ensure_ascii=False)
 
 
 _WIN_PATH_STRING_RE = re.compile(r'"([A-Za-z]:\\[^"\r\n]*)"')
@@ -372,6 +529,31 @@ def parse_tool_calls(text: str, *, max_calls: int = MAX_TOOLS_PER_TURN) -> list[
     return results
 
 
+def detect_malformed_tool_protocol(text: str) -> str | None:
+    """Detect broken or truncated tool-call syntax when `parse_tool_calls(text)` returned no valid calls.
+
+    Returns a short diagnostic reason (`"unclosed_tool_block"` or `"invalid_tool_json"`) when the
+    model clearly attempted a tool call that could not be parsed, or `None` for normal prose.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    has_open = _TOOL_OPEN_TAG in raw or "<<<TOOL_CALL" in raw
+    has_close = _TOOL_CLOSE_TAG in raw or "<<<END_TOOL_CALL" in raw
+    if has_open or has_close:
+        if raw.count(_TOOL_OPEN_TAG) != raw.count(_TOOL_CLOSE_TAG) or not has_close or not has_open:
+            return "unclosed_tool_block"
+        return "invalid_tool_json"
+    # Catch standalone broken JSON / fenced JSON that clearly attempted `{"tool": ...}`
+    if len(raw) < 6000 and '"tool"' in raw:
+        stripped = raw
+        if stripped.startswith("```") and stripped.endswith("```"):
+            return "invalid_tool_json"
+        if stripped.startswith("{") or stripped.startswith("["):
+            return "invalid_tool_json"
+    return None
+
+
 def parse_tool_call(text: str) -> dict | None:
     """Extract the first structured tool call `{"tool": str, "args": dict}` if present."""
     calls = parse_tool_calls(text, max_calls=1)
@@ -384,6 +566,7 @@ class AgentRunResult:
     text: str
     thinking: str = ""
     model: str = ""
+    reported_model: str = ""
     usage: dict = field(default_factory=dict)
     steps: list[dict] = field(default_factory=list)
     backups: list[dict] = field(default_factory=list)
@@ -393,6 +576,10 @@ class AgentRunResult:
     stopped_reason: str = "completed"
     next_step: int = 1
     steps_executed: int = 0
+    failover_account_id: str = ""
+    failover_from: str = ""
+    failover_to: str = ""
+    failover_requested_model: str = ""
 
 
 class AgentToolRegistry:
@@ -1381,10 +1568,16 @@ class UniversalAgentRunner:
         thinking_chunks: list[str] = []
         total_usage = {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0}
         actual_model = model
+        reported_model = ""
+        failover_account_id = ""
+        failover_from = ""
+        failover_to = ""
+        failover_requested_model = ""
         final_text = ""
         stopped_reason = "completed"
         last_failed_sig: tuple[str, str] | None = None
         repeat_fail_count = 0
+        protocol_err_count = 0
         eff_start_step = max(1, int(start_step)) if start_step is not None else (len(steps_trace) + 1)
         end_step = eff_start_step + limit - 1
         last_completed_step = eff_start_step - 1
@@ -1592,11 +1785,22 @@ class UniversalAgentRunner:
                     raise
 
             stream_filter.flush()
-            actual_model = res.model or actual_model
+            res_diag = dict(res.diagnostics or {})
+            turn_rep_model = str(
+                res_diag.get("reported_model") if "reported_model" in res_diag else (res.model or "")
+            ).strip()
+            if turn_rep_model:
+                reported_model = turn_rep_model
+            actual_model = turn_rep_model or res.model or actual_model
             if res.thinking:
                 thinking_chunks.append(f"[Adım {step_idx}]\n{res.thinking}")
 
-            did_failover = bool((res.diagnostics or {}).get("failover_account_id"))
+            did_failover = bool(res_diag.get("failover_account_id"))
+            if did_failover or res_diag.get("failover_to"):
+                failover_account_id = str(res_diag.get("failover_account_id") or failover_account_id)
+                failover_from = str(res_diag.get("failover_from") or failover_from)
+                failover_to = str(res_diag.get("failover_to") or failover_to)
+                failover_requested_model = str(res_diag.get("failover_requested_model") or failover_requested_model)
             # Antigravity CLI (--conversation) & Codex CLI (exec resume) report cumulative session usage;
             # compute positive deltas so multi-turn token totals are never double-counted.
             if (
@@ -1628,16 +1832,61 @@ class UniversalAgentRunner:
 
             calls = parse_tool_calls(res.text, max_calls=MAX_TOOLS_PER_TURN)
             if not calls:
-                final_text = strip_tool_call_blocks(res.text).strip()
+                malformed_reason = detect_malformed_tool_protocol(res.text)
+                if malformed_reason is not None:
+                    protocol_err_count += 1
+                    if protocol_err_count <= 2 and step_idx < end_step:
+                        proto_msg = (
+                            f"#### Turn {step_idx} — PROTOCOL ERROR (`{malformed_reason}`)\n"
+                            "Your previous output contained a truncated or malformed tool-call block; ZERO tools were executed. "
+                            "Re-emit valid, complete `<<<TOOL_CALL>>> {\"tool\": ..., \"args\": {...}} <<<END_TOOL_CALL>>>` JSON, "
+                            "or reply in plain Markdown without `<<<TOOL_CALL>>>` if no tool is needed."
+                            if is_en
+                            else f"#### Tur {step_idx} — PROTOKOL HATASI (`{malformed_reason}`)\n"
+                            "Önceki yanıtın yarım kalmış veya bozuk JSON içeren bir araç bloğu içeriyordu; HİÇBİR araç çalıştırılmadı. "
+                            "Geçerli ve kapalı `<<<TOOL_CALL>>> {\"tool\": ..., \"args\": {...}} <<<END_TOOL_CALL>>>` bloğu gönder "
+                            "veya araç gerekmiyorsa `<<<TOOL_CALL>>>` OLMADAN yanıt ver."
+                        )
+                        scratchpad.append(proto_msg)
+                        last_batch_entries = [proto_msg]
+                        last_completed_step = step_idx
+                        steps_executed += 1
+                        emit({"kind": "step_reset", "step": step_idx + 1, "max_steps": end_step})
+                        continue
+                    stopped_reason = "protocol_error"
+                    final_text = (
+                        f"Agent stopped with a tool protocol error (`{malformed_reason}`): model output contained a truncated or malformed tool block and could not be executed."
+                        if is_en
+                        else f"Agent araç protokolü hatası nedeniyle durduruldu (`{malformed_reason}`): model yarım kalmış veya bozuk JSON araç bloğu ürettiği için işlem doğrulanamadı."
+                    )
+                    if steps_trace:
+                        final_text += "\n\n" + "\n".join(f"- **#{s['step']} (`{s['tool']}`):** {s['summary']}" for s in steps_trace)
+                    break
+
+                clean_plain = strip_tool_call_blocks(res.text).strip()
+                if not clean_plain and not steps_trace:
+                    stopped_reason = "protocol_error"
+                    final_text = (
+                        "Agent received an empty response without executing any tools."
+                        if is_en
+                        else "Model boş yanıt döndürdü; hiçbir araç çalışmadı ve görev doğrulanamadı."
+                    )
+                    break
+                final_text = clean_plain
                 stopped_reason = "completed"
                 break
 
-            final_call = next((c for c in calls if c["tool"].lower() == "final"), None)
-            if final_call is not None:
-                fargs = final_call["args"]
+            non_final_calls = [c for c in calls if c["tool"].lower() != "final"]
+            final_calls = [c for c in calls if c["tool"].lower() == "final"]
+            if not non_final_calls:
+                fargs = final_calls[0]["args"]
                 final_text = strip_tool_call_blocks(str(fargs.get("answer") or fargs.get("text") or res.text)).strip()
                 stopped_reason = "completed"
                 break
+
+            # Execute real tools BEFORE accepting any final response; discard premature `final` emitted in the same turn!
+            had_premature_final = bool(final_calls)
+            calls = non_final_calls
 
             # Re-evaluate live policy before EVERY batch (monotonically narrows if user tightened access mid-run!)
             step_full = full_access
@@ -1785,9 +2034,14 @@ class UniversalAgentRunner:
 
                 emit({"kind": "tool_done", "max_steps": end_step, **step_record})
 
-                per_tool_cap = MAX_TOOL_RESULT_BYTES if len(executed_results) <= 2 else max(6_000, MAX_TOOL_RESULT_BYTES // max(1, (len(executed_results) + 1) // 2))
-                compact_res = _compact_tool_result_for_llm(tool_name, tool_res)
-                serialized_res = _truncate_utf8(json.dumps(compact_res, ensure_ascii=False), per_tool_cap)
+                batch_n = len(executed_results)
+                if batch_n <= 2:
+                    per_tool_cap = MAX_TOOL_RESULT_BYTES
+                elif batch_n <= 4:
+                    per_tool_cap = 10_000
+                else:
+                    per_tool_cap = 7_500
+                serialized_res = _serialize_tool_result_for_llm(tool_name, tool_res, per_tool_cap)
                 nudge = ""
                 if not ok:
                     fail_sig = (tool_name.lower(), args_preview)
@@ -1813,6 +2067,18 @@ class UniversalAgentRunner:
                 )
                 scratchpad.append(entry_txt)
                 current_batch_entries.append(entry_txt)
+
+            if had_premature_final:
+                prem_note = (
+                    "⚠ NOTE: You emitted a `final` block in the same turn as tool call(s). "
+                    "The premature `final` was discarded until the tools executed. "
+                    "Now review the real tool outputs above and provide your verified final response (or call more tools if needed)."
+                    if is_en
+                    else "⚠ NOT: Araç çağrısı ile aynı turda erken `final` gönderdin; erken `final` yok sayıldı ve önce araçlar çalıştırıldı. "
+                    "Yukarıdaki gerçek araç çıktılarını inceleyip doğrulanmış nihai yanıtını şimdi ver (veya gerekirse ek araç çağır)."
+                )
+                scratchpad.append(prem_note)
+                current_batch_entries.append(prem_note)
 
             last_batch_entries = current_batch_entries
             last_completed_step = step_idx
@@ -1847,6 +2113,7 @@ class UniversalAgentRunner:
             text=final_text or ("Agent completed the task." if is_en else "Agent görevi tamamladı."),
             thinking="\n\n".join(thinking_chunks),
             model=actual_model,
+            reported_model=reported_model,
             usage=total_usage,
             steps=steps_trace,
             backups=backups_created,
@@ -1856,4 +2123,8 @@ class UniversalAgentRunner:
             stopped_reason=stopped_reason,
             next_step=last_completed_step + 1,
             steps_executed=steps_executed,
+            failover_account_id=failover_account_id,
+            failover_from=failover_from,
+            failover_to=failover_to,
+            failover_requested_model=failover_requested_model,
         )
