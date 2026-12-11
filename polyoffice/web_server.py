@@ -195,7 +195,7 @@ def resolve_token_profile(raw_mode: str, *, prompt: str = "", effort: str = "def
         "small_talk": False,
         "effort": eff,
         "chat_max_output": 4096,
-        "agent_max_output": 4096,
+        "agent_max_output": 8192,
         "mem_bytes": 4_000,
         "hist_turns": 6,
         "hist_bytes": 5_000,
@@ -4369,7 +4369,7 @@ class StudioBackend:
             is_safe = access_mode == "safe"
             read_only_tools = bool(is_qa or is_safe)
             tok_mode = str(cfg.get("token_mode") or "default")
-            max_steps = 4 if tok_mode == "limit" else (6 if (is_qa or is_safe) else (10 if full_access else 8))
+            max_steps = 5 if tok_mode == "limit" else (8 if (is_qa or is_safe) else (16 if full_access else 12))
 
             def on_tool_ev(ev: dict):
                 if cb is None:
@@ -4410,7 +4410,9 @@ class StudioBackend:
                             detail=json.dumps(
                                 {
                                     "step": ev.get("step"),
+                                    "turn": ev.get("turn"),
                                     "max_steps": ev.get("max_steps"),
+                                    "batch_size": ev.get("batch_size"),
                                     "tool": str(ev.get("tool") or ""),
                                     "focus": str(ev.get("focus") or ""),
                                     "args_summary": str(ev.get("args_summary") or ""),
@@ -4469,7 +4471,7 @@ class StudioBackend:
                 offline_mode=(node_net in ("limit", "offline")),
                 network_mode=node_net,
                 policy_resolver=self._live_policy_snapshot,
-                max_output_tokens=4096,
+                max_output_tokens=8192,
                 start_step=1,
             )
             if res.backups:

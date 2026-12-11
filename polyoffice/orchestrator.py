@@ -43,9 +43,9 @@ from .providers.registry import ProviderRegistry
 
 MAX_TEAM_AGENTS = 12
 MAX_DAG_TASKS = 16
-MAX_CONTEXT_BYTES = 72_000
-MAX_HANDOFF_BYTES = 7_500
-MAX_QA_HANDOFF_BYTES = 1_800
+MAX_CONTEXT_BYTES = 96_000
+MAX_HANDOFF_BYTES = 14_000
+MAX_QA_HANDOFF_BYTES = 3_000
 MAX_ARTIFACT_BYTES = 256 * 1024
 _FILE_BLOCK_RE = re.compile(r"<<<FILE:\s*([^\r\n>]+?)\s*>>>\r?\n(.*?)\r?\n<<<END_FILE>>>", re.S)
 _TR_FOLD = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosucgiosu")

@@ -1435,7 +1435,8 @@
         maxSteps: 0,
       });
       st.runId = d.run_id;
-      if (d.step) st.currentStep = Number(d.step) || st.currentStep;
+      const turnNo = d.turn || d.step;
+      if (turnNo) st.currentStep = Number(turnNo) || st.currentStep;
       if (d.max_steps) st.maxSteps = Number(d.max_steps) || st.maxSteps;
       if (d.kind === 'step_start' || d.kind === 'focus') {
         if (d.focus) st.focus = String(d.focus);
@@ -1720,7 +1721,8 @@
     if (d.kind === 'tool_start') {
       const p = parseDetail();
       const focusLbl = p.focus || defaultToolFocus(p.tool);
-      if (p.step) act.currentStep = Number(p.step) || act.currentStep;
+      const turnNo = p.turn || p.step;
+      if (turnNo) act.currentStep = Number(turnNo) || act.currentStep;
       if (p.max_steps) act.maxSteps = Number(p.max_steps) || act.maxSteps;
       act.focus = focusLbl;
       const existing = act.steps.findIndex((s) => s.step === p.step && s.tool === p.tool);

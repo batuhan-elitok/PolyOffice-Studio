@@ -304,7 +304,7 @@ class ProviderRegistry:
                     ),
                 )
                 backup_secret = self.vault.get_secret(backup.id) if self.vault is not None else None
-                backup_req = dc_replace(request, account_id=backup.id, model=backup_model)
+                backup_req = dc_replace(request, account_id=backup.id, model=backup_model, session_id=None)
                 backup_consent = dc_replace(
                     consent,
                     allowed_accounts=frozenset({*consent.allowed_accounts, backup.id}),

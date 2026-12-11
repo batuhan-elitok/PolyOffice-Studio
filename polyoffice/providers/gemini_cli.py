@@ -193,7 +193,7 @@ class GeminiCliAdapter:
         guard_prefix = (
             ""
             if request.allow_native_tools
-            else "Do not run shell commands, web fetch or modify local files directly. Reply only with the requested text/JSON.\n"
+            else "Do not invoke your own built-in CLI shell, web, or file tools directly. Respond only with text/JSON (or the prompt's <<<TOOL_CALL>>> / <<<FILE:...>>> protocol blocks when requested).\n"
         )
         combined = f"{guard_prefix}{request.instruction}\n--- TASK DATA ---\n{request.prompt}"
 

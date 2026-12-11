@@ -11,6 +11,7 @@ Why model-agnostic:
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import fnmatch
 import json
@@ -35,7 +36,15 @@ from .pc_fs_tool import (
     _is_reparse_or_symlink,
     _is_sensitive_name,
 )
-from .providers.base import ProviderCancelledError, TurnEvent, TurnRequest
+from .providers.base import (
+    ProviderAuthError,
+    ProviderCancelledError,
+    ProviderError,
+    ProviderKind,
+    ProviderQuotaError,
+    TurnEvent,
+    TurnRequest,
+)
 from .providers.registry import ProviderRegistry
 from .safe_cmd_tool import run_bounded_argv, run_developer_command, run_git_readonly, validate_safe_command
 from .second_brain import BRAIN_FENCE_NOTICE, SecondBrain
@@ -45,17 +54,38 @@ _MUTATING_TOOLS = frozenset({
     "ws_write", "ws_edit", "ws_mkdir", "ws_delete",
     "fs_write", "fs_edit", "fs_mkdir", "web_download",
 })
+_READ_ONLY_BATCH_TOOLS = frozenset({
+    "ws_list", "ws_search", "ws_read",
+    "fs_roots", "fs_list", "fs_search", "fs_read",
+    "git_status", "git_diff", "git_log",
+    "brain_search", "brain_read",
+    "mcp_list_tools",
+})
+# Subscription CLIs that support stateful conversation resume (--conversation / resume / -r / --resume)
+# avoiding cold-session system prompt reload across multi-step ReAct loops.
+_SESSION_REUSE_KINDS = frozenset({
+    ProviderKind.ANTIGRAVITY_CLI,
+    ProviderKind.CODEX_CLI,
+    ProviderKind.GEMINI_CLI,
+    ProviderKind.CLAUDE_CLI,
+})
+# CLIs whose resumed turns report CUMULATIVE session token usage (require delta accounting).
+_CUMULATIVE_SESSION_USAGE_KINDS = frozenset({
+    ProviderKind.ANTIGRAVITY_CLI,
+    ProviderKind.CODEX_CLI,
+})
 
 DEFAULT_MAX_STEPS = 16
 HARD_MAX_STEPS = 60
-MAX_TOOL_RESULT_BYTES = 8_000
-MAX_SCRATCHPAD_BYTES = 26_000
+MAX_TOOLS_PER_TURN = 6
+MAX_TOOL_RESULT_BYTES = 14_000
+MAX_SCRATCHPAD_BYTES = 48_000
 
 _TOOL_BLOCK_RE = re.compile(r"<<<TOOL_CALL>>>\s*(\{.*?\})\s*<<<END_TOOL_CALL>>>", re.S)
 _TOOL_OPEN_TAG = "<<<TOOL_CALL>>>"
 _TOOL_CLOSE_TAG = "<<<END_TOOL_CALL>>>"
 _TOOL_UNCLOSED_RE = re.compile(r"<<<TOOL_CALL>>>[\s\S]*$", re.S)
-_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\{\[].*?[\}\]])\s*```", re.S)
 
 
 def strip_tool_call_blocks(text: str) -> str:
@@ -125,6 +155,13 @@ def format_tool_focus(tool_name: str, tool_args: dict | None = None, *, is_en: b
     if name == "git_readonly":
         sub = _short_q(args.get("subcommand") or args.get("cmd") or "status", 24)
         return f"Inspecting Git ({sub})" if is_en else f"Git durumunu inceliyor ({sub})"
+    if name == "git_status":
+        return f"Checking Git status ({p_arg})" if (is_en and p_arg) else ("Checking Git status" if is_en else (f"Git durumunu kontrol ediyor ({p_arg})" if p_arg else "Git durumunu kontrol ediyor"))
+    if name == "git_diff":
+        f_arg = _short_path(args.get("file"))
+        return f"Inspecting Git diff: {f_arg or p_arg or 'repo'}" if is_en else f"Git farklarını inceliyor: {f_arg or p_arg or 'repo'}"
+    if name == "git_log":
+        return "Reading recent Git commits" if is_en else "Son Git geçmişini okuyor"
     if name == "brain_search":
         if is_en:
             return f"Searching 2nd Brain: '{q_arg}'" if q_arg else "Searching 2nd Brain"
@@ -213,6 +250,48 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     return raw[:max_bytes].decode("utf-8", "ignore").rstrip() + "\n…[kırpıldı]"
 
 
+def _compact_tool_result_for_llm(tool_name: str, tool_res: dict) -> dict:
+    """Strip repetitive path prefixes & verbose entry boilerplate before feeding results back to the LLM.
+
+    Cuts `fs_list` / `ws_list` / `fs_search` observation bytes by 3-6x without losing any filename,
+    size, directory structure, or line-number evidence.
+    """
+    if not isinstance(tool_res, dict):
+        return {}
+    t = (tool_name or "").strip().lower()
+    if t in ("fs_list", "ws_list") and isinstance(tool_res.get("entries"), list):
+        compact_entries = []
+        for e in tool_res["entries"]:
+            if not isinstance(e, dict):
+                compact_entries.append(e)
+                continue
+            name = str(e.get("name") or e.get("path") or "")
+            if e.get("is_dir"):
+                compact_entries.append(f"{name}/")
+            else:
+                sz = e.get("bytes")
+                compact_entries.append(f"{name} ({sz}B)" if isinstance(sz, int) and sz > 0 else name)
+        out = {k: v for k, v in tool_res.items() if k != "entries"}
+        out["entries"] = compact_entries
+        return out
+    if t == "fs_search" and isinstance(tool_res.get("hits"), list) and tool_res.get("path"):
+        base = str(tool_res["path"]).rstrip("\\/")
+        base_fwd = base.replace("\\", "/")
+        compact_hits = []
+        for h in tool_res["hits"]:
+            if not isinstance(h, dict):
+                compact_hits.append(h)
+                continue
+            hp = str(h.get("path") or "").replace("\\", "/")
+            if hp.lower().startswith(base_fwd.lower() + "/"):
+                hp = hp[len(base_fwd) + 1 :]
+            compact_hits.append({"file": hp, "line": h.get("line", 0), "match": h.get("match", "")})
+        out = {k: v for k, v in tool_res.items() if k != "hits"}
+        out["hits"] = compact_hits
+        return out
+    return tool_res
+
+
 _WIN_PATH_STRING_RE = re.compile(r'"([A-Za-z]:\\[^"\r\n]*)"')
 
 
@@ -228,45 +307,75 @@ def _escape_windows_drive_paths(cand: str) -> str:
     return _WIN_PATH_STRING_RE.sub(_fix_match, cand)
 
 
-def parse_tool_call(text: str) -> dict | None:
-    """Extract a single structured tool call `{"tool": str, "args": dict}` if present."""
-    raw = (text or "").strip()
-    if not raw:
-        return None
-    candidates: list[str] = []
-    m = _TOOL_BLOCK_RE.search(raw)
-    if m:
-        candidates.append(m.group(1).strip())
-    else:
-        # Fallback for smaller local models that wrap the JSON object in ```json ... ``` or emit bare JSON
-        fm = _JSON_FENCE_RE.search(raw)
-        if fm and len(raw) < 4000:
-            candidates.append(fm.group(1).strip())
-        elif raw.startswith("{") and raw.endswith("}") and len(raw) < 4000:
-            candidates.append(raw)
-
-    for cand in candidates:
-        obj = None
-        # First normalize unescaped Windows drive paths (e.g. C:\new_proj, D:\test, C:\users)
-        pre_fixed = _escape_windows_drive_paths(cand)
-        for attempt_str in (pre_fixed, cand):
+def _parse_tool_json_object(cand: str) -> list[dict]:
+    """Parse one JSON object or JSON array of tool call dicts with Windows path escaping."""
+    obj = None
+    pre_fixed = _escape_windows_drive_paths(cand)
+    for attempt_str in (pre_fixed, cand):
+        try:
+            obj = json.loads(attempt_str)
+            break
+        except ValueError:
             try:
-                obj = json.loads(attempt_str)
+                fixed = re.sub(r'\\(?![\\"/bfnrtu])', r"\\\\", attempt_str)
+                obj = json.loads(fixed)
                 break
             except ValueError:
-                try:
-                    fixed = re.sub(r'\\(?![\\"/bfnrtu])', r"\\\\", attempt_str)
-                    obj = json.loads(fixed)
-                    break
-                except ValueError:
-                    continue
-        if isinstance(obj, dict) and isinstance(obj.get("tool"), str) and obj["tool"].strip():
-            args = obj.get("args")
+                continue
+    items = obj if isinstance(obj, list) else ([obj] if isinstance(obj, dict) else [])
+    out: list[dict] = []
+    for item in items:
+        if isinstance(item, dict) and isinstance(item.get("tool"), str) and item["tool"].strip():
+            args = item.get("args")
             if args is None:
                 args = {}
             if isinstance(args, dict):
-                return {"tool": obj["tool"].strip(), "args": args}
-    return None
+                out.append({"tool": item["tool"].strip(), "args": args})
+    return out
+
+
+def parse_tool_calls(text: str, *, max_calls: int = MAX_TOOLS_PER_TURN) -> list[dict]:
+    """Extract 1..N structured tool calls `{"tool": str, "args": dict}` emitted in a single turn.
+
+    Supports consecutive `<<<TOOL_CALL>>>...<<<END_TOOL_CALL>>>` blocks (enabling parallel
+    read-only batching like Antigravity/Codex), with fallback for smaller local models that
+    emit a fenced or bare JSON object/array.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    cap = max(1, int(max_calls or MAX_TOOLS_PER_TURN))
+    results: list[dict] = []
+
+    block_matches = list(_TOOL_BLOCK_RE.finditer(raw))
+    if block_matches:
+        for m in block_matches:
+            for parsed in _parse_tool_json_object(m.group(1).strip()):
+                results.append(parsed)
+                if len(results) >= cap:
+                    return results
+        return results
+
+    # Fallback for smaller local models that wrap the JSON object/array in ```json ... ``` or emit bare JSON
+    candidates: list[str] = []
+    for fm in _JSON_FENCE_RE.finditer(raw):
+        if len(raw) < 6000:
+            candidates.append(fm.group(1).strip())
+    if not candidates and ((raw.startswith("{") and raw.endswith("}")) or (raw.startswith("[") and raw.endswith("]"))) and len(raw) < 6000:
+        candidates.append(raw)
+
+    for cand in candidates:
+        for parsed in _parse_tool_json_object(cand):
+            results.append(parsed)
+            if len(results) >= cap:
+                return results
+    return results
+
+
+def parse_tool_call(text: str) -> dict | None:
+    """Extract the first structured tool call `{"tool": str, "args": dict}` if present."""
+    calls = parse_tool_calls(text, max_calls=1)
+    return calls[0] if calls else None
 
 
 @dataclass
@@ -468,7 +577,8 @@ class AgentToolRegistry:
             )
             return (
                 "## AVAILABLE TOOLS (PolyOffice Universal Agent Protocol)\n"
-                "To invoke a tool, output ONLY the following block (one tool per step):\n"
+                f"To invoke tools, emit 1 to {MAX_TOOLS_PER_TURN} consecutive blocks in a SINGLE turn "
+                "(read-only calls in a batch run in parallel — batching reads/searches is much faster and uses far fewer tokens):\n"
                 "<<<TOOL_CALL>>>\n"
                 '{"tool":"tool_name","args":{...}}\n'
                 "<<<END_TOOL_CALL>>>\n"
@@ -477,7 +587,7 @@ class AgentToolRegistry:
                 + '7. `fs_roots` — args: `{}` — List allowlisted external PC folders.\n'
                 '8. `fs_list` — args: `{"path":"<folder>","max_entries":80}` — List external folder contents.\n'
                 '9. `fs_search` — args: `{"path":"<folder>","query":"<text>","glob":"*"}` — Search files & text.\n'
-                '10. `fs_read` — args: `{"path":"<file>","start_line":1,"end_line":220}` — Read external file lines.\n'
+                '10. `fs_read` — args: `{"path":"<file>","start_line":1,"end_line":250}` — Read external file lines (up to 400 lines/call).\n'
                 + fs_mut_en
                 + cmd_line_en
                 + '15. `git_status` — args: `{"path":"workspace|<allowed_dir>"}` — Read-only git branch & changed files status.\n'
@@ -488,12 +598,14 @@ class AgentToolRegistry:
                 + brain_lines
                 + f"External PC Access Scope:\n{roots_lines}\n"
                 + f"Active Project: {project}\n\n"
-                + "Rules:\n"
-                "- When inspecting or building files in the project, use `ws_list`/`ws_search`/`ws_read` (and `ws_write`/`ws_edit` if permitted) directly!\n"
-                "- After editing code, run `cmd_run` (e.g. `python -m unittest` or `node --check`) to verify your changes actually work!\n"
-                "- Always read an existing file (`ws_read`/`fs_read`) before editing it.\n"
-                "- Never touch credentials or system files.\n"
-                "- When finished, reply WITHOUT `<<<TOOL_CALL>>>` in crisp, clear English Markdown summarizing what you verified or changed."
+                + "Engineering & Evidence Rules:\n"
+                f"- BATCH independent read/search calls (up to {MAX_TOOLS_PER_TURN} `<<<TOOL_CALL>>>` blocks in one turn) instead of burning one turn per file!\n"
+                "- Prefer `ws_list`/`ws_search`/`ws_read` and `fs_list`/`fs_search`/`fs_read` for codebase inspection; use `cmd_run` for running tests, builds, or syntax checks rather than giant one-line `python -c` grep scripts.\n"
+                "- NEVER report a bug, security issue (`shell=True`, `0.0.0.0`, XSS, SQLi, missing tests/CI/CSRF) from a raw keyword count alone! Always read the exact surrounding lines with `fs_read`/`ws_read` first to confirm it is not a comment, docstring, test fixture, or defensive guard.\n"
+                "- After editing code, run `cmd_run` (e.g. `python -m unittest` or `node --check`) to verify your changes actually work.\n"
+                "- Always read an existing file (`ws_read`/`fs_read`) before editing it. Never touch credentials or system files.\n"
+                "- Efficiency: Aim to complete most audit/analysis tasks in 2-4 focused turns; once key findings are verified with `file:line` evidence, reply immediately instead of running extra exploratory rounds.\n"
+                "- When finished, reply WITHOUT `<<<TOOL_CALL>>>` in crisp, verified English Markdown citing exact `file:line` evidence."
             )
 
         web_line_tr = (
@@ -546,7 +658,8 @@ class AgentToolRegistry:
         )
         return (
             "## KULLANABİLECEĞİN ARAÇLAR (PolyOffice Evrensel Agent Protokolü)\n"
-            "Bir araç çalıştırmak istediğinde YALNIZCA aşağıdaki bloğu döndür (tek adımda tek araç):\n"
+            f"Araç çağırmak için tek adımda 1 ile {MAX_TOOLS_PER_TURN} arası bağımsız bloğu art arda döndürebilirsin "
+            "(salt-okunur çağrılar aynı anda paralel çalışır — dosya okuma ve aramaları toplu göndermek çok daha hızlıdır ve çok daha az token harcar):\n"
             "<<<TOOL_CALL>>>\n"
             '{"tool":"arac_adi","args":{...}}\n'
             "<<<END_TOOL_CALL>>>\n"
@@ -555,7 +668,7 @@ class AgentToolRegistry:
             + '7. `fs_roots` — args: `{}` — İzinli harici PC klasörlerini listele.\n'
             '8. `fs_list` — args: `{"path":"<klasör>","max_entries":80}` — Harici klasör içeriğini listele.\n'
             '9. `fs_search` — args: `{"path":"<klasör>","query":"<metin>","glob":"*"}` — Dosya adı ve içerik ara.\n'
-            '10. `fs_read` — args: `{"path":"<dosya>","start_line":1,"end_line":220}` — Harici dosyadan satır oku.\n'
+            '10. `fs_read` — args: `{"path":"<dosya>","start_line":1,"end_line":250}` — Harici dosyadan satır oku (çağrı başına en fazla 400 satır).\n'
             + fs_mut_tr
             + cmd_line_tr
             + '15. `git_status` — args: `{"path":"workspace|<izinli_klasör>"}` — Salt-okunur Git dal ve değişen dosya durumu.\n'
@@ -566,12 +679,14 @@ class AgentToolRegistry:
             + brain_lines_tr
             + f"Harici PC Erişim Kapsamı:\n{roots_lines}\n"
             + f"Aktif Proje: {project}\n\n"
-            + "Kurallar:\n"
-            "- Aktif projede inceleme veya geliştirme yaparken doğrudan `ws_list`, `ws_search`, `ws_read` (ve yetkin varsa `ws_write`, `ws_edit`) araçlarını kullan.\n"
+            + "Mühendislik ve Doğrulama Kuralları:\n"
+            f"- Bağımsız okuma/arama çağrılarını tek seferde TOPLU gönder (tek adımda {MAX_TOOLS_PER_TURN} adede kadar `<<<TOOL_CALL>>>` bloğu) — her dosya için ayrı tur harcama!\n"
+            "- Kod tabanını incelerken karmaşık tek satırlık `python -c` grep betikleri yazmak yerine doğrudan `ws_list`/`ws_search`/`ws_read` veya `fs_list`/`fs_search`/`fs_read` araçlarını kullan; `cmd_run`'ı gerçek test, derleme ve çalışma zamanı doğrulaması için ayır.\n"
+            "- Yalnızca ham anahtar kelime sayımına bakarak ASLA hata veya güvenlik açığı (`shell=True`, `0.0.0.0`, XSS, SQL enjeksiyonu, eksik test/CI/CSRF) raporlama! Önce ilgili satırların çevresini `fs_read`/`ws_read` ile okuyup bunun bir yorum satırı, test örneği veya koruyucu engel (allowlist/blocklist) olmadığını doğrula.\n"
             "- Kod yazdıktan veya düzenledikten sonra mümkünse `cmd_run` ile test/sözdizimi doğrulaması yapıp sonucunu gerçek kanıtla raporla.\n"
-            "- Mevcut bir dosyayı düzenlemeden önce mutlaka `ws_read` veya `fs_read` ile güncel içeriğini oku.\n"
-            "- Sistem ve şifre kasası dosyalarına dokunma.\n"
-            "- Görev tamamlandığında `<<<TOOL_CALL>>>` bloğu OLMADAN, bulgularını/değişikliklerini net Türkçe Markdown ile raporla."
+            "- Mevcut bir dosyayı düzenlemeden önce mutlaka `ws_read` veya `fs_read` ile güncel içeriğini oku. Sistem ve şifre kasası dosyalarına dokunma.\n"
+            "- Verimlilik: İnceleme/analiz görevlerini mümkünse 2–4 odaklı turda tamamla; kritik bulguları `dosya:satır` kanıtıyla doğruladığında ekstra keşif turları açmadan hemen nihai yanıtını ver.\n"
+            "- Görev tamamlandığında `<<<TOOL_CALL>>>` bloğu OLMADAN, doğruladığın `dosya:satır` kanıtlarıyla net Türkçe Markdown yanıt ver."
         )
 
     def _resolve_exec_dir(
@@ -740,9 +855,9 @@ class AgentToolRegistry:
                 lines = text.splitlines()
                 total = len(lines)
                 s_ln = max(1, int(a.get("start_line") or 1))
-                e_ln = min(total, max(s_ln, int(a.get("end_line") or (s_ln + 219))))
-                if e_ln - s_ln > 300:
-                    e_ln = s_ln + 300
+                e_ln = min(total, max(s_ln, int(a.get("end_line") or (s_ln + 249))))
+                if e_ln - s_ln > 400:
+                    e_ln = s_ln + 400
                 excerpt = "\n".join(f"{i}: {lines[i - 1]}" for i in range(s_ln, e_ln + 1)) if total else ""
                 if excerpt:
                     reject_credentials(excerpt)
@@ -1274,29 +1389,38 @@ class UniversalAgentRunner:
         end_step = eff_start_step + limit - 1
         last_completed_step = eff_start_step - 1
         steps_executed = 0
+        tool_seq = max((int(s.get("step") or 0) for s in steps_trace), default=eff_start_step - 1)
+
+        # Conversation continuity across ReAct turns for stateful subscription CLIs
+        can_reuse_session = account.kind in _SESSION_REUSE_KINDS
+        active_session_id = ""
+        prev_session_usage: dict[str, int] = {}
+        last_batch_entries: list[str] = []
+
+        def _paused_or_cancelled_text(reason: str) -> str:
+            if steps_trace:
+                hdr = (
+                    ("Agent paused. Click **Resume** to continue right from this step or **Close** to finish." if reason == "paused" else "Agent stopped and closed by user. Completed steps:")
+                    if is_en
+                    else ("Agent duraklatıldı. Kaldığı yerden **Devam Et** veya görevi **Kapat** butonlarını kullanabilirsin. Tamamlanan adımlar:" if reason == "paused" else "Agent kullanıcı tarafından bitirilip kapatıldı. Tamamlanan adımlar:")
+                )
+                return hdr + "\n\n" + "\n".join(f"- **#{s['step']} (`{s['tool']}`):** {s['summary']}" for s in steps_trace)
+            return (
+                ("Agent paused." if reason == "paused" else "Agent stopped by user.")
+                if is_en
+                else ("Agent duraklatıldı." if reason == "paused" else "Agent çalışması kullanıcı tarafından durduruldu.")
+            )
 
         for step_idx in range(eff_start_step, end_step + 1):
             if pause_ev.is_set() or cancel_ev.is_set():
                 stopped_reason = "paused" if pause_ev.is_set() else "cancelled"
-                if steps_trace:
-                    hdr = (
-                        ("Agent paused. You can resume right from here or close the task." if stopped_reason == "paused" else "Agent stopped and closed by user.")
-                        if is_en
-                        else ("Agent duraklatıldı. Kaldığı yerden devam edebilir veya görevi kapatabilirsin." if stopped_reason == "paused" else "Agent kullanıcı tarafından bitirilip kapatıldı.")
-                    )
-                    final_text = hdr + "\n\n" + "\n".join(f"- **#{s['step']} (`{s['tool']}`):** {s['summary']}" for s in steps_trace)
-                else:
-                    final_text = (
-                        ("Agent paused." if stopped_reason == "paused" else "Agent stopped.")
-                        if is_en
-                        else ("Agent duraklatıldı." if stopped_reason == "paused" else "Agent kullanıcı tarafından durduruldu.")
-                    )
+                final_text = _paused_or_cancelled_text(stopped_reason)
                 break
 
-            prompt_parts = [f"Proje: {project}"]
+            prompt_parts = [f"Project: {project}" if is_en else f"Proje: {project}"]
             if base_context:
                 prompt_parts.append(base_context)
-            prompt_parts.append(f"### KULLANICI GÖREVİ\n{user_prompt}")
+            prompt_parts.append((f"### USER TASK\n{user_prompt}") if is_en else (f"### KULLANICI GÖREVİ\n{user_prompt}"))
             if scratchpad:
                 history_txt = "\n\n".join(scratchpad)
                 if len(history_txt.encode("utf-8")) > MAX_SCRATCHPAD_BYTES:
@@ -1310,51 +1434,112 @@ class UniversalAgentRunner:
                         kept.append(entry)
                         used += eb
                     history_txt = "\n\n".join(reversed(kept))
-                prompt_parts.append(
-                    f"### ÖNCEKİ AGENT ADIMLARI VE ARAÇ ÇIKTILARI (Adım {step_idx}/{limit})\n{history_txt}\n\n"
-                    "Yukarıdaki araç sonuçlarına göre sıradaki tek araç çağrısını yap veya görev tamamlandıysa "
-                    "araç bloğu OLMADAN nihai Türkçe yanıtını ver."
-                )
+                if is_en:
+                    prompt_parts.append(
+                        f"### PREVIOUS AGENT STEPS & TOOL OUTPUTS (Turn {step_idx}/{end_step})\n{history_txt}\n\n"
+                        f"Based on the tool results above, either emit 1..{MAX_TOOLS_PER_TURN} `<<<TOOL_CALL>>>` blocks "
+                        "for the next batch of actions, or — if verified and ready — return the final English Markdown "
+                        "answer WITHOUT any `<<<TOOL_CALL>>>` blocks."
+                    )
+                else:
+                    prompt_parts.append(
+                        f"### ÖNCEKİ AGENT ADIMLARI VE ARAÇ ÇIKTILARI (Tur {step_idx}/{end_step})\n{history_txt}\n\n"
+                        f"Yukarıdaki araç sonuçlarına göre sıradaki 1..{MAX_TOOLS_PER_TURN} `<<<TOOL_CALL>>>` çağrısını "
+                        "toplu yap veya kanıtların tamamsa araç bloğu OLMADAN nihai Türkçe Markdown yanıtını ver."
+                    )
 
-            step_prompt = "\n\n".join(prompt_parts)
-            reject_credentials(step_prompt)
+            full_step_prompt = "\n\n".join(prompt_parts)
+            reject_credentials(full_step_prompt)
+
+            # Reuse stateful CLI conversation on Turn 2+ to avoid paying cold-start prompt overhead every step
+            use_session = bool(can_reuse_session and active_session_id and last_batch_entries)
+            if use_session:
+                batch_txt = "\n\n".join(last_batch_entries)
+                if len(batch_txt.encode("utf-8")) > MAX_SCRATCHPAD_BYTES:
+                    batch_txt = _truncate_utf8(batch_txt, MAX_SCRATCHPAD_BYTES)
+                if is_en:
+                    req_instruction = (
+                        f"Continue the ongoing PolyOffice Agent task (Turn {step_idx}/{end_step}). "
+                        f"You may batch up to {MAX_TOOLS_PER_TURN} independent `<<<TOOL_CALL>>>` blocks in one turn, "
+                        "or give your final verified answer without `<<<TOOL_CALL>>>`."
+                    )
+                    req_prompt = (
+                        f"### LATEST TOOL RESULTS (Turn {step_idx - 1})\n{batch_txt}\n\n"
+                        "Inspect these results carefully. Emit your next `<<<TOOL_CALL>>>` batch if more verification/edits "
+                        "are needed, or deliver your final verified Markdown response without `<<<TOOL_CALL>>>`."
+                    )
+                else:
+                    req_instruction = (
+                        f"Devam eden PolyOffice Agent görevini sürdür (Tur {step_idx}/{end_step}). "
+                        f"Gerekirse tek turda {MAX_TOOLS_PER_TURN} adede kadar bağımsız `<<<TOOL_CALL>>>` bloğunu toplu çağır "
+                        "veya bulguların doğrulandıysa `<<<TOOL_CALL>>>` OLMADAN nihai yanıtını ver."
+                    )
+                    req_prompt = (
+                        f"### SON ARAÇ ÇIKTILARI (Tur {step_idx - 1})\n{batch_txt}\n\n"
+                        "Yukarıdaki sonuçlara göre sıradaki `<<<TOOL_CALL>>>` çağrılarını (toplu) yap veya görev tamamlandıysa "
+                        "`<<<TOOL_CALL>>>` OLMADAN doğrulamalı Türkçe Markdown yanıtını ver."
+                    )
+                reject_credentials(req_prompt)
+                req_session_id = active_session_id
+            else:
+                req_instruction = instruction
+                req_prompt = full_step_prompt
+                req_session_id = None
 
             step_focus = (
                 (f"Step {step_idx}/{end_step}: Analyzing task & deciding next action…" if step_idx == eff_start_step else f"Step {step_idx}/{end_step}: Reviewing tool output & continuing…")
                 if is_en
-                else (f"Adım {step_idx}/{end_step}: Görev inceleniyor ve sıradaki adım planlanıyor…" if step_idx == eff_start_step else f"Adım {step_idx}/{end_step}: Araç sonucu değerlendiriliyor…")
+                else (f"Adım {step_idx}/{end_step}: Görev inceleniyor ve sıradaki adım planlanıyor…" if step_idx == eff_start_step else f"Adım {step_idx}/{end_step}: Araç sonuçları değerlendiriliyor…")
             )
             emit({"kind": "step_start", "step": step_idx, "max_steps": end_step, "focus": step_focus})
 
-            stream_filter = _ToolProtocolStreamFilter(
-                on_visible=lambda vis: emit({"kind": "text_delta", "step": step_idx, "text": vis}),
-                on_tool_building=lambda: emit(
-                    {
-                        "kind": "focus",
-                        "step": step_idx,
-                        "max_steps": end_step,
-                        "focus": "Preparing tool action…" if is_en else "Araç çağrısı hazırlanıyor…",
-                    }
-                ),
-            )
+            def _make_turn_hooks():
+                sf = _ToolProtocolStreamFilter(
+                    on_visible=lambda vis: emit({"kind": "text_delta", "step": step_idx, "text": vis}),
+                    on_tool_building=lambda: emit(
+                        {
+                            "kind": "focus",
+                            "step": step_idx,
+                            "max_steps": end_step,
+                            "focus": "Preparing tool actions…" if is_en else "Araç çağrıları hazırlanıyor…",
+                        }
+                    ),
+                )
 
-            def on_turn_ev(ev: TurnEvent):
-                if ev.kind == "thinking_delta" and ev.text:
-                    emit({"kind": "thinking_delta", "step": step_idx, "text": ev.text})
-                elif ev.kind == "text_delta" and ev.text:
-                    stream_filter.feed(ev.text)
+                def _on_ev(ev: TurnEvent):
+                    if ev.kind == "thinking_delta" and ev.text:
+                        emit({"kind": "thinking_delta", "step": step_idx, "text": ev.text})
+                    elif ev.kind == "text_delta" and ev.text:
+                        sf.feed(ev.text)
 
+                return sf, _on_ev
+
+            stream_filter, on_turn_ev = _make_turn_hooks()
+            out_cap = max(512, min(16384, int(max_output_tokens or 8192)))
+            used_session_id = req_session_id or ""
             req = TurnRequest(
                 account_id=account.id,
                 model=model,
                 effort=effort,
-                instruction=instruction,
-                prompt=step_prompt,
-                max_output_tokens=max(512, min(8192, int(max_output_tokens or 4096))),
+                instruction=req_instruction,
+                prompt=req_prompt,
+                session_id=req_session_id,
+                max_output_tokens=out_cap,
                 allow_native_tools=False,
-                metadata={"kind": "universal_agent", "project": project, "run_id": rid, "step": step_idx},
+                metadata={
+                    "kind": "universal_agent",
+                    "project": project,
+                    "run_id": rid,
+                    "step": step_idx,
+                    "persist_session": bool(can_reuse_session and limit > 1),
+                },
                 attachments=attachments if step_idx == eff_start_step else (),
             )
+            exec_extra: dict = {}
+            if use_session:
+                code_obj = getattr(self.registry.execute_turn, "__code__", None)
+                if code_obj is None or "auto_failover" in code_obj.co_varnames:
+                    exec_extra["auto_failover"] = False
             try:
                 res = self.registry.execute_turn(
                     req,
@@ -1363,50 +1548,98 @@ class UniversalAgentRunner:
                     step_id=(f"{step_prefix}:s{step_idx}" if step_prefix else f"s{step_idx}"),
                     on_event=on_turn_ev,
                     cancel_event=cancel_ev,
+                    **exec_extra,
                 )
             except ProviderCancelledError:
                 stopped_reason = "paused" if pause_ev.is_set() else "cancelled"
-                if steps_trace:
-                    hdr = (
-                        ("Agent paused. Click **Resume** to continue right from this step or **Close** to finish." if stopped_reason == "paused" else "Agent stopped and closed by user. Completed steps:")
-                        if is_en
-                        else ("Agent duraklatıldı. Kaldığı yerden **Devam Et** veya görevi **Kapat** butonlarını kullanabilirsin. Tamamlanan adımlar:" if stopped_reason == "paused" else "Agent kullanıcı tarafından bitirilip kapatıldı. Tamamlanan adımlar:")
-                    )
-                    final_text = hdr + "\n\n" + "\n".join(f"- **#{s['step']} (`{s['tool']}`):** {s['summary']}" for s in steps_trace)
-                else:
-                    final_text = (
-                        ("Agent paused before completing a step." if stopped_reason == "paused" else "Agent stopped by user.")
-                        if is_en
-                        else ("Agent henüz adım tamamlanmadan duraklatıldı." if stopped_reason == "paused" else "Agent çalışması kullanıcı tarafından durduruldu.")
-                    )
+                final_text = _paused_or_cancelled_text(stopped_reason)
                 break
+            except ProviderError as exc:
+                # If a resumed CLI session fails (expired, quota hit -> failover needs full history, etc.),
+                # cleanly fall back ONCE to a stateless turn with the complete instruction & scratchpad!
+                if use_session and not isinstance(exc, ProviderAuthError):
+                    active_session_id = ""
+                    prev_session_usage = {}
+                    used_session_id = ""
+                    emit({"kind": "step_reset", "step": step_idx, "max_steps": end_step})
+                    stream_filter, on_turn_ev = _make_turn_hooks()
+                    fallback_req = TurnRequest(
+                        account_id=account.id,
+                        model=model,
+                        effort=effort,
+                        instruction=instruction,
+                        prompt=full_step_prompt,
+                        session_id=None,
+                        max_output_tokens=out_cap,
+                        allow_native_tools=False,
+                        metadata={"kind": "universal_agent", "project": project, "run_id": rid, "step": step_idx, "session_fallback": True},
+                        attachments=(),
+                    )
+                    try:
+                        res = self.registry.execute_turn(
+                            fallback_req,
+                            consent,
+                            job_id=(budget_job_id or rid),
+                            step_id=(f"{step_prefix}:s{step_idx}:fb" if step_prefix else f"s{step_idx}:fb"),
+                            on_event=on_turn_ev,
+                            cancel_event=cancel_ev,
+                        )
+                    except ProviderCancelledError:
+                        stopped_reason = "paused" if pause_ev.is_set() else "cancelled"
+                        final_text = _paused_or_cancelled_text(stopped_reason)
+                        break
+                else:
+                    raise
+
             stream_filter.flush()
             actual_model = res.model or actual_model
             if res.thinking:
                 thinking_chunks.append(f"[Adım {step_idx}]\n{res.thinking}")
-            for k in total_usage:
-                v = (res.usage or {}).get(k)
-                if isinstance(v, int):
-                    total_usage[k] += v
 
-            call = parse_tool_call(res.text)
-            if call is None:
+            did_failover = bool((res.diagnostics or {}).get("failover_account_id"))
+            # Antigravity CLI (--conversation) & Codex CLI (exec resume) report cumulative session usage;
+            # compute positive deltas so multi-turn token totals are never double-counted.
+            if (
+                used_session_id
+                and not did_failover
+                and account.kind in _CUMULATIVE_SESSION_USAGE_KINDS
+                and (not res.session_id or res.session_id == used_session_id)
+            ):
+                for k in total_usage:
+                    v = (res.usage or {}).get(k)
+                    if isinstance(v, int):
+                        prev_v = prev_session_usage.get(k, 0)
+                        delta = (v - prev_v) if v >= prev_v else v
+                        total_usage[k] += max(0, delta)
+                        prev_session_usage[k] = v
+                if res.session_id:
+                    active_session_id = res.session_id
+            else:
+                for k in total_usage:
+                    v = (res.usage or {}).get(k)
+                    if isinstance(v, int):
+                        total_usage[k] += v
+                if can_reuse_session and res.session_id and not did_failover:
+                    active_session_id = res.session_id
+                    prev_session_usage = {k: int((res.usage or {}).get(k) or 0) for k in total_usage}
+                elif did_failover:
+                    active_session_id = ""
+                    prev_session_usage = {}
+
+            calls = parse_tool_calls(res.text, max_calls=MAX_TOOLS_PER_TURN)
+            if not calls:
                 final_text = strip_tool_call_blocks(res.text).strip()
                 stopped_reason = "completed"
                 break
 
-            tool_name = call["tool"]
-            tool_args = call["args"]
-            if tool_name.lower() == "final":
-                final_text = strip_tool_call_blocks(str(tool_args.get("answer") or tool_args.get("text") or res.text)).strip()
+            final_call = next((c for c in calls if c["tool"].lower() == "final"), None)
+            if final_call is not None:
+                fargs = final_call["args"]
+                final_text = strip_tool_call_blocks(str(fargs.get("answer") or fargs.get("text") or res.text)).strip()
                 stopped_reason = "completed"
                 break
 
-            args_preview = _truncate_utf8(json.dumps(tool_args, ensure_ascii=False), 220)
-            tool_focus = format_tool_focus(tool_name, tool_args, is_en=is_en)
-            emit({"kind": "tool_start", "step": step_idx, "max_steps": end_step, "tool": tool_name, "focus": tool_focus, "args_summary": args_preview})
-
-            # Re-evaluate live policy before EVERY tool call (monotonically narrows if user tightened access mid-run!)
+            # Re-evaluate live policy before EVERY batch (monotonically narrows if user tightened access mid-run!)
             step_full = full_access
             step_net = str(network_mode or ("offline" if offline_mode else "default")).strip().lower()
             step_offline = offline_mode or (step_net in ("limit", "offline"))
@@ -1435,103 +1668,175 @@ class UniversalAgentRunner:
                 except Exception:
                     pass
 
-            t_tool0 = time.monotonic()
-            ok, tool_res, human_summary = self.tools.execute(
-                tool_name,
-                tool_args,
-                project=project,
-                run_id=rid,
-                model=actual_model,
-                account_label=account.label,
-                use_brain=use_brain,
-                allow_web=step_allow_web,
-                allow_cmd=step_allow_cmd,
-                allowed_root_ids=step_roots,
-                full_access=step_full,
-                read_only_tools=read_only_tools,
-                offline_mode=step_offline,
-                network_mode=step_net,
-                cancel_event=cancel_ev,
-            )
-            measured_ms = int((time.monotonic() - t_tool0) * 1000)
-
-            step_record = {
-                "step": step_idx,
-                "tool": tool_name,
-                "focus": tool_focus,
-                "args_summary": args_preview,
-                "ok": ok,
-                "summary": human_summary,
-                "backup_id": tool_res.get("backup_id", ""),
-                "path": tool_res.get("path", ""),
-                "workspace_path": tool_res.get("workspace_path", ""),
-                "diff": (tool_res.get("diff") or "")[:3000],
-                "isolation_backend": str(tool_res.get("isolation_backend") or ""),
-                "isolated": tool_res.get("isolated") if "isolated" in tool_res else None,
-                "returncode": tool_res.get("returncode") if "returncode" in tool_res else None,
-                "duration_ms": tool_res.get("duration_ms") if "duration_ms" in tool_res else measured_ms,
-                "stdout_preview": str(tool_res.get("stdout") or "")[:600],
-            }
-            steps_trace.append(step_record)
-            last_completed_step = step_idx
-            steps_executed += 1
-
-            if ok and tool_res.get("workspace_path"):
-                wp = str(tool_res["workspace_path"])
-                if wp not in workspace_files:
-                    workspace_files.append(wp)
-
-            if ok and tool_res.get("backup_id"):
-                backups_created.append(
+            prepared_calls: list[dict] = []
+            for call in calls:
+                tool_seq += 1
+                t_name = call["tool"]
+                t_args = call["args"]
+                a_prev = _truncate_utf8(json.dumps(t_args, ensure_ascii=False), 220)
+                t_focus = format_tool_focus(t_name, t_args, is_en=is_en)
+                prepared_calls.append(
                     {
-                        "backup_id": tool_res["backup_id"],
-                        "path": tool_res.get("workspace_path") or tool_res.get("path", ""),
-                        "workspace_path": tool_res.get("workspace_path", ""),
-                        "op": tool_res.get("op", tool_name),
-                        "diff": (tool_res.get("diff") or "")[:4000],
+                        "seq": tool_seq,
+                        "tool": t_name,
+                        "args": t_args,
+                        "args_preview": a_prev,
+                        "focus": t_focus,
                     }
                 )
-            if ok and tool_name.lower() == "brain_save" and tool_res.get("id"):
-                brain_saved.append(tool_res)
+                emit(
+                    {
+                        "kind": "tool_start",
+                        "step": tool_seq,
+                        "turn": step_idx,
+                        "max_steps": end_step,
+                        "batch_size": len(calls),
+                        "tool": t_name,
+                        "focus": t_focus,
+                        "args_summary": a_prev,
+                    }
+                )
 
-            emit({"kind": "tool_done", **step_record})
+            def _exec_one(item: dict) -> tuple[bool, dict, str, int]:
+                t0 = time.monotonic()
+                ok_i, res_i, sum_i = self.tools.execute(
+                    item["tool"],
+                    item["args"],
+                    project=project,
+                    run_id=rid,
+                    model=actual_model,
+                    account_label=account.label,
+                    use_brain=use_brain,
+                    allow_web=step_allow_web,
+                    allow_cmd=step_allow_cmd,
+                    allowed_root_ids=step_roots,
+                    full_access=step_full,
+                    read_only_tools=read_only_tools,
+                    offline_mode=step_offline,
+                    network_mode=step_net,
+                    cancel_event=cancel_ev,
+                )
+                return ok_i, res_i, sum_i, int((time.monotonic() - t0) * 1000)
+
+            all_readonly_batch = len(prepared_calls) > 1 and all(
+                p["tool"].lower() in _READ_ONLY_BATCH_TOOLS for p in prepared_calls
+            )
+            executed_results: list[tuple[dict, bool, dict, str, int]] = []
+            interrupted_mid_batch = False
+            if all_readonly_batch:
+                with ThreadPoolExecutor(max_workers=min(MAX_TOOLS_PER_TURN, len(prepared_calls))) as pool:
+                    futures = [pool.submit(_exec_one, item) for item in prepared_calls]
+                    for item, fut in zip(prepared_calls, futures):
+                        ok_i, res_i, sum_i, ms_i = fut.result()
+                        executed_results.append((item, ok_i, res_i, sum_i, ms_i))
+            else:
+                for item in prepared_calls:
+                    if pause_ev.is_set() or cancel_ev.is_set():
+                        interrupted_mid_batch = True
+                        break
+                    ok_i, res_i, sum_i, ms_i = _exec_one(item)
+                    executed_results.append((item, ok_i, res_i, sum_i, ms_i))
+
+            current_batch_entries: list[str] = []
+            abort_repeated_tool: tuple[str, str] | None = None
+            for item, ok, tool_res, human_summary, measured_ms in executed_results:
+                tool_name = item["tool"]
+                args_preview = item["args_preview"]
+                tool_focus = item["focus"]
+                seq_no = item["seq"]
+
+                step_record = {
+                    "step": seq_no,
+                    "turn": step_idx,
+                    "tool": tool_name,
+                    "focus": tool_focus,
+                    "args_summary": args_preview,
+                    "ok": ok,
+                    "summary": human_summary,
+                    "backup_id": tool_res.get("backup_id", ""),
+                    "path": tool_res.get("path", ""),
+                    "workspace_path": tool_res.get("workspace_path", ""),
+                    "diff": (tool_res.get("diff") or "")[:3000],
+                    "isolation_backend": str(tool_res.get("isolation_backend") or ""),
+                    "isolated": tool_res.get("isolated") if "isolated" in tool_res else None,
+                    "returncode": tool_res.get("returncode") if "returncode" in tool_res else None,
+                    "duration_ms": tool_res.get("duration_ms") if "duration_ms" in tool_res else measured_ms,
+                    "stdout_preview": str(tool_res.get("stdout") or "")[:600],
+                }
+                steps_trace.append(step_record)
+
+                if ok and tool_res.get("workspace_path"):
+                    wp = str(tool_res["workspace_path"])
+                    if wp not in workspace_files:
+                        workspace_files.append(wp)
+
+                if ok and tool_res.get("backup_id"):
+                    backups_created.append(
+                        {
+                            "backup_id": tool_res["backup_id"],
+                            "path": tool_res.get("workspace_path") or tool_res.get("path", ""),
+                            "workspace_path": tool_res.get("workspace_path", ""),
+                            "op": tool_res.get("op", tool_name),
+                            "diff": (tool_res.get("diff") or "")[:4000],
+                        }
+                    )
+                if ok and tool_name.lower() == "brain_save" and tool_res.get("id"):
+                    brain_saved.append(tool_res)
+
+                emit({"kind": "tool_done", "max_steps": end_step, **step_record})
+
+                per_tool_cap = MAX_TOOL_RESULT_BYTES if len(executed_results) <= 2 else max(6_000, MAX_TOOL_RESULT_BYTES // max(1, (len(executed_results) + 1) // 2))
+                compact_res = _compact_tool_result_for_llm(tool_name, tool_res)
+                serialized_res = _truncate_utf8(json.dumps(compact_res, ensure_ascii=False), per_tool_cap)
+                nudge = ""
+                if not ok:
+                    fail_sig = (tool_name.lower(), args_preview)
+                    if fail_sig == last_failed_sig:
+                        repeat_fail_count += 1
+                        nudge = (
+                            "\n⚠ UYARI: Aynı başarısız araç çağrısını tekrarladın. "
+                            "Aynı girdiyi tekrar deneme — farklı bir yol/araç dene veya durumu kullanıcıya açıkça raporlayıp bitir."
+                        )
+                        if repeat_fail_count >= 3 and abort_repeated_tool is None:
+                            abort_repeated_tool = (tool_name, human_summary)
+                    else:
+                        last_failed_sig = fail_sig
+                        repeat_fail_count = 1
+                else:
+                    last_failed_sig = None
+                    repeat_fail_count = 0
+
+                entry_txt = (
+                    f"#### Tur {step_idx} · Araç #{seq_no} — `{tool_name}` ({'BAŞARILI' if ok else 'HATA'})\n"
+                    f"Girdi: `{args_preview}`\n"
+                    f"Çıktı:\n```json\n{serialized_res}\n```{nudge}"
+                )
+                scratchpad.append(entry_txt)
+                current_batch_entries.append(entry_txt)
+
+            last_batch_entries = current_batch_entries
+            last_completed_step = step_idx
+            steps_executed += 1
             emit({"kind": "step_reset", "step": step_idx + 1, "max_steps": end_step})
 
-            serialized_res = _truncate_utf8(json.dumps(tool_res, ensure_ascii=False), MAX_TOOL_RESULT_BYTES)
-            nudge = ""
-            if not ok:
-                fail_sig = (tool_name.lower(), args_preview)
-                if fail_sig == last_failed_sig:
-                    repeat_fail_count += 1
-                    nudge = (
-                        "\n⚠ UYARI: Aynı başarısız araç çağrısını tekrarladın. "
-                        "Aynı girdiyi tekrar deneme — farklı bir yol/araç dene veya durumu kullanıcıya açıkça raporlayıp bitir."
-                    )
-                else:
-                    last_failed_sig = fail_sig
-                    repeat_fail_count = 1
-            else:
-                last_failed_sig = None
-                repeat_fail_count = 0
-
-            scratchpad.append(
-                f"#### Adım {step_idx} — `{tool_name}` ({'BAŞARILI' if ok else 'HATA'})\n"
-                f"Girdi: `{args_preview}`\n"
-                f"Çıktı:\n```json\n{serialized_res}\n```{nudge}"
-            )
-            if repeat_fail_count >= 3:
+            if interrupted_mid_batch:
+                stopped_reason = "paused" if pause_ev.is_set() else "cancelled"
+                final_text = _paused_or_cancelled_text(stopped_reason)
+                break
+            if abort_repeated_tool is not None:
                 stopped_reason = "repeated_failure"
+                t_bad, s_bad = abort_repeated_tool
                 final_text = (
-                    f"Agent aynı araç hatasını 3 kez tekrarladığı için döngü güvenle durduruldu ({tool_name}: {human_summary}).\n\n"
+                    f"Agent aynı araç hatasını 3 kez tekrarladığı için döngü güvenle durduruldu ({t_bad}: {s_bad}).\n\n"
                     "Tamamlanan adımlar:\n"
-                    + "\n".join(f"- **Adım {s['step']} (`{s['tool']}`):** {s['summary']}" for s in steps_trace)
+                    + "\n".join(f"- **#{s['step']} (`{s['tool']}`):** {s['summary']}" for s in steps_trace)
                 )
                 break
             if step_idx == end_step:
                 stopped_reason = "max_steps"
                 final_text = (
                     f"Agent maksimum adım sınırına ({limit}) ulaştı. Yapılan işlemler:\n\n"
-                    + "\n".join(f"- **Adım {s['step']} (`{s['tool']}`):** {s['summary']}" for s in steps_trace)
+                    + "\n".join(f"- **#{s['step']} (`{s['tool']}`):** {s['summary']}" for s in steps_trace)
                 )
 
         if not total_usage["total_tokens"]:
@@ -1547,7 +1852,7 @@ class UniversalAgentRunner:
             backups=backups_created,
             brain_notes_saved=brain_saved,
             workspace_files=workspace_files,
-            scratchpad=scratchpad[-12:],
+            scratchpad=scratchpad[-24:],
             stopped_reason=stopped_reason,
             next_step=last_completed_step + 1,
             steps_executed=steps_executed,

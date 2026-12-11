@@ -806,9 +806,9 @@ class PCFilesystemGuard:
             all_lines = text.splitlines()
             total = len(all_lines)
             s_ln = max(1, int(start_line or 1))
-            e_ln = min(total, max(s_ln, int(end_line or (s_ln + 219))))
-            if e_ln - s_ln > 300:
-                e_ln = s_ln + 300
+            e_ln = min(total, max(s_ln, int(end_line or (s_ln + 249))))
+            if e_ln - s_ln > 400:
+                e_ln = s_ln + 400
             excerpt = "\n".join(f"{i}: {all_lines[i - 1]}" for i in range(s_ln, e_ln + 1)) if total else ""
             if excerpt:
                 reject_credentials(excerpt)

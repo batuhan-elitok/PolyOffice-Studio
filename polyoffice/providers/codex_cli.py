@@ -224,7 +224,7 @@ class CodexCliAdapter:
             "--ignore-rules",
             "--strict-config",
         ]
-        if not request.session_id:
+        if not request.session_id and not (request.metadata or {}).get("persist_session"):
             argv.append("--ephemeral")
         for entry in CODEX_SAFE_CONFIG:
             if request.allow_native_tools and entry == "features.shell_tool=false":
@@ -257,7 +257,7 @@ class CodexCliAdapter:
         guard_prefix = (
             ""
             if request.allow_native_tools
-            else "Do not use native shell tools, connectors, subagents or external files. Return only the requested text/JSON.\n"
+            else "Do not invoke your own native CLI shell tools, connectors, subagents, or local file tools directly. Respond only with text/JSON (or the prompt's <<<TOOL_CALL>>> / <<<FILE:...>>> protocol blocks when requested).\n"
         )
         combined = f"{guard_prefix}{request.instruction}\n--- TASK DATA ---\n{request.prompt}"
 
