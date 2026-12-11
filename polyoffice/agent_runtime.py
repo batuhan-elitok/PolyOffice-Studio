@@ -52,7 +52,158 @@ MAX_TOOL_RESULT_BYTES = 8_000
 MAX_SCRATCHPAD_BYTES = 26_000
 
 _TOOL_BLOCK_RE = re.compile(r"<<<TOOL_CALL>>>\s*(\{.*?\})\s*<<<END_TOOL_CALL>>>", re.S)
+_TOOL_OPEN_TAG = "<<<TOOL_CALL>>>"
+_TOOL_CLOSE_TAG = "<<<END_TOOL_CALL>>>"
+_TOOL_UNCLOSED_RE = re.compile(r"<<<TOOL_CALL>>>[\s\S]*$", re.S)
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
+
+
+def strip_tool_call_blocks(text: str) -> str:
+    """Remove internal `<<<TOOL_CALL>>>...<<<END_TOOL_CALL>>>` protocol blocks from user-visible text."""
+    s = str(text or "")
+    if "<<<TOOL_CALL" not in s:
+        return s
+    s = _TOOL_BLOCK_RE.sub("", s)
+    s = _TOOL_UNCLOSED_RE.sub("", s)
+    return s.strip()
+
+
+def format_tool_focus(tool_name: str, tool_args: dict | None = None, *, is_en: bool = False) -> str:
+    """Return a concise, human-friendly Antigravity-style live focus label for a tool call."""
+    name = str(tool_name or "").strip().lower()
+    args = tool_args if isinstance(tool_args, dict) else {}
+
+    def _short_path(val) -> str:
+        raw = str(val or "").strip().replace("\\", "/")
+        if not raw:
+            return ""
+        parts = [p for p in raw.split("/") if p]
+        return "/".join(parts[-2:]) if len(parts) >= 2 else parts[-1]
+
+    def _short_q(val, limit: int = 48) -> str:
+        s = re.sub(r"\s+", " ", str(val or "").strip())
+        return (s[: limit - 1] + "…") if len(s) > limit else s
+
+    p_arg = _short_path(args.get("path") or args.get("file") or args.get("target") or args.get("dir"))
+    q_arg = _short_q(args.get("query") or args.get("pattern") or args.get("q"))
+    cmd_arg = _short_q(args.get("command") or args.get("cmd"), 56)
+
+    if name == "fs_roots":
+        return "Listing allowed folders" if is_en else "İzinli klasörleri kontrol ediyor"
+    if name in ("fs_list", "ws_list"):
+        if is_en:
+            return f"Listing files in {p_arg}" if p_arg else "Listing project files"
+        return f"Klasör içeriğini listeliyor: {p_arg}" if p_arg else "Proje dosyalarını listeliyor"
+    if name in ("fs_read", "ws_read"):
+        if is_en:
+            return f"Reading {p_arg or 'file'}"
+        return f"Dosya okuyor: {p_arg}" if p_arg else "Dosya okuyor"
+    if name in ("fs_write", "ws_write"):
+        if is_en:
+            return f"Writing {p_arg or 'file'}"
+        return f"Dosya yazıyor: {p_arg}" if p_arg else "Dosya yazıyor"
+    if name in ("fs_edit", "ws_edit", "fs_patch", "ws_patch"):
+        if is_en:
+            return f"Editing {p_arg or 'file'}"
+        return f"Dosya düzenliyor: {p_arg}" if p_arg else "Dosya düzenliyor"
+    if name in ("fs_delete", "ws_delete"):
+        if is_en:
+            return f"Deleting {p_arg or 'file'}"
+        return f"Dosya siliyor: {p_arg}" if p_arg else "Dosya siliyor"
+    if name in ("fs_mkdir", "ws_mkdir"):
+        if is_en:
+            return f"Creating folder {p_arg}" if p_arg else "Creating folder"
+        return f"Klasör oluşturuyor: {p_arg}" if p_arg else "Klasör oluşturuyor"
+    if name in ("fs_search", "ws_search"):
+        if is_en:
+            return f"Searching code for '{q_arg}'" if q_arg else "Searching codebase"
+        return f"Kod içinde arıyor: '{q_arg}'" if q_arg else "Kod tabanında arıyor"
+    if name == "cmd_run":
+        if is_en:
+            return f"Running command: {cmd_arg}" if cmd_arg else "Running verification command"
+        return f"Komut çalıştırıyor: {cmd_arg}" if cmd_arg else "Komut çalıştırıyor"
+    if name == "git_readonly":
+        sub = _short_q(args.get("subcommand") or args.get("cmd") or "status", 24)
+        return f"Inspecting Git ({sub})" if is_en else f"Git durumunu inceliyor ({sub})"
+    if name == "brain_search":
+        if is_en:
+            return f"Searching 2nd Brain: '{q_arg}'" if q_arg else "Searching 2nd Brain"
+        return f"2. Beyin'de arıyor: '{q_arg}'" if q_arg else "2. Beyin'de arıyor"
+    if name == "brain_read":
+        slug = _short_q(args.get("slug") or args.get("id") or args.get("title"), 40)
+        return f"Reading 2nd Brain note: {slug}" if is_en else f"2. Beyin notu okuyor: {slug}"
+    if name == "brain_save":
+        title = _short_q(args.get("title"), 40)
+        return f"Saving to 2nd Brain: {title}" if is_en else f"2. Beyin'e kaydediyor: {title}"
+    if name == "web_search":
+        return f"Searching web: '{q_arg}'" if is_en else f"Web'de arıyor: '{q_arg}'"
+    if name == "web_fetch":
+        url = _short_q(args.get("url"), 48)
+        return f"Fetching web page: {url}" if is_en else f"Web sayfası okuyor: {url}"
+    if name == "web_download":
+        fn = _short_path(args.get("filename") or args.get("url"))
+        return f"Downloading: {fn}" if is_en else f"Dosya indiriyor: {fn}"
+    if name.startswith("mcp_"):
+        return f"Calling MCP tool: {tool_name}" if is_en else f"MCP aracı çağırıyor: {tool_name}"
+    return f"Running {tool_name}" if is_en else f"Araç yürütülüyor: {tool_name}"
+
+
+class _ToolProtocolStreamFilter:
+    """Suppress raw `<<<TOOL_CALL>>>...<<<END_TOOL_CALL>>>` tokens during live streaming."""
+
+    def __init__(self, on_visible, on_tool_building=None):
+        self._on_visible = on_visible
+        self._on_tool_building = on_tool_building
+        self._in_block = False
+        self._buf = ""
+        self._notified_building = False
+
+    def feed(self, chunk: str) -> None:
+        if not chunk:
+            return
+        self._buf += chunk
+        while self._buf:
+            if not self._in_block:
+                idx = self._buf.find(_TOOL_OPEN_TAG)
+                if idx >= 0:
+                    before = self._buf[:idx]
+                    if before:
+                        self._on_visible(before)
+                    self._buf = self._buf[idx + len(_TOOL_OPEN_TAG) :]
+                    self._in_block = True
+                    if not self._notified_building and self._on_tool_building is not None:
+                        self._notified_building = True
+                        self._on_tool_building()
+                    continue
+                # Hold back any suffix that could be the start of `<<<TOOL_CALL>>>`
+                hold = 0
+                max_check = min(len(self._buf), len(_TOOL_OPEN_TAG) - 1)
+                for n in range(max_check, 0, -1):
+                    if _TOOL_OPEN_TAG.startswith(self._buf[-n:]):
+                        hold = n
+                        break
+                emit_part = self._buf[: len(self._buf) - hold] if hold else self._buf
+                if emit_part:
+                    self._on_visible(emit_part)
+                self._buf = self._buf[len(self._buf) - hold :] if hold else ""
+                break
+            else:
+                end_idx = self._buf.find(_TOOL_CLOSE_TAG)
+                if end_idx >= 0:
+                    self._buf = self._buf[end_idx + len(_TOOL_CLOSE_TAG) :]
+                    self._in_block = False
+                    self._notified_building = False
+                    continue
+                # Keep only enough tail to detect closing tag across chunk boundary
+                keep = len(_TOOL_CLOSE_TAG) - 1
+                if len(self._buf) > keep:
+                    self._buf = self._buf[-keep:]
+                break
+
+    def flush(self) -> None:
+        if not self._in_block and self._buf and not self._buf.lstrip().startswith("<<<"):
+            self._on_visible(self._buf)
+        self._buf = ""
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> str:
@@ -1157,11 +1308,30 @@ class UniversalAgentRunner:
             step_prompt = "\n\n".join(prompt_parts)
             reject_credentials(step_prompt)
 
+            step_focus = (
+                (f"Step {step_idx}/{end_step}: Analyzing task & deciding next action…" if step_idx == eff_start_step else f"Step {step_idx}/{end_step}: Reviewing tool output & continuing…")
+                if is_en
+                else (f"Adım {step_idx}/{end_step}: Görev inceleniyor ve sıradaki adım planlanıyor…" if step_idx == eff_start_step else f"Adım {step_idx}/{end_step}: Araç sonucu değerlendiriliyor…")
+            )
+            emit({"kind": "step_start", "step": step_idx, "max_steps": end_step, "focus": step_focus})
+
+            stream_filter = _ToolProtocolStreamFilter(
+                on_visible=lambda vis: emit({"kind": "text_delta", "step": step_idx, "text": vis}),
+                on_tool_building=lambda: emit(
+                    {
+                        "kind": "focus",
+                        "step": step_idx,
+                        "max_steps": end_step,
+                        "focus": "Preparing tool action…" if is_en else "Araç çağrısı hazırlanıyor…",
+                    }
+                ),
+            )
+
             def on_turn_ev(ev: TurnEvent):
                 if ev.kind == "thinking_delta" and ev.text:
                     emit({"kind": "thinking_delta", "step": step_idx, "text": ev.text})
                 elif ev.kind == "text_delta" and ev.text:
-                    emit({"kind": "text_delta", "step": step_idx, "text": ev.text})
+                    stream_filter.feed(ev.text)
 
             req = TurnRequest(
                 account_id=account.id,
@@ -1199,6 +1369,7 @@ class UniversalAgentRunner:
                         else ("Agent henüz adım tamamlanmadan duraklatıldı." if stopped_reason == "paused" else "Agent çalışması kullanıcı tarafından durduruldu.")
                     )
                 break
+            stream_filter.flush()
             actual_model = res.model or actual_model
             if res.thinking:
                 thinking_chunks.append(f"[Adım {step_idx}]\n{res.thinking}")
@@ -1209,19 +1380,20 @@ class UniversalAgentRunner:
 
             call = parse_tool_call(res.text)
             if call is None:
-                final_text = res.text.strip()
+                final_text = strip_tool_call_blocks(res.text).strip()
                 stopped_reason = "completed"
                 break
 
             tool_name = call["tool"]
             tool_args = call["args"]
             if tool_name.lower() == "final":
-                final_text = str(tool_args.get("answer") or tool_args.get("text") or res.text).strip()
+                final_text = strip_tool_call_blocks(str(tool_args.get("answer") or tool_args.get("text") or res.text)).strip()
                 stopped_reason = "completed"
                 break
 
             args_preview = _truncate_utf8(json.dumps(tool_args, ensure_ascii=False), 220)
-            emit({"kind": "tool_start", "step": step_idx, "tool": tool_name, "args_summary": args_preview})
+            tool_focus = format_tool_focus(tool_name, tool_args, is_en=is_en)
+            emit({"kind": "tool_start", "step": step_idx, "max_steps": end_step, "tool": tool_name, "focus": tool_focus, "args_summary": args_preview})
 
             # Re-evaluate live policy before EVERY tool call (monotonically narrows if user tightened access mid-run!)
             step_full = full_access
@@ -1252,6 +1424,7 @@ class UniversalAgentRunner:
                 except Exception:
                     pass
 
+            t_tool0 = time.monotonic()
             ok, tool_res, human_summary = self.tools.execute(
                 tool_name,
                 tool_args,
@@ -1269,10 +1442,12 @@ class UniversalAgentRunner:
                 network_mode=step_net,
                 cancel_event=cancel_ev,
             )
+            measured_ms = int((time.monotonic() - t_tool0) * 1000)
 
             step_record = {
                 "step": step_idx,
                 "tool": tool_name,
+                "focus": tool_focus,
                 "args_summary": args_preview,
                 "ok": ok,
                 "summary": human_summary,
@@ -1283,7 +1458,7 @@ class UniversalAgentRunner:
                 "isolation_backend": str(tool_res.get("isolation_backend") or ""),
                 "isolated": tool_res.get("isolated") if "isolated" in tool_res else None,
                 "returncode": tool_res.get("returncode") if "returncode" in tool_res else None,
-                "duration_ms": tool_res.get("duration_ms") if "duration_ms" in tool_res else None,
+                "duration_ms": tool_res.get("duration_ms") if "duration_ms" in tool_res else measured_ms,
                 "stdout_preview": str(tool_res.get("stdout") or "")[:600],
             }
             steps_trace.append(step_record)
@@ -1309,6 +1484,7 @@ class UniversalAgentRunner:
                 brain_saved.append(tool_res)
 
             emit({"kind": "tool_done", **step_record})
+            emit({"kind": "step_reset", "step": step_idx + 1, "max_steps": end_step})
 
             serialized_res = _truncate_utf8(json.dumps(tool_res, ensure_ascii=False), MAX_TOOL_RESULT_BYTES)
             nudge = ""

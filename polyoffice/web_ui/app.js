@@ -50,6 +50,7 @@
     currentJob: null,
     selectedNodeTab: '__final__',
     liveStreamByNode: {}, // { jobId: { nodeId: text } }
+    liveNodeActivity: {}, // { jobId: { nodeId: { thinking, focus, currentStep, maxSteps, steps: [] } } }
     homeStepsUserToggledJobId: null,
     files: [],
     openFile: null, // { path, content, sha256, dirty }
@@ -1275,9 +1276,7 @@
 
     es.addEventListener('stream', (e) => {
       const d = JSON.parse(e.data);
-      if (d.kind === 'text_delta' && d.text) {
-        const byNode = (state.liveStreamByNode[d.job_id] ||= {});
-        byNode[d.node_id] = (byNode[d.node_id] || '') + d.text;
+      if (applyJobStreamEvent(d.job_id, d)) {
         scheduleLiveOutputRender();
       }
     });
@@ -1426,20 +1425,64 @@
     es.addEventListener('agent_step', (e) => {
       const d = JSON.parse(e.data);
       if (d.project !== state.project) return;
-      const st = (state.agentStreaming[d.chat_id] ||= { runId: d.run_id, steps: [], text: '', thinking: '' });
+      const st = (state.agentStreaming[d.chat_id] ||= {
+        runId: d.run_id,
+        steps: [],
+        text: '',
+        thinking: '',
+        focus: '',
+        currentStep: 0,
+        maxSteps: 0,
+      });
       st.runId = d.run_id;
-      if (d.kind === 'tool_start') {
-        st.steps.push({ step: d.step, tool: d.tool, args_summary: d.args_summary || '', running: true, ok: true, summary: 'Çalıştırılıyor…' });
+      if (d.step) st.currentStep = Number(d.step) || st.currentStep;
+      if (d.max_steps) st.maxSteps = Number(d.max_steps) || st.maxSteps;
+      if (d.kind === 'step_start' || d.kind === 'focus') {
+        if (d.focus) st.focus = String(d.focus);
+      } else if (d.kind === 'step_reset') {
+        st.text = '';
+      } else if (d.kind === 'tool_start') {
+        const focusLbl = d.focus || defaultToolFocus(d.tool);
+        st.focus = focusLbl;
+        st.steps.push({
+          step: d.step,
+          tool: d.tool,
+          focus: focusLbl,
+          args_summary: d.args_summary || '',
+          running: true,
+          ok: true,
+          summary: curLang() === 'en' ? 'Running…' : 'Çalıştırılıyor…',
+        });
       } else if (d.kind === 'tool_done') {
         const idx = st.steps.findIndex((x) => x.step === d.step && x.tool === d.tool);
-        const rec = { step: d.step, tool: d.tool, args_summary: d.args_summary || '', running: false, ok: d.ok, summary: d.summary || '', backup_id: d.backup_id || '', path: d.path || '' };
+        const rec = {
+          step: d.step,
+          tool: d.tool,
+          focus: d.focus || (idx >= 0 ? st.steps[idx].focus : defaultToolFocus(d.tool)),
+          args_summary: d.args_summary || (idx >= 0 ? st.steps[idx].args_summary : ''),
+          running: false,
+          ok: d.ok,
+          summary: d.summary || '',
+          duration_ms: d.duration_ms ?? null,
+          isolation_backend: d.isolation_backend || '',
+          isolated: d.isolated,
+          backup_id: d.backup_id || '',
+          path: d.path || '',
+        };
         if (idx >= 0) st.steps[idx] = rec;
         else st.steps.push(rec);
         st.text = ''; // clear interim tool-call text before next step
+        st.focus = curLang() === 'en' ? 'Evaluating tool result…' : 'Araç sonucu değerlendiriliyor…';
       } else if (d.kind === 'thinking_delta' && d.text) {
         st.thinking += d.text;
+        const hl = extractThoughtHeadline(st.thinking);
+        if (hl) st.focus = hl;
       } else if (d.kind === 'text_delta' && d.text) {
         st.text += d.text;
+        const clean = stripToolCallProtocol(st.text);
+        if (clean.trim()) {
+          st.focus = curLang() === 'en' ? 'Writing response…' : 'Yanıtını yazıyor…';
+        }
       }
       if (d.chat_id === state.activeChatId) scheduleLiveOutputRender();
     });
@@ -1542,6 +1585,374 @@
     updateTopbarQuotaAndCounts();
   }
 
+  function stripToolCallProtocol(raw) {
+    let s = String(raw || '');
+    if (!s.includes('<<<')) return s;
+    s = s.replace(/<<<TOOL_CALL>>>[\s\S]*?<<<END_TOOL_CALL>>>/g, '');
+    s = s.replace(/<<<TOOL_CALL>>>[\s\S]*$/g, '');
+    s = s.replace(/<<<(?:T(?:O(?:O(?:L(?:_(?:C(?:A(?:L(?:L(?:>(?:>(?:>)?)?)?)?)?)?)?)?)?)?)?)?$/g, '');
+    return s.replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  function extractThoughtHeadline(thinking) {
+    const raw = String(thinking || '').trim();
+    if (!raw) return '';
+    const lines = raw
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^[\s#>*\-•\d.)]+/, '').replace(/\*\*/g, '').trim())
+      .filter((l) => l.length >= 6 && !l.startsWith('<<<'));
+    if (!lines.length) return '';
+    const last = lines[lines.length - 1];
+    return last.length > 96 ? `${last.slice(0, 95)}…` : last;
+  }
+
+  function toolIconFor(tool) {
+    const k = String(tool || '').toLowerCase();
+    if (k === 'fs_roots' || k === 'fs_list' || k === 'ws_list' || k === 'fs_mkdir' || k === 'ws_mkdir') return '📁';
+    if (k === 'fs_read' || k === 'ws_read') return '📄';
+    if (k === 'fs_write' || k === 'ws_write' || k === 'fs_edit' || k === 'ws_edit' || k === 'fs_patch' || k === 'ws_patch') return '✏';
+    if (k === 'fs_delete' || k === 'ws_delete') return '🗑';
+    if (k === 'fs_search' || k === 'ws_search') return '🔎';
+    if (k === 'cmd_run') return '💻';
+    if (k === 'git_readonly') return '🌿';
+    if (k.startsWith('brain_')) return '◈';
+    if (k.startsWith('web_')) return '🌐';
+    if (k.startsWith('mcp_')) return '🔌';
+    return '🔧';
+  }
+
+  function defaultToolFocus(tool) {
+    const isEn = curLang() === 'en';
+    const k = String(tool || '').toLowerCase();
+    const mapTr = {
+      fs_roots: 'İzinli klasörleri kontrol ediyor',
+      fs_list: 'Klasör içeriğini listeliyor',
+      ws_list: 'Proje dosyalarını listeliyor',
+      fs_read: 'Dosya okuyor',
+      ws_read: 'Proje dosyası okuyor',
+      fs_write: 'Dosya yazıyor',
+      ws_write: 'Proje dosyası yazıyor',
+      fs_edit: 'Dosya düzenliyor',
+      ws_edit: 'Proje dosyası düzenliyor',
+      fs_search: 'Kod içinde arıyor',
+      ws_search: 'Proje içinde arıyor',
+      cmd_run: 'Komut çalıştırıyor',
+      git_readonly: 'Git durumunu inceliyor',
+      brain_search: "2. Beyin'de arıyor",
+      brain_read: '2. Beyin notu okuyor',
+      brain_save: "2. Beyin'e kaydediyor",
+      web_search: "Web'de arıyor",
+      web_fetch: 'Web sayfası okuyor',
+      web_download: 'Dosya indiriyor',
+    };
+    const mapEn = {
+      fs_roots: 'Listing allowed folders',
+      fs_list: 'Listing folder contents',
+      ws_list: 'Listing workspace files',
+      fs_read: 'Reading file',
+      ws_read: 'Reading workspace file',
+      fs_write: 'Writing file',
+      ws_write: 'Writing workspace file',
+      fs_edit: 'Editing file',
+      ws_edit: 'Editing workspace file',
+      fs_search: 'Searching codebase',
+      ws_search: 'Searching workspace',
+      cmd_run: 'Running command',
+      git_readonly: 'Inspecting Git status',
+      brain_search: 'Searching 2nd Brain',
+      brain_read: 'Reading 2nd Brain note',
+      brain_save: 'Saving to 2nd Brain',
+      web_search: 'Searching web',
+      web_fetch: 'Reading web page',
+      web_download: 'Downloading file',
+    };
+    return (isEn ? mapEn[k] : mapTr[k]) || (isEn ? `Running ${tool}` : `Araç yürütülüyor: ${tool}`);
+  }
+
+  function applyJobStreamEvent(jobId, d) {
+    if (!jobId || !d || !d.node_id) return false;
+    const byNode = (state.liveStreamByNode[jobId] ||= {});
+    const actByNode = (state.liveNodeActivity[jobId] ||= {});
+    const act = (actByNode[d.node_id] ||= {
+      thinking: '',
+      focus: '',
+      currentStep: 0,
+      maxSteps: 0,
+      steps: [],
+    });
+    const parseDetail = () => {
+      if (!d.detail) return {};
+      if (typeof d.detail === 'object') return d.detail;
+      try {
+        return JSON.parse(d.detail);
+      } catch {
+        return { focus: String(d.detail) };
+      }
+    };
+    if (d.kind === 'text_delta' && d.text) {
+      byNode[d.node_id] = (byNode[d.node_id] || '') + d.text;
+      const clean = stripToolCallProtocol(byNode[d.node_id]);
+      if (clean.trim() && !act.steps.some((s) => s.running)) {
+        act.focus = curLang() === 'en' ? 'Writing answer…' : 'Yanıtını yazıyor…';
+      }
+      return true;
+    }
+    if (d.kind === 'thinking_delta' && d.text) {
+      act.thinking += d.text;
+      const hl = extractThoughtHeadline(act.thinking);
+      if (hl) act.focus = hl;
+      return true;
+    }
+    if (d.kind === 'focus') {
+      const p = parseDetail();
+      if (p.step) act.currentStep = Number(p.step) || act.currentStep;
+      if (p.max_steps) act.maxSteps = Number(p.max_steps) || act.maxSteps;
+      if (p.focus) act.focus = String(p.focus);
+      return true;
+    }
+    if (d.kind === 'step_reset') {
+      const p = parseDetail();
+      if (p.step) act.currentStep = Number(p.step) || act.currentStep;
+      if (p.max_steps) act.maxSteps = Number(p.max_steps) || act.maxSteps;
+      byNode[d.node_id] = '';
+      return true;
+    }
+    if (d.kind === 'tool_start') {
+      const p = parseDetail();
+      const focusLbl = p.focus || defaultToolFocus(p.tool);
+      if (p.step) act.currentStep = Number(p.step) || act.currentStep;
+      if (p.max_steps) act.maxSteps = Number(p.max_steps) || act.maxSteps;
+      act.focus = focusLbl;
+      const existing = act.steps.findIndex((s) => s.step === p.step && s.tool === p.tool);
+      const rec = {
+        step: p.step || act.steps.length + 1,
+        tool: p.tool || 'tool',
+        focus: focusLbl,
+        args_summary: p.args_summary || '',
+        running: true,
+        ok: true,
+        summary: curLang() === 'en' ? 'Running…' : 'Çalıştırılıyor…',
+      };
+      if (existing >= 0) act.steps[existing] = rec;
+      else act.steps.push(rec);
+      return true;
+    }
+    if (d.kind === 'tool_done') {
+      const p = parseDetail();
+      const idx = act.steps.findIndex((s) => s.step === p.step && s.tool === p.tool);
+      const rec = {
+        step: p.step || (idx >= 0 ? act.steps[idx].step : act.steps.length + 1),
+        tool: p.tool || 'tool',
+        focus: p.focus || (idx >= 0 ? act.steps[idx].focus : defaultToolFocus(p.tool)),
+        args_summary: p.args_summary || (idx >= 0 ? act.steps[idx].args_summary : ''),
+        running: false,
+        ok: Boolean(p.ok),
+        summary: p.summary || '',
+        duration_ms: p.duration_ms ?? null,
+        isolation_backend: p.isolation_backend || '',
+        isolated: p.isolated,
+        path: p.path || '',
+        workspace_path: p.workspace_path || '',
+        backup_id: p.backup_id || '',
+      };
+      if (idx >= 0) act.steps[idx] = rec;
+      else act.steps.push(rec);
+      byNode[d.node_id] = '';
+      act.focus = curLang() === 'en' ? 'Reviewing tool output…' : 'Araç sonucunu değerlendiriyor…';
+      return true;
+    }
+    return false;
+  }
+
+  function renderLiveFocusBar({ focus, step, maxSteps, isLive, agentLabel }) {
+    if (!isLive && !focus) return '';
+    const isEn = curLang() === 'en';
+    const text = focus || (isEn ? 'Thinking & planning next step…' : 'Düşünüyor ve sıradaki adımı planlıyor…');
+    const stepChip =
+      step && maxSteps
+        ? `<span class="ag-step-chip mono">${isEn ? 'Step' : 'Adım'} ${step}/${maxSteps}</span>`
+        : step
+        ? `<span class="ag-step-chip mono">${isEn ? 'Step' : 'Adım'} ${step}</span>`
+        : '';
+    return `
+      <div class="ag-focus-bar ${isLive ? 'is-running' : ''}">
+        <span class="ag-focus-dot" aria-hidden="true"></span>
+        ${agentLabel ? `<span class="ag-focus-agent">${esc(agentLabel)}</span>` : ''}
+        <span class="ag-focus-text">${esc(text)}</span>
+        ${stepChip}
+      </div>`;
+  }
+
+  function renderToolStepsTimeline(steps, { isLive = false, title = '' } = {}) {
+    if (!Array.isArray(steps) || !steps.length) return '';
+    const isEn = curLang() === 'en';
+    const doneCount = steps.filter((s) => !s.running).length;
+    const headTitle =
+      title ||
+      (isLive
+        ? isEn
+          ? `Live Action Steps (${doneCount}/${steps.length})`
+          : `Canlı Çalışma Adımları (${doneCount}/${steps.length})`
+        : isEn
+        ? `Tool Steps (${steps.length})`
+        : `Çalışma Adımları (${steps.length})`);
+    const rowsHtml = steps
+      .map((st) => {
+        const isCmd = String(st.tool || '').toLowerCase() === 'cmd_run';
+        const isoBadge = isCmd
+          ? st.isolation_backend === 'windows_mxc' || st.isolated === true
+            ? `<span class="iso-badge-mxc" title="Windows MXC dosya+ağ yalıtımı">🛡 MXC</span>`
+            : st.isolation_backend === 'full_dev_process_guard'
+            ? `<span class="iso-badge-direct" title="Tam Yetki — ProcessTreeGuard">⚡ Direkt</span>`
+            : ''
+          : '';
+        const durBadge =
+          !st.running && typeof st.duration_ms === 'number'
+            ? `<span class="ag-dur-badge mono">${st.duration_ms >= 1000 ? `${(st.duration_ms / 1000).toFixed(1)}s` : `${st.duration_ms}ms`}</span>`
+            : '';
+        const statusCls = st.running ? 'is-running' : st.ok ? 'is-ok' : 'is-err';
+        const statusIcon = st.running ? '⟳' : st.ok ? '✓' : '✕';
+        const label = st.focus || defaultToolFocus(st.tool);
+        const detailSummary = st.summary && st.summary !== label ? st.summary : '';
+        const argsTxt = st.args_summary && st.args_summary !== '{}' ? st.args_summary : '';
+        return `
+          <details class="ag-tool-row ${statusCls}">
+            <summary class="ag-tool-summary">
+              <span class="ag-tool-status ${statusCls}">${statusIcon}</span>
+              <span class="ag-tool-icon">${toolIconFor(st.tool)}</span>
+              <span class="ag-tool-title">${esc(label)}</span>
+              <span class="ag-tool-badges">
+                ${isoBadge}
+                ${durBadge}
+                <span class="ag-tool-tag mono">${esc(st.tool)}</span>
+                <span class="muted-sm mono">#${st.step}</span>
+              </span>
+            </summary>
+            <div class="ag-tool-detail">
+              ${detailSummary ? `<div class="ag-tool-res">${esc(detailSummary)}</div>` : ''}
+              ${argsTxt ? `<pre class="ag-tool-args">${esc(argsTxt)}</pre>` : ''}
+            </div>
+          </details>`;
+      })
+      .join('');
+    return `
+      <div class="ag-timeline-box">
+        <div class="ag-timeline-head">${esc(headTitle)}</div>
+        <div class="ag-timeline-list">${rowsHtml}</div>
+      </div>`;
+  }
+
+  function renderTeamProgressCard(j, liveMap, actMap, tb) {
+    const isEn = curLang() === 'en';
+    const nodes = j.nodes || [];
+    const activeNodes = nodes.filter((n) => n.state !== 'skipped');
+    const doneN = activeNodes.filter((n) => n.state === 'completed').length;
+    const totalN = activeNodes.length || 1;
+    const pct = Math.min(100, Math.round((doneN / totalN) * 100));
+    const runningNode = nodes.find((n) => n.state === 'running');
+    const runningAct = runningNode ? actMap[runningNode.node_id] || null : null;
+
+    const liveFocusHtml =
+      j.is_active && runningNode
+        ? renderLiveFocusBar({
+            focus:
+              runningAct?.focus ||
+              extractThoughtHeadline(runningAct?.thinking || runningNode.thinking) ||
+              (runningNode.task ? runningNode.task.slice(0, 96) : isEn ? 'Working on task…' : 'Görev üzerinde çalışıyor…'),
+            step: runningAct?.currentStep || (runningAct?.steps?.length || 0),
+            maxSteps: runningAct?.maxSteps || 0,
+            isLive: true,
+            agentLabel: `${runningNode.node_id} · ${runningNode.agent_name}`,
+          })
+        : '';
+
+    const nodesHtml = nodes
+      .map((n) => {
+        const act = actMap[n.node_id] || {};
+        const nSteps = (act.steps && act.steps.length ? act.steps : n.tool_steps) || [];
+        const nThinking = n.thinking || act.thinking || '';
+        const cleanLive = stripToolCallProtocol(liveMap[n.node_id] || '');
+        const cleanAnswer = stripToolCallProtocol(n.answer || '');
+        const nText = cleanAnswer || cleanLive || '';
+        const nTok = n.usage?.total_tokens ? `${fmtNum(n.usage.total_tokens)} tok` : '';
+        const qaCls = n.verdict === 'approve' ? 'pill-emerald' : n.verdict === 'reject' ? 'pill-red' : 'pill-muted';
+        const qaLbl =
+          n.verdict === 'approve'
+            ? isEn ? 'APPROVED' : 'ONAY'
+            : n.verdict === 'reject'
+            ? isEn ? 'REVISE' : 'REVİZYON'
+            : isEn ? 'REVIEWED' : 'İNCELEME';
+        const qa = n.verdict ? `<span class="pill ${qaCls}">${esc(qaLbl)}</span>` : '';
+        const checkIcon =
+          n.state === 'completed' ? '✓' : n.state === 'running' ? '◉' : n.state === 'failed' ? '✕' : n.state === 'skipped' ? '–' : '○';
+        const checkCls =
+          n.state === 'completed' ? 'is-ok' : n.state === 'running' ? 'is-running' : n.state === 'failed' ? 'is-err' : 'is-pending';
+        const taskSnippet = n.task ? (n.task.length > 110 ? `${n.task.slice(0, 109)}…` : n.task) : '';
+        const stepSummaryPill = nSteps.length
+          ? `<span class="ag-step-chip mono">${nSteps.length} ${isEn ? 'tools' : 'araç'}</span>`
+          : '';
+        const thinkBlock = nThinking
+          ? `<details class="thinking-details ag-node-thinking" ${n.state === 'running' ? 'open' : ''}>
+               <summary>💭 ${esc(n.state === 'running' ? (isEn ? 'Live Thinking…' : 'Düşünme Süreci (Canlı)…') : (isEn ? 'Thinking Process' : 'Düşünme Süreci'))}</summary>
+               <pre>${esc(nThinking)}</pre>
+             </details>`
+          : '';
+        const toolsBlock = nSteps.length ? renderToolStepsTimeline(nSteps, { isLive: n.state === 'running' }) : '';
+        const bodyBlock = nText
+          ? `<div class="home-step-body">${formatRichText(nText)}</div>`
+          : n.state === 'running' && !nSteps.length && !nThinking
+          ? `<div class="home-step-body muted-sm">${esc(t('turn.model_replying'))}</div>`
+          : '';
+
+        return `
+          <details class="home-step-item ag-plan-node state-${esc(n.state)}" data-node-id="${esc(n.node_id)}" ${n.state === 'running' ? 'open' : ''}>
+            <summary class="ag-plan-node-head">
+              <div class="ag-plan-node-main">
+                <span class="ag-check-icon ${checkCls}">${checkIcon}</span>
+                <div class="ag-plan-node-info">
+                  <div class="ag-plan-node-title">
+                    <span class="dag-task-id">${esc(n.node_id)}</span>
+                    <strong>${esc(n.agent_name)}</strong>
+                    <span class="mono muted-sm">${esc(n.model)}</span>
+                    ${nTok ? `<span class="muted-sm">· ${esc(nTok)}</span>` : ''}
+                  </div>
+                  ${taskSnippet ? `<div class="ag-plan-node-task">${esc(taskSnippet)}</div>` : ''}
+                </div>
+              </div>
+              <span class="ag-plan-node-right">${stepSummaryPill}${qa}<span class="pill ${statePillClass(n.state)}">${esc(stateLabel(n.state))}</span></span>
+            </summary>
+            <div class="ag-plan-node-detail">
+              ${thinkBlock}
+              ${toolsBlock}
+              ${bodyBlock}
+            </div>
+          </details>`;
+      })
+      .join('');
+
+    const qaRejectBanner =
+      !j.is_active && j.state === 'needs_review'
+        ? `<div class="output-note-banner" style="margin:8px 16px 0;"><strong>⚠ ${esc(stateLabel('needs_review'))}:</strong> ${esc(j.detail || '')}</div>`
+        : '';
+
+    return (
+      qaRejectBanner +
+      liveFocusHtml +
+      `
+      <details class="home-steps-drawer ag-plan-drawer" ${j.is_active ? 'open' : ''}>
+        <summary class="home-steps-summary">
+          <span class="home-steps-caret" aria-hidden="true">▸</span>
+          <span>${esc(j.is_active ? t('turn.team_running', { done: doneN, total: activeNodes.length }) : t('turn.team_steps', { done: doneN, total: activeNodes.length, tok: fmtNum(tb.total) }))}</span>
+          <span class="ag-progress-track" aria-hidden="true"><span class="ag-progress-fill" style="width:${pct}%"></span></span>
+          <span class="muted-sm mono">${pct}%</span>
+        </summary>
+        <div class="home-steps-list ag-plan-list">
+          ${nodesHtml}
+        </div>
+      </details>`
+    );
+  }
+
   function patchLiveStreamCards() {
     const cid = state.activeChatId;
     const stream = cid ? state.directChatStreaming[cid] : null;
@@ -1555,12 +1966,13 @@
       if (stream.thinking) {
         if (thinkEl) {
           thinkEl.textContent = stream.thinking;
+          thinkEl.scrollTop = thinkEl.scrollHeight;
         } else {
           const det = document.createElement('details');
           det.className = 'thinking-details';
           det.style.margin = '10px 16px 0';
           det.open = true;
-          det.innerHTML = `<summary>Düşünüyor…</summary><pre>${esc(stream.thinking)}</pre>`;
+          det.innerHTML = `<summary>💭 ${esc(t('turn.thinking_live'))}</summary><pre>${esc(stream.thinking)}</pre>`;
           if (bodyEl) card.insertBefore(det, bodyEl);
         }
       }
@@ -1569,44 +1981,82 @@
     if (agentStream) {
       const card = $('liveAgentStreamCard');
       if (!card) return false;
+      const focusSlot = card.querySelector('.live-agent-focus-slot');
+      if (focusSlot) {
+        focusSlot.innerHTML = renderLiveFocusBar({
+          focus: agentStream.focus || extractThoughtHeadline(agentStream.thinking),
+          step: agentStream.currentStep || agentStream.steps.length,
+          maxSteps: agentStream.maxSteps,
+          isLive: true,
+        });
+      }
+      const cleanBody = stripToolCallProtocol(agentStream.text || '');
       const bodyEl = card.querySelector('.chat-turn-body');
-      if (bodyEl) bodyEl.innerHTML = formatRichText(agentStream.text || 'Agent araçları inceliyor ve yürütüyor…');
+      if (bodyEl) {
+        bodyEl.innerHTML = formatRichText(
+          cleanBody || (agentStream.steps.some((s) => s.running) ? (curLang() === 'en' ? 'Running tool…' : 'Araç yürütülüyor…') : t('turn.agent_working'))
+        );
+      }
       const stepsWrap = card.querySelector('.live-agent-steps-slot');
       if (stepsWrap) {
-        stepsWrap.innerHTML = agentStream.steps.length
-          ? `<div class="agent-steps-box" style="margin-bottom:4px;">
-               <div style="font-size:12px;font-weight:700;color:#6ee7b7;margin-bottom:6px;">🤖 Canlı Agent Adımları (${agentStream.steps.length})</div>
-               <div class="agent-step-list">
-                 ${agentStream.steps
-                   .map(
-                     (st) => `
-                     <div class="agent-step-row">
-                       <div>
-                         <span class="pill ${st.running ? 'pill-sky' : st.ok ? 'pill-emerald' : 'pill-red'}">${st.running ? '⟳' : st.ok ? '✓' : '✕'} ${esc(st.tool)}</span>
-                         <span style="margin-left:6px;color:var(--text-primary);">${esc(st.summary || st.args_summary || '')}</span>
-                       </div>
-                       <span class="muted-sm mono">#${st.step}</span>
-                     </div>`
-                   )
-                   .join('')}
-               </div>
-             </div>`
-          : '';
+        const openSteps = new Set(
+          Array.from(stepsWrap.querySelectorAll('details.ag-tool-row[open]')).map((el) => el.querySelector('.muted-sm.mono')?.textContent || '')
+        );
+        stepsWrap.innerHTML = renderToolStepsTimeline(agentStream.steps, { isLive: true });
+        if (openSteps.size) {
+          stepsWrap.querySelectorAll('details.ag-tool-row').forEach((el) => {
+            const key = el.querySelector('.muted-sm.mono')?.textContent || '';
+            if (openSteps.has(key)) el.open = true;
+          });
+        }
       }
       const thinkEl = card.querySelector('details.thinking-details pre');
       if (agentStream.thinking) {
         if (thinkEl) {
           thinkEl.textContent = agentStream.thinking;
+          thinkEl.scrollTop = thinkEl.scrollHeight;
         } else {
           const det = document.createElement('details');
           det.className = 'thinking-details';
           det.style.margin = '10px 16px 0';
           det.open = true;
-          det.innerHTML = `<summary>Düşünüyor…</summary><pre>${esc(agentStream.thinking)}</pre>`;
+          det.innerHTML = `<summary>💭 ${esc(t('turn.thinking_live'))}</summary><pre>${esc(agentStream.thinking)}</pre>`;
           if (bodyEl) card.insertBefore(det, bodyEl);
         }
       }
       return true;
+    }
+    // Live Team Job in-place patch (preserves open/closed <details> and thinking scroll!)
+    if (state.currentJob && state.currentJob.is_active) {
+      const teamSlot = document.querySelector(`.live-team-progress-slot[data-live-job-id="${state.currentJob.id}"]`);
+      if (teamSlot) {
+        const j = state.currentJob;
+        const liveMap = state.liveStreamByNode[j.id] || {};
+        const actMap = state.liveNodeActivity[j.id] || {};
+        const openNodeIds = new Set(
+          Array.from(teamSlot.querySelectorAll('details.ag-plan-node[open]')).map((el) => el.dataset.nodeId)
+        );
+        const closedNodeIds = new Set(
+          Array.from(teamSlot.querySelectorAll('details.ag-plan-node:not([open])')).map((el) => el.dataset.nodeId)
+        );
+        const tb = tokenBreakdownForJob(j);
+        teamSlot.innerHTML = renderTeamProgressCard(j, liveMap, actMap, tb);
+        teamSlot.querySelectorAll('details.ag-plan-node').forEach((el) => {
+          const nid = el.dataset.nodeId;
+          if (openNodeIds.has(nid)) el.open = true;
+          else if (closedNodeIds.has(nid)) el.open = false;
+        });
+        teamSlot.querySelectorAll('details.ag-node-thinking pre').forEach((pre) => {
+          pre.scrollTop = pre.scrollHeight;
+        });
+        const card = teamSlot.closest('.chat-turn-assistant');
+        const bodyEl = card?.querySelector('.chat-turn-body');
+        if (bodyEl) {
+          const primary = extractPrimaryAnswer(j);
+          if (primary.text) bodyEl.innerHTML = formatRichText(primary.text);
+        }
+        return true;
+      }
     }
     return false;
   }
@@ -2303,6 +2753,7 @@
       state.selectedNodeTab = '__final__';
       state.homeStepsUserToggledJobId = null;
       state.liveStreamByNode[res.job_id] = {};
+      state.liveNodeActivity[res.job_id] = {};
       $('goalInput').value = '';
       renderInlinePlanReadyCard();
       setOfficeSubTab('chat');
@@ -3299,32 +3750,7 @@
         const agentPaused = Boolean(m.meta?.agent_paused);
         let agentStepsHtml = '';
         if (agentSteps.length) {
-          agentStepsHtml = `
-            <details class="agent-steps-box">
-              <summary>${esc(t('turn.agent_steps_lbl', { n: agentSteps.length }))}</summary>
-              <div class="agent-step-list">
-                ${agentSteps
-                  .map((st) => {
-                    const isCmd = String(st.tool || '').toLowerCase() === 'cmd_run';
-                    const isoBadge = isCmd
-                      ? st.isolation_backend === 'windows_mxc' || st.isolated === true
-                        ? `<span class="iso-badge-mxc" title="Windows MXC dosya+ağ yalıtımı">🛡 MXC</span>`
-                        : st.isolation_backend === 'full_dev_process_guard'
-                        ? `<span class="iso-badge-direct" title="Tam Yetki — Windows yalıtımı olmadan doğrudan ProcessTreeGuard altında çalıştı">⚡ Direkt</span>`
-                        : ''
-                      : '';
-                    return `
-                    <div class="agent-step-row">
-                      <div>
-                        <span class="pill ${st.ok ? 'pill-emerald' : 'pill-red'}">${st.ok ? '✓' : '✕'} ${esc(st.tool)}</span>${isoBadge}
-                        <span style="margin-left:6px;color:var(--text-primary);">${esc(st.summary || '')}</span>
-                      </div>
-                      <span class="muted-sm mono">#${st.step}</span>
-                    </div>`;
-                  })
-                  .join('')}
-              </div>
-            </details>`;
+          agentStepsHtml = renderToolStepsTimeline(agentSteps, { isLive: false });
         }
         let wsFilesHtml = '';
         if (wsFiles.length) {
@@ -3392,42 +3818,9 @@
           if (primary.text) displayContent = primary.text;
           const tb = tokenBreakdownForJob(j);
           tokText = tb.label;
-          const nodes = j.nodes || [];
-          const activeNodes = nodes.filter((n) => n.state !== 'skipped');
-          const doneN = activeNodes.filter((n) => n.state === 'completed').length;
           const liveMap = state.liveStreamByNode[j.id] || {};
-          const qaRejectBanner =
-            !j.is_active && j.state === 'needs_review'
-              ? `<div class="output-note-banner" style="margin:8px 16px 0;"><strong>⚠ ${esc(stateLabel('needs_review'))}:</strong> ${esc(j.detail || '')}</div>`
-              : '';
-          stepsHtml =
-            qaRejectBanner +
-            `
-            <details class="home-steps-drawer" ${j.is_active ? 'open' : ''}>
-              <summary class="home-steps-summary">
-                <span class="home-steps-caret" aria-hidden="true">▸</span>
-                <span>${esc(j.is_active ? t('turn.team_running', { done: doneN, total: activeNodes.length }) : t('turn.team_steps', { done: doneN, total: activeNodes.length, tok: fmtNum(tb.total) }))}</span>
-              </summary>
-              <div class="home-steps-list">
-                ${nodes
-                  .map((n) => {
-                    const nTok = n.usage?.total_tokens ? `${fmtNum(n.usage.total_tokens)} tok` : '';
-                    const qaCls = n.verdict === 'approve' ? 'pill-emerald' : n.verdict === 'reject' ? 'pill-red' : 'pill-muted';
-        const qaLbl = n.verdict === 'approve' ? (curLang() === 'en' ? 'APPROVED' : 'ONAY') : n.verdict === 'reject' ? (curLang() === 'en' ? 'REVISE' : 'REVİZYON') : (curLang() === 'en' ? 'REVIEWED' : 'İNCELEME');
-        const qa = n.verdict ? `<span class="pill ${qaCls}">${esc(qaLbl)}</span>` : '';
-                    const nText = n.answer || liveMap[n.node_id] || (n.state === 'running' ? t('turn.model_replying') : '—');
-                    return `
-                      <details class="home-step-item">
-                        <summary>
-                          <span><span class="dag-task-id">${esc(n.node_id)}</span> <strong style="color:var(--text-primary);margin-left:4px;">${esc(n.agent_name)}</strong> <span class="mono muted-sm">${esc(n.model)}</span> ${nTok ? `<span class="muted-sm">· ${esc(nTok)}</span>` : ''}</span>
-                          <span style="display:inline-flex;gap:5px;">${qa}<span class="pill ${statePillClass(n.state)}">${esc(stateLabel(n.state))}</span></span>
-                        </summary>
-                        <div class="home-step-body">${formatRichText(nText)}</div>
-                      </details>`;
-                  })
-                  .join('')}
-              </div>
-            </details>`;
+          const actMap = state.liveNodeActivity[j.id] || {};
+          stepsHtml = `<div class="live-team-progress-slot" data-live-job-id="${esc(j.id)}">${renderTeamProgressCard(j, liveMap, actMap, tb)}</div>`;
           const arts = j.artifacts || [];
           if (arts.length) {
             filesHtml = `<div class="home-answer-files">
@@ -3514,25 +3907,14 @@
     if (agentStream) {
       const fam = inferModelFamily(agentStream.model, 'gemini');
       const { base } = stripTierSuffix(agentStream.model || '');
-      const liveStepsHtml = agentStream.steps.length
-        ? `<div class="agent-steps-box" style="margin-bottom:4px;">
-             <div style="font-size:12px;font-weight:700;color:#6ee7b7;margin-bottom:6px;">${esc(t('turn.agent_live_steps', { n: agentStream.steps.length }))}</div>
-             <div class="agent-step-list">
-               ${agentStream.steps
-                 .map(
-                   (st) => `
-                   <div class="agent-step-row">
-                     <div>
-                       <span class="pill ${st.running ? 'pill-sky' : st.ok ? 'pill-emerald' : 'pill-red'}">${st.running ? '⟳' : st.ok ? '✓' : '✕'} ${esc(st.tool)}</span>
-                       <span style="margin-left:6px;color:var(--text-primary);">${esc(st.summary || st.args_summary || '')}</span>
-                     </div>
-                     <span class="muted-sm mono">#${st.step}</span>
-                   </div>`
-                 )
-                 .join('')}
-             </div>
-           </div>`
-        : '';
+      const liveFocusHtml = renderLiveFocusBar({
+        focus: agentStream.focus || extractThoughtHeadline(agentStream.thinking),
+        step: agentStream.currentStep || agentStream.steps.length,
+        maxSteps: agentStream.maxSteps,
+        isLive: true,
+      });
+      const liveStepsHtml = renderToolStepsTimeline(agentStream.steps, { isLive: true });
+      const cleanAgentBody = stripToolCallProtocol(agentStream.text || '');
       html += `
         <article id="liveAgentStreamCard" class="chat-turn-assistant is-live">
           <div class="chat-turn-head">
@@ -3543,9 +3925,10 @@
               <span class="chat-mode-tag mode-agent">${esc(t('turn.agent_running'))}</span>
             </div>
           </div>
+          <div class="live-agent-focus-slot">${liveFocusHtml}</div>
           <div class="live-agent-steps-slot">${liveStepsHtml}</div>
-          ${agentStream.thinking ? `<details class="thinking-details" style="margin:10px 16px 0;" open><summary>${esc(t('turn.thinking_live'))}</summary><pre>${esc(agentStream.thinking)}</pre></details>` : ''}
-          <div class="chat-turn-body output-block-body">${formatRichText(agentStream.text || t('turn.agent_working'))}</div>
+          ${agentStream.thinking ? `<details class="thinking-details" style="margin:10px 16px 0;" open><summary>💭 ${esc(t('turn.thinking_live'))}</summary><pre>${esc(agentStream.thinking)}</pre></details>` : ''}
+          <div class="chat-turn-body output-block-body">${formatRichText(cleanAgentBody || t('turn.agent_working'))}</div>
         </article>`;
     }
 
@@ -4058,13 +4441,13 @@
     const liveMap = state.liveStreamByNode[j.id] || {};
     const finalNode = nodes.find((n) => n.kind === 'final');
     if (finalNode) {
-      const fText = finalNode.answer || liveMap[finalNode.node_id] || '';
+      const fText = stripToolCallProtocol(finalNode.answer || liveMap[finalNode.node_id] || '');
       if (fText.trim()) return { text: fText, source: `${finalNode.agent_name} · ${finalNode.model}`, isPlaceholder: false };
     }
     const nonQa = nodes.filter((n) => n.kind !== 'qa' && n.kind !== 'plan' && n.kind !== 'final');
     if (nonQa.length === 1) {
       const only = nonQa[0];
-      const oText = only.answer || liveMap[only.node_id] || '';
+      const oText = stripToolCallProtocol(only.answer || liveMap[only.node_id] || '');
       if (oText.trim()) return { text: oText, source: `${only.agent_name} · ${only.model}`, isPlaceholder: false };
     }
     const maxRound = Math.max(0, ...nonQa.map((n) => Number(n.round || 0)));
@@ -4144,11 +4527,10 @@
     }
     if (detail.stream_buffer?.length) {
       const byNode = (state.liveStreamByNode[chosen] ||= {});
-      if (!Object.keys(byNode).length) {
+      const actMap = (state.liveNodeActivity[chosen] ||= {});
+      if (!Object.keys(byNode).length && !Object.keys(actMap).length) {
         for (const ev of detail.stream_buffer) {
-          if (ev.kind === 'text_delta' && ev.text) {
-            byNode[ev.node_id] = (byNode[ev.node_id] || '') + ev.text;
-          }
+          applyJobStreamEvent(chosen, ev);
         }
       }
     }
@@ -4513,6 +4895,7 @@
     }
 
     const liveMap = state.liveStreamByNode[j.id] || {};
+    const actMap = state.liveNodeActivity[j.id] || {};
     const finalNode = allNodes.find((n) => n.kind === 'final');
     const reviewBanner =
       j.state === 'needs_review' && (!finalNode || finalNode.state !== 'completed')
@@ -4522,11 +4905,14 @@
     const rawByNode = {};
     const cardsHtml = nodes
       .map((n) => {
-        const rawText = n.answer || liveMap[n.node_id] || '';
+        const act = actMap[n.node_id] || {};
+        const nSteps = (act.steps && act.steps.length ? act.steps : n.tool_steps) || [];
+        const liveThink = n.thinking || act.thinking || '';
+        const rawText = stripToolCallProtocol(n.answer || liveMap[n.node_id] || '');
         rawByNode[n.node_id] = rawText;
         const fallback =
           n.state === 'running'
-            ? 'Model yanıt üretiyor…'
+            ? act.focus || 'Model yanıt üretiyor…'
             : n.state === 'skipped'
             ? 'Ek sentez turu atlandı; en güncel uzman çıktıları doğrudan sunuldu.'
             : n.kind === 'final' && j.state === 'needs_review'
@@ -4542,9 +4928,19 @@
         const copyBtn = rawText
           ? `<button type="button" class="copy-out-btn" data-copy-node="${esc(n.node_id)}">Kopyala</button>`
           : '';
-        const thinkingHtml = n.thinking
-          ? `<details class="thinking-details"><summary>Düşünce Süreci (Thinking)</summary><pre>${esc(n.thinking)}</pre></details>`
+        const focusHtml =
+          n.state === 'running'
+            ? renderLiveFocusBar({
+                focus: act.focus || extractThoughtHeadline(liveThink) || (n.task ? n.task.slice(0, 96) : ''),
+                step: act.currentStep || nSteps.length,
+                maxSteps: act.maxSteps || 0,
+                isLive: true,
+              })
+            : '';
+        const thinkingHtml = liveThink
+          ? `<details class="thinking-details" ${n.state === 'running' ? 'open' : ''}><summary>💭 Düşünce Süreci (Thinking)</summary><pre>${esc(liveThink)}</pre></details>`
           : '';
+        const stepsTimelineHtml = nSteps.length ? renderToolStepsTimeline(nSteps, { isLive: n.state === 'running' }) : '';
         return `
           <div class="output-block">
             <div class="output-block-head">
@@ -4560,7 +4956,9 @@
                 ${copyBtn}
               </div>
             </div>
+            ${focusHtml}
             ${thinkingHtml}
+            ${stepsTimelineHtml}
             <div class="output-block-body">${formatRichText(bodyText)}</div>
           </div>
         `;
@@ -9238,6 +9636,15 @@
   }
 
   async function init() {
+    window.addEventListener('unhandledrejection', (ev) => {
+      const msg = ev?.reason?.message || String(ev?.reason || '');
+      if (msg && !/abort|cancel/i.test(msg)) {
+        try {
+          console.error('[PolyOffice unhandledrejection]', ev.reason);
+          toast(curLang() === 'en' ? `Unexpected UI error: ${msg.slice(0, 140)}` : `Beklenmeyen arayüz hatası: ${msg.slice(0, 140)}`, 'warn', 5000);
+        } catch {}
+      }
+    });
     if (I18N) I18N.applyDomTranslations();
     bindEvents();
     connectSSE();

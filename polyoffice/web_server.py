@@ -898,6 +898,7 @@ class StudioBackend:
         self.job_cancels: dict[str, threading.Event] = {}
         self.job_pause_flags: dict[str, threading.Event] = {}
         self.stream_buffers: dict[str, list[dict]] = {}
+        self.job_node_steps: dict[str, dict[str, list[dict]]] = {}
         self.observer_history: dict[str, list[dict]] = {}
         self.plan_cancels: dict[str, threading.Event] = {}
         self.chat_cancels: dict[str, threading.Event] = {}
@@ -4378,21 +4379,65 @@ class StudioBackend:
                     cb(TurnEvent(kind="thinking_delta", text=str(ev["text"])))
                 elif kind == "text_delta" and ev.get("text"):
                     cb(TurnEvent(kind="text_delta", text=str(ev["text"])))
+                elif kind in ("focus", "step_start"):
+                    cb(
+                        TurnEvent(
+                            kind="focus",
+                            detail=json.dumps(
+                                {
+                                    "step": ev.get("step"),
+                                    "max_steps": ev.get("max_steps"),
+                                    "focus": str(ev.get("focus") or ""),
+                                },
+                                ensure_ascii=False,
+                            ),
+                        )
+                    )
+                elif kind == "step_reset":
+                    cb(
+                        TurnEvent(
+                            kind="step_reset",
+                            detail=json.dumps(
+                                {"step": ev.get("step"), "max_steps": ev.get("max_steps")},
+                                ensure_ascii=False,
+                            ),
+                        )
+                    )
                 elif kind == "tool_start":
                     cb(
                         TurnEvent(
-                            kind="thinking_delta",
-                            text=f"\n[Araç #{ev.get('step')}: {ev.get('tool')}] {ev.get('args_summary', '')}\n",
+                            kind="tool_start",
+                            detail=json.dumps(
+                                {
+                                    "step": ev.get("step"),
+                                    "max_steps": ev.get("max_steps"),
+                                    "tool": str(ev.get("tool") or ""),
+                                    "focus": str(ev.get("focus") or ""),
+                                    "args_summary": str(ev.get("args_summary") or ""),
+                                },
+                                ensure_ascii=False,
+                            ),
                         )
                     )
                 elif kind == "tool_done":
-                    status_icon = "✓" if ev.get("ok") else "✗"
-                    cb(
-                        TurnEvent(
-                            kind="thinking_delta",
-                            text=f"[Araç #{ev.get('step')} {status_icon}] {ev.get('summary', '')}\n",
-                        )
-                    )
+                    step_rec = {
+                        "step": ev.get("step"),
+                        "tool": str(ev.get("tool") or ""),
+                        "focus": str(ev.get("focus") or ""),
+                        "args_summary": str(ev.get("args_summary") or ""),
+                        "ok": bool(ev.get("ok")),
+                        "summary": str(ev.get("summary") or ""),
+                        "duration_ms": ev.get("duration_ms"),
+                        "isolation_backend": str(ev.get("isolation_backend") or ""),
+                        "isolated": ev.get("isolated"),
+                        "path": str(ev.get("path") or ""),
+                        "workspace_path": str(ev.get("workspace_path") or ""),
+                        "backup_id": str(ev.get("backup_id") or ""),
+                    }
+                    with self._lock:
+                        nsteps = self.job_node_steps.setdefault(job_id, {}).setdefault(str(node["node_id"]), [])
+                        nsteps.append(step_rec)
+                    cb(TurnEvent(kind="tool_done", detail=json.dumps(step_rec, ensure_ascii=False)))
                     if ev.get("ok") and ev.get("workspace_path"):
                         self.sse.publish("files_updated", {"project": proj, "paths": [ev["workspace_path"]]})
 
@@ -4458,6 +4503,7 @@ class StudioBackend:
             self.job_cancels[job_id] = cancel_ev
             self.job_pause_flags[job_id] = pause_ev
             self.stream_buffers[job_id] = []
+            self.job_node_steps.setdefault(job_id, {})
 
         last_snapshot_push = {"t": 0.0}
 
@@ -4472,7 +4518,7 @@ class StudioBackend:
                 "usage": ev.usage or {},
                 "model": ev.model or "",
             }
-            if ev.kind in ("text_delta", "thinking_delta"):
+            if ev.kind in ("text_delta", "thinking_delta", "tool_start", "tool_done", "focus", "step_reset"):
                 with self._lock:
                     buf = self.stream_buffers.setdefault(jid, [])
                     buf.append(item)
@@ -4575,6 +4621,10 @@ class StudioBackend:
         waves = compute_dag_waves([{"id": n["node_id"], "depends_on": json.loads(n["depends_on"] or "[]")} for n in raw_nodes])
 
         nodes_out = []
+        with self._lock:
+            node_steps_by_id = {
+                nid: list(lst) for nid, lst in (self.job_node_steps.get(job_id) or {}).items()
+            }
         total_tokens = 0
         total_usd = 0.0
         for n in raw_nodes:
@@ -4605,6 +4655,7 @@ class StudioBackend:
                     "state": n["state"],
                     "answer": n["answer"] or "",
                     "thinking": n["thinking"] or "",
+                    "tool_steps": node_steps_by_id.get(n["node_id"], []),
                     "usage": usage,
                     "verdict": n["verdict"] or "",
                     "findings": findings,
