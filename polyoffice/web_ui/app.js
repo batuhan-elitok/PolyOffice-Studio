@@ -6867,6 +6867,8 @@
           ? '<span class="pill pill-amber" title="Eskidi — otomatik enjeksiyondan hariç">⏳ Eskidi</span>'
           : n.status === 'rejected'
           ? '<span class="pill pill-rose" title="Reddedildi — otomatik enjeksiyondan hariç">✕ Reddedildi</span>'
+          : n.visibility === 'private'
+          ? '<span class="pill pill-amber" title="Gizli (private) — otomatik enjeksiyondan hariç">🔒 Özel</span>'
           : '';
         return `
           <div class="brain-note-card ${isSel ? 'active' : ''}" data-bnid="${esc(n.id)}" style="${n.status && n.status !== 'active' ? 'opacity:0.72;' : ''}">
@@ -6936,6 +6938,8 @@
       ? '<span class="pill pill-amber">⏳ Eskidi (Enjeksiyondan Hariç)</span>'
       : note.status === 'rejected'
       ? '<span class="pill pill-rose">✕ Reddedildi (Enjeksiyondan Hariç)</span>'
+      : note.visibility === 'private'
+      ? '<span class="pill pill-amber">🔒 Özel (Otomatik Enjeksiyondan Hariç)</span>'
       : '<span class="pill pill-emerald">✓ Aktif Yön Notu</span>';
 
     pane.innerHTML = `
@@ -9321,12 +9325,13 @@
           });
           await loadBrain();
           const total = (res.captured || 0) + (res.updated || 0);
+          const moreHint = res.has_more ? ' · Daha fazla mesaj var, devam için tekrar tıkla.' : '';
           toast(
             total
-              ? `${res.scanned_messages} mesaj tarandı (0 token): ${res.captured} yeni düğüm, ${res.updated} güncelleme${res.superseded ? `, ${res.superseded} eski karar güncellendi` : ''}.`
-              : `${res.scanned_messages} geçmiş mesaj tarandı — eklenecek yeni tercih/karar bulunmadı.`,
+              ? `${res.scanned_messages} mesaj tarandı (0 token): ${res.captured} yeni düğüm, ${res.updated} güncelleme${res.superseded ? `, ${res.superseded} eski karar güncellendi` : ''}${moreHint}`
+              : `${res.scanned_messages} yeni mesaj tarandı — eklenecek yeni tercih/karar bulunmadı${moreHint}`,
             'ok',
-            4600
+            4800
           );
         } catch (err) {
           toast(err.message, 'err', 5000);
@@ -9338,7 +9343,13 @@
         try {
           const res = await api('/api/brain/sync', { method: 'POST', body: { project: state.project } });
           await loadBrain();
-          toast(`Kasa eşitlendi: ${res.imported} yeni, ${res.updated} güncel${res.skipped ? `, ${res.skipped} atlandı` : ''}.`, 'ok');
+          const warnCnt = (res.warnings || []).length;
+          const warnTxt = warnCnt ? ` · ⚠ ${warnCnt} uyarı (${res.warnings[0].file}: ${res.warnings[0].warning})` : '';
+          toast(
+            `Kasa eşitlendi: ${res.imported} yeni, ${res.updated} güncel${res.skipped ? `, ${res.skipped} atlandı` : ''}${warnTxt}.`,
+            warnCnt ? 'warn' : 'ok',
+            warnCnt ? 6000 : 3600
+          );
         } catch (err) {
           toast(err.message, 'err');
         }

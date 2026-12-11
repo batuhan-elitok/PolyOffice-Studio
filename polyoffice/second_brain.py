@@ -65,6 +65,27 @@ NOTE_STATUS_LABELS = {
     "rejected": "Reddedildi",
     "archived": "Arşiv",
 }
+NOTE_VISIBILITIES = ("public", "internal", "private")
+FTS_INDEX_VERSION = 2
+
+_ACTIVE_ELIGIBLE_SQL = (
+    "n.para != 'archives' AND n.status = 'active' AND n.visibility != 'private' "
+    "AND NOT ((n.feedback_wrong + n.feedback_stale) >= 2 AND (n.feedback_wrong + n.feedback_stale) > n.feedback_ok)"
+)
+
+_EXPLICIT_PROJECT_SCOPE_RE = re.compile(
+    r"\b(?:bu\s+projede\w*|bu\s+proje\s+i[çc]in|sadece\s+bu\s+projede|yaln[ıi]zca\s+bu\s+projede|"
+    r"projemde\w*|projemizde\w*|bu\s+uygulamada|bu\s+oyunda|bu\s+repoda|"
+    r"in\s+this\s+project|for\s+this\s+project|only\s+in\s+this\s+project|this\s+project\s+only|"
+    r"in\s+this\s+app|in\s+this\s+repo)\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_GLOBAL_SCOPE_RE = re.compile(
+    r"\b(?:t[üu]m\s+projelerde|b[üu]t[üu]n\s+projelerde|her\s+projede|t[üu]m\s+sohbetlerde|"
+    r"genel\s+olarak\s+t[üu]m|in\s+all\s+projects|across\s+all\s+projects|for\s+all\s+projects|globally)\b",
+    re.IGNORECASE,
+)
 
 BRAIN_FENCE_NOTICE = (
     "Aşağıdaki [2. BEYİN — YOL HARİTASI VE YÖN PUSULASI] bloğu kullanıcının önceki tercih, zevk ve "
@@ -261,8 +282,32 @@ def _extract_domain_hits(folded_text: str) -> dict[str, set[str]]:
     return hits
 
 
-def _detect_superseded_bullets(existing_body: str, new_sentence: str, stamp: str) -> tuple[str, int]:
-    """Mark older conflicting/outdated bullets inside a hub note with Obsidian strikethrough."""
+def _is_strictly_older_stamp(new_date: str, new_time: str, old_date: str, old_time: str) -> bool:
+    """Return True only when the incoming message timestamp is strictly older than an active bullet's timestamp."""
+    if not new_date or not old_date:
+        return False
+    if new_date != old_date:
+        return new_date < old_date
+    if new_time and old_time:
+        return new_time < old_time
+    return False
+
+
+def _detect_superseded_bullets(
+    existing_body: str,
+    new_sentence: str,
+    stamp: str,
+    *,
+    new_time: str = "",
+) -> tuple[str, int, str]:
+    """Compare incoming sentence against active bullets chronologically.
+
+    Returns `(updated_body, superseded_count, newer_active_date)`:
+    - If a conflicting active bullet is NEWER than the incoming message (`new < old`),
+      the active bullet is preserved untouched and `newer_active_date` is returned so the
+      incoming historical message can be recorded as already-superseded history.
+    - Otherwise conflicting older bullets are marked with Obsidian strikethrough (`~~...~~`).
+    """
     new_fold = fold_tr(new_sentence)
     new_domains = _extract_domain_hits(new_fold)
     new_nums = set(_VERSION_NUM_RE.findall(new_fold))
@@ -271,14 +316,16 @@ def _detect_superseded_bullets(existing_body: str, new_sentence: str, stamp: str
 
     out_lines: list[str] = []
     superseded = 0
+    newer_active_date = ""
     for ln in (existing_body or "").splitlines():
         stripped = ln.strip()
         if not stripped.startswith("- ") or stripped.startswith("- ~~"):
             out_lines.append(ln)
             continue
-        # Strip trailing provenance italic ` _(...)_` for clean comparison & strikethrough while keeping original date
-        orig_date_m = re.search(r"_\((\d{4}-\d{2}-\d{2})\b", stripped)
+        # Strip trailing provenance italic ` _(...)_` for clean comparison & strikethrough while keeping original timestamp
+        orig_date_m = re.search(r"_\((\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2}:\d{2}))?\b", stripped)
         orig_date = orig_date_m.group(1) if orig_date_m else ""
+        orig_time = orig_date_m.group(2) if (orig_date_m and orig_date_m.group(2)) else ""
         core = re.sub(r"\s+_\([^)]*\)_\s*$", "", stripped[2:]).strip()
         old_fold = fold_tr(core)
         if not core or old_fold == new_fold:
@@ -310,13 +357,19 @@ def _detect_superseded_bullets(existing_body: str, new_sentence: str, stamp: str
                 conflict = True
 
         if conflict:
-            date_trail = f"{orig_date} → güncellendi: {stamp}" if (orig_date and orig_date != stamp) else f"güncellendi: {stamp}"
-            out_lines.append(f"- ~~{core}~~ _[{date_trail}]_")
-            superseded += 1
+            if _is_strictly_older_stamp(stamp, new_time, orig_date, orig_time):
+                # Incoming message is OLDER than the active decision -> NEVER overwrite newer decision!
+                if not newer_active_date or orig_date > newer_active_date:
+                    newer_active_date = orig_date
+                out_lines.append(ln)
+            else:
+                date_trail = f"{orig_date} → güncellendi: {stamp}" if (orig_date and orig_date != stamp) else f"güncellendi: {stamp}"
+                out_lines.append(f"- ~~{core}~~ _[{date_trail}]_")
+                superseded += 1
         else:
             out_lines.append(ln)
 
-    return "\n".join(out_lines), superseded
+    return "\n".join(out_lines), superseded, newer_active_date
 
 
 def _strip_superseded_lines(content: str) -> str:
@@ -337,6 +390,7 @@ SCHEMA = (
         content TEXT NOT NULL,
         pinned INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT 'active',
+        visibility TEXT NOT NULL DEFAULT 'internal',
         use_when TEXT NOT NULL DEFAULT '',
         supersedes TEXT NOT NULL DEFAULT '',
         feedback_ok INTEGER NOT NULL DEFAULT 0,
@@ -351,6 +405,14 @@ SCHEMA = (
     )""",
     """CREATE INDEX IF NOT EXISTS idx_brain_note_scope_para
        ON brain_note(scope, project, para, pinned DESC, updated_at DESC)""",
+    """CREATE TABLE IF NOT EXISTS brain_meta(
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS brain_harvest_seen(
+        message_id TEXT PRIMARY KEY,
+        harvested_at INTEGER NOT NULL
+    )""",
     """CREATE TABLE IF NOT EXISTS brain_link(
         source_id TEXT NOT NULL REFERENCES brain_note(id) ON DELETE CASCADE,
         target_slug TEXT NOT NULL,
@@ -561,8 +623,131 @@ def _extract_best_passage(
             best_idx = 0
 
     h, b = blocks[best_idx]
-    combined = f"[{h}] {b}" if h else b
-    return _truncate_utf8(combined, max_bytes), h, True
+    if h:
+        prefix = f"[{h}] "
+        prefix_bytes = len(prefix.encode("utf-8"))
+        if prefix_bytes >= max_bytes - 48:
+            short_h = _truncate_utf8(h, max(24, max_bytes // 3))
+            prefix = f"[{short_h}] "
+            prefix_bytes = len(prefix.encode("utf-8"))
+        body_budget = max(32, max_bytes - prefix_bytes)
+        excerpt_body = _window_best_excerpt(b, query_terms, body_budget)
+        out_txt = prefix + excerpt_body
+    else:
+        out_txt = _window_best_excerpt(b, query_terms, max_bytes)
+    if len(out_txt.encode("utf-8")) > max_bytes:
+        out_txt = _truncate_utf8(out_txt, max_bytes)
+    return out_txt, h, True
+
+
+def _window_best_excerpt(body: str, query_terms: set[str], max_bytes: int) -> str:
+    """Center a byte-bounded excerpt around the best-matching sentence/paragraph inside a long section."""
+    clean = (body or "").strip()
+    if not clean or len(clean.encode("utf-8")) <= max_bytes:
+        return clean
+    if not query_terms or max_bytes <= 24:
+        return _truncate_utf8(clean, max_bytes)
+
+    # Split into line/sentence units so matches near the end of a long section are never truncated away
+    units: list[str] = []
+    for raw_ln in clean.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if len(ln.encode("utf-8")) > max(120, max_bytes // 2):
+            parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", ln) if p.strip()]
+            units.extend(parts or [ln])
+        else:
+            units.append(ln)
+    if not units:
+        return _truncate_utf8(clean, max_bytes)
+
+    best_idx = 0
+    best_score = 0.0
+    for idx, u in enumerate(units):
+        u_fold = fold_tr(u)
+        u_toks = set(re.findall(r"[a-z0-9]{2,}", u_fold))
+        u_stems = {stem_tr_token(t) for t in u_toks}
+        matched_qts = 0
+        score = 0.0
+        for qt in query_terms:
+            if qt in u_toks:
+                score += 2.2
+                matched_qts += 1
+            elif qt in u_stems:
+                score += 2.0
+                matched_qts += 1
+            elif len(qt) >= 4 and any(t.startswith(qt) for t in u_toks):
+                score += 1.2
+                matched_qts += 1
+        if matched_qts >= 2:
+            score += 0.8 * matched_qts
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+
+    if best_score <= 0:
+        return _truncate_utf8(clean, max_bytes)
+
+    anchor = units[best_idx]
+    # Single mega-sentence longer than max_bytes -> center a UTF-8 safe character window around matched term
+    if len(anchor.encode("utf-8")) > max_bytes - 8:
+        a_fold = fold_tr(anchor)
+        hit_pos = -1
+        for qt in sorted(query_terms, key=len, reverse=True):
+            pos = a_fold.find(qt)
+            if pos >= 0:
+                hit_pos = pos
+                break
+        if hit_pos < 0:
+            # Match via Turkish stem token span
+            for m in re.finditer(r"[a-zA-ZçğıöşüÇĞİÖŞÜ0-9]{2,}", anchor):
+                st = stem_tr_token(m.group(0))
+                if st in query_terms:
+                    hit_pos = m.start()
+                    break
+        if hit_pos < 0:
+            return _truncate_utf8(anchor, max_bytes)
+        lead_ellipsis = "… " if hit_pos > 24 else ""
+        tail_ellipsis = "…"
+        inner_budget = max(24, max_bytes - len(lead_ellipsis.encode("utf-8")) - len(tail_ellipsis.encode("utf-8")))
+        start = max(0, hit_pos - max(16, inner_budget // 4))
+        if start > 0:
+            sp = anchor.find(" ", start, hit_pos)
+            if sp != -1 and sp < hit_pos:
+                start = sp + 1
+        slice_txt = anchor[start:]
+        if len(slice_txt.encode("utf-8")) <= inner_budget:
+            return (lead_ellipsis + slice_txt).strip()
+        clipped_slice = slice_txt.encode("utf-8")[:inner_budget].decode("utf-8", "ignore").rstrip()
+        # Avoid cutting a word mid-token unless single giant token
+        if " " in clipped_slice and len(clipped_slice) > 24:
+            clipped_slice = clipped_slice.rsplit(" ", 1)[0].rstrip(" ,;:-")
+        return f"{lead_ellipsis}{clipped_slice}{tail_ellipsis}"
+
+    # Expand outward from anchor sentence while staying strictly within max_bytes
+    lo = best_idx
+    hi = best_idx
+    while True:
+        expanded = False
+        for cand_lo, cand_hi in ((lo - 1, hi), (lo, hi + 1)):
+            if cand_lo < 0 or cand_hi >= len(units):
+                continue
+            lead = "… " if cand_lo > 0 else ""
+            tail = "…" if cand_hi < len(units) - 1 else ""
+            candidate = lead + " ".join(units[cand_lo : cand_hi + 1]) + tail
+            if len(candidate.encode("utf-8")) <= max_bytes:
+                lo, hi = cand_lo, cand_hi
+                expanded = True
+        if not expanded:
+            break
+
+    lead = "… " if lo > 0 else ""
+    tail = "…" if hi < len(units) - 1 else ""
+    out = lead + " ".join(units[lo : hi + 1]) + tail
+    if len(out.encode("utf-8")) > max_bytes:
+        return _truncate_utf8(out, max_bytes)
+    return out
 
 
 def make_slug(text: str, fallback: str = "not") -> str:
@@ -577,10 +762,13 @@ def _sha(text: str) -> str:
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> str:
-    raw = (text or "").encode("utf-8")
+    s = text or ""
+    raw = s.encode("utf-8")
     if len(raw) <= max_bytes:
-        return text or ""
-    return raw[:max_bytes].decode("utf-8", "ignore").rstrip() + "…"
+        return s
+    if max_bytes <= 3:
+        return raw[:max_bytes].decode("utf-8", "ignore")
+    return raw[: max_bytes - 3].decode("utf-8", "ignore").rstrip() + "…"
 
 
 def _clean_para(para: str) -> str:
@@ -591,6 +779,36 @@ def _clean_para(para: str) -> str:
 def _clean_status(status: str) -> str:
     st = str(status or "active").strip().lower()
     return st if st in NOTE_STATUSES else "active"
+
+
+def _clean_visibility(visibility: str) -> str:
+    vis = str(visibility or "internal").strip().lower()
+    return vis if vis in NOTE_VISIBILITIES else "internal"
+
+
+def _parse_timestamp_value(val, default_ts: int) -> int:
+    if val is None or val == "":
+        return default_ts
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return int(val)
+    s = str(val).strip()
+    if not s:
+        return default_ts
+    try:
+        return int(s)
+    except ValueError:
+        pass
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?", s)
+    if m:
+        try:
+            y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            hh = int(m.group(4) or 0)
+            mm = int(m.group(5) or 0)
+            ss = int(m.group(6) or 0)
+            return int(time.mktime((y, mo, d, hh, mm, ss, 0, 0, -1)))
+        except (ValueError, OverflowError):
+            return default_ts
+    return default_ts
 
 
 def _clean_use_when(use_when: str) -> str:
@@ -610,7 +828,10 @@ def _clean_supersedes(supersedes) -> str:
     out: list[str] = []
     seen: set[str] = set()
     for item in raw:
-        s = make_slug(item.strip("[] "), fallback="")
+        cleaned_item = str(item or "").strip("[] \"'")
+        if cleaned_item.lower().endswith(".md"):
+            cleaned_item = Path(cleaned_item.replace("\\", "/")).stem
+        s = make_slug(cleaned_item, fallback="")
         if s and s not in seen:
             seen.add(s)
             out.append(s)
@@ -682,8 +903,12 @@ def render_obsidian_markdown(note: dict) -> str:
     """Serialize a Second Brain note to clean, portable Obsidian-compatible Markdown."""
     tags_yaml = "[" + ", ".join(note.get("tags") or []) + "]"
     status_val = _clean_status(note.get("status") or "active")
+    vis_val = _clean_visibility(note.get("visibility") or "internal")
     use_when_val = str(note.get("use_when") or "").strip()
     supersedes_val = str(note.get("supersedes") or "").strip()
+    fb_ok = max(0, int(note.get("feedback_ok") or 0))
+    fb_stale = max(0, int(note.get("feedback_stale") or 0))
+    fb_wrong = max(0, int(note.get("feedback_wrong") or 0))
     lines = [
         "---",
         f"id: {note['id']}",
@@ -697,8 +922,14 @@ def render_obsidian_markdown(note: dict) -> str:
         f"status: {status_val}",
         f"use_when: {_yaml_scalar(use_when_val)}",
     ]
+    if vis_val != "internal":
+        lines.append(f"visibility: {vis_val}")
     if supersedes_val:
         lines.append(f"supersedes: {_yaml_scalar(supersedes_val)}")
+    if fb_ok or fb_stale or fb_wrong:
+        lines.append(f"feedback_ok: {fb_ok}")
+        lines.append(f"feedback_stale: {fb_stale}")
+        lines.append(f"feedback_wrong: {fb_wrong}")
     lines.extend(
         [
             f"source_model: {_yaml_scalar(note.get('source_model') or '')}",
@@ -714,70 +945,183 @@ def render_obsidian_markdown(note: dict) -> str:
     return "\n".join(lines)
 
 
+_EXTERNAL_STATUS_MAP: dict[str, str] = {
+    "active": "active",
+    "current": "active",
+    "open": "active",
+    "in_progress": "active",
+    "waiting": "active",
+    "stale": "stale",
+    "expired": "stale",
+    "retired": "stale",
+    "superseded": "stale",
+    "outdated": "stale",
+    "rejected": "rejected",
+    "cancelled": "rejected",
+    "canceled": "rejected",
+    "invalid": "rejected",
+    "denied": "rejected",
+    "archived": "archived",
+    "done": "archived",
+    "completed": "archived",
+}
+
+
 def parse_obsidian_markdown(raw_text: str, *, fallback_slug: str, fallback_para: str = "inbox") -> dict:
-    """Parse an Obsidian-compatible Markdown note with optional YAML frontmatter."""
+    """Parse an Obsidian YAML or AvenoxBeyin JSON frontmatter Markdown note fail-closed.
+
+    - Supports both standard flat YAML frontmatter AND AvenoxBeyin canonical JSON frontmatter (`---\\n{...}\\n---`).
+    - Preserves explicit `id`, `project`, `status`/`validity`, `visibility`, `supersedes`, `use_when`, and `feedback_*`.
+    - Fails closed on unrecognized `status`, `validity`, or `visibility` (never silently exposing as active/internal)
+      and surfaces structured human-readable warnings in `warnings`.
+    """
     text = (raw_text or "").lstrip("\ufeff")
     lines = text.splitlines()
-    meta: dict[str, str] = {}
+    meta: dict = {}
+    warnings: list[str] = []
     body = text.strip()
     if lines and lines[0].strip() == "---":
         end = next((i for i, ln in enumerate(lines[1:], 1) if ln.strip() == "---"), 0)
         if end:
-            for ln in lines[1:end]:
-                m = re.match(r"^[ \t]*([a-zA-Z0-9_-]+):[ \t]*(.*)$", ln)
-                if not m:
-                    continue
-                k = m.group(1).strip().lower()
-                v = m.group(2).strip()
-                if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
-                    try:
-                        v = json.loads(v) if v[0] == '"' else v[1:-1]
-                    except ValueError:
-                        v = v[1:-1]
-                meta[k] = str(v)
+            fm_block = "\n".join(lines[1:end]).strip()
+            if fm_block.startswith("{"):
+                try:
+                    parsed_json = json.loads(fm_block)
+                except ValueError as exc:
+                    raise ValueError(f"Geçersiz JSON üstbilgisi (frontmatter): {exc}") from None
+                if not isinstance(parsed_json, dict):
+                    raise ValueError("JSON üstbilgisi bir nesne ({...}) olmalıdır.")
+                meta = {str(k).strip().lower(): v for k, v in parsed_json.items()}
+            else:
+                for ln in lines[1:end]:
+                    s_ln = ln.strip()
+                    if not s_ln or s_ln.startswith("#"):
+                        continue
+                    m = re.match(r"^[ \t]*([a-zA-Z0-9_-]+):[ \t]*(.*)$", ln)
+                    if not m:
+                        continue
+                    k = m.group(1).strip().lower()
+                    v = m.group(2).strip()
+                    if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+                        try:
+                            v = json.loads(v) if v[0] == '"' else v[1:-1]
+                        except ValueError:
+                            v = v[1:-1]
+                    elif v.startswith("[") and v.endswith("]"):
+                        try:
+                            arr = json.loads(v)
+                            if isinstance(arr, list):
+                                meta[k] = arr
+                                continue
+                        except ValueError:
+                            pass
+                    meta[k] = v
             body = "\n".join(lines[end + 1 :]).strip()
 
     raw_tags = meta.get("tags", "")
-    if raw_tags.startswith("[") and raw_tags.endswith("]"):
+    if isinstance(raw_tags, str) and raw_tags.startswith("[") and raw_tags.endswith("]"):
         raw_tags = raw_tags[1:-1]
     tags = _clean_tags(raw_tags)
+    kind_val = str(meta.get("kind") or "").strip().lower()
+    if kind_val and kind_val not in tags and len(tags) < MAX_TAGS_PER_NOTE:
+        clean_kind_tag = make_slug(kind_val, fallback="")[:MAX_TAG_LEN]
+        if clean_kind_tag and clean_kind_tag not in tags:
+            tags.append(clean_kind_tag)
 
-    title = meta.get("title") or ""
+    title = str(meta.get("title") or "").strip()
     if not title:
         h1 = re.search(r"^#\s+(.+)$", body, re.M)
         title = h1.group(1).strip() if h1 else fallback_slug.replace("-", " ").title()
 
-    para = _clean_para(meta.get("para") or fallback_para)
-    raw_scope = meta.get("scope") or ("project" if meta.get("project") else "global")
-    scope, project = _clean_scope(raw_scope, meta.get("project") or "")
-    pinned = str(meta.get("pinned", "false")).strip().lower() in ("true", "1", "yes")
+    para = _clean_para(str(meta.get("para") or fallback_para))
+    raw_proj = str(meta.get("project") or "").strip()
+    raw_scope = str(meta.get("scope") or "").strip().lower()
+    if not raw_scope:
+        raw_scope = "project" if raw_proj else "global"
+    elif raw_scope not in SCOPES:
+        warnings.append(f"Tanınmayan scope değeri {raw_scope!r}; proje alanı varsa proje kapsamı uygulandı.")
+        raw_scope = "project" if raw_proj else "global"
+    scope, project = _clean_scope(raw_scope, raw_proj)
+
+    raw_pinned = meta.get("pinned", False)
+    pinned = raw_pinned if isinstance(raw_pinned, bool) else str(raw_pinned).strip().lower() in ("true", "1", "yes")
+
+    # Status + AvenoxBeyin `validity` & `kind: untrusted` mapping (fail-closed on unknown values!)
+    raw_status = str(meta.get("status") or "").strip().lower()
+    raw_validity = str(meta.get("validity") or "").strip().lower()
+    if raw_validity in ("rejected", "invalid"):
+        status = "rejected"
+    elif raw_validity and raw_validity not in ("current", "active", "valid"):
+        status = "stale"
+        warnings.append(f"Tanınmayan validity değeri {raw_validity!r}; güvenlik gereği otomatik bağlamdan çıkarıldı (stale).")
+    elif raw_status:
+        if raw_status in _EXTERNAL_STATUS_MAP:
+            status = _EXTERNAL_STATUS_MAP[raw_status]
+        else:
+            status = "stale"
+            warnings.append(f"Tanınmayan status değeri {raw_status!r}; güvenlik gereği otomatik bağlamdan çıkarıldı (stale).")
+    else:
+        status = "archived" if para == "archives" else "active"
+
+    if kind_val == "untrusted" and status == "active":
+        status = "stale"
+        warnings.append("kind='untrusted' notu güvenlik gereği otomatik bağlamdan çıkarıldı (stale).")
+
+    # Visibility mapping (fail-closed on unknown values!)
+    raw_vis = str(meta.get("visibility") or "").strip().lower()
+    if not raw_vis:
+        visibility = "internal"
+    elif raw_vis in NOTE_VISIBILITIES:
+        visibility = raw_vis
+    else:
+        visibility = "private"
+        warnings.append(f"Tanınmayan visibility değeri {raw_vis!r}; güvenlik gereği 'private' yapıldı.")
+
+    # Preserve explicit note ID cleanly (no silent random UUID overwrite on Avenox/Obsidian import!)
+    raw_id = str(meta.get("id") or "").strip()
+    if raw_id:
+        if any(ord(c) < 32 for c in raw_id):
+            raise ValueError("Not kimliği (id) geçersiz kontrol karakteri içeriyor.")
+        reject_credentials(raw_id)
+        note_id = raw_id[:120]
+    else:
+        note_id = "note-" + str(uuid4())[:12]
+
+    def _safe_nonneg_int(val) -> int:
+        try:
+            return max(0, int(val or 0))
+        except (TypeError, ValueError):
+            return 0
+
     now = int(time.time())
-    try:
-        created_at = int(meta.get("created_at") or now)
-    except ValueError:
-        created_at = now
-    try:
-        updated_at = int(meta.get("updated_at") or now)
-    except ValueError:
-        updated_at = now
+    created_at = _parse_timestamp_value(meta.get("created_at") or meta.get("created"), now)
+    updated_at = _parse_timestamp_value(
+        meta.get("updated_at") or meta.get("updated") or meta.get("modified") or meta.get("last_modified") or meta.get("date_modified"),
+        now,
+    )
 
     return {
-        "id": meta.get("id") or ("note-" + str(uuid4())[:12]),
-        "slug": make_slug(meta.get("slug") or fallback_slug, fallback="not"),
+        "id": note_id,
+        "slug": make_slug(str(meta.get("slug") or (raw_id if raw_id and not raw_id.startswith("note-") else fallback_slug)), fallback="not"),
         "title": _clean_title(title),
         "para": para,
         "scope": scope,
         "project": project,
         "tags": tags,
         "pinned": pinned,
-        "status": _clean_status(meta.get("status") or ("archived" if para == "archives" else "active")),
-        "use_when": _clean_use_when(meta.get("use_when") or ""),
+        "status": status,
+        "visibility": visibility,
+        "use_when": _clean_use_when(str(meta.get("use_when") or "")),
         "supersedes": _clean_supersedes(meta.get("supersedes") or ""),
+        "feedback_ok": _safe_nonneg_int(meta.get("feedback_ok")),
+        "feedback_stale": _safe_nonneg_int(meta.get("feedback_stale")),
+        "feedback_wrong": _safe_nonneg_int(meta.get("feedback_wrong")),
         "source_model": str(meta.get("source_model") or "")[:120],
         "source_chat_id": str(meta.get("source_chat_id") or "")[:80],
         "content": body,
         "created_at": created_at,
         "updated_at": updated_at,
+        "warnings": warnings,
     }
 
 
@@ -840,6 +1184,8 @@ class SecondBrain:
                 self.db.execute("ALTER TABLE brain_note ADD COLUMN auto_learned INTEGER NOT NULL DEFAULT 0")
             if "status" not in cols:
                 self.db.execute("ALTER TABLE brain_note ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
+            if "visibility" not in cols:
+                self.db.execute("ALTER TABLE brain_note ADD COLUMN visibility TEXT NOT NULL DEFAULT 'internal'")
             if "use_when" not in cols:
                 self.db.execute("ALTER TABLE brain_note ADD COLUMN use_when TEXT NOT NULL DEFAULT ''")
             if "supersedes" not in cols:
@@ -852,8 +1198,108 @@ class SecondBrain:
                 self.db.execute("ALTER TABLE brain_note ADD COLUMN feedback_wrong INTEGER NOT NULL DEFAULT 0")
             self.db.commit()
             row_cnt = int(self.db.execute("SELECT COUNT(*) FROM brain_note").fetchone()[0] or 0)
+            meta_row = self.db.execute("SELECT value FROM brain_meta WHERE key='fts_index_version'").fetchone()
+            try:
+                cur_fts_ver = int(meta_row["value"]) if meta_row else 0
+            except (TypeError, ValueError):
+                cur_fts_ver = 0
+
+        self.fts_rebuilt_on_init = False
         if row_cnt == 0 and any((self.vault_dir / f).glob("*.md") for f in PARA_FOLDERS.values()):
             self.sync_from_vault()
+            self.set_meta("fts_index_version", str(FTS_INDEX_VERSION))
+        elif row_cnt == 0:
+            if cur_fts_ver < FTS_INDEX_VERSION:
+                self.set_meta("fts_index_version", str(FTS_INDEX_VERSION))
+        elif cur_fts_ver < FTS_INDEX_VERSION:
+            self.rebuild_fts_index()
+            self.fts_rebuilt_on_init = True
+
+    def get_meta(self, key: str, default: str = "") -> str:
+        with self._lock:
+            row = self.db.execute("SELECT value FROM brain_meta WHERE key=?", (str(key),)).fetchone()
+            return str(row["value"]) if row else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO brain_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(key), str(value)),
+            )
+
+    def get_harvest_cursor(self, scope_key: str) -> tuple[int, int]:
+        raw = self.get_meta(f"harvest_cursor:{scope_key}", "")
+        if not raw:
+            return 0, 0
+        try:
+            obj = json.loads(raw)
+            return max(0, int(obj.get("created_at") or 0)), max(0, int(obj.get("rowid") or 0))
+        except (ValueError, TypeError, AttributeError):
+            return 0, 0
+
+    def set_harvest_cursor(self, scope_key: str, created_at: int, rowid: int) -> None:
+        payload = json.dumps({"created_at": max(0, int(created_at)), "rowid": max(0, int(rowid))})
+        self.set_meta(f"harvest_cursor:{scope_key}", payload)
+
+    def reset_harvest_cursor(self, scope_key: str) -> None:
+        with self._tx() as conn:
+            conn.execute("DELETE FROM brain_meta WHERE key=?", (f"harvest_cursor:{scope_key}",))
+
+    def has_harvested_message(self, message_id: str) -> bool:
+        mid = str(message_id or "").strip()
+        if not mid:
+            return False
+        with self._lock:
+            row = self.db.execute("SELECT 1 FROM brain_harvest_seen WHERE message_id=?", (mid,)).fetchone()
+            return bool(row)
+
+    def mark_harvested_message(self, message_id: str) -> None:
+        mid = str(message_id or "").strip()
+        if not mid:
+            return
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO brain_harvest_seen(message_id, harvested_at) VALUES(?, ?)",
+                (mid, int(time.time())),
+            )
+
+    def rebuild_fts_index(self) -> int:
+        """Atomically rebuild the FTS5 index from existing `brain_note` rows without modifying notes or files.
+
+        Crash-safe: both the FTS5 rebuild and `fts_index_version` update commit in ONE SQLite transaction,
+        so an interrupted upgrade cleanly retries on the next startup.
+        """
+        with self._tx() as conn:
+            rows = conn.execute("SELECT * FROM brain_note").fetchall()
+            conn.execute("DELETE FROM brain_fts")
+            for r in rows:
+                try:
+                    tags = json.loads(r["tags_json"] or "[]")
+                    if not isinstance(tags, list):
+                        tags = []
+                except Exception:
+                    tags = []
+                use_when_fold = fold_tr(r["use_when"] or "")
+                title_fold = fold_tr(r["title"])
+                if use_when_fold:
+                    title_fold = f"{title_fold} {use_when_fold}".strip()
+                conn.execute(
+                    "INSERT INTO brain_fts(note_id, title, norm_title, slug, tags, norm_content) VALUES(?,?,?,?,?,?)",
+                    (
+                        r["id"],
+                        r["title"],
+                        _stem_index_text(title_fold),
+                        r["slug"].replace("-", " "),
+                        " ".join(str(t) for t in tags),
+                        _stem_index_text(fold_tr(r["content"])),
+                    ),
+                )
+            conn.execute(
+                "INSERT INTO brain_meta(key, value) VALUES('fts_index_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(FTS_INDEX_VERSION),),
+            )
+            return len(rows)
 
     def close(self) -> None:
         with self._lock:
@@ -964,6 +1410,7 @@ class SecondBrain:
         except Exception:
             tags = []
         status_val = _clean_status(d.get("status") or ("archived" if d.get("para") == "archives" else "active"))
+        vis_val = _clean_visibility(d.get("visibility") or "internal")
         upd_ts = int(d.get("updated_at") or 0)
         out = {
             "id": d["id"],
@@ -978,6 +1425,7 @@ class SecondBrain:
             "pinned": bool(d["pinned"]),
             "status": status_val,
             "status_label": NOTE_STATUS_LABELS.get(status_val, status_val),
+            "visibility": vis_val,
             "use_when": str(d.get("use_when") or ""),
             "supersedes": str(d.get("supersedes") or ""),
             "feedback_ok": int(d.get("feedback_ok") or 0),
@@ -1030,6 +1478,7 @@ class SecondBrain:
         pinned: bool = False,
         slug: str | None = None,
         status: str = "active",
+        visibility: str = "internal",
         use_when: str = "",
         supersedes="",
         source_model: str = "",
@@ -1049,6 +1498,7 @@ class SecondBrain:
         clean_scope, clean_proj = _clean_scope(scope, project)
         clean_tags = _clean_tags(tags)
         clean_status = _clean_status("archived" if clean_para == "archives" and status == "active" else status)
+        clean_vis = _clean_visibility(visibility)
         clean_use_when = _clean_use_when(use_when)
         clean_supersedes = _clean_supersedes(supersedes)
         now = int(time.time())
@@ -1068,8 +1518,12 @@ class SecondBrain:
                 "content": body,
                 "pinned": bool(pinned),
                 "status": clean_status,
+                "visibility": clean_vis,
                 "use_when": clean_use_when,
                 "supersedes": clean_supersedes,
+                "feedback_ok": 0,
+                "feedback_stale": 0,
+                "feedback_wrong": 0,
                 "file_rel": file_rel,
                 "source_model": str(source_model or "")[:120],
                 "source_chat_id": str(source_chat_id or "")[:80],
@@ -1082,9 +1536,9 @@ class SecondBrain:
             conn.execute(
                 """INSERT INTO brain_note(
                        id, slug, title, para, scope, project, tags_json, content, pinned,
-                       status, use_when, supersedes,
+                       status, visibility, use_when, supersedes,
                        file_rel, source_model, source_chat_id, sha256, created_at, updated_at
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     nid,
                     final_slug,
@@ -1096,6 +1550,7 @@ class SecondBrain:
                     body,
                     int(bool(pinned)),
                     clean_status,
+                    clean_vis,
                     clean_use_when,
                     clean_supersedes,
                     file_rel,
@@ -1141,8 +1596,12 @@ class SecondBrain:
         tags=None,
         pinned: bool | None = None,
         status: str | None = None,
+        visibility: str | None = None,
         use_when: str | None = None,
         supersedes=None,
+        feedback_ok: int | None = None,
+        feedback_stale: int | None = None,
+        feedback_wrong: int | None = None,
     ) -> dict:
         nid = str(note_id or "").strip()
         with self._tx() as conn:
@@ -1175,8 +1634,20 @@ class SecondBrain:
                 new_status = "active"
             else:
                 new_status = cur["status"]
+            new_vis = _clean_visibility(visibility) if visibility is not None else cur["visibility"]
             new_use_when = _clean_use_when(use_when) if use_when is not None else cur["use_when"]
             new_supersedes = _clean_supersedes(supersedes) if supersedes is not None else cur["supersedes"]
+
+            new_fb_ok = max(0, int(feedback_ok)) if feedback_ok is not None else cur["feedback_ok"]
+            new_fb_stale = max(0, int(feedback_stale)) if feedback_stale is not None else cur["feedback_stale"]
+            new_fb_wrong = max(0, int(feedback_wrong)) if feedback_wrong is not None else cur["feedback_wrong"]
+            # Explicit reactivation (`status='active'` from an inactive state) clears prior negative suppression
+            if status is not None and new_status == "active" and cur["status"] != "active":
+                if feedback_stale is None:
+                    new_fb_stale = 0
+                if feedback_wrong is None:
+                    new_fb_wrong = 0
+
             now = int(time.time())
 
             new_rel = f"{PARA_FOLDERS[new_para]}/{cur['slug']}.md"
@@ -1192,8 +1663,12 @@ class SecondBrain:
                 "content": new_body,
                 "pinned": new_pinned,
                 "status": new_status,
+                "visibility": new_vis,
                 "use_when": new_use_when,
                 "supersedes": new_supersedes,
+                "feedback_ok": new_fb_ok,
+                "feedback_stale": new_fb_stale,
+                "feedback_wrong": new_fb_wrong,
                 "file_rel": new_rel,
                 "source_model": cur["source_model"],
                 "source_chat_id": cur["source_chat_id"],
@@ -1212,7 +1687,8 @@ class SecondBrain:
             conn.execute(
                 """UPDATE brain_note
                    SET title=?, para=?, scope=?, project=?, tags_json=?, content=?, pinned=?,
-                       status=?, use_when=?, supersedes=?,
+                       status=?, visibility=?, use_when=?, supersedes=?,
+                       feedback_ok=?, feedback_stale=?, feedback_wrong=?,
                        file_rel=?, sha256=?, updated_at=?
                    WHERE id=?""",
                 (
@@ -1224,8 +1700,12 @@ class SecondBrain:
                     new_body,
                     int(new_pinned),
                     new_status,
+                    new_vis,
                     new_use_when,
                     new_supersedes,
+                    new_fb_ok,
+                    new_fb_stale,
+                    new_fb_wrong,
                     new_rel,
                     digest_hex,
                     now,
@@ -1246,29 +1726,46 @@ class SecondBrain:
         return self.update_note(note_id, status=st)
 
     def record_feedback(self, note_id_or_slug: str, verdict: str) -> dict:
-        """Record user validity feedback (`ok`, `stale`, `wrong`) and update status accordingly."""
+        """Record user validity feedback (`ok`, `stale`, `wrong`) and keep status, UI, search, roadmap & .md in sync.
+
+        Explicit reactivation (`ok` on a stale/rejected or negatively-suppressed note) clears old
+        negative suppression so the note immediately returns to search, Roadmap, and model retrieval,
+        and persists the updated counters into the note's Markdown frontmatter for ZIP portability.
+        """
         v = str(verdict or "").strip().lower()
         if v not in ("ok", "stale", "wrong"):
             raise ValueError("Geri bildirim yalnız 'ok', 'stale' veya 'wrong' olabilir.")
         key = str(note_id_or_slug or "").strip()
-        with self._tx() as conn:
-            row = conn.execute(
+        with self._lock:
+            row = self.db.execute(
                 "SELECT * FROM brain_note WHERE id=? OR slug=?",
                 (key, make_slug(key, fallback=key)),
             ).fetchone()
             if not row:
                 raise LookupError("Not bulunamadı.")
             nid = row["id"]
-            if v == "ok":
-                conn.execute("UPDATE brain_note SET feedback_ok = feedback_ok + 1 WHERE id=?", (nid,))
-                target_status = "active"
-            elif v == "stale":
-                conn.execute("UPDATE brain_note SET feedback_stale = feedback_stale + 1 WHERE id=?", (nid,))
-                target_status = "stale"
-            else:
-                conn.execute("UPDATE brain_note SET feedback_wrong = feedback_wrong + 1 WHERE id=?", (nid,))
-                target_status = "rejected"
-        return self.update_note(nid, status=target_status)
+            cur_status = str(row["status"] or "active")
+            fb_ok = int(row["feedback_ok"] or 0)
+            fb_stale = int(row["feedback_stale"] or 0)
+            fb_wrong = int(row["feedback_wrong"] or 0)
+
+        if v == "ok":
+            fb_ok += 1
+            if cur_status != "active" or ((fb_wrong + fb_stale) >= 2 and (fb_wrong + fb_stale) >= fb_ok):
+                fb_stale = 0
+                fb_wrong = 0
+            return self.update_note(
+                nid,
+                status="active",
+                feedback_ok=fb_ok,
+                feedback_stale=fb_stale,
+                feedback_wrong=fb_wrong,
+            )
+        if v == "stale":
+            fb_stale += 1
+            return self.update_note(nid, status="stale", feedback_stale=fb_stale)
+        fb_wrong += 1
+        return self.update_note(nid, status="rejected", feedback_wrong=fb_wrong)
 
     def delete_note(self, note_id: str) -> bool:
         nid = str(note_id or "").strip()
@@ -1308,59 +1805,69 @@ class SecondBrain:
             params: list = []
 
             if sc_filter == "global":
-                clauses.append("scope = 'global'")
+                clauses.append("n.scope = 'global'")
             elif sc_filter == "project":
                 if project:
-                    clauses.append("(scope = 'project' AND project = ?)")
+                    clauses.append("(n.scope = 'project' AND n.project = ?)")
                     params.append(project)
                 else:
                     clauses.append("1 = 0")
             else:
                 if project:
-                    clauses.append("(scope = 'global' OR (scope = 'project' AND project = ?))")
+                    clauses.append("(n.scope = 'global' OR (n.scope = 'project' AND n.project = ?))")
                     params.append(project)
                 else:
-                    clauses.append("scope = 'global'")
+                    clauses.append("n.scope = 'global'")
 
             if p_filter in PARA_BUCKETS:
-                clauses.append("para = ?")
+                clauses.append("n.para = ?")
                 params.append(p_filter)
             elif not include_archives and not q:
-                clauses.append("para != 'archives'")
+                clauses.append("n.para != 'archives'")
 
+            superseded_slugs: set[str] = set()
             if active_only:
-                clauses.append("status = 'active'")
-                clauses.append("para != 'archives'")
+                clauses.append(_ACTIVE_ELIGIBLE_SQL)
+                sup_scope_sql = (
+                    "(n.scope = 'global' OR (n.scope = 'project' AND n.project = ?)) AND n.para != 'archives'"
+                    if project
+                    else "n.scope = 'global' AND n.para != 'archives'"
+                )
+                sup_params = [project] if project else []
+                superseded_slugs = self._superseded_slugs_in_scope(self.db, sup_scope_sql, sup_params)
 
             if q:
                 fts_q = self._build_fts_query(q)
                 if fts_q:
-                    clauses.append("id IN (SELECT note_id FROM brain_fts WHERE brain_fts MATCH ?)")
+                    clauses.append("n.id IN (SELECT note_id FROM brain_fts WHERE brain_fts MATCH ?)")
                     params.append(fts_q)
                 else:
                     like = f"%{fold_tr(q)}%"
-                    clauses.append("(lower(title) LIKE ? OR lower(content) LIKE ?)")
+                    clauses.append("(lower(n.title) LIKE ? OR lower(n.content) LIKE ?)")
                     params.extend([like, like])
 
             where_sql = " AND ".join(clauses) if clauses else "1=1"
             cap = max(1, min(500, int(limit)))
-            if tag_filter:
+            if tag_filter or superseded_slugs:
                 rows = self.db.execute(
-                    f"""SELECT * FROM brain_note
+                    f"""SELECT n.* FROM brain_note n
                         WHERE {where_sql}
-                        ORDER BY (status = 'active') DESC, pinned DESC, updated_at DESC, rowid DESC""",
+                        ORDER BY (n.status = 'active') DESC, n.pinned DESC, n.updated_at DESC, n.rowid DESC""",
                     params,
                 ).fetchall()
                 notes = [
                     self._serialize_note(r, include_links=True, conn=self.db, visible_project=project)
                     for r in rows
+                    if r["slug"] not in superseded_slugs
                 ]
-                return [n for n in notes if tag_filter in (n.get("tags") or [])][:cap]
+                if tag_filter:
+                    notes = [n for n in notes if tag_filter in (n.get("tags") or [])]
+                return notes[:cap]
 
             rows = self.db.execute(
-                f"""SELECT * FROM brain_note
+                f"""SELECT n.* FROM brain_note n
                     WHERE {where_sql}
-                    ORDER BY (status = 'active') DESC, pinned DESC, updated_at DESC, rowid DESC
+                    ORDER BY (n.status = 'active') DESC, n.pinned DESC, n.updated_at DESC, n.rowid DESC
                     LIMIT ?""",
                 (*params, cap),
             ).fetchall()
@@ -1370,9 +1877,9 @@ class SecondBrain:
         with self._lock:
             if project:
                 rows = self.db.execute(
-                    """SELECT para, scope, status, COUNT(*) AS cnt FROM brain_note
-                       WHERE scope = 'global' OR (scope = 'project' AND project = ?)
-                       GROUP BY para, scope, status""",
+                    """SELECT para, scope, status, visibility, feedback_ok, feedback_stale, feedback_wrong
+                       FROM brain_note
+                       WHERE scope = 'global' OR (scope = 'project' AND project = ?)""",
                     (project,),
                 ).fetchall()
                 link_count = self.db.execute(
@@ -1383,7 +1890,7 @@ class SecondBrain:
                 ).fetchone()[0]
             else:
                 rows = self.db.execute(
-                    "SELECT para, scope, status, COUNT(*) AS cnt FROM brain_note GROUP BY para, scope, status"
+                    "SELECT para, scope, status, visibility, feedback_ok, feedback_stale, feedback_wrong FROM brain_note"
                 ).fetchall()
                 link_count = self.db.execute("SELECT COUNT(*) FROM brain_link").fetchone()[0]
 
@@ -1393,26 +1900,33 @@ class SecondBrain:
             active_count = 0
             stale_count = 0
             rejected_count = 0
+            private_count = 0
             for r in rows:
-                cnt = int(r["cnt"])
-                by_para[r["para"]] = by_para.get(r["para"], 0) + cnt
+                by_para[r["para"]] = by_para.get(r["para"], 0) + 1
                 if r["scope"] == "global":
-                    global_count += cnt
+                    global_count += 1
                 else:
-                    project_count += cnt
+                    project_count += 1
                 st = str(r["status"] or "active")
-                if r["para"] != "archives" and st == "active":
-                    active_count += cnt
+                vis = str(r["visibility"] or "internal")
+                neg = int(r["feedback_wrong"] or 0) + int(r["feedback_stale"] or 0)
+                pos = int(r["feedback_ok"] or 0)
+                fb_suppressed = neg >= 2 and neg > pos
+                if vis == "private":
+                    private_count += 1
+                if r["para"] != "archives" and st == "active" and vis != "private" and not fb_suppressed:
+                    active_count += 1
                 elif st == "stale":
-                    stale_count += cnt
+                    stale_count += 1
                 elif st == "rejected":
-                    rejected_count += cnt
+                    rejected_count += 1
             total = global_count + project_count
             return {
                 "total": total,
                 "active": active_count,
                 "stale_count": stale_count,
                 "rejected_count": rejected_count,
+                "private_count": private_count,
                 "global_count": global_count,
                 "project_count": project_count,
                 "links_count": int(link_count),
@@ -1446,8 +1960,7 @@ class SecondBrain:
             superseded = self._superseded_slugs_in_scope(self.db, scope_sql, scope_params)
             rows = self.db.execute(
                 f"""SELECT * FROM brain_note n
-                    WHERE n.status = 'active'
-                      AND NOT ((n.feedback_wrong + n.feedback_stale) >= 2 AND (n.feedback_wrong + n.feedback_stale) > n.feedback_ok)
+                    WHERE {_ACTIVE_ELIGIBLE_SQL}
                       AND {scope_sql}
                     ORDER BY n.pinned DESC, (n.use_when != '') DESC, n.hits DESC, n.updated_at DESC
                     LIMIT ?""",
@@ -1478,10 +1991,12 @@ class SecondBrain:
         """Write an Obsidian-readable `00_Yol_Haritasi.md` navigation index at the vault root."""
         with self._lock:
             rows = self.db.execute(
-                """SELECT * FROM brain_note
-                   WHERE para != 'archives' AND status = 'active'
-                   ORDER BY (scope = 'global') DESC, project ASC, pinned DESC, hits DESC, updated_at DESC"""
+                f"""SELECT n.* FROM brain_note n
+                   WHERE {_ACTIVE_ELIGIBLE_SQL}
+                   ORDER BY (n.scope = 'global') DESC, n.project ASC, n.pinned DESC, n.hits DESC, n.updated_at DESC"""
             ).fetchall()
+            superseded_global = self._superseded_slugs_in_scope(self.db, "n.scope = 'global' AND n.para != 'archives'", [])
+        rows = [r for r in rows if r["slug"] not in superseded_global]
         now_str = time.strftime("%Y-%m-%d %H:%M", time.localtime())
         lines = [
             "# 2. Beyin — Yol Haritası (Navigasyon İndeksi)",
@@ -1550,20 +2065,23 @@ class SecondBrain:
         active_cnt = 0
         for r in rows:
             st = str(r["status"] or "active")
+            vis = str(r["visibility"] or "internal")
             reasons: list[str] = []
             if st == "stale":
                 reasons.append("eskidi")
             elif st == "rejected":
                 reasons.append("reddedildi")
+            if vis == "private":
+                reasons.append("gizli_private")
             if r["slug"] in superseded:
                 reasons.append("yeni_not_gecersiz_kildi")
             neg = int(r["feedback_wrong"] or 0) + int(r["feedback_stale"] or 0)
             pos = int(r["feedback_ok"] or 0)
             if neg >= 2 and neg > pos:
                 reasons.append("olumsuz_geribildirim")
-            if st == "active" and int(r["updated_at"] or 0) < cutoff and int(r["hits"] or 0) <= 1:
+            if st == "active" and vis != "private" and int(r["updated_at"] or 0) < cutoff and int(r["hits"] or 0) <= 1:
                 reasons.append("uzun_suredir_kullanilmadi")
-            if st == "active" and not reasons:
+            if st == "active" and vis != "private" and not reasons:
                 active_cnt += 1
             if reasons:
                 upd_ts = int(r["updated_at"] or 0)
@@ -1576,6 +2094,7 @@ class SecondBrain:
                         "project": r["project"],
                         "status": st,
                         "status_label": NOTE_STATUS_LABELS.get(st, st),
+                        "visibility": vis,
                         "reasons": reasons,
                         "feedback_ok": pos,
                         "feedback_stale": int(r["feedback_stale"] or 0),
@@ -1619,11 +2138,17 @@ class SecondBrain:
         }
 
     def sync_from_vault(self) -> dict:
-        """Import, refresh, relocate, or prune external .md changes made directly in Obsidian / VS Code."""
+        """Import, refresh, relocate, or prune external .md changes made directly in Obsidian / VS Code / AvenoxBeyin."""
         imported = 0
         updated = 0
         skipped = 0
         removed = 0
+        warnings: list[dict] = []
+
+        def _warn(file_rel: str, msg: str) -> None:
+            if len(warnings) < 40:
+                warnings.append({"file": file_rel, "warning": str(msg)[:240]})
+
         with self._tx() as conn:
             all_existing = [dict(r) for r in conn.execute("SELECT * FROM brain_note").fetchall()]
             existing_by_rel = {r["file_rel"]: r for r in all_existing}
@@ -1637,21 +2162,25 @@ class SecondBrain:
                 for md_file in sorted(dir_path.glob("*.md")):
                     if md_file.is_symlink():
                         skipped += 1
+                        _warn(f"{folder}/{md_file.name}", "Sembolik bağlantı güvenlik gereği atlandı.")
                         continue
                     rel = f"{folder}/{md_file.name}"
                     try:
                         raw_bytes = md_file.read_bytes()
-                    except OSError:
+                    except OSError as exc:
                         skipped += 1
+                        _warn(rel, f"Dosya okunamadı: {exc}")
                         continue
                     if len(raw_bytes) > MAX_NOTE_BYTES + 2048:
                         skipped += 1
+                        _warn(rel, "Not boyutu üst sınırı aşıyor.")
                         continue
                     try:
                         raw_text = raw_bytes.decode("utf-8")
                         reject_credentials(raw_text)
-                    except (UnicodeError, ValueError):
+                    except (UnicodeError, ValueError) as exc:
                         skipped += 1
+                        _warn(rel, str(exc))
                         continue
 
                     digest_hex = _sha(raw_text)
@@ -1663,12 +2192,16 @@ class SecondBrain:
                         parsed = parse_obsidian_markdown(
                             raw_text, fallback_slug=md_file.stem, fallback_para=para_key
                         )
-                    except ValueError:
+                    except ValueError as exc:
                         skipped += 1
+                        _warn(rel, str(exc))
                         continue
                     if not parsed["content"]:
                         skipped += 1
+                        _warn(rel, "Not gövdesi boş olduğu için atlandı.")
                         continue
+                    for w in parsed.get("warnings") or []:
+                        _warn(rel, w)
 
                     # Detect notes moved between PARA folders externally (same frontmatter ID)
                     if not prev and parsed["id"] in existing_by_id and parsed["id"] not in seen_ids:
@@ -1681,7 +2214,8 @@ class SecondBrain:
                         conn.execute(
                             """UPDATE brain_note
                                SET title=?, para=?, scope=?, project=?, tags_json=?, content=?,
-                                   pinned=?, status=?, use_when=?, supersedes=?,
+                                   pinned=?, status=?, visibility=?, use_when=?, supersedes=?,
+                                   feedback_ok=?, feedback_stale=?, feedback_wrong=?,
                                    file_rel=?, sha256=?, updated_at=?
                                WHERE id=?""",
                             (
@@ -1693,8 +2227,12 @@ class SecondBrain:
                                 parsed["content"],
                                 int(parsed["pinned"]),
                                 parsed["status"],
+                                parsed["visibility"],
                                 parsed["use_when"],
                                 parsed["supersedes"],
+                                int(parsed.get("feedback_ok") or 0),
+                                int(parsed.get("feedback_stale") or 0),
+                                int(parsed.get("feedback_wrong") or 0),
                                 rel,
                                 digest_hex,
                                 int(time.time()),
@@ -1708,15 +2246,17 @@ class SecondBrain:
                     else:
                         nid = parsed["id"]
                         if conn.execute("SELECT 1 FROM brain_note WHERE id=?", (nid,)).fetchone():
+                            _warn(rel, f"Yinelenen not kimliği (id={nid!r}) tespit edildi; çakışmayı önlemek için yeni kimlik atandı.")
                             nid = "note-" + str(uuid4())[:12]
                         slug = self._unique_slug(conn, parsed["slug"])
                         seen_ids.add(nid)
                         conn.execute(
                             """INSERT INTO brain_note(
                                    id, slug, title, para, scope, project, tags_json, content, pinned,
-                                   status, use_when, supersedes,
+                                   status, visibility, use_when, supersedes,
+                                   feedback_ok, feedback_stale, feedback_wrong,
                                    file_rel, source_model, source_chat_id, sha256, created_at, updated_at
-                               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                             (
                                 nid,
                                 slug,
@@ -1728,8 +2268,12 @@ class SecondBrain:
                                 parsed["content"],
                                 int(parsed["pinned"]),
                                 parsed["status"],
+                                parsed["visibility"],
                                 parsed["use_when"],
                                 parsed["supersedes"],
+                                int(parsed.get("feedback_ok") or 0),
+                                int(parsed.get("feedback_stale") or 0),
+                                int(parsed.get("feedback_wrong") or 0),
                                 rel,
                                 parsed["source_model"],
                                 parsed["source_chat_id"],
@@ -1757,7 +2301,7 @@ class SecondBrain:
                     conn.execute("DELETE FROM brain_note WHERE id=?", (row["id"],))
                     removed += 1
         self._refresh_roadmap_file_quiet()
-        return {"imported": imported, "updated": updated, "skipped": skipped, "removed": removed}
+        return {"imported": imported, "updated": updated, "skipped": skipped, "removed": removed, "warnings": warnings}
 
     # ------------------------------------------------------------------
     # ZERO-TOKEN AUTOMATIC NEURAL CAPTURE (Decisions · Preferences · Links)
@@ -1812,13 +2356,26 @@ class SecondBrain:
         model: str = "",
         chat_id: str = "",
         timestamp: int | None = None,
+        harvest_mode: bool = False,
+        message_id: str = "",
     ) -> dict:
         """Automatically learn durable user preferences, taste, decisions, and boundaries from conversation
         with ZERO extra LLM tokens, wiring [[wikilink]] branches into the local Markdown vault.
-        All generated notes remain normal user-editable/deletable .md files stored verbatim with dates.
+
+        - Evaluates explicit project/global scope cues (`bu projede`, `tüm projelerde`, etc.) BEFORE
+          falling back to rule defaults so project-specific taste/preferences stay strictly scoped.
+        - Compares conflicting bullets chronologically by source message timestamp so scanning an older
+          message NEVER overwrites a newer decision.
+        - In `harvest_mode=True`, re-scanning an already-processed message is strictly idempotent
+          (zero duplicate entries, zero decision rewrites, zero counter drift).
         """
+        if harvest_mode and message_id and self.has_harvested_message(message_id):
+            return {"captured": 0, "updated": 0, "superseded": 0, "notes": [], "skipped_seen": True}
+
         raw = (user_prompt or "").strip()
         if len(raw) < 16 or should_skip_brain_save(raw) or _TRIVIAL_CHAT_RE.match(raw):
+            if harvest_mode and message_id:
+                self.mark_harvested_message(message_id)
             return {"captured": 0, "updated": 0, "superseded": 0, "notes": []}
 
         # Split into clean sentences while PRESERVING trailing '?' so question clauses are filtered reliably!
@@ -1856,7 +2413,15 @@ class SecondBrain:
                     norm = fold_tr(re.sub(r"\s+", " ", clean_fact))[:120]
                     if norm not in seen_norm:
                         seen_norm.add(norm)
-                        eff_scope = "project" if (pref_scope == "project" and project) else "global"
+                        # Explicit project/global phrasing takes precedence over rule defaults!
+                        has_proj_cue = bool(project) and bool(_EXPLICIT_PROJECT_SCOPE_RE.search(clean_fact))
+                        has_glob_cue = bool(_EXPLICIT_GLOBAL_SCOPE_RE.search(clean_fact))
+                        if has_proj_cue and not has_glob_cue and kind != "profile":
+                            eff_scope = "project"
+                        elif has_glob_cue:
+                            eff_scope = "global"
+                        else:
+                            eff_scope = "project" if (pref_scope == "project" and project) else "global"
                         matched.append((kind, para, eff_scope, _truncate_utf8(clean_fact, 340)))
                     rule_hit = True
                     break
@@ -1871,10 +2436,13 @@ class SecondBrain:
                 norm = fold_tr(re.sub(r"\s+", " ", ch_clean))[:120]
                 if norm not in seen_norm:
                     seen_norm.add(norm)
-                    eff_scope = "project" if project else "global"
+                    has_glob_cue = bool(_EXPLICIT_GLOBAL_SCOPE_RE.search(ch_clean))
+                    eff_scope = "global" if (has_glob_cue or not project) else "project"
                     matched.append(("knowledge", "resources", eff_scope, _truncate_utf8(ch_clean, 340)))
 
         if not matched:
+            if harvest_mode and message_id:
+                self.mark_harvested_message(message_id)
             return {"captured": 0, "updated": 0, "superseded": 0, "notes": []}
 
         captured = 0
@@ -1882,48 +2450,102 @@ class SecondBrain:
         superseded_total = 0
         touched: list[dict] = []
 
-        kind_hubs = {
-            "preference": (
-                "Tercihlerim ve Çalışma Tarzım",
-                "kullanici-tercihleri",
-                "Yanıt tonu, format ve günlük çalışma tercihlerimi yönlendirmek için aç",
-            ),
-            "taste": (
-                "Zevk ve Kalite Pusulam",
-                "zevk-ve-tarz-pusulasi",
-                "Tasarım, arayüz, görsel veya yaratıcı iş üretirken kalite ve estetik yönü için aç",
-            ),
-            "constraint": (
-                "Sınırlar ve Kaçınılacak Yönler",
-                "kullanici-kurallari",
-                "Açık güvenlik/teknik sınırları ve özellikle kaçınılacak yönleri görmek için aç",
-            ),
-            "profile": (
-                "Kişisel Profil ve Bilgilerim",
-                "kisisel-profil",
-                "Kullanıcının kimliği, projeleri, donanımı veya akademik geçmişi gerektiğinde aç",
-            ),
-            "decision": (
-                f"{project} — Mimari ve Kararlar" if project else "Genel Mimari Kararlar",
-                make_slug(f"{project}-kararlar" if project else "genel-kararlar"),
-                f"{project} projesindeki mimari, teknoloji ve sürüm kararlarını görmek için aç"
-                if project
-                else "Genel mimari ve teknoloji kararları için aç",
-            ),
-            "knowledge": (
-                f"{project} — Bilgi ve Konuşma Hafızası" if project else "Genel Bilgi Hafızası",
-                make_slug(f"{project}-bilgi-agi" if project else "genel-bilgi-agi"),
-                f"{project} projesinde konuşulan bağlam ve çalışma notları için aç"
-                if project
-                else "Genel konuşma ve bağlam notları için aç",
-            ),
-        }
+        def _resolve_hub(kind: str, eff_scope: str, default_para: str) -> tuple[str, str, str, str, bool]:
+            if eff_scope == "project" and project:
+                if kind == "taste":
+                    return (
+                        f"{project} — Zevk ve Tasarım Yönü",
+                        make_slug(f"{project}-zevk-ve-tarz"),
+                        f"{project} projesinin tasarım, görsel ve estetik yönünü görmek için aç",
+                        "projects",
+                        False,
+                    )
+                if kind == "preference":
+                    return (
+                        f"{project} — Proje Tercihleri",
+                        make_slug(f"{project}-tercihler"),
+                        f"{project} projesine özel yanıt ve çalışma tercihleri için aç",
+                        "projects",
+                        True,
+                    )
+                if kind == "constraint":
+                    return (
+                        f"{project} — Proje Sınırları",
+                        make_slug(f"{project}-sinirlar"),
+                        f"{project} projesine özel teknik sınırlar ve kaçınılacak yönler için aç",
+                        "projects",
+                        True,
+                    )
+                if kind == "decision":
+                    return (
+                        f"{project} — Mimari ve Kararlar",
+                        make_slug(f"{project}-kararlar"),
+                        f"{project} projesindeki mimari, teknoloji ve sürüm kararlarını görmek için aç",
+                        "projects",
+                        False,
+                    )
+                return (
+                    f"{project} — Bilgi ve Konuşma Hafızası",
+                    make_slug(f"{project}-bilgi-agi"),
+                    f"{project} projesinde konuşulan bağlam ve çalışma notları için aç",
+                    "resources",
+                    False,
+                )
+            # Global hubs (preserve exact historical slugs!)
+            global_hubs = {
+                "preference": (
+                    "Tercihlerim ve Çalışma Tarzım",
+                    "kullanici-tercihleri",
+                    "Yanıt tonu, format ve günlük çalışma tercihlerimi yönlendirmek için aç",
+                    "areas",
+                    True,
+                ),
+                "taste": (
+                    "Zevk ve Kalite Pusulam",
+                    "zevk-ve-tarz-pusulasi",
+                    "Tasarım, arayüz, görsel veya yaratıcı iş üretirken kalite ve estetik yönü için aç",
+                    "areas",
+                    False,
+                ),
+                "constraint": (
+                    "Sınırlar ve Kaçınılacak Yönler",
+                    "kullanici-kurallari",
+                    "Açık güvenlik/teknik sınırları ve özellikle kaçınılacak yönleri görmek için aç",
+                    "areas",
+                    True,
+                ),
+                "profile": (
+                    "Kişisel Profil ve Bilgilerim",
+                    "kisisel-profil",
+                    "Kullanıcının kimliği, projeleri, donanımı veya akademik geçmişi gerektiğinde aç",
+                    "areas",
+                    True,
+                ),
+                "decision": (
+                    "Genel Mimari Kararlar",
+                    "genel-kararlar",
+                    "Genel mimari ve teknoloji kararları için aç",
+                    "projects",
+                    False,
+                ),
+                "knowledge": (
+                    "Genel Bilgi Hafızası",
+                    "genel-bilgi-agi",
+                    "Genel konuşma ve bağlam notları için aç",
+                    "resources",
+                    False,
+                ),
+            }
+            return global_hubs[kind]
 
         stamp_ts = int(timestamp) if timestamp else int(time.time())
-        stamp = time.strftime("%Y-%m-%d", time.localtime(stamp_ts))
+        lt = time.localtime(stamp_ts)
+        stamp_date = time.strftime("%Y-%m-%d", lt)
+        stamp_time = time.strftime("%H:%M:%S", lt)
+        stamp_full = f"{stamp_date} {stamp_time}"
 
         for kind, para, scope, sentence in matched:
-            hub_title, hub_slug, hub_use_when = kind_hubs[kind]
+            hub_title, hub_slug, hub_use_when, hub_para, hub_pinned = _resolve_hub(kind, scope, para)
             eff_proj = project if scope == "project" else ""
             # Extract compact topic tags from sentence keywords
             kw = [w for w in re.findall(r"[a-z0-9]{3,}", fold_tr(sentence)) if w not in _QUERY_STOPWORDS][:4]
@@ -1937,7 +2559,7 @@ class SecondBrain:
                 related = self._find_related_slugs(self.db, sentence, project=project, exclude_slug=hub_slug, limit=3)
 
             link_suffix = (" · " + " ".join(f"[[{sl}]]" for sl in related)) if related else ""
-            prov_parts = [stamp, kind]
+            prov_parts = [stamp_full, kind]
             if project:
                 prov_parts.append(f"proje:{project}")
             if chat_id:
@@ -1947,18 +2569,29 @@ class SecondBrain:
             try:
                 if existing:
                     cur_body = existing["content"] or ""
-                    # Avoid duplicate bullet if already active (ignore struck-through superseded lines)
-                    active_only = _strip_superseded_lines(cur_body)
-                    if fold_tr(sentence[:60]) in fold_tr(active_only):
-                        with self._tx() as conn:
-                            conn.execute(
-                                "UPDATE brain_note SET hits = hits + 1, updated_at = ? WHERE id=?",
-                                (int(time.time()), existing["id"]),
-                            )
+                    # Avoid duplicate bullet (in harvest_mode check full body including superseded history & avoid mutating hits!)
+                    check_body = cur_body if harvest_mode else _strip_superseded_lines(cur_body)
+                    if fold_tr(sentence[:60]) in fold_tr(check_body):
+                        if not harvest_mode:
+                            with self._tx() as conn:
+                                conn.execute(
+                                    "UPDATE brain_note SET hits = hits + 1, updated_at = ? WHERE id=?",
+                                    (int(time.time()), existing["id"]),
+                                )
                         continue
-                    resolved_body, sup_cnt = _detect_superseded_bullets(cur_body, sentence, stamp)
-                    superseded_total += sup_cnt
-                    new_body = (resolved_body.rstrip() + "\n" + bullet).strip()
+                    resolved_body, sup_cnt, newer_active_date = _detect_superseded_bullets(
+                        cur_body, sentence, stamp_date, new_time=stamp_time
+                    )
+                    if newer_active_date:
+                        # Incoming sentence is chronologically OLDER than an already-active conflicting decision!
+                        # Never overwrite the newer decision; record historical audit bullet only if not already present.
+                        if fold_tr(sentence[:60]) in fold_tr(cur_body):
+                            continue
+                        hist_bullet = f"- ~~{sentence}~~ _[{stamp_date} → önceki karar; güncel: {newer_active_date}]_"
+                        new_body = (resolved_body.rstrip() + "\n" + hist_bullet).strip()
+                    else:
+                        superseded_total += sup_cnt
+                        new_body = (resolved_body.rstrip() + "\n" + bullet).strip()
                     if len(new_body.encode("utf-8")) > MAX_NOTE_BYTES - 512:
                         # Trim oldest auto-bullets if hub grows very large
                         lines_keep = new_body.splitlines()
@@ -1969,13 +2602,29 @@ class SecondBrain:
                     if not (existing["use_when"] or "").strip():
                         upd_kwargs["use_when"] = hub_use_when
                     note = self.update_note(existing["id"], **upd_kwargs)
-                    with self._tx() as conn:
-                        conn.execute(
-                            "UPDATE brain_note SET hits = hits + 1, auto_learned = 1 WHERE id=?",
-                            (note["id"],),
-                        )
+                    if not harvest_mode:
+                        with self._tx() as conn:
+                            conn.execute(
+                                "UPDATE brain_note SET hits = hits + 1, auto_learned = 1 WHERE id=?",
+                                (note["id"],),
+                            )
+                    else:
+                        with self._tx() as conn:
+                            conn.execute("UPDATE brain_note SET auto_learned = 1 WHERE id=?", (note["id"],))
                     updated += 1
-                    touched.append({"id": note["id"], "slug": note["slug"], "title": note["title"], "kind": kind, "links": related, "superseded": sup_cnt})
+                    touched.append(
+                        {
+                            "id": note["id"],
+                            "slug": note["slug"],
+                            "title": note["title"],
+                            "kind": kind,
+                            "scope": scope,
+                            "project": eff_proj,
+                            "links": related,
+                            "superseded": sup_cnt,
+                            "historical_only": bool(newer_active_date),
+                        }
+                    )
                 else:
                     header_intro = (
                         f"Otomatik 2. Beyin düğümü ({kind} · yön pusulası). Kullanıcının kendi cümleleri tarihleriyle saklanır; "
@@ -1985,11 +2634,11 @@ class SecondBrain:
                     note = self.create_note(
                         title=hub_title,
                         content=header_intro,
-                        para=para,
+                        para=hub_para,
                         scope=scope,
                         project=eff_proj,
                         tags=tags,
-                        pinned=(kind in ("preference", "constraint", "profile")),
+                        pinned=hub_pinned,
                         slug=hub_slug,
                         use_when=hub_use_when,
                         source_model=model or "auto-brain",
@@ -2001,10 +2650,22 @@ class SecondBrain:
                             (note["id"],),
                         )
                     captured += 1
-                    touched.append({"id": note["id"], "slug": note["slug"], "title": note["title"], "kind": kind, "links": related})
+                    touched.append(
+                        {
+                            "id": note["id"],
+                            "slug": note["slug"],
+                            "title": note["title"],
+                            "kind": kind,
+                            "scope": scope,
+                            "project": eff_proj,
+                            "links": related,
+                        }
+                    )
             except Exception:
                 continue
 
+        if harvest_mode and message_id:
+            self.mark_harvested_message(message_id)
         return {"captured": captured, "updated": updated, "superseded": superseded_total, "notes": touched}
 
     # ------------------------------------------------------------------
@@ -2088,11 +2749,7 @@ class SecondBrain:
             scope_params.append(project)
         if not scope_parts:
             return "", {"notes_used": 0, "notes": [], "branches": [], "bytes": 0, "abstained": False}
-        active_filter = (
-            "n.para != 'archives' AND n.status = 'active' "
-            "AND NOT ((n.feedback_wrong + n.feedback_stale) >= 2 AND (n.feedback_wrong + n.feedback_stale) > n.feedback_ok)"
-        )
-        scope_sql = "(" + " OR ".join(scope_parts) + f") AND {active_filter}"
+        scope_sql = "(" + " OR ".join(scope_parts) + f") AND {_ACTIVE_ELIGIBLE_SQL}"
 
         picked_rows: list[tuple[sqlite3.Row, str]] = []
         seen_ids: set[str] = set()

@@ -3952,6 +3952,7 @@ class StudioBackend:
             pinned=bool(body.get("pinned", False)),
             slug=body.get("slug"),
             status=str(body.get("status") or "active"),
+            visibility=str(body.get("visibility") or "internal"),
             use_when=str(body.get("use_when") or ""),
             supersedes=body.get("supersedes") or "",
             source_model=str(body.get("source_model") or ""),
@@ -3962,7 +3963,7 @@ class StudioBackend:
 
     def brain_update(self, note_id: str, body: dict) -> dict:
         kwargs: dict = {}
-        for k in ("title", "content", "para", "tags", "status", "use_when", "supersedes"):
+        for k in ("title", "content", "para", "tags", "status", "visibility", "use_when", "supersedes"):
             if k in body:
                 kwargs[k] = body[k]
         if "pinned" in body:
@@ -3992,14 +3993,38 @@ class StudioBackend:
         rep["stats"] = self.brain.stats(project=proj)
         return rep
 
-    def brain_harvest_chats(self, *, project: str = "", all_projects: bool = False, limit: int = 600) -> dict:
-        """Zero-token local harvester extracting preferences, taste, and decisions from past chats."""
+    def brain_harvest_chats(
+        self,
+        *,
+        project: str = "",
+        all_projects: bool = False,
+        limit: int = 600,
+        reset_cursor: bool = False,
+    ) -> dict:
+        """Zero-token local harvester with persistent keyset pagination `(created_at, rowid)` and idempotency."""
         proj = None if (all_projects or not project) else self._ensure_project_exists(project)
-        msgs = self.memory.list_user_messages_for_harvest(project=proj, limit=limit)
+        scope_key = f"proj:{proj}" if proj else "all"
+        page_limit = max(1, min(2000, int(limit or 600)))
+        if reset_cursor:
+            self.brain.reset_harvest_cursor(scope_key)
+            cur_ts, cur_rid = 0, 0
+        else:
+            cur_ts, cur_rid = self.brain.get_harvest_cursor(scope_key)
+
+        raw_msgs = self.memory.list_user_messages_for_harvest(
+            project=proj,
+            limit=page_limit + 1,
+            after_created_at=cur_ts,
+            after_rowid=cur_rid,
+        )
+        has_more = len(raw_msgs) > page_limit
+        msgs = raw_msgs[:page_limit]
+
         captured = 0
         updated = 0
         superseded = 0
         chats_seen: set[str] = set()
+        last_ts, last_rid = cur_ts, cur_rid
         for m in msgs:
             chats_seen.add(m["chat_id"])
             res = self.brain.auto_capture_from_turn(
@@ -4008,10 +4033,16 @@ class StudioBackend:
                 model="chat-harvest",
                 chat_id=m["chat_id"],
                 timestamp=int(m["created_at"] or 0) or None,
+                harvest_mode=True,
+                message_id=str(m.get("id") or ""),
             )
             captured += int(res.get("captured") or 0)
             updated += int(res.get("updated") or 0)
             superseded += int(res.get("superseded") or 0)
+            last_ts = int(m.get("created_at") or 0)
+            last_rid = int(m.get("_rowid") or 0)
+        if msgs:
+            self.brain.set_harvest_cursor(scope_key, last_ts, last_rid)
         self.sse.publish("brain_updated", {"harvested": captured + updated, "project": proj or ""})
         return {
             "scanned_messages": len(msgs),
@@ -4019,6 +4050,8 @@ class StudioBackend:
             "captured": captured,
             "updated": updated,
             "superseded": superseded,
+            "has_more": has_more,
+            "cursor": {"created_at": last_ts, "rowid": last_rid},
             "stats": self.brain.stats(project=proj),
         }
 
@@ -6358,7 +6391,19 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                 if path == "/api/brain/harvest-chats":
                     proj = str(body.get("project") or "").strip()
                     all_proj = bool(body.get("all_projects", not proj))
-                    self._send_json(backend.brain_harvest_chats(project=proj, all_projects=all_proj))
+                    try:
+                        lim = int(body.get("limit") or 600)
+                    except (TypeError, ValueError):
+                        lim = 600
+                    reset_cur = bool(body.get("reset_cursor", False))
+                    self._send_json(
+                        backend.brain_harvest_chats(
+                            project=proj,
+                            all_projects=all_proj,
+                            limit=lim,
+                            reset_cursor=reset_cur,
+                        )
+                    )
                     return
 
                 if path == "/api/brain/sync":

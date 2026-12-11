@@ -251,31 +251,40 @@ class MemoryStore:
         self,
         *,
         project: str | None = None,
-        limit: int = 500,
+        limit: int = 600,
+        after_created_at: int = 0,
+        after_rowid: int = 0,
     ) -> list[dict]:
-        """Return chronological user messages across a project (or all projects) for zero-token Second Brain harvesting."""
-        cap = max(1, min(2000, int(limit)))
+        """Return chronological user messages after `(after_created_at, after_rowid)` for keyset-paginated harvesting.
+
+        Uses `(m.created_at, m.rowid)` keyset ordering so tied timestamps NEVER skip or double-process messages.
+        """
+        cap = max(1, min(2001, int(limit)))
+        ts_cur = max(0, int(after_created_at or 0))
+        rid_cur = max(0, int(after_rowid or 0))
         with self._lock:
             if project:
                 proj = _clean_project(project)
                 rows = self.db.execute(
-                    """SELECT m.chat_id, t.project, m.content, m.created_at
+                    """SELECT m.rowid AS _rowid, m.id, m.chat_id, t.project, m.content, m.created_at
                        FROM chat_message m
                        JOIN chat_thread t ON t.id = m.chat_id
                        WHERE m.role = 'user' AND t.project = ? AND length(trim(m.content)) >= 16
+                         AND (m.created_at > ? OR (m.created_at = ? AND m.rowid > ?))
                        ORDER BY m.created_at ASC, m.rowid ASC
                        LIMIT ?""",
-                    (proj, cap),
+                    (proj, ts_cur, ts_cur, rid_cur, cap),
                 ).fetchall()
             else:
                 rows = self.db.execute(
-                    """SELECT m.chat_id, t.project, m.content, m.created_at
+                    """SELECT m.rowid AS _rowid, m.id, m.chat_id, t.project, m.content, m.created_at
                        FROM chat_message m
                        JOIN chat_thread t ON t.id = m.chat_id
                        WHERE m.role = 'user' AND length(trim(m.content)) >= 16
+                         AND (m.created_at > ? OR (m.created_at = ? AND m.rowid > ?))
                        ORDER BY m.created_at ASC, m.rowid ASC
                        LIMIT ?""",
-                    (cap,),
+                    (ts_cur, ts_cur, rid_cur, cap),
                 ).fetchall()
             return [dict(r) for r in rows]
 
