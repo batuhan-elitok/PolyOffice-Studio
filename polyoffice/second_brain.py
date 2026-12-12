@@ -67,6 +67,18 @@ NOTE_STATUS_LABELS = {
 }
 NOTE_VISIBILITIES = ("public", "internal", "private")
 FTS_INDEX_VERSION = 2
+METADATA_PARSER_VERSION = 2
+
+_MIXED_PROVENANCE_RE = re.compile(r"_\([^)]*?\bproje:([^·)_]+)", re.IGNORECASE)
+
+
+def _detect_foreign_projects_in_note(scope: str, project: str, content: str) -> set[str]:
+    """Return any foreign project names found inside PolyOffice provenance markers of a project-scoped note."""
+    if str(scope or "") != "project" or not str(project or "").strip():
+        return set()
+    own = str(project).strip()
+    cited = {m.strip() for m in _MIXED_PROVENANCE_RE.findall(content or "") if m.strip()}
+    return {p for p in cited if p != own}
 
 _ACTIVE_ELIGIBLE_SQL = (
     "n.para != 'archives' AND n.status = 'active' AND n.visibility != 'private' "
@@ -1224,17 +1236,32 @@ class SecondBrain:
                 cur_fts_ver = int(meta_row["value"]) if meta_row else 0
             except (TypeError, ValueError):
                 cur_fts_ver = 0
+            parser_row = self.db.execute("SELECT value FROM brain_meta WHERE key='metadata_parser_version'").fetchone()
+            try:
+                cur_parser_ver = int(parser_row["value"]) if parser_row else 0
+            except (TypeError, ValueError):
+                cur_parser_ver = 0
 
         self.fts_rebuilt_on_init = False
+        self.metadata_migrated_on_init = False
         if row_cnt == 0 and any((self.vault_dir / f).glob("*.md") for f in PARA_FOLDERS.values()):
             self.sync_from_vault()
             self.set_meta("fts_index_version", str(FTS_INDEX_VERSION))
+            self.set_meta("metadata_parser_version", str(METADATA_PARSER_VERSION))
         elif row_cnt == 0:
             if cur_fts_ver < FTS_INDEX_VERSION:
                 self.set_meta("fts_index_version", str(FTS_INDEX_VERSION))
-        elif cur_fts_ver < FTS_INDEX_VERSION:
-            self.rebuild_fts_index()
-            self.fts_rebuilt_on_init = True
+            if cur_parser_ver < METADATA_PARSER_VERSION:
+                self.set_meta("metadata_parser_version", str(METADATA_PARSER_VERSION))
+        else:
+            if cur_parser_ver < METADATA_PARSER_VERSION:
+                self.migrate_vault_metadata()
+                self.metadata_migrated_on_init = True
+            if cur_fts_ver < FTS_INDEX_VERSION:
+                self.rebuild_fts_index()
+                self.fts_rebuilt_on_init = True
+            # Always ensure legacy mixed-project notes are quarantined fail-closed on open
+            self._quarantine_mixed_project_notes_quiet()
 
     def get_meta(self, key: str, default: str = "") -> str:
         with self._lock:
@@ -1321,6 +1348,97 @@ class SecondBrain:
                 (str(FTS_INDEX_VERSION),),
             )
             return len(rows)
+
+    def migrate_vault_metadata(self) -> int:
+        """One-time crash-safe re-parse of existing Markdown frontmatter on parser-version upgrade.
+
+        Repairs legacy shortened `supersedes` paths, Avenox JSON metadata, `visibility`, and `hub_key`
+        from the authoritative `.md` source files WITHOUT modifying `.md` files or bumping `updated_at`,
+        and quarantines any broken source files or mixed-project notes fail-closed.
+        """
+        updated_cnt = 0
+        with self._tx() as conn:
+            rows = conn.execute("SELECT * FROM brain_note").fetchall()
+            for r in rows:
+                try:
+                    fp = self._safe_vault_path(r["file_rel"])
+                except ValueError:
+                    continue
+                if not fp.is_file() or fp.is_symlink():
+                    continue
+                try:
+                    raw_bytes = fp.read_bytes()
+                    if len(raw_bytes) > MAX_NOTE_BYTES + 2048:
+                        raise ValueError("Not boyutu üst sınırı aşıyor.")
+                    raw_text = raw_bytes.decode("utf-8")
+                    reject_credentials(raw_text)
+                    para_key = r["para"] if r["para"] in PARA_BUCKETS else "inbox"
+                    parsed = parse_obsidian_markdown(raw_text, fallback_slug=fp.stem, fallback_para=para_key)
+                except (OSError, UnicodeError, ValueError):
+                    conn.execute(
+                        "UPDATE brain_note SET status='stale', sha256=? WHERE id=?",
+                        (f"sync_error:{_sha(str(r['file_rel']))[:16]}", r["id"]),
+                    )
+                    updated_cnt += 1
+                    continue
+
+                new_status = parsed["status"]
+                if _detect_foreign_projects_in_note(parsed["scope"], parsed["project"], parsed["content"]):
+                    if new_status == "active":
+                        new_status = "stale"
+                new_sup = parsed["supersedes"]
+                new_vis = parsed["visibility"]
+                new_hub = parsed.get("hub_key") or r["hub_key"] or ""
+                new_use = parsed["use_when"] or r["use_when"] or ""
+                # Preserve existing higher feedback counts if the old .md didn't serialize them yet
+                fb_ok = max(int(r["feedback_ok"] or 0), int(parsed.get("feedback_ok") or 0))
+                fb_stale = max(int(r["feedback_stale"] or 0), int(parsed.get("feedback_stale") or 0))
+                fb_wrong = max(int(r["feedback_wrong"] or 0), int(parsed.get("feedback_wrong") or 0))
+                conn.execute(
+                    """UPDATE brain_note
+                       SET status=?, visibility=?, hub_key=?, use_when=?, supersedes=?,
+                           feedback_ok=?, feedback_stale=?, feedback_wrong=?, sha256=?
+                       WHERE id=?""",
+                    (
+                        new_status,
+                        new_vis,
+                        new_hub,
+                        new_use,
+                        new_sup,
+                        fb_ok,
+                        fb_stale,
+                        fb_wrong,
+                        _sha(raw_text),
+                        r["id"],
+                    ),
+                )
+                updated_cnt += 1
+            conn.execute(
+                "INSERT INTO brain_meta(key, value) VALUES('metadata_parser_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(METADATA_PARSER_VERSION),),
+            )
+        if updated_cnt:
+            self._refresh_roadmap_file_quiet()
+        return updated_cnt
+
+    def _quarantine_mixed_project_notes_quiet(self) -> int:
+        """Fail-closed quarantine for any legacy project-scoped note containing foreign project provenance."""
+        quarantined = 0
+        try:
+            with self._tx() as conn:
+                rows = conn.execute(
+                    "SELECT id, scope, project, content, status FROM brain_note WHERE scope = 'project' AND status = 'active'"
+                ).fetchall()
+                for r in rows:
+                    if _detect_foreign_projects_in_note(r["scope"], r["project"], r["content"]):
+                        conn.execute("UPDATE brain_note SET status = 'stale' WHERE id = ?", (r["id"],))
+                        quarantined += 1
+        except Exception:
+            return 0
+        if quarantined:
+            self._refresh_roadmap_file_quiet()
+        return quarantined
 
     def close(self) -> None:
         with self._lock:
@@ -1622,8 +1740,9 @@ class SecondBrain:
                     or str(row["status"] or "active") != "active"
                     or str(row["visibility"] or "internal") == "private"
                     or (neg >= 2 and neg > pos)
+                    or bool(_detect_foreign_projects_in_note(row["scope"], row["project"], row["content"]))
                 ):
-                    raise LookupError("Not model erişimine kapalı (arşiv, özel, eskimiş veya reddedilmiş).")
+                    raise LookupError("Not model erişimine kapalı (arşiv, özel, eskimiş, reddedilmiş veya karışık proje kaydı).")
                 scope_sql = (
                     "(n.scope = 'global' OR (n.scope = 'project' AND n.project = ?)) AND n.para != 'archives'"
                     if project
@@ -1900,7 +2019,7 @@ class SecondBrain:
 
             where_sql = " AND ".join(clauses) if clauses else "1=1"
             cap = max(1, min(500, int(limit)))
-            if tag_filter or superseded_ids:
+            if tag_filter or superseded_ids or active_only:
                 rows = self.db.execute(
                     f"""SELECT n.* FROM brain_note n
                         WHERE {where_sql}
@@ -1911,6 +2030,7 @@ class SecondBrain:
                     self._serialize_note(r, include_links=True, conn=self.db, visible_project=project)
                     for r in rows
                     if r["id"] not in superseded_ids
+                    and (not active_only or not _detect_foreign_projects_in_note(r["scope"], r["project"], r["content"]))
                 ]
                 if tag_filter:
                     notes = [n for n in notes if tag_filter in (n.get("tags") or [])]
@@ -2017,7 +2137,7 @@ class SecondBrain:
             if sl:
                 by_slug[sl] = nid
 
-        retired_ids: set[str] = set()
+        raw_edges: dict[str, list[tuple[str, str, str]]] = {}  # src_id -> [(target_id, src_file, clean_ref)]
         issues: list[dict] = []
         for r in rows:
             neg = int(r["feedback_wrong"] or 0) + int(r["feedback_stale"] or 0)
@@ -2088,6 +2208,39 @@ class SecondBrain:
                     continue
 
                 if target_id and target_id != src_id:
+                    raw_edges.setdefault(src_id, []).append((target_id, src_file, clean_ref))
+
+        # Detect mutual/cyclic supersedes graphs (e.g. A <-> B or A -> B -> C -> A) so cycle members
+        # are NEVER silently annihilated; emit explicit warnings for user review instead!
+        adj: dict[str, set[str]] = {u: {t for t, _, _ in lst} for u, lst in raw_edges.items()}
+        cycle_nodes: set[str] = set()
+        for start in adj:
+            stack = list(adj.get(start, ()))
+            visited: set[str] = set()
+            while stack:
+                cur = stack.pop()
+                if cur == start:
+                    cycle_nodes.add(start)
+                    break
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                stack.extend(adj.get(cur, ()))
+
+        retired_ids: set[str] = set()
+        for src_id, lst in raw_edges.items():
+            for target_id, src_file, clean_ref in lst:
+                if src_id in cycle_nodes and target_id in cycle_nodes:
+                    issues.append(
+                        {
+                            "file": src_file,
+                            "source_id": src_id,
+                            "ref": clean_ref,
+                            "reason": "dongusel_supersedes",
+                            "warning": f"Döngüsel/karşılıklı supersedes ilişkisi ({src_id} ↔ {target_id}); notlar sessizce gizlenmedi, manuel inceleme gerekiyor.",
+                        }
+                    )
+                else:
                     retired_ids.add(target_id)
         return retired_ids, issues
 
@@ -2111,7 +2264,7 @@ class SecondBrain:
             ).fetchall()
         out: list[dict] = []
         for r in rows:
-            if r["id"] in superseded_ids:
+            if r["id"] in superseded_ids or _detect_foreign_projects_in_note(r["scope"], r["project"], r["content"]):
                 continue
             upd_ts = int(r["updated_at"] or 0)
             out.append(
@@ -2139,7 +2292,12 @@ class SecondBrain:
                    ORDER BY (n.scope = 'global') DESC, n.project ASC, n.pinned DESC, n.hits DESC, n.updated_at DESC"""
             ).fetchall()
             superseded_all, _ = self._resolve_superseded_notes_in_scope(self.db, "n.para != 'archives'", [])
-        rows = [r for r in rows if r["id"] not in superseded_all]
+        rows = [
+            r
+            for r in rows
+            if r["id"] not in superseded_all
+            and not _detect_foreign_projects_in_note(r["scope"], r["project"], r["content"])
+        ]
         now_str = time.strftime("%Y-%m-%d %H:%M", time.localtime())
         lines = [
             "# 2. Beyin — Yol Haritası (Navigasyon İndeksi)",
@@ -2218,12 +2376,11 @@ class SecondBrain:
                 reasons.append("gizli_private")
             if r["id"] in superseded_ids:
                 reasons.append("yeni_not_gecersiz_kildi")
+            if str(r["sha256"] or "").startswith("sync_error:"):
+                reasons.append("kaynak_dosya_bozuk")
             # Detect legacy slug-collision mixed-project notes for user review
-            if r["scope"] == "project" and r["project"]:
-                cited_projs = set(re.findall(r"proje:([^·)_]+)", r["content"] or ""))
-                other_projs = {p.strip() for p in cited_projs if p.strip() and p.strip() != r["project"]}
-                if other_projs:
-                    reasons.append("karisik_proje_kaydi")
+            if _detect_foreign_projects_in_note(r["scope"], r["project"], r["content"]):
+                reasons.append("karisik_proje_kaydi")
             neg = int(r["feedback_wrong"] or 0) + int(r["feedback_stale"] or 0)
             pos = int(r["feedback_ok"] or 0)
             if neg >= 2 and neg > pos:
@@ -2305,32 +2462,49 @@ class SecondBrain:
             existing_by_id = {r["id"]: r for r in all_existing}
             seen_ids: set[str] = set()
 
+            def _quarantine_broken_existing(rel_path: str, reason: str, raw_digest: str = "") -> None:
+                prev_row = existing_by_rel.get(rel_path)
+                if not prev_row:
+                    _warn(rel_path, reason)
+                    return
+                seen_ids.add(prev_row["id"])
+                err_sha = f"sync_error:{(raw_digest or _sha(rel_path))[:24]}"
+                conn.execute(
+                    "UPDATE brain_note SET status='stale', sha256=? WHERE id=?",
+                    (err_sha, prev_row["id"]),
+                )
+                _warn(
+                    rel_path,
+                    f"{reason} (Kaynak doğrulanamadığı için eski içerik onarılana kadar otomatik model bağlamından çıkarıldı.)",
+                )
+
             for para_key, folder in PARA_FOLDERS.items():
                 dir_path = self.vault_dir / folder
                 if not dir_path.is_dir():
                     continue
                 for md_file in sorted(dir_path.glob("*.md")):
+                    rel = f"{folder}/{md_file.name}"
                     if md_file.is_symlink():
                         skipped += 1
-                        _warn(f"{folder}/{md_file.name}", "Sembolik bağlantı güvenlik gereği atlandı.")
+                        _quarantine_broken_existing(rel, "Sembolik bağlantı güvenlik gereği atlandı.")
                         continue
-                    rel = f"{folder}/{md_file.name}"
                     try:
                         raw_bytes = md_file.read_bytes()
                     except OSError as exc:
                         skipped += 1
-                        _warn(rel, f"Dosya okunamadı: {exc}")
+                        _quarantine_broken_existing(rel, f"Dosya okunamadı: {exc}")
                         continue
+                    raw_hex = hashlib.sha256(raw_bytes).hexdigest()
                     if len(raw_bytes) > MAX_NOTE_BYTES + 2048:
                         skipped += 1
-                        _warn(rel, "Not boyutu üst sınırı aşıyor.")
+                        _quarantine_broken_existing(rel, "Not boyutu üst sınırı aşıyor.", raw_hex)
                         continue
                     try:
                         raw_text = raw_bytes.decode("utf-8")
                         reject_credentials(raw_text)
                     except (UnicodeError, ValueError) as exc:
                         skipped += 1
-                        _warn(rel, str(exc))
+                        _quarantine_broken_existing(rel, str(exc), raw_hex)
                         continue
 
                     digest_hex = _sha(raw_text)
@@ -2344,14 +2518,22 @@ class SecondBrain:
                         )
                     except ValueError as exc:
                         skipped += 1
-                        _warn(rel, str(exc))
+                        _quarantine_broken_existing(rel, str(exc), digest_hex)
                         continue
                     if not parsed["content"]:
                         skipped += 1
-                        _warn(rel, "Not gövdesi boş olduğu için atlandı.")
+                        _quarantine_broken_existing(rel, "Not gövdesi boş olduğu için atlandı.", digest_hex)
                         continue
                     for w in parsed.get("warnings") or []:
                         _warn(rel, w)
+                    # Quarantine any imported/restored mixed-project note fail-closed for user review
+                    foreign_projs = _detect_foreign_projects_in_note(parsed["scope"], parsed["project"], parsed["content"])
+                    if foreign_projs and parsed["status"] == "active":
+                        parsed["status"] = "stale"
+                        _warn(
+                            rel,
+                            f"Karışık proje kaydı tespit edildi ({', '.join(sorted(foreign_projs))}); inceleme tamamlanana kadar otomatik bağlamdan ayrıldı.",
+                        )
 
                     # Detect notes moved between PARA folders externally (same frontmatter ID)
                     if not prev and parsed["id"] in existing_by_id and parsed["id"] not in seen_ids:
@@ -2953,7 +3135,12 @@ class SecondBrain:
                             LIMIT ?""",
                         (fts_q, *scope_params, max_notes + 6),
                     ).fetchall()
-                    top_hits = [r for r in raw_hits if r["id"] not in superseded_ids]
+                    top_hits = [
+                        r
+                        for r in raw_hits
+                        if r["id"] not in superseded_ids
+                        and not _detect_foreign_projects_in_note(r["scope"], r["project"], r["content"])
+                    ]
                 except sqlite3.OperationalError:
                     top_hits = []
 
@@ -2983,7 +3170,7 @@ class SecondBrain:
                     (seed["slug"], *scope_params),
                 ).fetchall()
                 for nb in (*out_neighbors, *in_neighbors):
-                    if nb["id"] in superseded_ids:
+                    if nb["id"] in superseded_ids or _detect_foreign_projects_in_note(nb["scope"], nb["project"], nb["content"]):
                         continue
                     edge = f"[[{seed['slug']}]] → [[{nb['slug']}]]"
                     if edge not in branches:
@@ -3006,7 +3193,7 @@ class SecondBrain:
                     (h1["id"], *scope_params),
                 ).fetchall()
                 for h2 in hop2:
-                    if h2["id"] in superseded_ids:
+                    if h2["id"] in superseded_ids or _detect_foreign_projects_in_note(h2["scope"], h2["project"], h2["content"]):
                         continue
                     edge = f"[[{h1['slug']}]] → [[{h2['slug']}]]"
                     if edge not in branches:
@@ -3025,7 +3212,7 @@ class SecondBrain:
             ).fetchall()
             pinned_added = []
             for r in pinned_rows:
-                if r["id"] in superseded_ids:
+                if r["id"] in superseded_ids or _detect_foreign_projects_in_note(r["scope"], r["project"], r["content"]):
                     continue
                 if r["id"] not in seen_ids:
                     seen_ids.add(r["id"])
@@ -3140,7 +3327,11 @@ class SecondBrain:
             prefix = "Yol Haritası (gerektiğinde brain_read ile aç): "
             cur_rm_bytes = len(prefix.encode("utf-8"))
             for r in roadmap_candidates:
-                if r["slug"] in used_slugs or r["id"] in superseded_ids:
+                if (
+                    r["slug"] in used_slugs
+                    or r["id"] in superseded_ids
+                    or _detect_foreign_projects_in_note(r["scope"], r["project"], r["content"])
+                ):
                     continue
                 cue = str(r["use_when"] or "").strip() or r["title"]
                 cue_short = _truncate_utf8(cue, 64)

@@ -9325,11 +9325,24 @@
           });
           await loadBrain();
           const total = (res.captured || 0) + (res.updated || 0);
+          const failCnt = Number(res.failed_messages || 0);
+          const attempted = Number(res.attempted_messages ?? res.scanned_messages ?? 0);
+          const succeeded = Number(res.succeeded_messages ?? res.scanned_messages ?? 0);
+          const pending = Number(res.pending_messages || 0);
+          if (res.stopped_on_error || failCnt > 0) {
+            const firstErr = (res.errors && res.errors[0]) ? ` (${res.errors[0]})` : '';
+            toast(
+              `Tarama ${attempted}. mesajda durdu: ${succeeded} tamamlandı, ${failCnt} hata, ${pending} bekliyor${firstErr}. Tekrar dene ile kaldığı yerden devam edebilirsin.`,
+              'warn',
+              6800
+            );
+            return;
+          }
           const moreHint = res.has_more ? ' · Daha fazla mesaj var, devam için tekrar tıkla.' : '';
           toast(
             total
-              ? `${res.scanned_messages} mesaj tarandı (0 token): ${res.captured} yeni düğüm, ${res.updated} güncelleme${res.superseded ? `, ${res.superseded} eski karar güncellendi` : ''}${moreHint}`
-              : `${res.scanned_messages} yeni mesaj tarandı — eklenecek yeni tercih/karar bulunmadı${moreHint}`,
+              ? `${succeeded} mesaj tarandı (0 token): ${res.captured} yeni düğüm, ${res.updated} güncelleme${res.superseded ? `, ${res.superseded} eski karar güncellendi` : ''}${moreHint}`
+              : `${succeeded} yeni mesaj tarandı — eklenecek yeni tercih/karar bulunmadı${moreHint}`,
             'ok',
             4800
           );

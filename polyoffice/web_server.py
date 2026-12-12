@@ -4023,6 +4023,8 @@ class StudioBackend:
         captured = 0
         updated = 0
         superseded = 0
+        attempted_messages = 0
+        succeeded_messages = 0
         failed_messages = 0
         harvest_errors: list[str] = []
         chats_seen: set[str] = set()
@@ -4030,6 +4032,7 @@ class StudioBackend:
         advanced = False
         stopped_on_error = False
         for m in msgs:
+            attempted_messages += 1
             chats_seen.add(m["chat_id"])
             try:
                 res = self.brain.auto_capture_from_turn(
@@ -4056,16 +4059,22 @@ class StudioBackend:
                 # Never advance cursor past a failed/partially-failed message so the next retry recovers it cleanly!
                 stopped_on_error = True
                 break
+            succeeded_messages += 1
             last_ts = int(m.get("created_at") or 0)
             last_rid = int(m.get("_rowid") or 0)
             advanced = True
         if advanced:
             self.brain.set_harvest_cursor(scope_key, last_ts, last_rid)
+        pending_messages = max(0, len(msgs) - succeeded_messages)
         if stopped_on_error:
             has_more = True
         self.sse.publish("brain_updated", {"harvested": captured + updated, "project": proj or ""})
         return {
-            "scanned_messages": len(msgs),
+            "scanned_messages": succeeded_messages,
+            "attempted_messages": attempted_messages,
+            "succeeded_messages": succeeded_messages,
+            "pending_messages": pending_messages,
+            "stopped_on_error": stopped_on_error,
             "scanned_chats": len(chats_seen),
             "captured": captured,
             "updated": updated,

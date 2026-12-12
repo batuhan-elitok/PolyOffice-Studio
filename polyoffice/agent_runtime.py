@@ -1933,7 +1933,36 @@ class UniversalAgentRunner:
                         final_text += "\n\n" + "\n".join(f"- **#{s['step']} (`{s['tool']}`):** {s['summary']}" for s in steps_trace)
                     break
                 fargs = final_calls[0]["args"]
-                final_text = strip_tool_call_blocks(str(fargs.get("answer") or fargs.get("text") or res.text)).strip()
+                explicit_ans = str(fargs.get("answer") or fargs.get("text") or "").strip()
+                plain_outside = strip_tool_call_blocks(res.text).strip()
+                final_text = explicit_ans or plain_outside
+                if not final_text:
+                    protocol_err_count += 1
+                    if protocol_err_count <= 2 and step_idx < end_step:
+                        proto_msg = (
+                            f"#### Turn {step_idx} — PROTOCOL ERROR (`empty_final`)\n"
+                            "Your `final` tool call contained no usable answer text. "
+                            "Either run the required verification tools first or emit a non-empty answer in `final.args.answer` (or plain Markdown)."
+                            if is_en
+                            else f"#### Tur {step_idx} — PROTOKOL HATASI (`empty_final`)\n"
+                            "`final` çağrısında kullanılabilir hiçbir yanıt metni yoktu. "
+                            "Gerekli araçları çalıştır veya `final.args.answer` içinde (ya da düz Markdown olarak) dolu bir yanıt döndür."
+                        )
+                        scratchpad.append(proto_msg)
+                        last_batch_entries = [proto_msg]
+                        last_completed_step = step_idx
+                        steps_executed += 1
+                        emit({"kind": "step_reset", "step": step_idx + 1, "max_steps": end_step})
+                        continue
+                    stopped_reason = "protocol_error"
+                    final_text = (
+                        "Agent stopped with a tool protocol error (`empty_final`): model emitted an empty `final` tool call without any usable answer."
+                        if is_en
+                        else "Agent araç protokolü hatası nedeniyle durduruldu (`empty_final`): model boş bir `final` çağrısı üretti ve kullanılabilir yanıt vermedi."
+                    )
+                    if steps_trace:
+                        final_text += "\n\n" + "\n".join(f"- **#{s['step']} (`{s['tool']}`):** {s['summary']}" for s in steps_trace)
+                    break
                 stopped_reason = "completed"
                 break
 
