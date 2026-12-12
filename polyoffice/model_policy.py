@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 
 VALID_MODES = ("all_except_blocked", "only_allowed")
 VALID_FAMILIES = ("gemini", "anthropic", "openai", "ollama", "custom")
@@ -59,6 +60,8 @@ class ModelPolicy:
     auto_failover: bool = True
     network_mode: str = "default"  # default | saver (<=2MB dl) | limit (min data, 0 dl) | offline (0 internet)
     access_mode: str = "safe"  # safe | project | full (PC-only developer power)
+    require_tool_approval: bool = False  # HITL desktop approval gate before high-risk Agent actions
+    full_access_expires_at: int = 0  # Optional Unix timestamp for timed Full Dev Mode auto-revert
 
     def normalized(self) -> "ModelPolicy":
         mode = self.mode if self.mode in VALID_MODES else "all_except_blocked"
@@ -69,6 +72,16 @@ class ModelPolicy:
         acc_mode = str(self.access_mode or "safe").strip().lower()
         if acc_mode not in VALID_ACCESS_MODES:
             acc_mode = "safe"
+        try:
+            fa_exp = max(0, int(self.full_access_expires_at or 0))
+        except (TypeError, ValueError):
+            fa_exp = 0
+        if acc_mode != "full":
+            fa_exp = 0
+        elif fa_exp > 0 and int(time.time()) >= fa_exp:
+            # Timed Full Dev Mode expired -> automatically revert to project-scoped mode!
+            acc_mode = "project"
+            fa_exp = 0
         return ModelPolicy(
             mode=mode,
             disabled_families=sorted({str(x).strip().lower() for x in self.disabled_families if str(x).strip().lower() in VALID_FAMILIES}),
@@ -83,10 +96,13 @@ class ModelPolicy:
             auto_failover=bool(self.auto_failover),
             network_mode=net_mode,
             access_mode=acc_mode,
+            require_tool_approval=bool(self.require_tool_approval),
+            full_access_expires_at=fa_exp,
         )
 
     def to_dict(self) -> dict:
         n = self.normalized()
+        rem_sec = max(0, n.full_access_expires_at - int(time.time())) if (n.access_mode == "full" and n.full_access_expires_at > 0) else 0
         return {
             "mode": n.mode,
             "disabled_families": n.disabled_families,
@@ -99,6 +115,9 @@ class ModelPolicy:
             "auto_failover": n.auto_failover,
             "network_mode": n.network_mode,
             "access_mode": n.access_mode,
+            "require_tool_approval": n.require_tool_approval,
+            "full_access_expires_at": n.full_access_expires_at,
+            "full_access_remaining_sec": rem_sec,
             "summary": n.summary_tr(),
         }
 
@@ -106,6 +125,19 @@ class ModelPolicy:
     def from_dict(cls, raw: dict | None) -> "ModelPolicy":
         if not isinstance(raw, dict):
             return cls()
+        fa_exp = 0
+        if "full_access_minutes" in raw and raw.get("full_access_minutes") is not None:
+            try:
+                mins = int(raw.get("full_access_minutes") or 0)
+                if mins > 0:
+                    fa_exp = int(time.time()) + min(mins, 24 * 60) * 60
+            except (TypeError, ValueError):
+                fa_exp = 0
+        elif "full_access_expires_at" in raw:
+            try:
+                fa_exp = max(0, int(raw.get("full_access_expires_at") or 0))
+            except (TypeError, ValueError):
+                fa_exp = 0
         return cls(
             mode=str(raw.get("mode") or "all_except_blocked"),
             disabled_families=list(raw.get("disabled_families") or []),
@@ -118,6 +150,8 @@ class ModelPolicy:
             auto_failover=bool(raw.get("auto_failover", True)),
             network_mode=str(raw.get("network_mode") or "default"),
             access_mode=str(raw.get("access_mode") or "safe"),
+            require_tool_approval=bool(raw.get("require_tool_approval", False)),
+            full_access_expires_at=fa_exp,
         ).normalized()
 
     def allows(self, *, family: str, model_id: str, effort: str = "default") -> bool:

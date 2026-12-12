@@ -223,12 +223,273 @@ def _resolve_mxc_executable() -> Path | None:
         return None
 
 
+def probe_windows_restricted_token() -> bool:
+    """Return True if native Win32 CreateRestrictedToken privilege stripping is available."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wt.HANDLE
+        kernel32.CloseHandle.argtypes = [wt.HANDLE]
+        kernel32.CloseHandle.restype = wt.BOOL
+        advapi32.OpenProcessToken.argtypes = [wt.HANDLE, wt.DWORD, ctypes.POINTER(wt.HANDLE)]
+        advapi32.OpenProcessToken.restype = wt.BOOL
+        advapi32.CreateRestrictedToken.argtypes = [
+            wt.HANDLE, wt.DWORD, wt.DWORD, ctypes.c_void_p, wt.DWORD,
+            ctypes.c_void_p, wt.DWORD, ctypes.c_void_p, ctypes.POINTER(wt.HANDLE),
+        ]
+        advapi32.CreateRestrictedToken.restype = wt.BOOL
+
+        h_tok = wt.HANDLE()
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0002 | 0x0008 | 0x0001 | 0x0080, ctypes.byref(h_tok)):
+            return False
+        try:
+            h_restr = wt.HANDLE()
+            ok = bool(advapi32.CreateRestrictedToken(h_tok, 0x1, 0, None, 0, None, 0, None, ctypes.byref(h_restr)))
+            if ok and h_restr.value:
+                kernel32.CloseHandle(h_restr)
+            return ok
+        finally:
+            kernel32.CloseHandle(h_tok)
+    except Exception:
+        return False
+
+
+def _run_windows_restricted_token_argv(
+    argv: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout: int,
+    cancel_event: threading.Event | None = None,
+) -> dict | None:
+    """Execute `argv` on Windows using a native Win32 Restricted Token (DISABLE_MAX_PRIVILEGE)
+    + CREATE_NO_WINDOW + ProcessTreeGuard Job Object.
+
+    Returns a standard command result dict, or `None` if Win32 token/process creation cannot start.
+    """
+    if os.name != "nt":
+        return None
+    import ctypes
+    import ctypes.wintypes as wt
+    import msvcrt
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    kernel32.GetCurrentProcess.restype = wt.HANDLE
+    kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    kernel32.CloseHandle.restype = wt.BOOL
+    kernel32.SetHandleInformation.argtypes = [wt.HANDLE, wt.DWORD, wt.DWORD]
+    kernel32.SetHandleInformation.restype = wt.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+    kernel32.WaitForSingleObject.restype = wt.DWORD
+    kernel32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wt.BOOL
+    kernel32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+    kernel32.TerminateProcess.restype = wt.BOOL
+    kernel32.ResumeThread.argtypes = [wt.HANDLE]
+    kernel32.ResumeThread.restype = wt.DWORD
+    kernel32.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wt.BOOL
+
+    advapi32.OpenProcessToken.argtypes = [wt.HANDLE, wt.DWORD, ctypes.POINTER(wt.HANDLE)]
+    advapi32.OpenProcessToken.restype = wt.BOOL
+    advapi32.CreateRestrictedToken.argtypes = [
+        wt.HANDLE, wt.DWORD, wt.DWORD, ctypes.c_void_p, wt.DWORD,
+        ctypes.c_void_p, wt.DWORD, ctypes.c_void_p, ctypes.POINTER(wt.HANDLE),
+    ]
+    advapi32.CreateRestrictedToken.restype = wt.BOOL
+
+    class _STARTUPINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cb", wt.DWORD), ("lpReserved", wt.LPWSTR), ("lpDesktop", wt.LPWSTR),
+            ("lpTitle", wt.LPWSTR), ("dwX", wt.DWORD), ("dwY", wt.DWORD),
+            ("dwXSize", wt.DWORD), ("dwYSize", wt.DWORD), ("dwXCountChars", wt.DWORD),
+            ("dwYCountChars", wt.DWORD), ("dwFillAttribute", wt.DWORD), ("dwFlags", wt.DWORD),
+            ("wShowWindow", wt.WORD), ("cbReserved2", wt.WORD), ("lpReserved2", ctypes.c_void_p),
+            ("hStdInput", wt.HANDLE), ("hStdOutput", wt.HANDLE), ("hStdError", wt.HANDLE),
+        ]
+
+    class _PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", wt.HANDLE), ("hThread", wt.HANDLE),
+            ("dwProcessId", wt.DWORD), ("dwThreadId", wt.DWORD),
+        ]
+
+    advapi32.CreateProcessAsUserW.argtypes = [
+        wt.HANDLE, wt.LPCWSTR, wt.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
+        wt.BOOL, wt.DWORD, ctypes.c_void_p, wt.LPCWSTR,
+        ctypes.POINTER(_STARTUPINFOW), ctypes.POINTER(_PROCESS_INFORMATION),
+    ]
+    advapi32.CreateProcessAsUserW.restype = wt.BOOL
+
+    t0 = time.monotonic()
+    h_tok = wt.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0002 | 0x0008 | 0x0001 | 0x0080, ctypes.byref(h_tok)):
+        return None
+    h_restr = wt.HANDLE()
+    try:
+        if not advapi32.CreateRestrictedToken(h_tok, 0x1, 0, None, 0, None, 0, None, ctypes.byref(h_restr)):
+            return None
+    finally:
+        kernel32.CloseHandle(h_tok)
+
+    out_r, out_w = os.pipe()
+    err_r, err_w = os.pipe()
+    nul_fd = os.open(os.devnull, os.O_RDONLY)
+    try:
+        h_in = msvcrt.get_osfhandle(nul_fd)
+        h_out_w = msvcrt.get_osfhandle(out_w)
+        h_err_w = msvcrt.get_osfhandle(err_w)
+        # Only child-side endpoints are inheritable
+        HANDLE_FLAG_INHERIT = 0x00000001
+        kernel32.SetHandleInformation(h_in, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
+        kernel32.SetHandleInformation(h_out_w, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
+        kernel32.SetHandleInformation(h_err_w, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
+
+        si = _STARTUPINFOW()
+        si.cb = ctypes.sizeof(_STARTUPINFOW)
+        si.dwFlags = 0x00000100 | 0x00000001  # STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW
+        si.wShowWindow = 0  # SW_HIDE
+        si.hStdInput = h_in
+        si.hStdOutput = h_out_w
+        si.hStdError = h_err_w
+
+        # Build Unicode environment block (KEY=VAL\0...\0\0)
+        env_items = [f"{k}={v}" for k, v in env.items() if "=" not in str(k) and "\x00" not in str(k) and "\x00" not in str(v)]
+        env_block = ctypes.create_unicode_buffer("\x00".join(env_items) + "\x00\x00")
+        cmd_buf = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
+        pi = _PROCESS_INFORMATION()
+
+        # CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED
+        flags = 0x08000000 | 0x00000400 | 0x00000004
+        with ProcessTreeGuard() as guard:
+            ok = bool(
+                advapi32.CreateProcessAsUserW(
+                    h_restr,
+                    None,
+                    cmd_buf,
+                    None,
+                    None,
+                    True,
+                    flags,
+                    ctypes.byref(env_block),
+                    str(cwd),
+                    ctypes.byref(si),
+                    ctypes.byref(pi),
+                )
+            )
+            if not ok:
+                return None
+
+            # Close parent copies of child write pipes immediately so reader EOF works cleanly
+            os.close(out_w); out_w = -1
+            os.close(err_w); err_w = -1
+            os.close(nul_fd); nul_fd = -1
+
+            job_assigned = False
+            if getattr(guard, "_job_handle", None):
+                job_assigned = bool(kernel32.AssignProcessToJobObject(guard._job_handle, pi.hProcess))
+            kernel32.ResumeThread(pi.hThread)
+            kernel32.CloseHandle(pi.hThread)
+
+            stdout_chunks: list[bytes] = []
+            stderr_chunks: list[bytes] = []
+            timed_out = False
+            cancelled = False
+            done = threading.Event()
+
+            def _read_fd(fd: int, sink: list[bytes]):
+                total = 0
+                try:
+                    while True:
+                        chunk = os.read(fd, 4096)
+                        if not chunk:
+                            break
+                        if total < MAX_CMD_OUTPUT_BYTES * 2:
+                            sink.append(chunk)
+                            total += len(chunk)
+                except OSError:
+                    pass
+
+            def _watch_proc():
+                nonlocal timed_out, cancelled
+                deadline = time.monotonic() + timeout
+                while not done.wait(0.05):
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        kernel32.TerminateProcess(pi.hProcess, 1)
+                        return
+                    if time.monotonic() >= deadline:
+                        timed_out = True
+                        kernel32.TerminateProcess(pi.hProcess, 1)
+                        return
+
+            t_out = threading.Thread(target=_read_fd, args=(out_r, stdout_chunks), daemon=True)
+            t_err = threading.Thread(target=_read_fd, args=(err_r, stderr_chunks), daemon=True)
+            t_watch = threading.Thread(target=_watch_proc, daemon=True)
+            t_out.start()
+            t_err.start()
+            t_watch.start()
+            try:
+                wait_res = kernel32.WaitForSingleObject(pi.hProcess, int((timeout + 3) * 1000))
+                if wait_res == 0x00000102:  # WAIT_TIMEOUT
+                    timed_out = True
+                    kernel32.TerminateProcess(pi.hProcess, 1)
+                    kernel32.WaitForSingleObject(pi.hProcess, 2000)
+                ec = wt.DWORD(0xFFFFFFFF)
+                kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(ec))
+                rc = int(ec.value) if ec.value < 0x80000000 else -1
+            finally:
+                done.set()
+                t_watch.join(timeout=1.0)
+                t_out.join(timeout=1.0)
+                t_err.join(timeout=1.0)
+                kernel32.CloseHandle(pi.hProcess)
+
+        out_txt = _scrub_output(b"".join(stdout_chunks).decode("utf-8", errors="replace"))
+        err_txt = _scrub_output(b"".join(stderr_chunks).decode("utf-8", errors="replace"))
+        if timed_out:
+            err_txt = (err_txt + f"\n[Komut {timeout}s zaman aşımına uğradı ve sonlandırıldı]").strip()
+        elif cancelled:
+            err_txt = (err_txt + "\n[Komut kullanıcı tarafından iptal edildi]").strip()
+        return {
+            "ok": (rc == 0) and not timed_out and not cancelled,
+            "returncode": int(rc),
+            "timed_out": timed_out,
+            "cancelled": cancelled,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+            "cwd": str(cwd),
+            "stdout": out_txt,
+            "stderr": err_txt,
+            "isolated": False,
+            "privilege_stripped": True,
+            "isolation_backend": "windows_restricted_token",
+            "job_object_active": bool(guard.active_job_object and job_assigned),
+        }
+    finally:
+        kernel32.CloseHandle(h_restr)
+        for fd in (out_r, out_w, err_r, err_w, nul_fd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
 def probe_cmd_isolation() -> dict:
     """Report whether OS-level command worker isolation is available on this host."""
+    restr_ok = probe_windows_restricted_token()
     if os.name != "nt":
         return {
             "available": False,
             "backend": "unavailable",
+            "restricted_token_available": False,
             "reason": "Windows MXC süreç yalıtımı yalnızca Windows makinelerde desteklenir.",
             "executable": "",
         }
@@ -237,12 +498,19 @@ def probe_cmd_isolation() -> dict:
         return {
             "available": False,
             "backend": "unavailable",
-            "reason": "Windows MXC yalıtım sürücüsü (codex sandbox) bulunamadı; komut çalıştırma güvenlik gereği kapalı tutulur.",
+            "restricted_token_available": restr_ok,
+            "reason": (
+                "Windows MXC yalıtım sürücüsü (codex sandbox) bulunamadı; tam OS dosya+ağ yalıtımı kapalı tutulur "
+                "(yerel Win32 kısıtlı token koruması Geliştirici modunda etkin)."
+                if restr_ok
+                else "Windows MXC yalıtım sürücüsü (codex sandbox) bulunamadı; komut çalıştırma güvenlik gereği kapalı tutulur."
+            ),
             "executable": "",
         }
     return {
         "available": True,
         "backend": "windows_mxc",
+        "restricted_token_available": restr_ok,
         "reason": "Windows MXC dosya sistemi ve ağ yalıtımı hazır.",
         "executable": str(exe),
     }
@@ -544,7 +812,10 @@ _CATASTROPHIC_DEV_CMD_PATTERNS = (
     re.compile(r"\b(?:rd|rmdir)\s+/s\s+/q\s+[a-z]:\\(?:windows|program files|\s|$)", re.I),
     re.compile(r"\bdel\s+/[fq]\s+/[sq]\s+[a-z]:\\(?:windows|program files)", re.I),
     re.compile(r"\bremove-item\b[^\r\n]*-recurse[^\r\n]*[a-z]:\\(?:windows|program files|\s|$)", re.I),
-    re.compile(r"providers-vault\.sqlite|vault\.key", re.I),
+    re.compile(r"providers-vault\.sqlite|vault\.key|providers\.dpapi|accounts\.dpapi|lan_key\.pem|lan_cert\.pem", re.I),
+    re.compile(r"(?:^|[\s'\"\\/])\.ssh(?:[\\/]|$)|AppData[\\/]Local[\\/]PolyOffice", re.I),
+    re.compile(r"(?:^|\s)-(?:e|ec|enc|enco|encod|encode|encoded|encodedcommand)\s+[A-Za-z0-9+/=]{12,}", re.I),
+    re.compile(r"FromBase64String\s*\(", re.I),
 )
 
 
@@ -582,13 +853,31 @@ def run_developer_command(
     cwd: Path,
     timeout: int = 60,
     cancel_event: threading.Event | None = None,
+    use_restricted_token: bool = True,
 ) -> dict:
-    """Run an unrestricted developer command (desktop Full Dev Mode ONLY) inside ProcessTreeGuard."""
+    """Run a developer command (desktop Full Dev Mode ONLY) inside ProcessTreeGuard.
+
+    On Windows, strips elevated privileges via Win32 `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)`
+    whenever available so even Full Dev Mode runs least-privileged.
+    """
     argv = validate_developer_command(command)
+    eff_t = max(2, min(MAX_DEV_CMD_TIMEOUT, int(timeout or 60)))
+    if os.name == "nt" and use_restricted_token:
+        env = sanitized_cli_env(strip_api_keys=True)
+        restr_res = _run_windows_restricted_token_argv(
+            argv,
+            cwd=cwd,
+            env=env,
+            timeout=eff_t,
+            cancel_event=cancel_event,
+        )
+        if restr_res is not None:
+            restr_res["isolation_backend"] = "full_dev_restricted_token"
+            return restr_res
     res = run_bounded_argv(
         argv,
         cwd=cwd,
-        timeout=max(2, min(MAX_DEV_CMD_TIMEOUT, int(timeout or 60))),
+        timeout=eff_t,
         cancel_event=cancel_event,
         require_isolation=False,
         allow_network=True,

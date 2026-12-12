@@ -33,6 +33,7 @@
     brainScope: '',
     brainGraphMode: false,
     agentRoots: [],
+    pendingApprovals: [],
     chatAgentRootScope: {}, // { chatId: string[] | null } (null = all registered roots)
     agentBackups: [],
     agentAudit: [],
@@ -161,6 +162,7 @@
       modeSel.classList.toggle('mode-full', am === 'full');
       if (syncToggles) {
         if ($('chkAllowCmd')) $('chkAllowCmd').checked = (am === 'project' || am === 'full');
+    if ($('chkRequireApproval')) $('chkRequireApproval').checked = Boolean(state.policy?.require_tool_approval);
         if ($('chkAllowWeb') && am === 'full' && currentNetworkMode() === 'default') {
           $('chkAllowWeb').checked = true;
         }
@@ -227,6 +229,7 @@
     if ($('chkIncludeFiles')?.checked) parts.push('📄');
     if ($('chkAllowWeb')?.checked) parts.push('🌐');
     if ($('chkAllowCmd')?.checked) parts.push('⌘');
+    if ($('chkRequireApproval')?.checked) parts.push('🛡');
     if ($('chkAllowPaid')?.checked) parts.push('$');
     badge.textContent = parts.length ? parts.join(' ') : '0';
     badge.classList.toggle('hidden', parts.length === 0);
@@ -295,6 +298,63 @@
     const k = `st.${st}`;
     const v = t(k);
     return v !== k ? v : st;
+  }
+
+  function renderApprovalDock() {
+    const dock = $('agentApprovalDock');
+    if (!dock) return;
+    const list = state.clientIsRemote ? [] : (state.pendingApprovals || []);
+    if (!list.length) {
+      dock.innerHTML = '';
+      dock.classList.add('hidden');
+      return;
+    }
+    const isEn = curLang() === 'en';
+    dock.classList.remove('hidden');
+    dock.innerHTML = list
+      .map((item) => {
+        const isHigh = item.risk === 'high';
+        const riskLbl = isHigh
+          ? (isEn ? '⚠ High Risk' : '⚠ Yüksek Risk')
+          : (isEn ? '⚡ Approval' : '⚡ Onay Gerekli');
+        return `
+          <div class="appr-card ${isHigh ? 'appr-risk-high' : 'appr-risk-medium'}" data-appr-id="${esc(item.id)}">
+            <div class="appr-head">
+              <span class="appr-risk-pill">${riskLbl}</span>
+              <code class="appr-tool">${esc(item.tool)}</code>
+              <span class="appr-reason">${esc(item.risk_reason || item.focus || '')}</span>
+            </div>
+            ${item.args_summary ? `<pre class="appr-args mono">${esc(item.args_summary)}</pre>` : ''}
+            <div class="appr-actions">
+              <button type="button" class="btn btn-sm btn-primary" data-appr-act="approve" data-appr-id="${esc(item.id)}">${isEn ? '✓ Approve Once' : '✓ Bir Kez Onayla'}</button>
+              <button type="button" class="btn btn-sm btn-secondary" data-appr-act="remember" data-appr-id="${esc(item.id)}">${isEn ? '✓ Allow for This Run' : '✓ Bu Görevde İzin Ver'}</button>
+              <button type="button" class="btn btn-sm btn-danger" data-appr-act="deny" data-appr-id="${esc(item.id)}">${isEn ? '✕ Deny' : '✕ Reddet'}</button>
+            </div>
+          </div>`;
+      })
+      .join('');
+    dock.querySelectorAll('button[data-appr-act]').forEach((btn) => {
+      btn.onclick = async () => {
+        const aid = btn.dataset.apprId;
+        const act = btn.dataset.apprAct;
+        btn.disabled = true;
+        try {
+          const res = await api(`/api/agent/approvals/${encodeURIComponent(aid)}/decide`, {
+            method: 'POST',
+            body: {
+              approved: act === 'approve' || act === 'remember',
+              remember_for_run: act === 'remember',
+              reason: act === 'deny' ? (isEn ? 'Denied by desktop user.' : 'Masaüstü kullanıcısı tarafından reddedildi.') : '',
+            },
+          });
+          state.pendingApprovals = res.pending || (state.pendingApprovals || []).filter((x) => x.id !== aid);
+          renderApprovalDock();
+        } catch (err) {
+          toast(err.message || 'Onay gönderilemedi.', 'err');
+          btn.disabled = false;
+        }
+      };
+    });
   }
 
   function toast(msg, tone = 'info', duration = 3800) {
@@ -499,6 +559,8 @@
     state.memories = data.memories || [];
     state.brainStats = data.brain_stats || null;
     state.agentRoots = data.agent_roots || [];
+    state.pendingApprovals = Array.isArray(data.pending_approvals) ? data.pending_approvals : [];
+    renderApprovalDock();
     if ($('allowCmdToggleWrap') && data.cmd_isolation) {
       const iso = data.cmd_isolation;
       if (!iso.available) {
@@ -1533,6 +1595,30 @@
         renderChatThread();
         scrollChatToBottom(true);
       }
+    });
+
+    es.addEventListener('agent_approval_needed', (e) => {
+      try {
+        const d = JSON.parse(e.data);
+        if (!d || !d.id) return;
+        state.pendingApprovals = (state.pendingApprovals || []).filter((x) => x.id !== d.id);
+        state.pendingApprovals.push(d);
+        renderApprovalDock();
+        notifyTaskEvent(
+          curLang() === 'en' ? 'Tool Approval Needed' : 'Araç Onayı Bekleniyor',
+          `${d.tool || 'Agent'}: ${d.focus || d.risk_reason || ''}`,
+          'warn'
+        );
+      } catch {}
+    });
+
+    es.addEventListener('agent_approval_resolved', (e) => {
+      try {
+        const d = JSON.parse(e.data);
+        if (!d || !d.id) return;
+        state.pendingApprovals = (state.pendingApprovals || []).filter((x) => x.id !== d.id);
+        renderApprovalDock();
+      } catch {}
     });
 
     es.addEventListener('agent_fs_updated', async () => {
@@ -2784,6 +2870,7 @@
           include_files: Boolean($('chkIncludeFiles')?.checked),
           allow_web: Boolean($('chkAllowWeb')?.checked),
           allow_cmd: Boolean($('chkAllowCmd')?.checked),
+          require_approval: Boolean($('chkRequireApproval')?.checked),
           allowed_root_ids: getScopedAgentRootIds(state.activeChatId),
           use_brain: isBrainEnabled(),
           token_mode: currentTokenMode(),
@@ -3520,6 +3607,7 @@
           include_files: $('chkIncludeFiles').checked,
           allow_web: Boolean($('chkAllowWeb')?.checked),
           allow_cmd: Boolean($('chkAllowCmd')?.checked),
+          require_approval: Boolean($('chkRequireApproval')?.checked),
           allowed_root_ids: getScopedAgentRootIds(cid),
           allow_paid_api: Boolean(acc.is_paid_api),
           use_brain: isBrainEnabled(),
@@ -8631,6 +8719,16 @@
     if ($('chkIncludeFiles')) $('chkIncludeFiles').onchange = syncComposerOptionsSummary;
     if ($('chkAllowWeb')) $('chkAllowWeb').onchange = syncComposerOptionsSummary;
     if ($('chkAllowCmd')) $('chkAllowCmd').onchange = syncComposerOptionsSummary;
+    if ($('chkRequireApproval')) {
+      $('chkRequireApproval').onchange = async () => {
+        syncComposerOptionsSummary();
+        try {
+          const nextPol = { ...(state.policy || {}), require_tool_approval: Boolean($('chkRequireApproval').checked) };
+          const saved = await api('/api/policy', { method: 'POST', body: nextPol });
+          state.policy = saved.policy || nextPol;
+        } catch {}
+      };
+    }
     if ($('chkAllowPaid')) $('chkAllowPaid').onchange = syncComposerOptionsSummary;
     if ($('tokenModeSelect')) {
       const savedTm = localStorage.getItem('po_token_mode') || 'default';

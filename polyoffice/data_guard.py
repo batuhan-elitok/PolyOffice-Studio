@@ -16,7 +16,14 @@ PATTERNS=(
     r'(?:rk|sk)_live_[A-Za-z0-9]{16,}',
     r'(?i:\b(?:Proxy-)?Authorization)[ \t]*:[ \t]*(?i:Basic)[ \t]+[A-Za-z0-9+/=]+',
     r'(?i:https?://)[^/\s:@]+:[^/\s@]+@',
+    r'(?i:(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?)://)[^/\s:@]+:[^/\s@]+@',
     r'(?i:\bBearer)[ \t]+[A-Za-z0-9._~+/=-]{24,}',
+    r'GOCSPX-[A-Za-z0-9_-]{20,}\b',
+    r'hf_[A-Za-z0-9]{24,}\b',
+    r'glpat-[A-Za-z0-9_-]{20,}\b',
+    r'npm_[A-Za-z0-9]{30,}\b',
+    r'pypi-AgEI[A-Za-z0-9_-]{30,}\b',
+    r'SG\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b',
 )
 CHECKS=tuple(re.compile(p) for p in PATTERNS)
 _BASIC = re.compile(r'(?i:\bBasic)[ \t]+([A-Za-z0-9+/]+={0,2})(?![A-Za-z0-9+/=])')

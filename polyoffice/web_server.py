@@ -835,6 +835,144 @@ def deserialize_draft(raw: dict, fallback_project: str = "") -> PlanDraft:
     return draft
 
 
+class ToolApprovalBroker:
+    """Thread-safe, desktop-only Human-in-the-Loop (HITL) approval gate for high-risk Agent tools.
+
+    Security invariants:
+    - Fail-closed: timeout, cancel, pause, or backend shutdown ALWAYS denies execution.
+    - Desktop-only: approval SSE events are excluded from `_LAN_ALLOWED_SSE_EVENTS` and HTTP endpoints
+      deny LAN clients with HTTP 403 so remote phones can never approve host code execution.
+    """
+
+    def __init__(self, sse: SSEHub):
+        self._sse = sse
+        self._lock = threading.RLock()
+        self._pending: dict[str, dict] = {}
+        self._closed = False
+
+    def list_pending(self) -> list[dict]:
+        now = int(time.time())
+        with self._lock:
+            out = []
+            for rec in self._pending.values():
+                if rec["expires_at"] > now and not rec["ev"].is_set():
+                    out.append(self._public(rec))
+            out.sort(key=lambda x: x["created_at"])
+            return out
+
+    @staticmethod
+    def _public(rec: dict) -> dict:
+        return {
+            "id": rec["id"],
+            "run_id": rec["run_id"],
+            "chat_id": rec["chat_id"],
+            "project": rec["project"],
+            "tool": rec["tool"],
+            "risk": rec["risk"],
+            "risk_reason": rec["risk_reason"],
+            "focus": rec["focus"],
+            "args_summary": rec["args_summary"],
+            "created_at": rec["created_at"],
+            "expires_at": rec["expires_at"],
+        }
+
+    def request(
+        self,
+        *,
+        run_id: str,
+        chat_id: str,
+        project: str,
+        tool: str,
+        args: dict | None = None,
+        args_summary: str = "",
+        risk: str = "high",
+        risk_reason: str = "",
+        focus: str = "",
+        timeout_sec: int = 180,
+        cancel_event: threading.Event | None = None,
+        pause_event: threading.Event | None = None,
+    ) -> tuple[bool, bool, str]:
+        with self._lock:
+            if self._closed:
+                return False, False, "Sunucu kapatıldığı için onay reddedildi."
+            aid = "appr-" + secrets.token_hex(6)
+            now = int(time.time())
+            eff_to = max(5, min(600, int(timeout_sec or 180)))
+            rec = {
+                "id": aid,
+                "run_id": str(run_id or "")[:64],
+                "chat_id": str(chat_id or "")[:64],
+                "project": str(project or "")[:120],
+                "tool": str(tool or "")[:64],
+                "risk": str(risk or "high"),
+                "risk_reason": str(risk_reason or "")[:240],
+                "focus": str(focus or "")[:240],
+                "args_summary": str(args_summary or "")[:360],
+                "created_at": now,
+                "expires_at": now + eff_to,
+                "ev": threading.Event(),
+                "approved": False,
+                "remember_for_run": False,
+                "reason": "",
+            }
+            self._pending[aid] = rec
+            pub = self._public(rec)
+
+        self._sse.publish("agent_approval_needed", pub)
+        deadline = time.monotonic() + eff_to
+        try:
+            while not rec["ev"].wait(0.12):
+                if self._closed:
+                    return False, False, "Sunucu kapatıldığı için onay reddedildi."
+                if cancel_event is not None and cancel_event.is_set():
+                    return False, False, "Görev iptal edildiği için araç onayı iptal edildi."
+                if pause_event is not None and pause_event.is_set():
+                    return False, False, "Görev duraklatıldığı için araç onayı iptal edildi."
+                if time.monotonic() >= deadline:
+                    return False, False, f"Araç onayı {eff_to} sn içinde verilmediği için güvenlik gereği reddedildi."
+            return bool(rec["approved"]), bool(rec["remember_for_run"]), str(rec["reason"] or "")
+        finally:
+            with self._lock:
+                self._pending.pop(aid, None)
+            self._sse.publish(
+                "agent_approval_resolved",
+                {"id": aid, "run_id": rec["run_id"], "chat_id": rec["chat_id"], "approved": bool(rec["approved"])},
+            )
+
+    def decide(
+        self,
+        approval_id: str,
+        *,
+        approved: bool,
+        remember_for_run: bool = False,
+        reason: str = "",
+    ) -> dict:
+        aid = str(approval_id or "").strip()
+        with self._lock:
+            rec = self._pending.get(aid)
+            if not rec:
+                raise LookupError("Bekleyen araç onay isteği bulunamadı veya süresi doldu.")
+            rec["approved"] = bool(approved)
+            rec["remember_for_run"] = bool(approved and remember_for_run)
+            rec["reason"] = str(reason or "").strip()[:240]
+            rec["ev"].set()
+            return {
+                "id": aid,
+                "approved": rec["approved"],
+                "remember_for_run": rec["remember_for_run"],
+                "pending": self.list_pending(),
+            }
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            for rec in self._pending.values():
+                rec["approved"] = False
+                rec["reason"] = "Sunucu kapatıldı."
+                rec["ev"].set()
+            self._pending.clear()
+
+
 class StudioBackend:
     """Core thread-safe state and service layer behind PolyOffice Studio."""
 
@@ -891,6 +1029,7 @@ class StudioBackend:
         self.orchestrator.recover()
 
         self.sse = SSEHub()
+        self.approvals = ToolApprovalBroker(self.sse)
         self._lock = threading.RLock()
         self.model_cache: dict[str, list[ModelSpec]] = {}
         self.health_cache: dict[str, dict] = {}
@@ -1316,6 +1455,7 @@ class StudioBackend:
 
     def close(self) -> None:
         self.closed = True
+        self.approvals.close()
         with self._lock:
             for ev in (
                 list(self.job_cancels.values())
@@ -1706,6 +1846,7 @@ class StudioBackend:
             "project_links": self.workspace.list_links(),
             "active_project_folder": str(self.workspace.linked_path(active) or "") if active else "",
             "pending_restore_review": self.get_pending_restore_review(),
+            "pending_approvals": self.approvals.list_pending(),
             "accounts": [self.serialize_account(a) for a in accounts],
             "model_pool": self.serialize_model_pool(),
             "policy": policy.to_dict(),
@@ -3337,6 +3478,20 @@ class StudioBackend:
 
         task_id = "task-" + str(uuid4())[:8]
 
+        req_approval = bool(body.get("require_approval")) if "require_approval" in body else bool(self.policy_store.load().require_tool_approval)
+        approval_timeout = int(body.get("approval_timeout_sec") or 180)
+        approval_gate = (
+            (
+                lambda **kw: self.approvals.request(
+                    chat_id=chat["id"],
+                    timeout_sec=approval_timeout,
+                    **kw,
+                )
+            )
+            if req_approval
+            else None
+        )
+
         def worker():
             try:
                 res = self.agent_runner.run(
@@ -3362,6 +3517,7 @@ class StudioBackend:
                     offline_mode=(net_mode_ag in ("limit", "offline")),
                     network_mode=net_mode_ag,
                     policy_resolver=self._live_policy_snapshot,
+                    approval_gate=approval_gate,
                     max_output_tokens=tok_prof["agent_max_output"],
                     start_step=1,
                     attachments=att_model_images,
@@ -3678,6 +3834,20 @@ class StudioBackend:
                 if ev.get("kind") == "tool_done" and ev.get("ok") and ev.get("workspace_path"):
                     self.sse.publish("files_updated", {"project": proj, "paths": [ev["workspace_path"]]})
 
+            req_approval_res = bool(body.get("require_approval")) if "require_approval" in body else bool(self.policy_store.load().require_tool_approval)
+            approval_timeout_res = int(body.get("approval_timeout_sec") or 180)
+            approval_gate_res = (
+                (
+                    lambda **kw: self.approvals.request(
+                        chat_id=chat["id"],
+                        timeout_sec=approval_timeout_res,
+                        **kw,
+                    )
+                )
+                if req_approval_res
+                else None
+            )
+
             def worker():
                 try:
                     res = self.agent_runner.run(
@@ -3707,6 +3877,7 @@ class StudioBackend:
                         offline_mode=(net_mode_res in ("limit", "offline")),
                         network_mode=net_mode_res,
                         policy_resolver=self._live_policy_snapshot,
+                        approval_gate=approval_gate_res,
                         start_step=saved_next_step,
                         attachments=att_model_images,
                     )
@@ -5946,6 +6117,7 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                         boot["project_links"] = {}
                         boot["active_project_folder"] = ""
                         boot["pending_restore_review"] = None
+                        boot["pending_approvals"] = []
                         if allowed_projs is not None:
                             boot["projects"] = [p for p in (boot.get("projects") or []) if p.get("name") in allowed_projs]
                             if boot.get("active_project") not in allowed_projs:
@@ -6125,6 +6297,20 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                         return
                     self._send_json({"note": note_obj})
                     return
+                if path.startswith("/api/agent/approvals/") and path.endswith("/decide"):
+                    if lan_mode:
+                        self._send_error_json("Araç onay kararları güvenlik gereği yalnızca bilgisayar ekranından verilebilir.", 403)
+                        return
+                    aid = urllib.parse.unquote(path[len("/api/agent/approvals/") : -len("/decide")])
+                    res = backend.approvals.decide(
+                        aid,
+                        approved=bool(body.get("approved", False)),
+                        remember_for_run=bool(body.get("remember_for_run", False)),
+                        reason=str(body.get("reason") or ""),
+                    )
+                    self._send_json(res)
+                    return
+
                 if path == "/api/agent/roots":
                     self._send_json({"roots": backend.pc_fs.list_roots()})
                     return
@@ -6134,6 +6320,12 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                     return
                 if path == "/api/agent/audit":
                     self._send_json({"audit": backend.pc_fs.list_audit()})
+                    return
+                if path == "/api/agent/approvals":
+                    if lan_mode:
+                        self._send_error_json("Araç onayları güvenlik gereği yalnızca bilgisayar ekranından görüntülenebilir.", 403)
+                        return
+                    self._send_json({"approvals": backend.approvals.list_pending()})
                     return
                 if path == "/api/mcp/servers":
                     self._send_json({"servers": backend.mcp.list_servers(), "presets": list(MCP_PRESETS)})
@@ -6739,6 +6931,20 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                         self._send_error_json("Masaüstü kısayolu yalnızca bilgisayardan oluşturulabilir.", 403)
                         return
                     self._send_json(backend.create_desktop_shortcut())
+                    return
+
+                if path.startswith("/api/agent/approvals/") and path.endswith("/decide"):
+                    if lan_mode:
+                        self._send_error_json("Araç onay kararları güvenlik gereği yalnızca bilgisayar ekranından verilebilir.", 403)
+                        return
+                    aid = urllib.parse.unquote(path[len("/api/agent/approvals/") : -len("/decide")])
+                    res = backend.approvals.decide(
+                        aid,
+                        approved=bool(body.get("approved", False)),
+                        remember_for_run=bool(body.get("remember_for_run", False)),
+                        reason=str(body.get("reason") or ""),
+                    )
+                    self._send_json(res)
                     return
 
                 if path == "/api/agent/roots":

@@ -301,7 +301,7 @@ class TestV260LinkedProjectsFullAccessAndTeamTools(unittest.TestCase):
             )
             self.assertTrue(res["ok"], res)
             self.assertIn("dev-cmd-ok-260", res["stdout"])
-            self.assertEqual(res["isolation_backend"], "full_dev_process_guard")
+            self.assertIn(res["isolation_backend"], ("full_dev_restricted_token", "full_dev_process_guard"))
 
             # Cancellation terminates promptly
             cancel = threading.Event()

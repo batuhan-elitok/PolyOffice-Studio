@@ -1504,6 +1504,47 @@ class AgentToolRegistry:
             return False, {"error": str(exc)}, f"Engellendi / Hata: {exc}"
 
 
+def classify_tool_risk(
+    tool_name: str,
+    args: dict | None = None,
+    *,
+    full_access: bool = False,
+    mcp_registry=None,
+) -> tuple[str, str]:
+    """Classify an Agent tool call into ('low' | 'medium' | 'high', Turkish summary).
+
+    Used by the interactive HITL approval gate so risky actions require explicit desktop consent.
+    """
+    t = str(tool_name or "").strip().lower()
+    a = args if isinstance(args, dict) else {}
+    if t == "cmd_run":
+        if full_access:
+            return "high", "Tam Yetki geliştirici komutu (ağ erişimli, dosya yalıtımsız)"
+        return "medium", "Doğrulama / test komutu çalıştırma"
+    if t == "web_download":
+        return "high", f"İnternetten dosya indirme ({str(a.get('url') or '')[:90]})"
+    if t == "fs_delete":
+        return "high", f"PC dosyası silme ({str(a.get('path') or '')[:90]})"
+    if t in ("fs_write", "fs_patch"):
+        if full_access:
+            return "high", f"Tam Yetki ile PC dosyası düzenleme ({str(a.get('path') or '')[:90]})"
+        return "medium", f"Harici PC dosyası düzenleme ({str(a.get('path') or '')[:90]})"
+    if t == "mcp_call":
+        srv_key = str(a.get("server") or "").strip()
+        is_mut = True
+        if mcp_registry is not None and srv_key:
+            try:
+                srv = mcp_registry.get_server(srv_key)
+                if bool(srv.get("read_only", True)):
+                    is_mut = False
+            except Exception:
+                is_mut = True
+        if is_mut:
+            return "high", f"Yazma yetkili MCP aracı ({srv_key}:{str(a.get('tool') or '')})"
+        return "low", "Salt-okunur MCP aracı"
+    return "low", "Salt-okunur / çalışma alanı içi işlem"
+
+
 class UniversalAgentRunner:
     """Bounded ReAct Agent loop executing tools across ANY configured AI provider."""
 
@@ -1544,6 +1585,7 @@ class UniversalAgentRunner:
         budget_job_id: str | None = None,
         step_prefix: str = "",
         policy_resolver: Callable[[], dict] | None = None,
+        approval_gate: Callable[..., tuple[bool, bool, str]] | None = None,
         max_output_tokens: int = 4096,
         start_step: int | None = None,
         attachments: tuple[dict, ...] = (),
@@ -1638,6 +1680,7 @@ class UniversalAgentRunner:
                 else ("Agent duraklatıldı." if reason == "paused" else "Agent çalışması kullanıcı tarafından durduruldu.")
             )
 
+        run_approved_tool_keys: set[str] = set()
         for step_idx in range(eff_start_step, end_step + 1):
             if pause_ev.is_set() or cancel_ev.is_set():
                 stopped_reason = "paused" if pause_ev.is_set() else "cancelled"
@@ -2042,6 +2085,56 @@ class UniversalAgentRunner:
 
             def _exec_one(item: dict) -> tuple[bool, dict, str, int]:
                 t0 = time.monotonic()
+                if approval_gate is not None:
+                    risk_lvl, risk_reason = classify_tool_risk(
+                        item["tool"],
+                        item["args"],
+                        full_access=step_full,
+                        mcp_registry=getattr(self.tools, "mcp", None),
+                    )
+                    if risk_lvl in ("high", "medium"):
+                        tool_key = f"{item['tool'].lower()}:{risk_lvl}"
+                        if tool_key not in run_approved_tool_keys:
+                            emit(
+                                {
+                                    "kind": "approval_waiting",
+                                    "step": item["seq"],
+                                    "tool": item["tool"],
+                                    "risk": risk_lvl,
+                                    "focus": f"Onay bekleniyor: {item['focus']}",
+                                    "args_summary": item["args_preview"],
+                                }
+                            )
+                            approved, remember, deny_reason = approval_gate(
+                                run_id=rid,
+                                project=project,
+                                tool=item["tool"],
+                                args=item["args"],
+                                args_summary=item["args_preview"],
+                                risk=risk_lvl,
+                                risk_reason=risk_reason,
+                                focus=item["focus"],
+                                cancel_event=cancel_ev,
+                                pause_event=pause_ev,
+                            )
+                            if not approved:
+                                msg_deny = deny_reason or "Kullanıcı bu riskli araç çağrısını reddetti."
+                                self.tools.pc_fs._log_audit(
+                                    item["tool"],
+                                    item["args_preview"][:140],
+                                    "user_denied",
+                                    msg_deny[:140],
+                                    run_id=rid,
+                                    model=actual_model,
+                                )
+                                return (
+                                    False,
+                                    {"error": msg_deny, "user_denied": True, "risk": risk_lvl},
+                                    f"Kullanıcı reddetti ({item['tool']}): {msg_deny[:90]}",
+                                    int((time.monotonic() - t0) * 1000),
+                                )
+                            if remember:
+                                run_approved_tool_keys.add(tool_key)
                 ok_i, res_i, sum_i = self.tools.execute(
                     item["tool"],
                     item["args"],
