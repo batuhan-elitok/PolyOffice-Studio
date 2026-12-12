@@ -31,8 +31,9 @@ jobs:
       - name: Check Frontend JS Syntax
         shell: pwsh
         run: |
-          node --check polyoffice/web_ui/app.js
           node --check polyoffice/web_ui/i18n.js
+          node --check polyoffice/web_ui/markdown.js
+          node --check polyoffice/web_ui/app.js
 
       - name: Compile-check all Python modules
         shell: pwsh
