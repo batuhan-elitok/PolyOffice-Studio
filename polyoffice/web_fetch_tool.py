@@ -337,6 +337,7 @@ def fetch_web_page(
         method="GET",
     )
     http_opener = opener or urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
         _PinnedHTTPHandler(pinned_map, dialer=dialer),
         _PinnedHTTPSHandler(pinned_map, dialer=dialer),
         _SSRFCheckedRedirectHandler(resolver=resolver, pinned_map=pinned_map),
@@ -423,6 +424,7 @@ def download_public_file(
         method="GET",
     )
     http_opener = opener or urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
         _PinnedHTTPHandler(pinned_map, dialer=dialer),
         _PinnedHTTPSHandler(pinned_map, dialer=dialer),
         _SSRFCheckedRedirectHandler(resolver=resolver, pinned_map=pinned_map),

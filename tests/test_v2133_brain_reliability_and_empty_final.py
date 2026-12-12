@@ -61,7 +61,8 @@ def _send_and_capture_mock_brain_prefix(backend: StudioBackend, project: str, pr
 
 class TestV2133BrainReliabilityAndEmptyFinal(unittest.TestCase):
     def test_version_v2133(self):
-        self.assertTrue(__version__.startswith("2.13."), msg=__version__)
+        ver = tuple(int(x) for x in __version__.split("-")[0].split(".")[:3])
+        self.assertGreaterEqual(ver, (2, 13, 3), msg=__version__)
 
     # ------------------------------------------------------------------
     # 1. Legacy mixed-project note quarantined on upgrade & ZIP restore

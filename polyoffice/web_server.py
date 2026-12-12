@@ -95,7 +95,7 @@ from .second_brain import (
     should_bypass_brain,
 )
 from .team import ROLE_DEPARTMENTS
-from .vault_v2 import ProviderVault
+from .vault_v2 import ProviderVault, validate_cli_path
 from .workspace import Workspace
 
 WEB_UI_DIR = Path(__file__).resolve().parent / "web_ui"
@@ -843,6 +843,7 @@ class StudioBackend:
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self.enabled = enabled
         self.token = secrets.token_urlsafe(32)
+        self._launch_codes: dict[str, float] = {}
         self.remote_token: str = ""
         self.remote_controller: RemoteAccessController | None = None
         self.db_path = self.base_dir / "demo.sqlite"
@@ -932,6 +933,27 @@ class StudioBackend:
                 seen.add(rid)
                 out.append(rid)
         return out
+
+    def create_desktop_launch_code(self, *, ttl_sec: int = 90) -> str:
+        """Mint a short-lived, single-use desktop bootstrap code so the persistent session token
+        never appears in browser process args, URL bar, or history."""
+        now = time.monotonic()
+        with self._lock:
+            self._launch_codes = {k: exp for k, exp in self._launch_codes.items() if exp > now}
+            code = secrets.token_urlsafe(18)
+            self._launch_codes[code] = now + max(15, int(ttl_sec))
+            return code
+
+    def redeem_desktop_launch_code(self, code: str) -> bool:
+        """Atomically consume a single-use desktop launch code."""
+        raw = str(code or "").strip()
+        if not raw:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            exp = self._launch_codes.pop(raw, None)
+            self._launch_codes = {k: v for k, v in self._launch_codes.items() if v > now}
+            return exp is not None and exp > now
 
     def export_safe_profile_zip(self) -> tuple[bytes, str]:
         """Build a hot-consistent, credential-free portable backup ZIP of the user's PolyOffice profile.
@@ -5510,31 +5532,93 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
             # Quiet local desktop server logs
             pass
 
-        def _host_ok(self) -> bool:
+        def _server_port(self) -> int:
+            try:
+                return int(getattr(self.server, "server_port", 0) or 0)
+            except Exception:
+                return 0
+
+        def _host_parts(self) -> tuple[str, int | None]:
             host = (self.headers.get("Host") or "").strip().lower()
             if not host:
-                return True
-            # Strip optional port (handling IPv6 [::1]:port too)
+                return "", None
             if host.startswith("["):
-                hostname = host.split("]", 1)[0] + "]"
-            else:
-                hostname = host.split(":", 1)[0]
+                if "]:" in host:
+                    h_part, p_part = host.split("]:", 1)
+                    return h_part + "]", (int(p_part) if p_part.isdigit() else None)
+                return host.split("]", 1)[0] + "]", None
+            if ":" in host:
+                h_part, p_part = host.rsplit(":", 1)
+                return h_part, (int(p_part) if p_part.isdigit() else None)
+            return host, None
+
+        def _host_ok(self) -> bool:
+            hostname, hport = self._host_parts()
+            if not hostname:
+                return True
+            srv_port = self._server_port()
+            if srv_port and hport is not None and hport != srv_port:
+                return False
             if lan_mode:
                 return is_private_lan_host(hostname)
             return hostname in ("127.0.0.1", "localhost", "[::1]")
 
-        def _origin_ok(self) -> bool:
+        def _origin_ok(self, *, for_mutation: bool = False) -> bool:
             if not self._host_ok():
                 return False
-            origin = self.headers.get("Origin")
-            if not origin:
+            sec_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_site == "cross-site":
+                return False
+            origin = (self.headers.get("Origin") or "").strip()
+            srv_port = self._server_port()
+            host_name, _ = self._host_parts()
+            if origin:
+                parsed = urllib.parse.urlparse(origin)
+                org_port = parsed.port or (443 if parsed.scheme == "https" else (80 if parsed.scheme == "http" else 0))
+                if srv_port and org_port != srv_port:
+                    return False
+                if lan_mode:
+                    tls_on = bool(backend.remote_controller and backend.remote_controller.tls_enabled)
+                    expected_scheme = "https" if tls_on else "http"
+                    org_host = (parsed.hostname or "").strip().lower()
+                    if parsed.scheme != expected_scheme or not is_private_lan_host(org_host):
+                        return False
+                    if host_name and org_host != host_name.strip("[]"):
+                        return False
+                else:
+                    if parsed.scheme != "http" or (parsed.hostname or "").lower() not in ("127.0.0.1", "localhost"):
+                        return False
+            if for_mutation:
+                ctype_raw = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype_raw in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data"):
+                    return False
+                has_explicit_tok = bool((self.headers.get("X-PolyOffice-Token") or "").strip())
+                is_browser_req = bool(origin or sec_site or (self.headers.get("Sec-Fetch-Mode") or "").strip())
+                if is_browser_req and not has_explicit_tok:
+                    has_client_hdr = bool((self.headers.get("X-PolyOffice-Client") or "").strip())
+                    if not has_client_hdr and ctype_raw != "application/json":
+                        return False
+            return True
+
+        def _lan_allowed_projects(self) -> frozenset[str] | None:
+            if not lan_mode or backend.remote_controller is None:
+                return None
+            sess_tok = str(getattr(self, "_active_auth_token", "") or "")
+            if not sess_tok:
+                return None
+            dev_rec = backend.remote_controller.validate_device_session(sess_tok)
+            if dev_rec and dev_rec.get("allowed_projects") is not None:
+                return frozenset(str(p).strip() for p in dev_rec["allowed_projects"] if str(p).strip())
+            return None
+
+        def _lan_project_ok(self, project: str | None) -> bool:
+            allowed = self._lan_allowed_projects()
+            if allowed is None:
                 return True
-            parsed = urllib.parse.urlparse(origin)
-            if lan_mode:
-                tls_on = bool(backend.remote_controller and backend.remote_controller.tls_enabled)
-                expected_scheme = "https" if tls_on else "http"
-                return parsed.scheme == expected_scheme and is_private_lan_host(parsed.hostname or "")
-            return parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost")
+            p = str(project or "").strip()
+            if not p:
+                return False
+            return p in allowed
 
         def _extract_token(self, query: dict[str, list[str]]) -> str:
             hdr = self.headers.get("X-PolyOffice-Token", "").strip()
@@ -5744,6 +5828,27 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                 if self._lan_rate_limited():
                     self._send_error_json("Çok fazla hatalı erişim denemesi; lütfen biraz sonra tekrar deneyin.", 429)
                     return
+                # Single-use short-lived desktop launch code -> sets HttpOnly cookie & 302 redirects to clean '/'
+                launch_code = (query.get("launch") or [""])[0].strip()
+                if not lan_mode and launch_code:
+                    if backend.redeem_desktop_launch_code(launch_code):
+                        self.send_response(302)
+                        self._send_common_headers(
+                            "text/plain; charset=utf-8",
+                            0,
+                            extra_headers=[
+                                ("Location", "/"),
+                                ("Set-Cookie", f"po_session={backend.token}; HttpOnly; SameSite=Strict; Path=/"),
+                            ],
+                        )
+                        self.end_headers()
+                        return
+                    self.send_response(401)
+                    body = b"<h1>401 Unauthorized</h1><p>Launch code is invalid, expired, or already used. Please reopen PolyOffice Studio.</p>"
+                    self._send_common_headers("text/html; charset=utf-8", len(body))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 # Short-lived single-use pairing code -> issues per-device HttpOnly cookie & 302 redirects to clean '/'
                 pair_code = (query.get("pair") or [""])[0].strip()
                 if lan_mode and pair_code:
@@ -5806,7 +5911,7 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
             if self._lan_rate_limited():
                 self._send_error_json("Çok fazla hatalı erişim denemesi; lütfen biraz sonra tekrar deneyin.", 429)
                 return
-            if not self._origin_ok() or not self._authorized(query):
+            if not self._origin_ok(for_mutation=True) or not self._authorized(query):
                 if self._lan_rate_limited():
                     self._send_error_json("Çok fazla hatalı erişim denemesi; IP geçici olarak engellendi.", 429)
                     return
@@ -5823,6 +5928,13 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                     return
                 if path == "/api/bootstrap":
                     proj = (query.get("project") or [None])[0]
+                    allowed_projs = self._lan_allowed_projects()
+                    if allowed_projs is not None:
+                        if proj and proj not in allowed_projs:
+                            self._send_error_json("Bu cihaz oturumu belirtilen projeye erişim yetkisine sahip değil.", 403)
+                            return
+                        if not proj:
+                            proj = sorted(allowed_projs)[0] if allowed_projs else None
                     boot = backend.bootstrap(proj)
                     rst = {**backend.remote_status(), "client_is_remote": lan_mode}
                     if lan_mode:
@@ -5834,6 +5946,14 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                         boot["project_links"] = {}
                         boot["active_project_folder"] = ""
                         boot["pending_restore_review"] = None
+                        if allowed_projs is not None:
+                            boot["projects"] = [p for p in (boot.get("projects") or []) if p.get("name") in allowed_projs]
+                            if boot.get("active_project") not in allowed_projs:
+                                boot["chats"] = []
+                                boot["active_chat"] = None
+                                boot["jobs"] = []
+                                boot["files"] = []
+                                boot["memories"] = []
                     boot["remote"] = rst
                     self._send_json(boot)
                     return
@@ -5853,6 +5973,9 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                     return
                 if path == "/api/jobs":
                     proj = (query.get("project") or [""])[0]
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj):
+                        self._send_error_json("Bu cihaz oturumu belirtilen projeye erişim yetkisine sahip değil.", 403)
+                        return
                     self._send_json({"jobs": backend.list_jobs(proj)})
                     return
                 if path.startswith("/api/jobs/") and "/artifacts/" in path and path.endswith("/diff"):
@@ -5860,6 +5983,9 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                     job_id, tail = rest.split("/artifacts/", 1)
                     rel_path = urllib.parse.unquote(tail[: -len("/diff")])
                     job = backend.orchestrator.get_job(job_id)
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(job.get("project")):
+                        self._send_error_json("Bu cihaz oturumu bu görevin projesine erişim yetkisine sahip değil.", 403)
+                        return
                     arts = backend.orchestrator.artifacts(job_id)
                     art = next((a for a in arts if a["path"] == rel_path), None)
                     if not art:
@@ -5885,31 +6011,50 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                     return
                 if path.startswith("/api/jobs/"):
                     job_id = urllib.parse.unquote(path[len("/api/jobs/"):])
-                    self._send_json(backend.serialize_job_detail(job_id))
+                    detail = backend.serialize_job_detail(job_id)
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(detail.get("project")):
+                        self._send_error_json("Bu cihaz oturumu bu görevin projesine erişim yetkisine sahip değil.", 403)
+                        return
+                    self._send_json(detail)
                     return
                 if path == "/api/files":
                     proj = (query.get("project") or [""])[0]
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj):
+                        self._send_error_json("Bu cihaz oturumu belirtilen projeye erişim yetkisine sahip değil.", 403)
+                        return
                     entries = backend.workspace.entries(proj)
                     self._send_json({"project": proj, "entries": [{"path": p, "is_dir": d} for p, d in entries]})
                     return
                 if path == "/api/files/read":
                     proj = (query.get("project") or [""])[0]
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj):
+                        self._send_error_json("Bu cihaz oturumu belirtilen projeye erişim yetkisine sahip değil.", 403)
+                        return
                     rel = (query.get("path") or [""])[0]
                     text, digest_sha = backend.workspace.read(proj, rel)
                     self._send_json({"project": proj, "path": rel, "content": text, "sha256": digest_sha})
                     return
                 if path == "/api/observer":
                     proj = (query.get("project") or [""])[0]
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj):
+                        self._send_error_json("Bu cihaz oturumu belirtilen projeye erişim yetkisine sahip değil.", 403)
+                        return
                     with backend._lock:
                         msgs = list(backend.observer_history.get(proj, []))
                     self._send_json({"project": proj, "messages": msgs})
                     return
                 if path == "/api/analytics":
                     proj = (query.get("project") or [""])[0]
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj):
+                        self._send_error_json("Bu cihaz oturumu belirtilen projeye erişim yetkisine sahip değil.", 403)
+                        return
                     self._send_json(backend.analytics(proj))
                     return
                 if path == "/api/chats":
                     proj = (query.get("project") or [""])[0]
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj):
+                        self._send_error_json("Bu cihaz oturumu belirtilen projeye erişim yetkisine sahip değil.", 403)
+                        return
                     self._send_json({"project": proj, "chats": backend.list_chats(proj)})
                     return
                 if path.startswith("/api/chats/"):
@@ -5919,16 +6064,26 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                     bef_raw = (query.get("before_rowid") or [""])[0].strip()
                     lim = int(lim_raw) if lim_raw.isdigit() else None
                     bef = int(bef_raw) if bef_raw.isdigit() else None
-                    self._send_json({"chat": backend.get_chat(cid, proj, limit=lim, before_rowid=bef)})
+                    chat_obj = backend.get_chat(cid, proj, limit=lim, before_rowid=bef)
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(chat_obj.get("project")):
+                        self._send_error_json("Bu cihaz oturumu bu sohbetin projesine erişim yetkisine sahip değil.", 403)
+                        return
+                    self._send_json({"chat": chat_obj})
                     return
                 if path == "/api/memory":
                     proj = (query.get("project") or [""])[0]
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj):
+                        self._send_error_json("Bu cihaz oturumu belirtilen projeye erişim yetkisine sahip değil.", 403)
+                        return
                     cat = (query.get("category") or [""])[0]
                     q = (query.get("q") or [""])[0]
                     self._send_json({"project": proj, "memories": backend.list_memories(proj, category=cat, query=q)})
                     return
                 if path == "/api/brain/notes":
                     proj = (query.get("project") or [""])[0]
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj):
+                        self._send_error_json("Bu cihaz oturumu belirtilen projeye erişim yetkisine sahip değil.", 403)
+                        return
                     para = (query.get("para") or [""])[0]
                     scope = (query.get("scope") or [""])[0]
                     tag = (query.get("tag") or [""])[0]
@@ -5947,6 +6102,9 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                     return
                 if path == "/api/brain/graph":
                     proj = (query.get("project") or [""])[0]
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj):
+                        self._send_error_json("Bu cihaz oturumu belirtilen projeye erişim yetkisine sahip değil.", 403)
+                        return
                     self._send_json(backend.brain_graph(project=proj))
                     return
                 if path == "/api/brain/hygiene":
@@ -5960,7 +6118,12 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                 if path.startswith("/api/brain/note/"):
                     key = urllib.parse.unquote(path[len("/api/brain/note/"):])
                     proj = (query.get("project") or [None])[0]
-                    self._send_json({"note": backend.brain.get_note(key, project=proj)})
+                    note_obj = backend.brain.get_note(key, project=proj)
+                    note_proj = str(note_obj.get("project") or "").strip()
+                    if self._lan_allowed_projects() is not None and note_proj and not self._lan_project_ok(note_proj):
+                        self._send_error_json("Bu cihaz oturumu başka bir projeye ait 2. Beyin notuna erişemez.", 403)
+                        return
+                    self._send_json({"note": note_obj})
                     return
                 if path == "/api/agent/roots":
                     self._send_json({"roots": backend.pc_fs.list_roots()})
@@ -5989,6 +6152,10 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                 if path.startswith("/api/attachments/"):
                     att_id = urllib.parse.unquote(path[len("/api/attachments/"):]).strip()
                     rec, fpath = backend.attachments.get_file(att_id)
+                    att_proj = str(rec.get("project") or "").strip()
+                    if self._lan_allowed_projects() is not None and att_proj and not self._lan_project_ok(att_proj):
+                        self._send_error_json("Bu cihaz oturumu başka bir projeye ait eke erişemez.", 403)
+                        return
                     raw = fpath.read_bytes()
                     self.send_response(200)
                     self._send_common_headers(str(rec.get("mime") or "application/octet-stream"), len(raw))
@@ -6021,7 +6188,7 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                 self._drain_small_body()
                 self._send_error_json("Çok fazla hatalı erişim denemesi; lütfen biraz sonra tekrar deneyin.", 429)
                 return
-            if not self._origin_ok() or not self._authorized(query):
+            if not self._origin_ok(for_mutation=True) or not self._authorized(query):
                 self._drain_small_body()
                 if self._lan_rate_limited():
                     self._send_error_json("Çok fazla hatalı erişim denemesi; IP geçici olarak engellendi.", 429)
@@ -6065,6 +6232,9 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
 
                 if path == "/api/attachments/upload":
                     proj_raw = str(body.get("project") or "").strip()
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj_raw):
+                        self._send_error_json("Bu cihaz oturumu belirtilen projeye dosya ekleyemez.", 403)
+                        return
                     proj = backend._ensure_project_exists(proj_raw) if proj_raw else ""
                     meta = backend.attachments.save_upload(
                         project=proj,
@@ -6189,12 +6359,14 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                     raw_sec = str(body.get("secret") or "").strip()
                     secret = (raw_sec or None) if accepts_secret else None
                     accepts_url = kind in (ProviderKind.OLLAMA_LOCAL, ProviderKind.OPENAI_COMPAT)
+                    raw_cli_path = str(body.get("cli_path") or "").strip() if kind.value.endswith("_cli") else ""
+                    clean_cli_path = validate_cli_path(kind, raw_cli_path) if raw_cli_path else ""
                     acc = backend.vault.add_account(
                         label=str(body.get("label") or KIND_SHORT[kind]).strip(),
                         kind=kind,
                         billing_mode=bm,
                         secret=secret,
-                        cli_path=str(body.get("cli_path") or "").strip() if kind.value.endswith("_cli") else "",
+                        cli_path=clean_cli_path,
                         base_url=str(body.get("base_url") or "").strip() if accepts_url else "",
                         default_model=str(body.get("default_model") or "").strip(),
                         max_concurrency=int(body.get("max_concurrency", 2)),
@@ -6264,16 +6436,31 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
 
                 if path.startswith("/api/jobs/") and path.endswith("/pause"):
                     job_id = urllib.parse.unquote(path[len("/api/jobs/") : -len("/pause")])
+                    if self._lan_allowed_projects() is not None:
+                        job_chk = backend.orchestrator.get_job(job_id)
+                        if not self._lan_project_ok(job_chk.get("project")):
+                            self._send_error_json("Bu cihaz oturumu bu görevin projesini yönetemez.", 403)
+                            return
                     self._send_json(backend.pause_job(job_id))
                     return
 
                 if path.startswith("/api/jobs/") and path.endswith("/terminate"):
                     job_id = urllib.parse.unquote(path[len("/api/jobs/") : -len("/terminate")])
+                    if self._lan_allowed_projects() is not None:
+                        job_chk = backend.orchestrator.get_job(job_id)
+                        if not self._lan_project_ok(job_chk.get("project")):
+                            self._send_error_json("Bu cihaz oturumu bu görevin projesini yönetemez.", 403)
+                            return
                     self._send_json(backend.terminate_job(job_id))
                     return
 
                 if path.startswith("/api/jobs/") and path.endswith("/stop"):
                     job_id = urllib.parse.unquote(path[len("/api/jobs/") : -len("/stop")])
+                    if self._lan_allowed_projects() is not None:
+                        job_chk = backend.orchestrator.get_job(job_id)
+                        if not self._lan_project_ok(job_chk.get("project")):
+                            self._send_error_json("Bu cihaz oturumu bu görevin projesini yönetemez.", 403)
+                            return
                     self._send_json(backend.stop_job(job_id))
                     return
 
@@ -6347,22 +6534,36 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                     return
 
                 if path == "/api/observer/ask":
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(body.get("project")):
+                        self._send_error_json("Bu cihaz oturumu belirtilen projenin danışmanına erişemez.", 403)
+                        return
                     self._send_json(backend.ask_observer(body))
                     return
 
                 if path == "/api/observer/clear":
                     proj = str(body.get("project") or "").strip()
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj):
+                        self._send_error_json("Bu cihaz oturumu belirtilen projenin danışman geçmişini temizleyemez.", 403)
+                        return
                     with backend._lock:
                         backend.observer_history[proj] = []
                     self._send_json({"cleared": True})
                     return
 
                 if path == "/api/chats":
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(body.get("project")):
+                        self._send_error_json("Bu cihaz oturumu belirtilen projede sohbet oluşturamaz.", 403)
+                        return
                     self._send_json({"chat": backend.create_chat(body)})
                     return
 
                 if path.startswith("/api/chats/") and path.endswith("/send"):
                     cid = urllib.parse.unquote(path[len("/api/chats/") : -len("/send")])
+                    if self._lan_allowed_projects() is not None:
+                        ch_check = backend.memory.get_chat(cid, limit=1)
+                        if not self._lan_project_ok(ch_check.get("project")) or (body.get("project") and not self._lan_project_ok(body.get("project"))):
+                            self._send_error_json("Bu cihaz oturumu bu sohbetin projesine mesaj gönderemez.", 403)
+                            return
                     self._send_json(backend.send_chat_message(cid, body))
                     return
 
@@ -6383,16 +6584,31 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
 
                 if path.startswith("/api/chats/") and path.endswith("/pause"):
                     cid = urllib.parse.unquote(path[len("/api/chats/") : -len("/pause")])
+                    if self._lan_allowed_projects() is not None:
+                        ch_check = backend.memory.get_chat(cid, limit=1)
+                        if not self._lan_project_ok(ch_check.get("project")):
+                            self._send_error_json("Bu cihaz oturumu bu sohbetin projesini yönetemez.", 403)
+                            return
                     self._send_json(backend.pause_chat_turn(cid))
                     return
 
                 if path.startswith("/api/chats/") and path.endswith("/stop"):
                     cid = urllib.parse.unquote(path[len("/api/chats/") : -len("/stop")])
+                    if self._lan_allowed_projects() is not None:
+                        ch_check = backend.memory.get_chat(cid, limit=1)
+                        if not self._lan_project_ok(ch_check.get("project")):
+                            self._send_error_json("Bu cihaz oturumu bu sohbetin projesini yönetemez.", 403)
+                            return
                     self._send_json(backend.stop_chat_turn(cid))
                     return
 
                 if path.startswith("/api/chats/") and path.endswith("/update"):
                     cid = urllib.parse.unquote(path[len("/api/chats/") : -len("/update")])
+                    if self._lan_allowed_projects() is not None:
+                        ch_check = backend.memory.get_chat(cid, limit=1)
+                        if not self._lan_project_ok(ch_check.get("project")):
+                            self._send_error_json("Bu cihaz oturumu bu sohbetin projesini güncelleyemez.", 403)
+                            return
                     self._send_json({"chat": backend.update_chat(cid, body)})
                     return
 
@@ -6641,7 +6857,7 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
             if self._lan_rate_limited():
                 self._send_error_json("Çok fazla hatalı erişim denemesi; lütfen biraz sonra tekrar deneyin.", 429)
                 return
-            if not self._origin_ok() or not self._authorized(query):
+            if not self._origin_ok(for_mutation=True) or not self._authorized(query):
                 if self._lan_rate_limited():
                     self._send_error_json("Çok fazla hatalı erişim denemesi; IP geçici olarak engellendi.", 429)
                     return
@@ -6747,6 +6963,11 @@ class StudioServer:
     @property
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}/?token={self.backend.token}"
+
+    def launch_url(self) -> str:
+        """Mint a single-use short-lived bootstrap URL for opening the desktop browser safely."""
+        code = self.backend.create_desktop_launch_code(ttl_sec=90)
+        return f"http://127.0.0.1:{self.port}/?launch={code}"
 
     @property
     def base_url(self) -> str:
@@ -6932,7 +7153,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             server = StudioServer(base, port=args.port, enabled=enabled)
         server.start(background_discovery=enabled)
-        print(f"PolyOffice Studio v{__version__} hazır: {server.url}", flush=True)
+        print(f"PolyOffice Studio v{__version__} hazır: {server.base_url}", flush=True)
         if args.lan:
             rst = server.remote.enable_with_default_policy(insecure_http=bool(args.lan_insecure_http))
             proto_tag = f"HTTPS TLS 1.2+ · SHA-256: {rst.get('tls_fingerprint', '')}" if rst.get("tls_enabled") else "ŞİFRESİZ HTTP (açık seçim)"
@@ -6940,7 +7161,7 @@ def main(argv: list[str] | None = None) -> int:
         proc = None
         t0 = time.monotonic()
         if not args.no_browser:
-            proc = launch_desktop_window(server.url, base, disable_gpu=bool(args.disable_gpu))
+            proc = launch_desktop_window(server.launch_url(), base, disable_gpu=bool(args.disable_gpu))
         try:
             if proc is not None:
                 proc.wait()

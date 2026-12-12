@@ -513,6 +513,8 @@ class MCPRegistry:
         cwd: Path | None = None,
         timeout: int = DEFAULT_MCP_TIMEOUT,
         cancel_event: threading.Event | None = None,
+        force_read_only: bool = False,
+        block_network: bool = False,
     ) -> dict:
         srv = self.get_server(server_key)
         if not srv.get("enabled", True):
@@ -521,11 +523,24 @@ class MCPRegistry:
         if not tname:
             raise ValueError("Çalıştırılacak MCP aracı adı boş olamaz.")
 
+        if block_network:
+            cmd_exe = Path(str(srv.get("command") or "")).name.lower()
+            cmd_stem = cmd_exe.rsplit(".", 1)[0] if cmd_exe.endswith((".exe", ".cmd", ".bat")) else cmd_exe
+            srv_blob = f"{srv.get('name', '')} {' '.join(srv.get('args') or [])} {tname}".lower()
+            if cmd_stem in ("npx", "uvx"):
+                raise PermissionError(
+                    f"İnternet/Çevrimdışı politika engeli: '{srv['name']}' MCP sunucusu ağdan paket indirebilen '{cmd_stem}' başlatıcısını kullanıyor."
+                )
+            if re.search(r"\b(fetch|http|https|web|url|github|slack|brave|browser|puppeteer|playwright|download|curl)\b", srv_blob):
+                raise PermissionError(
+                    f"İnternet/Çevrimdışı politika engeli: '{srv['name']}:{tname}' ağ erişimi gerektiren MCP aracı bu modda kapalı."
+                )
+
         # Enforce strict read-only policy:
         # 1) Server tools must be discovered/approved first (no calling arbitrary hidden tools in read-only mode)
         # 2) Tool must be in approved_read_tools and non-mutating
         # 3) Re-verify live tool schema digest from `tools/list` BEFORE invoking `tools/call`!
-        is_ro = bool(srv.get("read_only", True))
+        is_ro = bool(force_read_only or srv.get("read_only", True))
         expected_digest = ""
         if is_ro:
             discovered = srv.get("tools") or []

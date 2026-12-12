@@ -6,6 +6,7 @@ SIWC `accounts.dpapi` and SQLite databases. Secrets never appear in logs,
 SQLite tables, or public profile dicts.
 """
 from contextlib import contextmanager
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -49,7 +50,7 @@ def validate_loopback_url(url: str) -> str:
     return f"http://127.0.0.1:{port}"
 
 
-def validate_openai_compat_url(url: str) -> tuple[str, bool]:
+def validate_openai_compat_url(url: str, *, allow_private_lan: bool = False) -> tuple[str, bool]:
     """Validate an OpenAI-compatible base URL (LM Studio/vLLM loopback OR remote HTTPS).
 
     Returns `(normalized_url_without_trailing_slash, is_loopback)`.
@@ -69,6 +70,16 @@ def validate_openai_compat_url(url: str) -> tuple[str, bool]:
     if host.startswith("169.254.") or host in ("0.0.0.0", "::", "[::]"):
         raise ValueError("Bu sunucu adresi güvenlik politikası gereği engellendi.")
     is_loopback = host in ("127.0.0.1", "localhost", "::1")
+    if not is_loopback:
+        try:
+            ip_obj = ipaddress.ip_address(host.strip("[]"))
+        except ValueError:
+            ip_obj = None
+        if ip_obj is not None:
+            if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified or ip_obj.is_reserved:
+                raise ValueError("Bu sunucu adresi güvenlik politikası gereği engellendi.")
+            if ip_obj.is_private and not allow_private_lan:
+                raise ValueError("Özel yerel ağ (RFC 1918 / LAN) IP adresleri uzak OpenAI-uyumlu uç nokta olarak engellendi.")
     if is_loopback:
         if parsed.scheme not in ("http", "https"):
             raise ValueError("Yerel sunucu adresi http:// veya https:// ile başlamalı.")
@@ -87,6 +98,36 @@ def validate_openai_compat_url(url: str) -> tuple[str, bool]:
     if not path:
         path = "/v1"
     return f"{parsed.scheme}://{netloc}{path}", is_loopback
+
+
+_ALLOWED_CLI_STEMS: dict[ProviderKind, frozenset[str]] = {
+    ProviderKind.CODEX_CLI: frozenset({"codex"}),
+    ProviderKind.GEMINI_CLI: frozenset({"gemini"}),
+    ProviderKind.CLAUDE_CLI: frozenset({"claude"}),
+    ProviderKind.ANTIGRAVITY_CLI: frozenset({"agy", "antigravity"}),
+}
+
+
+def validate_cli_path(kind: ProviderKind, raw_path: str) -> str:
+    """Validate an HTTP-submitted custom CLI executable path against strict provider allowlists."""
+    clean = str(raw_path or "").strip()
+    if not clean:
+        return ""
+    if len(clean) > 400 or any(ord(c) < 32 for c in clean):
+        raise ValueError("Geçersiz CLI yürütülebilir dosya yolu.")
+    if any(ch in clean for ch in (";", "&", "|", "`", ">", "<", "\n", "\r")):
+        raise ValueError("CLI yolunda kabuk kontrol karakterleri kullanılamaz.")
+    allowed_stems = _ALLOWED_CLI_STEMS.get(kind)
+    if not allowed_stems:
+        raise ValueError("Bu sağlayıcı türü için özel CLI yolu tanımlanamaz.")
+    name = Path(clean).name.lower()
+    stem = name.rsplit(".", 1)[0] if name.endswith((".exe", ".cmd", ".bat")) else name
+    if stem not in allowed_stems:
+        allowed_txt = ", ".join(sorted(allowed_stems))
+        raise ValueError(
+            f"Güvenlik engeli: '{kind.value}' için CLI dosyası yalnızca izinli adlardan ({allowed_txt}) biri olabilir."
+        )
+    return clean
 
 
 class _DPAPICipher:

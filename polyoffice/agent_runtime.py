@@ -1378,6 +1378,16 @@ class AgentToolRegistry:
                 raw_dest = str(a.get("path") or a.get("dest") or "").strip()
                 if not raw_dest:
                     raise ValueError("İndirilecek hedef dosya yolu (`path`) belirtilmelidir (ör: downloads/veri.json).")
+                _BLOCKED_DL_EXTS = frozenset({
+                    ".exe", ".dll", ".bat", ".cmd", ".ps1", ".vbs", ".vbe",
+                    ".js", ".jse", ".wsf", ".wsh", ".msi", ".msp", ".scr",
+                    ".com", ".pif", ".hta", ".lnk", ".reg", ".sys", ".sh",
+                })
+                if Path(raw_dest).suffix.lower() in _BLOCKED_DL_EXTS:
+                    self.pc_fs._log_audit("web_download", f"{url[:120]} -> {raw_dest}", "blocked", "executable_ext", run_id=run_id, model=model)
+                    raise PermissionError(
+                        f"Güvenlik engeli: '{Path(raw_dest).suffix}' gibi çalıştırılabilir/betik dosyalar web_download ile doğrudan indirilemez."
+                    )
                 cand_dest = Path(raw_dest).expanduser()
                 if cand_dest.is_absolute():
                     target_path, _ = self.pc_fs.resolve_allowed_path(
@@ -1427,6 +1437,8 @@ class AgentToolRegistry:
                     mcp_args,
                     cwd=cwd_dir,
                     cancel_event=cancel_event,
+                    force_read_only=bool(read_only_tools),
+                    block_network=bool(no_net_tools),
                 )
                 self.pc_fs._log_audit(
                     "mcp_call",

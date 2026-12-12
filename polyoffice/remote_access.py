@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import json
 import os
 from pathlib import Path
 import secrets
@@ -515,22 +516,40 @@ def _cert_sha256_fingerprint(cert_path: Path) -> str:
 
 
 def ensure_local_tls_cert(tls_dir: Path, ips: list[str] | None = None) -> tuple[Path, Path, str]:
-    """Ensure a local SAN-equipped TLS cert+key exists for optional HTTPS LAN mode."""
+    """Ensure a local SAN-equipped TLS cert+key exists for optional HTTPS LAN mode.
+
+    Automatically regenerates when the host's LAN IP set changes or the cert approaches expiry (330d).
+    """
     tls_dir.mkdir(parents=True, exist_ok=True)
     cert_path = tls_dir / "lan_cert.pem"
     key_path = tls_dir / "lan_key.pem"
+    meta_path = tls_dir / "lan_cert.meta.json"
+    norm_ips = sorted({str(ip or "").strip() for ip in (ips or []) if str(ip or "").strip()})
     if cert_path.is_file() and key_path.is_file():
-        return cert_path, key_path, _cert_sha256_fingerprint(cert_path)
+        reuse = True
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                saved_ips = sorted({str(x).strip() for x in (meta.get("ips") or []) if str(x).strip()})
+                created_at = int(meta.get("created_at") or 0)
+                age_sec = int(time.time()) - created_at if created_at > 0 else 0
+                if (norm_ips and saved_ips != norm_ips) or age_sec > 330 * 86400:
+                    reuse = False
+            except (OSError, ValueError):
+                reuse = not bool(norm_ips)
+        if reuse:
+            return cert_path, key_path, _cert_sha256_fingerprint(cert_path)
     openssl_bin = _find_openssl()
     if not openssl_bin:
+        if cert_path.is_file() and key_path.is_file():
+            return cert_path, key_path, _cert_sha256_fingerprint(cert_path)
         raise FileNotFoundError(
             "HTTPS sertifikası üretmek için `openssl` bulunamadı. "
             "Harici bir sertifika (`tls_cert`/`tls_key`), `mkcert` veya Tailscale HTTPS kullanabilirsiniz."
         )
     san_entries = ["DNS:localhost", "IP:127.0.0.1"]
-    for ip in (ips or []):
-        clean_ip = str(ip or "").strip()
-        if clean_ip and f"IP:{clean_ip}" not in san_entries:
+    for clean_ip in norm_ips:
+        if f"IP:{clean_ip}" not in san_entries:
             san_entries.append(f"IP:{clean_ip}")
     cmd = [
         openssl_bin,
@@ -563,6 +582,13 @@ def ensure_local_tls_cert(tls_dir: Path, ips: list[str] | None = None) -> tuple[
     try:
         if os.name != "nt":
             os.chmod(key_path, 0o600)
+    except OSError:
+        pass
+    try:
+        meta_path.write_text(
+            json.dumps({"ips": norm_ips, "created_at": int(time.time())}, ensure_ascii=False),
+            encoding="utf-8",
+        )
     except OSError:
         pass
     return cert_path, key_path, _cert_sha256_fingerprint(cert_path)

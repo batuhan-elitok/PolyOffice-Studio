@@ -71,7 +71,8 @@ def _send_and_capture_mock_prompt(backend: StudioBackend, project: str, prompt_t
 
 class TestV2131BrainAuditFixes(unittest.TestCase):
     def test_version_v2131(self):
-        self.assertTrue(__version__.startswith("2.13."), msg=__version__)
+        ver = tuple(int(x) for x in __version__.split("-")[0].split(".")[:3])
+        self.assertGreaterEqual(ver, (2, 13, 1), msg=__version__)
 
     # ------------------------------------------------------------------
     # 1. Harvester chronology, idempotency & >600 keyset pagination

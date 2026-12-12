@@ -8,7 +8,7 @@ import re
 import time
 import unicodedata
 from urllib.parse import urlsplit
-from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.request import ProxyHandler, Request, build_opener, HTTPRedirectHandler
 from uuid import uuid4
 
 from .conversations import Blocked
@@ -88,7 +88,7 @@ def download_text(url, opener=None):
     raw_url = github_raw_url(url)
     # No credentials; bounded read and socket timeout; explicit UI request only.
     req = Request(raw_url, headers={'User-Agent':'PolyOffice-SkillLab/0.8', 'Accept':'text/plain'})
-    with (opener or build_opener(NoRedirect())).open(req, timeout=8) as response:
+    with (opener or build_opener(ProxyHandler({}), NoRedirect())).open(req, timeout=8) as response:
         if response.geturl() != raw_url: raise ValueError('Beklenmeyen indirme adresi.')
         if response.headers.get('Content-Type','').split(';')[0].lower() not in ('text/plain','application/octet-stream'):
             raise ValueError('Beklenmeyen Skill içerik türü.')

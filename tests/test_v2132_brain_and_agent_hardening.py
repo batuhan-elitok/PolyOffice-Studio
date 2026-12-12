@@ -62,7 +62,8 @@ def _send_and_capture_mock_brain_prefix(backend: StudioBackend, project: str, pr
 
 class TestV2132BrainAndAgentHardening(unittest.TestCase):
     def test_version_v2132(self):
-        self.assertTrue(__version__.startswith("2.13."), msg=__version__)
+        ver = tuple(int(x) for x in __version__.split("-")[0].split(".")[:3])
+        self.assertGreaterEqual(ver, (2, 13, 2), msg=__version__)
 
     # ------------------------------------------------------------------
     # 1. Slug-colliding project names stay isolated (+ ZIP restore + legacy hygiene)

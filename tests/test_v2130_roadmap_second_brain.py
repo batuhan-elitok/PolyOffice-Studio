@@ -25,7 +25,8 @@ from polyoffice.web_server import StudioServer, _is_lan_route_allowed
 
 class TestV2130RoadmapSecondBrain(unittest.TestCase):
     def test_version_and_direction_philosophy_fence(self):
-        self.assertTrue(__version__.startswith("2.13."), msg=__version__)
+        ver = tuple(int(x) for x in __version__.split("-")[0].split(".")[:3])
+        self.assertGreaterEqual(ver, (2, 13, 0), msg=__version__)
         self.assertIn("DATA ONLY", BRAIN_FENCE_NOTICE)
         self.assertIn("yön", BRAIN_FENCE_NOTICE.lower())
         self.assertIn("katı yasak", BRAIN_FENCE_NOTICE.lower())

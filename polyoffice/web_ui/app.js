@@ -314,7 +314,11 @@
   async function api(url, opts = {}) {
     const res = await fetch(url, {
       credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+      headers: {
+        'Content-Type': 'application/json',
+        'X-PolyOffice-Client': 'studio-ui',
+        ...(opts.headers || {}),
+      },
       ...opts,
       body: opts.body !== undefined && typeof opts.body !== 'string' ? JSON.stringify(opts.body) : opts.body,
     });
