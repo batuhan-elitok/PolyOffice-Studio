@@ -4023,26 +4023,46 @@ class StudioBackend:
         captured = 0
         updated = 0
         superseded = 0
+        failed_messages = 0
+        harvest_errors: list[str] = []
         chats_seen: set[str] = set()
         last_ts, last_rid = cur_ts, cur_rid
+        advanced = False
+        stopped_on_error = False
         for m in msgs:
             chats_seen.add(m["chat_id"])
-            res = self.brain.auto_capture_from_turn(
-                m["content"],
-                project=m["project"],
-                model="chat-harvest",
-                chat_id=m["chat_id"],
-                timestamp=int(m["created_at"] or 0) or None,
-                harvest_mode=True,
-                message_id=str(m.get("id") or ""),
-            )
+            try:
+                res = self.brain.auto_capture_from_turn(
+                    m["content"],
+                    project=m["project"],
+                    model="chat-harvest",
+                    chat_id=m["chat_id"],
+                    timestamp=int(m["created_at"] or 0) or None,
+                    harvest_mode=True,
+                    message_id=str(m.get("id") or ""),
+                )
+            except Exception as exc:
+                failed_messages += 1
+                harvest_errors.append(str(exc)[:200])
+                stopped_on_error = True
+                break
             captured += int(res.get("captured") or 0)
             updated += int(res.get("updated") or 0)
             superseded += int(res.get("superseded") or 0)
+            if int(res.get("failed") or 0) > 0:
+                failed_messages += 1
+                for e in (res.get("errors") or [])[:3]:
+                    harvest_errors.append(str(e)[:200])
+                # Never advance cursor past a failed/partially-failed message so the next retry recovers it cleanly!
+                stopped_on_error = True
+                break
             last_ts = int(m.get("created_at") or 0)
             last_rid = int(m.get("_rowid") or 0)
-        if msgs:
+            advanced = True
+        if advanced:
             self.brain.set_harvest_cursor(scope_key, last_ts, last_rid)
+        if stopped_on_error:
+            has_more = True
         self.sse.publish("brain_updated", {"harvested": captured + updated, "project": proj or ""})
         return {
             "scanned_messages": len(msgs),
@@ -4050,6 +4070,8 @@ class StudioBackend:
             "captured": captured,
             "updated": updated,
             "superseded": superseded,
+            "failed_messages": failed_messages,
+            "errors": harvest_errors,
             "has_more": has_more,
             "cursor": {"created_at": last_ts, "rowid": last_rid},
             "stats": self.brain.stats(project=proj),

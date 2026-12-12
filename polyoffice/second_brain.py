@@ -391,6 +391,7 @@ SCHEMA = (
         pinned INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT 'active',
         visibility TEXT NOT NULL DEFAULT 'internal',
+        hub_key TEXT NOT NULL DEFAULT '',
         use_when TEXT NOT NULL DEFAULT '',
         supersedes TEXT NOT NULL DEFAULT '',
         feedback_ok INTEGER NOT NULL DEFAULT 0,
@@ -824,17 +825,31 @@ def _clean_supersedes(supersedes) -> str:
     if isinstance(supersedes, (list, tuple)):
         raw = [str(x) for x in supersedes]
     else:
-        raw = re.split(r"[,;\s]+", str(supersedes or ""))
+        s_raw = str(supersedes or "").strip()
+        if not s_raw:
+            return ""
+        if "," in s_raw or ";" in s_raw:
+            raw = re.split(r"[,;]+", s_raw)
+        elif "/" in s_raw or "\\" in s_raw or s_raw.lower().endswith(".md"):
+            raw = [s_raw]
+        else:
+            raw = re.split(r"\s+", s_raw)
     out: list[str] = []
     seen: set[str] = set()
     for item in raw:
-        cleaned_item = str(item or "").strip("[] \"'")
-        if cleaned_item.lower().endswith(".md"):
-            cleaned_item = Path(cleaned_item.replace("\\", "/")).stem
-        s = make_slug(cleaned_item, fallback="")
-        if s and s not in seen:
-            seen.add(s)
-            out.append(s)
+        val = str(item or "").strip().strip("[]\"'").replace("\\", "/")
+        if not val:
+            continue
+        if any(ord(c) < 32 for c in val) or ".." in Path(val).parts:
+            continue
+        val = val.lstrip("/")[:160]
+        if not val:
+            continue
+        reject_credentials(val)
+        key = val.casefold()
+        if key not in seen:
+            seen.add(key)
+            out.append(val)
         if len(out) >= 12:
             break
     return ", ".join(out)
@@ -924,6 +939,9 @@ def render_obsidian_markdown(note: dict) -> str:
     ]
     if vis_val != "internal":
         lines.append(f"visibility: {vis_val}")
+    hub_key_val = str(note.get("hub_key") or "").strip()
+    if hub_key_val:
+        lines.append(f"hub_key: {_yaml_scalar(hub_key_val)}")
     if supersedes_val:
         lines.append(f"supersedes: {_yaml_scalar(supersedes_val)}")
     if fb_ok or fb_stale or fb_wrong:
@@ -1111,6 +1129,7 @@ def parse_obsidian_markdown(raw_text: str, *, fallback_slug: str, fallback_para:
         "pinned": pinned,
         "status": status,
         "visibility": visibility,
+        "hub_key": str(meta.get("hub_key") or "").strip()[:160],
         "use_when": _clean_use_when(str(meta.get("use_when") or "")),
         "supersedes": _clean_supersedes(meta.get("supersedes") or ""),
         "feedback_ok": _safe_nonneg_int(meta.get("feedback_ok")),
@@ -1186,6 +1205,8 @@ class SecondBrain:
                 self.db.execute("ALTER TABLE brain_note ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
             if "visibility" not in cols:
                 self.db.execute("ALTER TABLE brain_note ADD COLUMN visibility TEXT NOT NULL DEFAULT 'internal'")
+            if "hub_key" not in cols:
+                self.db.execute("ALTER TABLE brain_note ADD COLUMN hub_key TEXT NOT NULL DEFAULT ''")
             if "use_when" not in cols:
                 self.db.execute("ALTER TABLE brain_note ADD COLUMN use_when TEXT NOT NULL DEFAULT ''")
             if "supersedes" not in cols:
@@ -1426,6 +1447,7 @@ class SecondBrain:
             "status": status_val,
             "status_label": NOTE_STATUS_LABELS.get(status_val, status_val),
             "visibility": vis_val,
+            "hub_key": str(d.get("hub_key") or ""),
             "use_when": str(d.get("use_when") or ""),
             "supersedes": str(d.get("supersedes") or ""),
             "feedback_ok": int(d.get("feedback_ok") or 0),
@@ -1479,6 +1501,7 @@ class SecondBrain:
         slug: str | None = None,
         status: str = "active",
         visibility: str = "internal",
+        hub_key: str = "",
         use_when: str = "",
         supersedes="",
         source_model: str = "",
@@ -1499,6 +1522,7 @@ class SecondBrain:
         clean_tags = _clean_tags(tags)
         clean_status = _clean_status("archived" if clean_para == "archives" and status == "active" else status)
         clean_vis = _clean_visibility(visibility)
+        clean_hub_key = str(hub_key or "").strip()[:160]
         clean_use_when = _clean_use_when(use_when)
         clean_supersedes = _clean_supersedes(supersedes)
         now = int(time.time())
@@ -1519,6 +1543,7 @@ class SecondBrain:
                 "pinned": bool(pinned),
                 "status": clean_status,
                 "visibility": clean_vis,
+                "hub_key": clean_hub_key,
                 "use_when": clean_use_when,
                 "supersedes": clean_supersedes,
                 "feedback_ok": 0,
@@ -1536,9 +1561,9 @@ class SecondBrain:
             conn.execute(
                 """INSERT INTO brain_note(
                        id, slug, title, para, scope, project, tags_json, content, pinned,
-                       status, visibility, use_when, supersedes,
+                       status, visibility, hub_key, use_when, supersedes,
                        file_rel, source_model, source_chat_id, sha256, created_at, updated_at
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     nid,
                     final_slug,
@@ -1551,6 +1576,7 @@ class SecondBrain:
                     int(bool(pinned)),
                     clean_status,
                     clean_vis,
+                    clean_hub_key,
                     clean_use_when,
                     clean_supersedes,
                     file_rel,
@@ -1567,7 +1593,13 @@ class SecondBrain:
         self._refresh_roadmap_file_quiet()
         return out
 
-    def get_note(self, note_id_or_slug: str, *, project: str | None = None) -> dict:
+    def get_note(
+        self,
+        note_id_or_slug: str,
+        *,
+        project: str | None = None,
+        model_visible_only: bool = False,
+    ) -> dict:
         key = str(note_id_or_slug or "").strip()
         if not key:
             raise LookupError("Not bulunamadı.")
@@ -1582,6 +1614,25 @@ class SecondBrain:
                 raise LookupError("Not bu proje kapsamında değil.")
             if row["scope"] == "project" and project is None:
                 raise LookupError("Proje kapsamlı not için proje belirtilmeli.")
+            if model_visible_only:
+                neg = int(row["feedback_wrong"] or 0) + int(row["feedback_stale"] or 0)
+                pos = int(row["feedback_ok"] or 0)
+                if (
+                    row["para"] == "archives"
+                    or str(row["status"] or "active") != "active"
+                    or str(row["visibility"] or "internal") == "private"
+                    or (neg >= 2 and neg > pos)
+                ):
+                    raise LookupError("Not model erişimine kapalı (arşiv, özel, eskimiş veya reddedilmiş).")
+                scope_sql = (
+                    "(n.scope = 'global' OR (n.scope = 'project' AND n.project = ?)) AND n.para != 'archives'"
+                    if project
+                    else "n.scope = 'global' AND n.para != 'archives'"
+                )
+                scope_params = [project] if project else []
+                superseded_ids, _ = self._resolve_superseded_notes_in_scope(self.db, scope_sql, scope_params)
+                if row["id"] in superseded_ids:
+                    raise LookupError("Not daha güncel başka bir not tarafından geçersiz kılınmış.")
             return self._serialize_note(row, include_links=True, conn=self.db, visible_project=project)
 
     def update_note(
@@ -1664,6 +1715,7 @@ class SecondBrain:
                 "pinned": new_pinned,
                 "status": new_status,
                 "visibility": new_vis,
+                "hub_key": cur.get("hub_key") or "",
                 "use_when": new_use_when,
                 "supersedes": new_supersedes,
                 "feedback_ok": new_fb_ok,
@@ -1825,7 +1877,7 @@ class SecondBrain:
             elif not include_archives and not q:
                 clauses.append("n.para != 'archives'")
 
-            superseded_slugs: set[str] = set()
+            superseded_ids: set[str] = set()
             if active_only:
                 clauses.append(_ACTIVE_ELIGIBLE_SQL)
                 sup_scope_sql = (
@@ -1834,7 +1886,7 @@ class SecondBrain:
                     else "n.scope = 'global' AND n.para != 'archives'"
                 )
                 sup_params = [project] if project else []
-                superseded_slugs = self._superseded_slugs_in_scope(self.db, sup_scope_sql, sup_params)
+                superseded_ids, _ = self._resolve_superseded_notes_in_scope(self.db, sup_scope_sql, sup_params)
 
             if q:
                 fts_q = self._build_fts_query(q)
@@ -1848,7 +1900,7 @@ class SecondBrain:
 
             where_sql = " AND ".join(clauses) if clauses else "1=1"
             cap = max(1, min(500, int(limit)))
-            if tag_filter or superseded_slugs:
+            if tag_filter or superseded_ids:
                 rows = self.db.execute(
                     f"""SELECT n.* FROM brain_note n
                         WHERE {where_sql}
@@ -1858,7 +1910,7 @@ class SecondBrain:
                 notes = [
                     self._serialize_note(r, include_links=True, conn=self.db, visible_project=project)
                     for r in rows
-                    if r["slug"] not in superseded_slugs
+                    if r["id"] not in superseded_ids
                 ]
                 if tag_filter:
                     notes = [n for n in notes if tag_filter in (n.get("tags") or [])]
@@ -1934,19 +1986,110 @@ class SecondBrain:
                 "vault_path": str(self.vault_dir),
             }
 
-    def _superseded_slugs_in_scope(self, conn: sqlite3.Connection, scope_sql: str, scope_params: list) -> set[str]:
+    def _resolve_superseded_notes_in_scope(
+        self,
+        conn: sqlite3.Connection,
+        scope_sql: str,
+        scope_params: list,
+    ) -> tuple[set[str], list[dict]]:
+        """Resolve `supersedes` references (explicit ID, full vault-relative path, slug, or unique basename)
+        to concrete retired `note.id` values. Ambiguous bare filenames fail closed (retire nothing) and report warnings.
+        """
         rows = conn.execute(
-            f"""SELECT supersedes FROM brain_note n
-                WHERE n.status = 'active' AND n.supersedes != '' AND {scope_sql}""",
+            f"""SELECT id, slug, file_rel, status, visibility, supersedes, feedback_ok, feedback_stale, feedback_wrong
+                FROM brain_note n
+                WHERE {scope_sql}""",
             tuple(scope_params),
         ).fetchall()
-        out: set[str] = set()
+        by_id: dict[str, str] = {}
+        by_rel: dict[str, str] = {}
+        by_slug: dict[str, str] = {}
+        by_basename: dict[str, list[str]] = {}
         for r in rows:
-            for item in re.split(r"[,;\s]+", str(r["supersedes"] or "")):
-                sl = make_slug(item.strip("[] "), fallback="")
-                if sl:
-                    out.add(sl)
-        return out
+            nid = r["id"]
+            by_id[nid] = nid
+            rel_norm = str(r["file_rel"] or "").replace("\\", "/").lstrip("/").casefold()
+            if rel_norm:
+                by_rel[rel_norm] = nid
+                bname = Path(rel_norm).name.casefold()
+                by_basename.setdefault(bname, []).append(nid)
+            sl = str(r["slug"] or "").casefold()
+            if sl:
+                by_slug[sl] = nid
+
+        retired_ids: set[str] = set()
+        issues: list[dict] = []
+        for r in rows:
+            neg = int(r["feedback_wrong"] or 0) + int(r["feedback_stale"] or 0)
+            pos = int(r["feedback_ok"] or 0)
+            if (
+                str(r["status"] or "active") != "active"
+                or str(r["visibility"] or "internal") == "private"
+                or (neg >= 2 and neg > pos)
+            ):
+                continue
+            raw_sup = str(r["supersedes"] or "").strip()
+            if not raw_sup:
+                continue
+            src_id = r["id"]
+            src_file = r["file_rel"]
+            items = [x.strip() for x in re.split(r"[,;]+", raw_sup) if x.strip()]
+            for ref in items:
+                clean_ref = ref.strip("[]\"' ").replace("\\", "/").lstrip("/")
+                if not clean_ref:
+                    continue
+                target_id: str | None = None
+                # 1) Exact explicit note ID
+                if clean_ref in by_id:
+                    target_id = by_id[clean_ref]
+                # 2) Exact full vault-relative POSIX path (e.g. `20_Areas/old-plan.md`)
+                elif clean_ref.casefold() in by_rel:
+                    target_id = by_rel[clean_ref.casefold()]
+                # 3) Exact slug match (for non-path references)
+                elif "/" not in clean_ref and not clean_ref.lower().endswith(".md") and make_slug(clean_ref, fallback="").casefold() in by_slug:
+                    target_id = by_slug[make_slug(clean_ref, fallback="").casefold()]
+                # 4) Bare `.md` filename fallback — ONLY when uniquely matched across the scope!
+                elif "/" not in clean_ref and clean_ref.lower().endswith(".md"):
+                    cands = [cid for cid in by_basename.get(clean_ref.casefold(), []) if cid != src_id]
+                    if len(cands) == 1:
+                        target_id = cands[0]
+                    elif len(cands) > 1:
+                        issues.append(
+                            {
+                                "file": src_file,
+                                "source_id": src_id,
+                                "ref": clean_ref,
+                                "reason": "belirsiz_supersedes_referansi",
+                                "warning": f"Belirsiz supersedes referansı {clean_ref!r} ({len(cands)} dosya eşleşti); yanlış notu devre dışı bırakmamak için uygulanmadı.",
+                            }
+                        )
+                        continue
+                    else:
+                        issues.append(
+                            {
+                                "file": src_file,
+                                "source_id": src_id,
+                                "ref": clean_ref,
+                                "reason": "bulunamayan_supersedes_referansi",
+                                "warning": f"Supersedes hedefi bulunamadı: {clean_ref!r}.",
+                            }
+                        )
+                        continue
+                else:
+                    issues.append(
+                        {
+                            "file": src_file,
+                            "source_id": src_id,
+                            "ref": clean_ref,
+                            "reason": "bulunamayan_supersedes_referansi",
+                            "warning": f"Supersedes hedefi bulunamadı: {clean_ref!r}.",
+                        }
+                    )
+                    continue
+
+                if target_id and target_id != src_id:
+                    retired_ids.add(target_id)
+        return retired_ids, issues
 
     def roadmap_entries(self, *, project: str | None = None, limit: int = 40) -> list[dict]:
         """Return compact active roadmap entries (`slug`, `title`, `use_when`, `scope`, `updated_date`)."""
@@ -1957,7 +2100,7 @@ class SecondBrain:
             else:
                 scope_sql = "n.scope = 'global' AND n.para != 'archives'"
                 scope_params = []
-            superseded = self._superseded_slugs_in_scope(self.db, scope_sql, scope_params)
+            superseded_ids, _ = self._resolve_superseded_notes_in_scope(self.db, scope_sql, scope_params)
             rows = self.db.execute(
                 f"""SELECT * FROM brain_note n
                     WHERE {_ACTIVE_ELIGIBLE_SQL}
@@ -1968,7 +2111,7 @@ class SecondBrain:
             ).fetchall()
         out: list[dict] = []
         for r in rows:
-            if r["slug"] in superseded:
+            if r["id"] in superseded_ids:
                 continue
             upd_ts = int(r["updated_at"] or 0)
             out.append(
@@ -1995,8 +2138,8 @@ class SecondBrain:
                    WHERE {_ACTIVE_ELIGIBLE_SQL}
                    ORDER BY (n.scope = 'global') DESC, n.project ASC, n.pinned DESC, n.hits DESC, n.updated_at DESC"""
             ).fetchall()
-            superseded_global = self._superseded_slugs_in_scope(self.db, "n.scope = 'global' AND n.para != 'archives'", [])
-        rows = [r for r in rows if r["slug"] not in superseded_global]
+            superseded_all, _ = self._resolve_superseded_notes_in_scope(self.db, "n.para != 'archives'", [])
+        rows = [r for r in rows if r["id"] not in superseded_all]
         now_str = time.strftime("%Y-%m-%d %H:%M", time.localtime())
         lines = [
             "# 2. Beyin — Yol Haritası (Navigasyon İndeksi)",
@@ -2055,7 +2198,7 @@ class SecondBrain:
             else:
                 scope_sql = "n.scope = 'global' AND n.para != 'archives'"
                 scope_params = []
-            superseded = self._superseded_slugs_in_scope(self.db, scope_sql, scope_params)
+            superseded_ids, sup_issues = self._resolve_superseded_notes_in_scope(self.db, scope_sql, scope_params)
             rows = self.db.execute(
                 f"SELECT * FROM brain_note n WHERE {scope_sql} ORDER BY n.updated_at DESC",
                 tuple(scope_params),
@@ -2073,8 +2216,14 @@ class SecondBrain:
                 reasons.append("reddedildi")
             if vis == "private":
                 reasons.append("gizli_private")
-            if r["slug"] in superseded:
+            if r["id"] in superseded_ids:
                 reasons.append("yeni_not_gecersiz_kildi")
+            # Detect legacy slug-collision mixed-project notes for user review
+            if r["scope"] == "project" and r["project"]:
+                cited_projs = set(re.findall(r"proje:([^·)_]+)", r["content"] or ""))
+                other_projs = {p.strip() for p in cited_projs if p.strip() and p.strip() != r["project"]}
+                if other_projs:
+                    reasons.append("karisik_proje_kaydi")
             neg = int(r["feedback_wrong"] or 0) + int(r["feedback_stale"] or 0)
             pos = int(r["feedback_ok"] or 0)
             if neg >= 2 and neg > pos:
@@ -2107,6 +2256,7 @@ class SecondBrain:
             "healthy_active": active_cnt,
             "flagged_count": len(flagged),
             "flagged": flagged,
+            "supersedes_issues": sup_issues[:20],
             "roadmap": self.roadmap_entries(project=project, limit=25),
             "roadmap_file": str(self.vault_dir / "00_Yol_Haritasi.md"),
         }
@@ -2214,7 +2364,7 @@ class SecondBrain:
                         conn.execute(
                             """UPDATE brain_note
                                SET title=?, para=?, scope=?, project=?, tags_json=?, content=?,
-                                   pinned=?, status=?, visibility=?, use_when=?, supersedes=?,
+                                   pinned=?, status=?, visibility=?, hub_key=?, use_when=?, supersedes=?,
                                    feedback_ok=?, feedback_stale=?, feedback_wrong=?,
                                    file_rel=?, sha256=?, updated_at=?
                                WHERE id=?""",
@@ -2228,6 +2378,7 @@ class SecondBrain:
                                 int(parsed["pinned"]),
                                 parsed["status"],
                                 parsed["visibility"],
+                                parsed.get("hub_key") or prev.get("hub_key") or "",
                                 parsed["use_when"],
                                 parsed["supersedes"],
                                 int(parsed.get("feedback_ok") or 0),
@@ -2253,10 +2404,10 @@ class SecondBrain:
                         conn.execute(
                             """INSERT INTO brain_note(
                                    id, slug, title, para, scope, project, tags_json, content, pinned,
-                                   status, visibility, use_when, supersedes,
+                                   status, visibility, hub_key, use_when, supersedes,
                                    feedback_ok, feedback_stale, feedback_wrong,
                                    file_rel, source_model, source_chat_id, sha256, created_at, updated_at
-                               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                             (
                                 nid,
                                 slug,
@@ -2269,6 +2420,7 @@ class SecondBrain:
                                 int(parsed["pinned"]),
                                 parsed["status"],
                                 parsed["visibility"],
+                                parsed.get("hub_key") or "",
                                 parsed["use_when"],
                                 parsed["supersedes"],
                                 int(parsed.get("feedback_ok") or 0),
@@ -2300,6 +2452,9 @@ class SecondBrain:
                     conn.execute("DELETE FROM brain_link WHERE source_id=?", (row["id"],))
                     conn.execute("DELETE FROM brain_note WHERE id=?", (row["id"],))
                     removed += 1
+            _, sup_issues = self._resolve_superseded_notes_in_scope(conn, "n.para != 'archives'", [])
+            for iss in sup_issues:
+                _warn(iss["file"], iss["warning"])
         self._refresh_roadmap_file_quiet()
         return {"imported": imported, "updated": updated, "skipped": skipped, "removed": removed, "warnings": warnings}
 
@@ -2448,6 +2603,8 @@ class SecondBrain:
         captured = 0
         updated = 0
         superseded_total = 0
+        failed = 0
+        errors: list[str] = []
         touched: list[dict] = []
 
         def _resolve_hub(kind: str, eff_scope: str, default_para: str) -> tuple[str, str, str, str, bool]:
@@ -2547,126 +2704,145 @@ class SecondBrain:
         for kind, para, scope, sentence in matched:
             hub_title, hub_slug, hub_use_when, hub_para, hub_pinned = _resolve_hub(kind, scope, para)
             eff_proj = project if scope == "project" else ""
+            hub_key = f"project:{eff_proj}:{kind}" if scope == "project" else f"global:{kind}"
             # Extract compact topic tags from sentence keywords
             kw = [w for w in re.findall(r"[a-z0-9]{3,}", fold_tr(sentence)) if w not in _QUERY_STOPWORDS][:4]
             tags = list(dict.fromkeys(["auto-learned", kind, *kw]))[:6]
 
-            with self._lock:
-                existing = self.db.execute(
-                    "SELECT * FROM brain_note WHERE slug=?",
-                    (hub_slug,),
-                ).fetchone()
-                related = self._find_related_slugs(self.db, sentence, project=project, exclude_slug=hub_slug, limit=3)
-
-            link_suffix = (" · " + " ".join(f"[[{sl}]]" for sl in related)) if related else ""
-            prov_parts = [stamp_full, kind]
-            if project:
-                prov_parts.append(f"proje:{project}")
-            if chat_id:
-                prov_parts.append(f"sohbet:{chat_id[:8]}")
-            bullet = f"- {sentence}{link_suffix} _({' · '.join(prov_parts)})_"
-
+            # Serialize read-modify-write per hub under self._lock (RLock) so concurrent captures NEVER overwrite each other!
             try:
-                if existing:
-                    cur_body = existing["content"] or ""
-                    # Avoid duplicate bullet (in harvest_mode check full body including superseded history & avoid mutating hits!)
-                    check_body = cur_body if harvest_mode else _strip_superseded_lines(cur_body)
-                    if fold_tr(sentence[:60]) in fold_tr(check_body):
-                        if not harvest_mode:
-                            with self._tx() as conn:
-                                conn.execute(
-                                    "UPDATE brain_note SET hits = hits + 1, updated_at = ? WHERE id=?",
-                                    (int(time.time()), existing["id"]),
-                                )
-                        continue
-                    resolved_body, sup_cnt, newer_active_date = _detect_superseded_bullets(
-                        cur_body, sentence, stamp_date, new_time=stamp_time
-                    )
-                    if newer_active_date:
-                        # Incoming sentence is chronologically OLDER than an already-active conflicting decision!
-                        # Never overwrite the newer decision; record historical audit bullet only if not already present.
-                        if fold_tr(sentence[:60]) in fold_tr(cur_body):
+                with self._lock:
+                    existing = self.db.execute(
+                        """SELECT * FROM brain_note
+                           WHERE scope = ? AND project = ? AND (hub_key = ? OR (hub_key = '' AND slug = ?))
+                           ORDER BY (hub_key = ?) DESC, updated_at DESC
+                           LIMIT 1""",
+                        (scope, eff_proj, hub_key, hub_slug, hub_key),
+                    ).fetchone()
+                    exclude_sl = existing["slug"] if existing else hub_slug
+                    related = self._find_related_slugs(self.db, sentence, project=project, exclude_slug=exclude_sl, limit=3)
+
+                    link_suffix = (" · " + " ".join(f"[[{sl}]]" for sl in related)) if related else ""
+                    prov_parts = [stamp_full, kind]
+                    if project:
+                        prov_parts.append(f"proje:{project}")
+                    if chat_id:
+                        prov_parts.append(f"sohbet:{chat_id[:8]}")
+                    bullet = f"- {sentence}{link_suffix} _({' · '.join(prov_parts)})_"
+
+                    if existing:
+                        cur_body = existing["content"] or ""
+                        # Check ACTIVE bullets first so legitimate A -> B -> A reversions (newer timestamp) are NEVER skipped!
+                        active_only = _strip_superseded_lines(cur_body)
+                        if fold_tr(sentence[:60]) in fold_tr(active_only):
+                            if not harvest_mode:
+                                with self._tx() as conn:
+                                    conn.execute(
+                                        "UPDATE brain_note SET hits = hits + 1, updated_at = ? WHERE id=?",
+                                        (int(time.time()), existing["id"]),
+                                    )
                             continue
-                        hist_bullet = f"- ~~{sentence}~~ _[{stamp_date} → önceki karar; güncel: {newer_active_date}]_"
-                        new_body = (resolved_body.rstrip() + "\n" + hist_bullet).strip()
+                        resolved_body, sup_cnt, newer_active_date = _detect_superseded_bullets(
+                            cur_body, sentence, stamp_date, new_time=stamp_time
+                        )
+                        if newer_active_date:
+                            # Incoming sentence is chronologically OLDER than an already-active conflicting decision!
+                            # Never overwrite the newer decision; record historical audit bullet only if not already present.
+                            if fold_tr(sentence[:60]) in fold_tr(cur_body):
+                                continue
+                            hist_bullet = f"- ~~{sentence}~~ _[{stamp_date} → önceki karar; güncel: {newer_active_date}]_"
+                            new_body = (resolved_body.rstrip() + "\n" + hist_bullet).strip()
+                        else:
+                            superseded_total += sup_cnt
+                            new_body = (resolved_body.rstrip() + "\n" + bullet).strip()
+                        if len(new_body.encode("utf-8")) > MAX_NOTE_BYTES - 512:
+                            # Trim oldest auto-bullets if hub grows very large
+                            lines_keep = new_body.splitlines()
+                            new_body = "\n".join(lines_keep[-45:])
+                        old_tags = json.loads(existing["tags_json"] or "[]")
+                        merged_tags = list(dict.fromkeys([*old_tags, *tags]))[:MAX_TAGS_PER_NOTE]
+                        upd_kwargs: dict = {"content": new_body, "tags": merged_tags}
+                        if not (existing["use_when"] or "").strip():
+                            upd_kwargs["use_when"] = hub_use_when
+                        note = self.update_note(existing["id"], **upd_kwargs)
+                        with self._tx() as conn:
+                            if not harvest_mode:
+                                conn.execute(
+                                    "UPDATE brain_note SET hits = hits + 1, auto_learned = 1, hub_key = CASE WHEN hub_key='' THEN ? ELSE hub_key END WHERE id=?",
+                                    (hub_key, note["id"]),
+                                )
+                            else:
+                                conn.execute(
+                                    "UPDATE brain_note SET auto_learned = 1, hub_key = CASE WHEN hub_key='' THEN ? ELSE hub_key END WHERE id=?",
+                                    (hub_key, note["id"]),
+                                )
+                        updated += 1
+                        touched.append(
+                            {
+                                "id": note["id"],
+                                "slug": note["slug"],
+                                "title": note["title"],
+                                "kind": kind,
+                                "scope": scope,
+                                "project": eff_proj,
+                                "links": related,
+                                "superseded": sup_cnt,
+                                "historical_only": bool(newer_active_date),
+                            }
+                        )
                     else:
-                        superseded_total += sup_cnt
-                        new_body = (resolved_body.rstrip() + "\n" + bullet).strip()
-                    if len(new_body.encode("utf-8")) > MAX_NOTE_BYTES - 512:
-                        # Trim oldest auto-bullets if hub grows very large
-                        lines_keep = new_body.splitlines()
-                        new_body = "\n".join(lines_keep[-45:])
-                    old_tags = json.loads(existing["tags_json"] or "[]")
-                    merged_tags = list(dict.fromkeys([*old_tags, *tags]))[:MAX_TAGS_PER_NOTE]
-                    upd_kwargs: dict = {"content": new_body, "tags": merged_tags}
-                    if not (existing["use_when"] or "").strip():
-                        upd_kwargs["use_when"] = hub_use_when
-                    note = self.update_note(existing["id"], **upd_kwargs)
-                    if not harvest_mode:
+                        header_intro = (
+                            f"Otomatik 2. Beyin düğümü ({kind} · yön pusulası). Kullanıcının kendi cümleleri tarihleriyle saklanır; "
+                            f"istediğin zaman 2. Beyin ekranından düzenleyebilir, eskitebilir veya silebilirsin.\n\n"
+                            f"{bullet}"
+                        )
+                        note = self.create_note(
+                            title=hub_title,
+                            content=header_intro,
+                            para=hub_para,
+                            scope=scope,
+                            project=eff_proj,
+                            tags=tags,
+                            pinned=hub_pinned,
+                            slug=hub_slug,
+                            hub_key=hub_key,
+                            use_when=hub_use_when,
+                            source_model=model or "auto-brain",
+                            source_chat_id=chat_id,
+                        )
                         with self._tx() as conn:
                             conn.execute(
-                                "UPDATE brain_note SET hits = hits + 1, auto_learned = 1 WHERE id=?",
+                                "UPDATE brain_note SET hits = 1, auto_learned = 1 WHERE id=?",
                                 (note["id"],),
                             )
-                    else:
-                        with self._tx() as conn:
-                            conn.execute("UPDATE brain_note SET auto_learned = 1 WHERE id=?", (note["id"],))
-                    updated += 1
-                    touched.append(
-                        {
-                            "id": note["id"],
-                            "slug": note["slug"],
-                            "title": note["title"],
-                            "kind": kind,
-                            "scope": scope,
-                            "project": eff_proj,
-                            "links": related,
-                            "superseded": sup_cnt,
-                            "historical_only": bool(newer_active_date),
-                        }
-                    )
-                else:
-                    header_intro = (
-                        f"Otomatik 2. Beyin düğümü ({kind} · yön pusulası). Kullanıcının kendi cümleleri tarihleriyle saklanır; "
-                        f"istediğin zaman 2. Beyin ekranından düzenleyebilir, eskitebilir veya silebilirsin.\n\n"
-                        f"{bullet}"
-                    )
-                    note = self.create_note(
-                        title=hub_title,
-                        content=header_intro,
-                        para=hub_para,
-                        scope=scope,
-                        project=eff_proj,
-                        tags=tags,
-                        pinned=hub_pinned,
-                        slug=hub_slug,
-                        use_when=hub_use_when,
-                        source_model=model or "auto-brain",
-                        source_chat_id=chat_id,
-                    )
-                    with self._tx() as conn:
-                        conn.execute(
-                            "UPDATE brain_note SET hits = 1, auto_learned = 1 WHERE id=?",
-                            (note["id"],),
+                        captured += 1
+                        touched.append(
+                            {
+                                "id": note["id"],
+                                "slug": note["slug"],
+                                "title": note["title"],
+                                "kind": kind,
+                                "scope": scope,
+                                "project": eff_proj,
+                                "links": related,
+                            }
                         )
-                    captured += 1
-                    touched.append(
-                        {
-                            "id": note["id"],
-                            "slug": note["slug"],
-                            "title": note["title"],
-                            "kind": kind,
-                            "scope": scope,
-                            "project": eff_proj,
-                            "links": related,
-                        }
-                    )
-            except Exception:
+            except Exception as exc:
+                failed += 1
+                errors.append(str(exc)[:200])
                 continue
 
-        if harvest_mode and message_id:
+        # ONLY mark harvested message as seen when ALL matched items persisted cleanly (zero silent data loss on transient error!)
+        if harvest_mode and message_id and failed == 0:
             self.mark_harvested_message(message_id)
-        return {"captured": captured, "updated": updated, "superseded": superseded_total, "notes": touched}
+        return {
+            "captured": captured,
+            "updated": updated,
+            "superseded": superseded_total,
+            "failed": failed,
+            "errors": errors,
+            "notes": touched,
+        }
 
     # ------------------------------------------------------------------
     # MODEL-AGNOSTIC NEURAL RETRIEVAL (Roadmap-First · Heading Passages · Token-Lean)
@@ -2756,10 +2932,12 @@ class SecondBrain:
         branches: list[str] = []
         hop1_rows: list[sqlite3.Row] = []
         roadmap_candidates: list[sqlite3.Row] = []
-        superseded_slugs: set[str] = set()
+        superseded_ids: set[str] = set()
 
         with self._lock:
-            superseded_slugs = self._superseded_slugs_in_scope(self.db, "(" + " OR ".join(scope_parts) + ") AND n.para != 'archives'", scope_params)
+            superseded_ids, _ = self._resolve_superseded_notes_in_scope(
+                self.db, "(" + " OR ".join(scope_parts) + ") AND n.para != 'archives'", scope_params
+            )
 
             # 1) High-priority FTS5 BM25 query matches (weighted by Hebbian hits & pinned)
             fts_q = self._build_fts_query(q_clean)
@@ -2775,7 +2953,7 @@ class SecondBrain:
                             LIMIT ?""",
                         (fts_q, *scope_params, max_notes + 6),
                     ).fetchall()
-                    top_hits = [r for r in raw_hits if r["slug"] not in superseded_slugs]
+                    top_hits = [r for r in raw_hits if r["id"] not in superseded_ids]
                 except sqlite3.OperationalError:
                     top_hits = []
 
@@ -2805,7 +2983,7 @@ class SecondBrain:
                     (seed["slug"], *scope_params),
                 ).fetchall()
                 for nb in (*out_neighbors, *in_neighbors):
-                    if nb["slug"] in superseded_slugs:
+                    if nb["id"] in superseded_ids:
                         continue
                     edge = f"[[{seed['slug']}]] → [[{nb['slug']}]]"
                     if edge not in branches:
@@ -2828,7 +3006,7 @@ class SecondBrain:
                     (h1["id"], *scope_params),
                 ).fetchall()
                 for h2 in hop2:
-                    if h2["slug"] in superseded_slugs:
+                    if h2["id"] in superseded_ids:
                         continue
                     edge = f"[[{h1['slug']}]] → [[{h2['slug']}]]"
                     if edge not in branches:
@@ -2847,7 +3025,7 @@ class SecondBrain:
             ).fetchall()
             pinned_added = []
             for r in pinned_rows:
-                if r["slug"] in superseded_slugs:
+                if r["id"] in superseded_ids:
                     continue
                 if r["id"] not in seen_ids:
                     seen_ids.add(r["id"])
@@ -2962,7 +3140,7 @@ class SecondBrain:
             prefix = "Yol Haritası (gerektiğinde brain_read ile aç): "
             cur_rm_bytes = len(prefix.encode("utf-8"))
             for r in roadmap_candidates:
-                if r["slug"] in used_slugs or r["slug"] in superseded_slugs:
+                if r["slug"] in used_slugs or r["id"] in superseded_ids:
                     continue
                 cue = str(r["use_when"] or "").strip() or r["title"]
                 cue_short = _truncate_utf8(cue, 64)

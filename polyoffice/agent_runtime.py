@@ -530,22 +530,37 @@ def parse_tool_calls(text: str, *, max_calls: int = MAX_TOOLS_PER_TURN) -> list[
 
 
 def detect_malformed_tool_protocol(text: str) -> str | None:
-    """Detect broken or truncated tool-call syntax when `parse_tool_calls(text)` returned no valid calls.
+    """Detect broken or truncated tool-call syntax in model output.
 
     Returns a short diagnostic reason (`"unclosed_tool_block"` or `"invalid_tool_json"`) when the
-    model clearly attempted a tool call that could not be parsed, or `None` for normal prose.
+    model clearly attempted a tool call that could not be parsed cleanly — including responses
+    that mix a valid `final` block with a truncated or broken sibling tool block — or `None` when
+    all tool markers are clean.
     """
     raw = (text or "").strip()
     if not raw:
         return None
-    has_open = _TOOL_OPEN_TAG in raw or "<<<TOOL_CALL" in raw
-    has_close = _TOOL_CLOSE_TAG in raw or "<<<END_TOOL_CALL" in raw
+    open_exact = raw.count(_TOOL_OPEN_TAG)
+    close_exact = raw.count(_TOOL_CLOSE_TAG)
+    has_open = open_exact > 0 or "<<<TOOL_CALL" in raw
+    has_close = close_exact > 0 or "<<<END_TOOL_CALL" in raw
     if has_open or has_close:
-        if raw.count(_TOOL_OPEN_TAG) != raw.count(_TOOL_CLOSE_TAG) or not has_close or not has_open:
+        if open_exact != close_exact or open_exact == 0 or close_exact == 0:
             return "unclosed_tool_block"
-        return "invalid_tool_json"
+        # Check every matched block actually parses as valid tool call JSON
+        matched_blocks = list(_TOOL_BLOCK_RE.finditer(raw))
+        if len(matched_blocks) != open_exact:
+            return "unclosed_tool_block"
+        for m in matched_blocks:
+            if not _parse_tool_json_object(m.group(1).strip()):
+                return "invalid_tool_json"
+        # Check no stray/partial marker remains outside closed blocks
+        remainder = _TOOL_BLOCK_RE.sub("", raw)
+        if "<<<TOOL_CALL" in remainder or "<<<END_TOOL_CALL" in remainder:
+            return "unclosed_tool_block"
+        return None
     # Catch standalone broken JSON / fenced JSON that clearly attempted `{"tool": ...}`
-    if len(raw) < 6000 and '"tool"' in raw:
+    if len(raw) < 6000 and '"tool"' in raw and not parse_tool_calls(raw):
         stripped = raw
         if stripped.startswith("```") and stripped.endswith("```"):
             return "invalid_tool_json"
@@ -1453,7 +1468,7 @@ class AgentToolRegistry:
 
             if t == "brain_read":
                 key = str(a.get("slug") or a.get("id") or "").strip()
-                note = self.brain.get_note(key, project=project)
+                note = self.brain.get_note(key, project=project, model_visible_only=True)
                 return True, {"note": note}, f"2. Beyin notu okundu: {note['title']}"
 
             if t == "brain_save":
@@ -1885,14 +1900,45 @@ class UniversalAgentRunner:
 
             non_final_calls = [c for c in calls if c["tool"].lower() != "final"]
             final_calls = [c for c in calls if c["tool"].lower() == "final"]
+            partial_malformed = detect_malformed_tool_protocol(res.text)
             if not non_final_calls:
+                # NEVER accept a `final` answer if the same turn also contained a truncated/malformed tool call!
+                if partial_malformed:
+                    protocol_err_count += 1
+                    if protocol_err_count <= 2 and step_idx < end_step:
+                        proto_msg = (
+                            f"#### Turn {step_idx} — PROTOCOL ERROR (`{partial_malformed}`)\n"
+                            "Your reply combined `final` with a truncated or malformed tool block; ZERO tools were executed. "
+                            "Do NOT claim completion without running the tool first; emit a valid "
+                            "`<<<TOOL_CALL>>> {\"tool\": ..., \"args\": {...}} <<<END_TOOL_CALL>>>` block now."
+                            if is_en
+                            else f"#### Tur {step_idx} — PROTOKOL HATASI (`{partial_malformed}`)\n"
+                            "Yanıtında `final` ile birlikte yarım kalmış veya bozuk bir araç bloğu vardı; HİÇBİR araç çalışmadı. "
+                            "Doğrulama araçlarını çalıştırmadan görevi tamamlamış sayma; önce geçerli "
+                            "`<<<TOOL_CALL>>> {\"tool\": ..., \"args\": {...}} <<<END_TOOL_CALL>>>` bloğunu gönder."
+                        )
+                        scratchpad.append(proto_msg)
+                        last_batch_entries = [proto_msg]
+                        last_completed_step = step_idx
+                        steps_executed += 1
+                        emit({"kind": "step_reset", "step": step_idx + 1, "max_steps": end_step})
+                        continue
+                    stopped_reason = "protocol_error"
+                    final_text = (
+                        f"Agent stopped with a tool protocol error (`{partial_malformed}`): reply mixed `final` with a truncated or malformed tool block, so verification was NOT completed."
+                        if is_en
+                        else f"Agent araç protokolü hatası nedeniyle durduruldu (`{partial_malformed}`): yanıt `final` ile yarım/bozuk araç bloğunu birlikte içerdiği için doğrulama tamamlanmadı."
+                    )
+                    if steps_trace:
+                        final_text += "\n\n" + "\n".join(f"- **#{s['step']} (`{s['tool']}`):** {s['summary']}" for s in steps_trace)
+                    break
                 fargs = final_calls[0]["args"]
                 final_text = strip_tool_call_blocks(str(fargs.get("answer") or fargs.get("text") or res.text)).strip()
                 stopped_reason = "completed"
                 break
 
             # Execute real tools BEFORE accepting any final response; discard premature `final` emitted in the same turn!
-            had_premature_final = bool(final_calls)
+            had_premature_final = bool(final_calls) or bool(partial_malformed)
             calls = non_final_calls
 
             # Re-evaluate live policy before EVERY batch (monotonically narrows if user tightened access mid-run!)
