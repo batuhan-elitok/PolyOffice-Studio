@@ -9,7 +9,12 @@ ROLE_DEPARTMENTS = {
 # Explicit Turkish/English stems: only a test fixture for team-selection behavior.
 RULES = (
     ('Researcher', r'arastir|kaynak|research|benchmark|karsilastir'),
-    ('Developer', r'\bkod|gelistir|verilog|\brtl\b|fpga|vivado|python|yazilim|uygula|modul|module|implement|\bcode\b|develop|web sitesi'),
+    (
+        'Developer',
+        r'\bkod|gelistir|verilog|\brtl\b|fpga|vivado|python|yazilim|uygula|modul|module|implement|\bcode\b|develop|web sitesi'
+        r'|fonksiyon|function|\bsinif\b|\bclass\b|metod|method|endpoint|\bapi\b|script|refactor|duzelt|\bfix\b|veritabani|backend|\bcli\b'
+        r'|[a-z0-9_/-]+\.(?:py|js|ts|tsx|jsx|cs|rs|go|java|cpp|c|h|html|css|sql|sh)\b',
+    ),
     ('UX', r'arayuz|tasarim|kullanici deneyimi|\bux\b|\bui\b|cursor|frontend|web sitesi'),
     ('QA', r'test|dogrula|simulat|simulasyon|hata|debug|verification'),
     ('Critic', r'elestir|denet|audit|critic|guvenlik|mimari|architecture'),

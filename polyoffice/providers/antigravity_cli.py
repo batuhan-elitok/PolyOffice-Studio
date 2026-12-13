@@ -32,6 +32,7 @@ from .base import (
 )
 from .process_guard import (
     INSTALL_HINTS,
+    cli_sandbox_cwd,
     probe_cli_version,
     resolve_cli_command,
     run_streaming_cli,
@@ -412,7 +413,8 @@ class AntigravityCliAdapter:
                     "cached_tokens": u.get("cached_tokens") or u.get("cache_read_tokens") or u.get("cache_read_input_tokens"),
                     "reasoning_tokens": u.get("reasoning_tokens") or u.get("thinking_tokens") or u.get("thoughts_tokens"),
                     "total_tokens": u.get("total_tokens"),
-                }
+                },
+                cached_is_subset=False,
             )
             if usage:
                 state["usage"] = usage
@@ -493,8 +495,7 @@ class AntigravityCliAdapter:
                     state["result_text"] = text
                 _capture_usage(res_obj.get("usage") or res_obj.get("stats") or {})
 
-        with tempfile.TemporaryDirectory(prefix="polyoffice-agy-") as tmpdir:
-            cwd = request.workdir or tmpdir
+        with cli_sandbox_cwd(self.kind, request.workdir) as cwd:
             argv = self.build_argv(cmd_prefix, request)
             env = sanitized_cli_env(strip_api_keys=True)
             returncode, stderr_text, job_protected = self._runner(

@@ -771,7 +771,11 @@ def _roles_for_goal(goal: str) -> list[str]:
         low = goal.lower().replace("i\u0307", "i").translate(str.maketrans("çğıöşü", "cgiosu"))
         producer = (
             "Developer"
-            if re.search(r"api|sema|schema|kod|python|script|backend|frontend|sql|cli|uygulama", low)
+            if re.search(
+                r"([a-z0-9_/-]+\.(?:py|js|ts|tsx|jsx|cs|rs|go|java|html|css|sql)\b"
+                r"|api|sema|schema|kod|python|script|backend|frontend|sql|cli|uygulama|fonksiyon|function|duzelt|fix|ekle|birim\s+test|unittest|pytest)",
+                low,
+            )
             else "Researcher"
         )
         specialists.insert(0, producer)

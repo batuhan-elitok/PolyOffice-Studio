@@ -201,7 +201,7 @@ def check_output_safety(text: str) -> str:
     return text
 
 
-def normalize_usage(raw: dict | None) -> dict:
+def normalize_usage(raw: dict | None, *, cached_is_subset: bool = True) -> dict:
     if not isinstance(raw, dict):
         return {}
     out = {}
@@ -209,7 +209,7 @@ def normalize_usage(raw: dict | None) -> dict:
         val = raw.get(key)
         if type(val) is int and 0 <= val <= 10**9:
             out[key] = val
-    if "cached_tokens" in out and ("input_tokens" not in out or out["cached_tokens"] > out["input_tokens"]):
+    if cached_is_subset and "cached_tokens" in out and ("input_tokens" not in out or out["cached_tokens"] > out["input_tokens"]):
         out.pop("cached_tokens", None)
     if "total_tokens" not in out and "input_tokens" in out and "output_tokens" in out:
         out["total_tokens"] = out["input_tokens"] + out["output_tokens"]

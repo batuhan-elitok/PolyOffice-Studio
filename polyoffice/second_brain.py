@@ -185,6 +185,17 @@ _QUESTION_OR_REQUEST_RE = re.compile(
     re.IGNORECASE,
 )
 
+# One-off imperative coding/file/terminal task commands must NEVER pollute 2nd Brain episodic knowledge
+_IMPERATIVE_TASK_CMD_RE = re.compile(
+    r"(?:"
+    r"^\s*(?:read|fix|edit|update|create|delete|run|check|test|scan|inspect|analyze|audit|build|implement|refactor|add|remove|open|find)\b"
+    r"|\b(?:oku|d[üu]zelt|[çc]al[ıi][şs]t[ıi]r|do[ğg]rula|tara|incele|g[üu]ncelle|sil|ekle|olu[şs]tur|derle|kontrol\s+et|test\s+et|refactor\s+et|[çc][öo]z)(?:in|iniz|ip|erek)?\s*[.!]?\s*$"
+    r"|\b(?:[öo]ner\w*|tavsiye\w*|[öo]rnek\w*|bilgi|[öo]zet|yan[ıi]t|cevap)\s+(?:ver|s[öo]yle|yaz)(?:in|iniz)?\s*[.!]?\s*$"
+    r"|(?:[a-z0-9_/-]+\.(?:py|js|ts|tsx|jsx|cs|rs|go|html|css|sql|json|md|yml|yaml|sh|bat)\b|\b(?:dosya\w*|klas[öo]r\w*|unittest|pytest|komut\w*|fonksiyon\w*|bug\w*|hata\w*)\b).{0,120}\b(?:oku|d[üu]zelt|[çc]al[ıi][şs]t[ıi]r|do[ğg]rula|tara|incele|g[üu]ncelle|ekle|sil|yaz|olu[şs]tur)\b"
+    r")",
+    re.IGNORECASE,
+)
+
 _PERSONAL_FACT_EXTRACT_RE = re.compile(
     r"\b(ben(?:im)?\s+(?:mesela\s+)?[^.?!]{8,220}?(?:ba[şs]vurdum|g[öo]nderdim|yazd[ıi]m|yaz[ıi]p\s+g[öo]nderdim|haz[ıi]rlad[ıi]m|kat[ıi]ld[ıi]m|kazand[ıi]m|yapt[ıi]m|bitirdim|ald[ıi]m|[çc]al[ıi][şs][ıi]yorum|okuyorum|geli[şs]tiriyorum|mezun\w*|m[üu]hendis\w*|[öo][ğg]renci\w*))",
     re.IGNORECASE,
@@ -308,6 +319,8 @@ _SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
     ("test", "unittest", "pytest", "qa", "dogrulama", "verification"),
     ("dosya", "klasor", "file", "folder", "workspace", "dizin"),
     ("mimari", "architecture", "stack", "yapi", "backend", "frontend"),
+    ("framework", "backend", "fastapi", "django", "flask", "express", "nestjs", "springboot", "aspnet", "api"),
+    ("frontend", "react", "nextjs", "vue", "svelte", "angular", "tailwind"),
     ("model", "llm", "agent", "ajan", "ekip", "dag", "ollama"),
     ("git", "commit", "branch", "dal", "diff", "repo"),
     ("ag", "network", "web", "http", "lan", "telefon", "phone"),
@@ -493,6 +506,30 @@ def _strip_superseded_lines(content: str) -> str:
     """Remove struck-through outdated bullets before injecting a note into LLM context."""
     active = [ln for ln in (content or "").splitlines() if not ln.strip().startswith("- ~~")]
     cleaned = "\n".join(active).strip()
+    return cleaned or (content or "").strip()
+
+
+_AUTO_BOILERPLATE_LINE_RE = re.compile(
+    r"^\s*Otomatik\s+2\.?\s*Beyin\s+d[üu][ğg][üu]m[üu]\s*\([^)\r\n]*\).*$",
+    re.IGNORECASE,
+)
+_VERBOSE_PROVENANCE_RE = re.compile(
+    r"_\((\d{4}-\d{2}-\d{2})(?:\s+\d{2}:\d{2}:\d{2})?\s*·[^)\r\n]*\)_"
+)
+
+
+def _compact_note_for_model(content: str) -> str:
+    """Strip UI-only auto-note help boilerplate and compact verbose provenance stamps for LLM injection.
+
+    Never modifies persisted `.md` vault files; increases useful knowledge density per byte in tight budgets.
+    """
+    out_lines: list[str] = []
+    for ln in (content or "").splitlines():
+        if _AUTO_BOILERPLATE_LINE_RE.match(ln):
+            continue
+        compacted = _VERBOSE_PROVENANCE_RE.sub(r"_(\1)_", ln)
+        out_lines.append(compacted)
+    cleaned = "\n".join(out_lines).strip()
     return cleaned or (content or "").strip()
 
 SCHEMA = (
@@ -2988,8 +3025,20 @@ class SecondBrain:
                     norm = fold_tr(re.sub(r"\s+", " ", clean_fact))[:120]
                     if norm not in seen_norm:
                         seen_norm.add(norm)
-                        # Explicit project/global phrasing takes precedence over rule defaults!
-                        has_proj_cue = bool(project) and bool(_EXPLICIT_PROJECT_SCOPE_RE.search(clean_fact))
+                        # Explicit project/global phrasing (including mentioning the active project's own name!)
+                        # takes precedence over rule defaults.
+                        has_proj_name_cue = bool(
+                            project
+                            and len(project.strip()) >= 3
+                            and re.search(
+                                rf"(?<!\w){re.escape(project.strip())}(?:['’][a-zçğıöşü]+)?(?!\w)",
+                                clean_fact,
+                                re.IGNORECASE,
+                            )
+                        )
+                        has_proj_cue = bool(project) and (
+                            bool(_EXPLICIT_PROJECT_SCOPE_RE.search(clean_fact)) or has_proj_name_cue
+                        )
                         has_glob_cue = bool(_EXPLICIT_GLOBAL_SCOPE_RE.search(clean_fact))
                         if has_proj_cue and not has_glob_cue and kind != "profile":
                             eff_scope = "project"
@@ -3000,13 +3049,15 @@ class SecondBrain:
                         matched.append((kind, para, eff_scope, _truncate_utf8(clean_fact, 340)))
                     rule_hit = True
                     break
-            # Human episodic catch-all: remember declarative user context ONLY — never capture bare questions or research requests
+            # Human episodic catch-all: remember declarative user context ONLY — never capture bare questions,
+            # research requests, or one-off imperative coding/agent commands.
             if (
                 not rule_hit
                 and len(ch_clean) >= 32
                 and len(ch_clean.split()) >= 6
                 and not _BARE_QUESTION_RE.match(ch_clean)
                 and not _QUESTION_OR_REQUEST_RE.search(ch_clean)
+                and not _IMPERATIVE_TASK_CMD_RE.search(ch_clean)
             ):
                 norm = fold_tr(re.sub(r"\s+", " ", ch_clean))[:120]
                 if norm not in seen_norm:
@@ -3486,7 +3537,7 @@ class SecondBrain:
         used_meta: list[dict] = []
         used_slugs: set[str] = set()
 
-        for row, reason in ordered:
+        for idx, (row, reason) in enumerate(ordered):
             try:
                 reject_credentials(row["title"])
                 reject_credentials(row["content"])
@@ -3497,8 +3548,10 @@ class SecondBrain:
             upd_ts = int(row["updated_at"] or 0)
             date_str = time.strftime("%Y-%m-%d", time.localtime(upd_ts)) if upd_ts else ""
             date_tag = f" · {date_str}" if date_str else ""
-            active_content = _strip_superseded_lines(
-                self._sanitize_content_for_model(self.db, row["content"], project=project, superseded_ids=superseded_ids)
+            active_content = _compact_note_for_model(
+                _strip_superseded_lines(
+                    self._sanitize_content_for_model(self.db, row["content"], project=project, superseded_ids=superseded_ids)
+                )
             )
             avail_total = max_bytes - used_bytes - 1  # -1 for joining newline
             if avail_total < 96:
@@ -3522,6 +3575,13 @@ class SecondBrain:
             clip_hint_full = f' [kısmi; tamamı: brain_read("{row["slug"]}")]'
             clip_hint_bytes = len(clip_hint_full.encode("utf-8"))
             max_excerpt_budget = avail_total - prefix_bytes
+            rem_notes = max(1, len(ordered) - idx)
+            # Fair per-note budget share when multiple notes are queued so Note #1 never starves Note #2
+            fair_cap = (
+                max(200, int((avail_total - prefix_bytes * min(rem_notes, 2)) / rem_notes * 1.25))
+                if rem_notes > 1
+                else MAX_SINGLE_NOTE_EXCERPT
+            )
 
             matched_heading = ""
             clipped = False
@@ -3530,7 +3590,7 @@ class SecondBrain:
                 excerpt = self._first_meaningful_line(active_content, max_bytes=target_ex)
                 clipped = len(active_content.encode("utf-8")) > len(excerpt.encode("utf-8")) + 4
             else:
-                target_ex = min(MAX_SINGLE_NOTE_EXCERPT, max_excerpt_budget)
+                target_ex = min(MAX_SINGLE_NOTE_EXCERPT, max_excerpt_budget, fair_cap)
                 excerpt, matched_heading, clipped = _extract_best_passage(
                     active_content,
                     query_terms,

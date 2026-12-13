@@ -21,6 +21,7 @@ from .base import (
     validate_turn_request,
 )
 from .process_guard import (
+    cli_sandbox_cwd,
     probe_cli_version,
     profile_env_for_account,
     resolve_cli_command,
@@ -267,8 +268,7 @@ class GeminiCliAdapter:
                 if usage:
                     safe_emit(on_event, TurnEvent("usage", usage=usage))
 
-        with tempfile.TemporaryDirectory(prefix="polyoffice-gemini-") as tmpdir:
-            cwd = request.workdir or tmpdir
+        with cli_sandbox_cwd(self.kind, request.workdir) as cwd:
             argv = self.build_argv(cmd_prefix, request)
             env = sanitized_cli_env(extra=profile_env_for_account(profile), strip_api_keys=True)
             returncode, stderr_text, job_protected = self._runner(

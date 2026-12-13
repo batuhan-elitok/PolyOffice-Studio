@@ -1184,13 +1184,26 @@
       $('sseStatus').innerHTML = `<span class="sb-dot"></span> ${esc(t('sb.live_conn'))}`;
       if (state.sseHadDisconnect) {
         state.sseHadDisconnect = false;
-        // Reconcile missed chat/agent/team completion events after SSE reconnect
+        // Reconcile missed chat/agent/team completion events after SSE reconnect WITHOUT erasing still-running turns
         const cid = state.activeChatId;
         if (cid && state.project) {
-          delete state.directChatStreaming[cid];
-          delete state.agentStreaming[cid];
-          syncStreamingStopButtons(cid);
-          selectChat(cid, { silent: true, keepDraft: true }).catch(() => {});
+          api(`/api/chats/${encodeURIComponent(cid)}/active?project=${encodeURIComponent(state.project)}`)
+            .then((st) => {
+              if (st && st.running) return;
+              delete state.directChatStreaming[cid];
+              delete state.agentStreaming[cid];
+              if (st && st.status === 'error' && st.error) {
+                state.chatErrors[cid] = { error: String(st.error), at: Date.now() };
+              }
+              syncStreamingStopButtons(cid);
+              selectChat(cid, { silent: true, keepDraft: true }).catch(() => {});
+            })
+            .catch(() => {
+              delete state.directChatStreaming[cid];
+              delete state.agentStreaming[cid];
+              syncStreamingStopButtons(cid);
+              selectChat(cid, { silent: true, keepDraft: true }).catch(() => {});
+            });
         }
         if (state.currentJobId) {
           refreshJob(state.currentJobId).catch(() => {});
@@ -1632,6 +1645,12 @@
         clientRequestId: d.client_request_id,
       });
       if (!ev.matched) return;
+      if (d.kind === 'attempt_reset') {
+        if (d.ask_id) state.observerStreamingId = d.ask_id;
+        state.observerStreamingText = '';
+        renderObserverMessages();
+        return;
+      }
       if (d.kind === 'text_delta' && d.text) {
         if (d.ask_id) state.observerStreamingId = d.ask_id;
         state.observerStreamingText += d.text;
@@ -3700,6 +3719,7 @@
       model: mc.model,
       effort: mc.effort,
       accountLabel: acc.label,
+      startedAt: Date.now(),
     };
     syncStreamingStopButtons(cid);
     setOfficeSubTab('chat');
@@ -3819,6 +3839,7 @@
       model: mc.model,
       effort: mc.effort,
       accountLabel: acc.label,
+      startedAt: Date.now(),
     };
     syncStreamingStopButtons(cid);
     setOfficeSubTab('chat');
@@ -4093,7 +4114,13 @@
         let stepsHtml = '';
         let filesHtml = '';
         let liveClass = '';
-        let tokText = m.usage?.total_tokens ? `${fmtNum(m.usage.total_tokens)} tok` : '';
+        const shortK = (v) => (v >= 1000 ? `${(v / 1000).toFixed(1)}K` : String(v));
+        const durMs = Number(m.meta?.duration_ms || 0);
+        const durText = durMs >= 1000 ? `${(durMs / 1000).toFixed(1)}s` : durMs > 0 ? `${durMs}ms` : '';
+        const cachedTok = Number(m.usage?.cached_tokens || 0);
+        const cacheHint = cachedTok > 0 ? ` (${shortK(cachedTok)} ${curLang() === 'en' ? 'cached' : 'önbellek'})` : '';
+        let tokText = m.usage?.total_tokens ? `${fmtNum(m.usage.total_tokens)} tok${cacheHint}` : '';
+        if (durText) tokText = tokText ? `${durText} · ${tokText}` : durText;
         const acc = accountById(m.account_id);
         const billingTag =
           acc?.kind === 'ollama_local'
@@ -4285,6 +4312,7 @@
     if (stream) {
       const fam = inferModelFamily(stream.model, 'gemini');
       const { base } = stripTierSuffix(stream.model || '');
+      const liveSecs = stream.startedAt ? Math.max(0, Math.floor((Date.now() - stream.startedAt) / 1000)) : 0;
       html += `
         <article id="liveDirectStreamCard" class="chat-turn-assistant is-live">
           <div class="chat-turn-head">
@@ -4292,7 +4320,7 @@
               <span class="home-answer-dot running"></span>
               <span class="chat-model-badge"><span class="mp-dot fam-${esc(fam)}"></span>${esc(prettyModelName(base || stream.model || 'AI'))}</span>
               ${stream.accountLabel ? `<span class="muted-sm">· ${esc(stream.accountLabel)}</span>` : ''}
-              <span class="pill pill-sky">${esc(t('turn.replying'))}</span>
+              <span class="pill pill-sky">${esc(t('turn.replying'))}${liveSecs > 0 ? ` · ${liveSecs}s` : ''}</span>
             </div>
           </div>
           ${stream.thinking ? `<details class="thinking-details" style="margin:10px 16px 0;" open><summary>${esc(t('turn.thinking_live'))}</summary><pre>${esc(stream.thinking)}</pre></details>` : ''}
@@ -8452,13 +8480,23 @@
       return;
     }
     let html = state.observerMessages
-      .map(
-        (m) => `
+      .map((m) => {
+        const obsDur = Number(m.duration_ms || 0);
+        const obsDurTxt = obsDur >= 1000 ? `${(obsDur / 1000).toFixed(1)}s` : obsDur > 0 ? `${obsDur}ms` : '';
+        const obsTok = Number(m.usage?.total_tokens || 0);
+        const obsCached = Number(m.usage?.cached_tokens || 0);
+        const obsShortK = (v) => (v >= 1000 ? `${(v / 1000).toFixed(1)}K` : String(v));
+        const obsMetaParts = [
+          m.model || '',
+          obsDurTxt,
+          obsTok ? `${fmtNum(obsTok)} tok${obsCached > 0 ? ` (${obsShortK(obsCached)} ${curLang() === 'en' ? 'cached' : 'önbellek'})` : ''}` : '',
+        ].filter(Boolean);
+        return `
         <div class="obs-msg ${esc(m.role)}">
-          ${m.model ? `<div class="obs-msg-meta mono">${esc(m.model)}</div>` : ''}
+          ${obsMetaParts.length ? `<div class="obs-msg-meta mono">${esc(obsMetaParts.join(' · '))}</div>` : ''}
           <div class="obs-msg-body">${formatRichText(m.text)}</div>
-        </div>`
-      )
+        </div>`;
+      })
       .join('');
     if (state.observerStreamingId) {
       const secs = Math.max(0, Math.floor((Date.now() - (state.observerStartedAt || Date.now())) / 1000));
@@ -8527,6 +8565,7 @@
           include_files: $('chkObserverFiles').checked,
           allow_paid_api: allowPaid,
           use_brain: isBrainEnabled(),
+          token_mode: currentTokenMode(),
           language: curLang(),
           confirmed: true,
         },

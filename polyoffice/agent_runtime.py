@@ -729,8 +729,50 @@ class AgentToolRegistry:
                     + f"Aktif Proje Çalışma Alanı Önizlemesi: {ws_preview}\n"
                 )
 
+        has_external_fs = bool(full_access or roots)
+        has_git_repo = bool(full_access)
+        if not has_git_repo:
+            try:
+                if self.workspace is not None and (self.workspace.root(project).resolve() / ".git").exists():
+                    has_git_repo = True
+            except Exception:
+                pass
+        if not has_git_repo and roots:
+            for r in roots[:6]:
+                try:
+                    if (Path(str(r.get("path") or "")).resolve() / ".git").exists():
+                        has_git_repo = True
+                        break
+                except Exception:
+                    continue
+
         enabled_mcp = [s for s in (self.mcp.list_servers() if self.mcp else []) if s.get("enabled", True)]
         if is_en:
+            fs_block_en = (
+                "\nExternal PC Tools:\n"
+                '7. `fs_roots` — args: `{}` — List allowlisted external PC folders.\n'
+                '8. `fs_list` — args: `{"path":"<folder>","max_entries":80}` — List external folder contents.\n'
+                '9. `fs_search` — args: `{"path":"<folder>","query":"<text>","glob":"*"}` — Search files & text.\n'
+                '10. `fs_read` — args: `{"path":"<file>","start_line":1,"end_line":250}` — Read external file lines (up to 400 lines/call).\n'
+                + (
+                    ""
+                    if read_only_tools
+                    else (
+                        '11. `fs_edit` — args: `{"path":"<file>","target":"<old>","replacement":"<new>","replace_all":false}` — Edit external file (auto Undo backup).\n'
+                        '12. `fs_write` — args: `{"path":"<file>","content":"<full content>"}` — Write external file (auto Undo backup).\n'
+                        '13. `fs_mkdir` — args: `{"path":"<folder>"}` — Create external subfolder.\n'
+                    )
+                )
+                if has_external_fs
+                else "\n(No external PC folders attached — use `ws_*` tools for project files.)\n"
+            )
+            git_block_en = (
+                '15. `git_status` — args: `{"path":"workspace|<allowed_dir>"}` — Read-only git status.\n'
+                '16. `git_diff` — args: `{"path":"workspace|<allowed_dir>","file":"","staged":false}` — Read-only git diff.\n'
+                '17. `git_log` — args: `{"path":"workspace|<allowed_dir>","limit":8}` — Read-only recent git commits.\n'
+                if has_git_repo
+                else ""
+            )
             web_line_en = (
                 '18. `web_fetch` — args: `{"url":"https://..."}` — Read-only SSRF-protected web page text reader (public HTTP/HTTPS only).\n'
                 + (
@@ -755,67 +797,75 @@ class AgentToolRegistry:
                     f"Enabled MCP Servers: {srv_summ}\n"
                 )
             brain_lines = (
-                '21. `brain_search` — args: `{"query":"<query or empty for roadmap>"}` — Search active Second Brain notes (or pass `""` to view the Roadmap index of available notes & when to open them).\n'
-                '22. `brain_read` — args: `{"slug":"<note-slug>"}` — Read full Second Brain note (treat preferences/taste as creative direction, not rigid bans).\n'
+                '21. `brain_search` — args: `{"query":"<query or empty for roadmap>"}` — Search active Second Brain notes (or pass `""` for Roadmap index).\n'
+                '22. `brain_read` — args: `{"slug":"<note-slug>"}` — Read full Second Brain note (treat preferences as direction, not rigid bans).\n'
                 + (
-                    '23. `brain_save` — args: `{"title":"<title>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<when to open cue>","tags":["tag"]}` — Save note to Second Brain.\n\n'
+                    '23. `brain_save` — args: `{"title":"<title>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<cue>","tags":["tag"]}` — Save note to Second Brain.\n\n'
                     if eff_brain_write
                     else "(Saving new Second Brain notes is DISABLED for this task — read-only memory access only; do not attempt to save.)\n\n"
                 )
                 if use_brain
                 else "(Second Brain is DISABLED for this task — do not attempt to read or write Second Brain memory notes.)\n\n"
             )
-            fs_mut_en = (
-                ""
-                if read_only_tools
-                else (
-                    '11. `fs_edit` — args: `{"path":"<file>","target":"<old>","replacement":"<new>","replace_all":false}` — Edit external file (auto Undo backup).\n'
-                    '12. `fs_write` — args: `{"path":"<file>","content":"<full content>"}` — Write external file (auto Undo backup).\n'
-                    '13. `fs_mkdir` — args: `{"path":"<folder>"}` — Create external subfolder.\n'
-                )
-            )
             cmd_line_en = (
                 (
-                    '14. `cmd_run` — args: `{"command":"<any dev command: python, pytest, pip, npm, git, curl, scripts>","cwd":"workspace|<dir>","timeout":60}` — FULL DEV MODE developer command runner (network & installs enabled; catastrophic OS wipes blocked).\n'
+                    '14. `cmd_run` — args: `{"command":"<dev command: python, pytest, pip, npm, git, curl>","cwd":"workspace|<dir>","timeout":60}` — FULL DEV MODE command runner.\n'
                     if (full_access and not read_only_tools)
-                    else '14. `cmd_run` — args: `{"command":"python -m unittest ...","cwd":"workspace|<allowed_dir>","timeout":25}` — Run allowlisted test/lint/build/syntax checks (`python -m unittest/pytest/py_compile`, `pytest`, `node --check/--test`, `npm test`, `dotnet/cargo/go test|build`). Never runs destructive shell commands.\n'
+                    else '14. `cmd_run` — args: `{"command":"python -m unittest ...","cwd":"workspace|<allowed_dir>","timeout":25}` — Allowlisted test/lint/build runner (`python -m unittest/pytest/py_compile`, `pytest`, `node --check/--test`, `npm test`, `dotnet/cargo/go`).\n'
                 )
                 if allow_cmd
                 else '(Command execution `cmd_run` is DISABLED for this task.)\n'
             )
+            scope_en = f"External PC Access Scope:\n{roots_lines}\n" if has_external_fs else ""
             return (
                 "## AVAILABLE TOOLS (PolyOffice Universal Agent Protocol)\n"
                 f"To invoke tools, emit 1 to {MAX_TOOLS_PER_TURN} consecutive blocks in a SINGLE turn "
-                "(read-only calls in a batch run in parallel — batching reads/searches is much faster and uses far fewer tokens):\n"
+                "(read-only calls run in parallel — batch reads/searches to save turns & tokens):\n"
                 "<<<TOOL_CALL>>>\n"
                 '{"tool":"tool_name","args":{...}}\n'
                 "<<<END_TOOL_CALL>>>\n"
                 + ws_block
-                + ("\nExternal PC & Second Brain Tools:\n" if use_brain else "\nExternal PC Tools:\n")
-                + '7. `fs_roots` — args: `{}` — List allowlisted external PC folders.\n'
-                '8. `fs_list` — args: `{"path":"<folder>","max_entries":80}` — List external folder contents.\n'
-                '9. `fs_search` — args: `{"path":"<folder>","query":"<text>","glob":"*"}` — Search files & text.\n'
-                '10. `fs_read` — args: `{"path":"<file>","start_line":1,"end_line":250}` — Read external file lines (up to 400 lines/call).\n'
-                + fs_mut_en
+                + fs_block_en
                 + cmd_line_en
-                + '15. `git_status` — args: `{"path":"workspace|<allowed_dir>"}` — Read-only git branch & changed files status.\n'
-                '16. `git_diff` — args: `{"path":"workspace|<allowed_dir>","file":"","staged":false}` — Read-only git diff (bounded).\n'
-                '17. `git_log` — args: `{"path":"workspace|<allowed_dir>","limit":8}` — Read-only recent git commits.\n'
+                + git_block_en
                 + web_line_en
                 + mcp_lines_en
                 + brain_lines
-                + f"External PC Access Scope:\n{roots_lines}\n"
+                + scope_en
                 + f"Active Project: {project}\n\n"
                 + "Engineering & Evidence Rules:\n"
                 f"- BATCH independent read/search calls (up to {MAX_TOOLS_PER_TURN} `<<<TOOL_CALL>>>` blocks in one turn) instead of burning one turn per file!\n"
-                "- Prefer `ws_list`/`ws_search`/`ws_read` and `fs_list`/`fs_search`/`fs_read` for codebase inspection; use `cmd_run` for running tests, builds, or syntax checks rather than giant one-line `python -c` grep scripts.\n"
-                "- NEVER report a bug, security issue (`shell=True`, `0.0.0.0`, XSS, SQLi, missing tests/CI/CSRF) from a raw keyword count alone! Always read the exact surrounding lines with `fs_read`/`ws_read` first to confirm it is not a comment, docstring, test fixture, or defensive guard.\n"
-                "- After editing code, run `cmd_run` (e.g. `python -m unittest` or `node --check`) to verify your changes actually work.\n"
-                "- Always read an existing file (`ws_read`/`fs_read`) before editing it. Never touch credentials or system files.\n"
-                "- Efficiency: Aim to complete most audit/analysis tasks in 2-4 focused turns; once key findings are verified with `file:line` evidence, reply immediately instead of running extra exploratory rounds.\n"
+                "- Prefer `ws_list`/`ws_search`/`ws_read` and `fs_list`/`fs_search`/`fs_read` for inspection; use `cmd_run` for tests, builds, or syntax checks.\n"
+                "- NEVER report a bug or security issue (`shell=True`, `0.0.0.0`, XSS, SQLi) from a raw keyword count alone; read exact surrounding lines first.\n"
+                "- After editing code, run `cmd_run` (if enabled) to verify changes actually pass. Always read existing files before editing.\n"
                 "- When finished, reply WITHOUT `<<<TOOL_CALL>>>` in crisp, verified English Markdown citing exact `file:line` evidence."
             )
 
+        fs_block_tr = (
+            "\nHarici PC Araçları:\n"
+            '7. `fs_roots` — args: `{}` — İzinli harici PC klasörlerini listele.\n'
+            '8. `fs_list` — args: `{"path":"<klasör>","max_entries":80}` — Harici klasör içeriğini listele.\n'
+            '9. `fs_search` — args: `{"path":"<klasör>","query":"<metin>","glob":"*"}` — Dosya adı ve içerik ara.\n'
+            '10. `fs_read` — args: `{"path":"<dosya>","start_line":1,"end_line":250}` — Harici dosyadan satır oku (çağrı başına en fazla 400 satır).\n'
+            + (
+                ""
+                if read_only_tools
+                else (
+                    '11. `fs_edit` — args: `{"path":"<dosya>","target":"<eski metin>","replacement":"<yeni metin>","replace_all":false}` — Harici dosyada hedefli düzenleme yap (otomatik Geri Al yedeği).\n'
+                    '12. `fs_write` — args: `{"path":"<dosya>","content":"<tam içerik>"}` — Harici dosya oluştur/yaz (otomatik Geri Al yedeği).\n'
+                    '13. `fs_mkdir` — args: `{"path":"<klasör>"}` — Harici alt klasör oluştur.\n'
+                )
+            )
+            if has_external_fs
+            else "\n(Harici PC klasörü eklenmedi — proje dosyaları için doğrudan `ws_*` araçlarını kullan.)\n"
+        )
+        git_block_tr = (
+            '15. `git_status` — args: `{"path":"workspace|<izinli_klasör>"}` — Salt-okunur Git durumu.\n'
+            '16. `git_diff` — args: `{"path":"workspace|<izinli_klasör>","file":"","staged":false}` — Salt-okunur Git farkı.\n'
+            '17. `git_log` — args: `{"path":"workspace|<izinli_klasör>","limit":8}` — Salt-okunur son Git commit geçmişi.\n'
+            if has_git_repo
+            else ""
+        )
         web_line_tr = (
             '18. `web_fetch` — args: `{"url":"https://..."}` — Salt-okunur, SSRF korumalı web sayfası metin okuyucu (yalnızca genel HTTP/HTTPS).\n'
             + (
@@ -840,65 +890,48 @@ class AgentToolRegistry:
                 f"Aktif MCP Sunucuları: {srv_summ_tr}\n"
             )
         brain_lines_tr = (
-            '21. `brain_search` — args: `{"query":"<sorgu veya yol haritası için boş>"}` — Aktif 2. Beyin notlarında ara (boş sorgu verirsen Yol Haritası indeksini döndürür).\n'
-            '22. `brain_read` — args: `{"slug":"<not-slug>"}` — 2. Beyin notunun tam içeriğini oku (tercih/zevk notlarını katı yasak değil yön pusulası olarak kullan).\n'
+            '21. `brain_search` — args: `{"query":"<sorgu veya yol haritası için boş>"}` — Aktif 2. Beyin notlarında ara (boş sorgu Yol Haritası indeksini döndürür).\n'
+            '22. `brain_read` — args: `{"slug":"<not-slug>"}` — 2. Beyin notunun tam içeriğini oku.\n'
             + (
-                '23. `brain_save` — args: `{"title":"<başlık>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<ne zaman aç ipucu>","tags":["etiket"]}` — 2. Beyin\'e kalıcı not ekle.\n\n'
+                '23. `brain_save` — args: `{"title":"<başlık>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<ipucu>","tags":["etiket"]}` — 2. Beyin\'e kalıcı not ekle.\n\n'
                 if eff_brain_write
                 else "(Bu görevde kullanıcı 2. Beyin'e YAZMAYI kapattı — yalnızca okuma izni var; yeni hafıza kaydı oluşturma.)\n\n"
             )
             if use_brain
             else "(Bu görev için 2. Beyin KAPALI — hafıza notlarını okuma veya kaydetme araçları devre dışıdır.)\n\n"
         )
-        fs_mut_tr = (
-            ""
-            if read_only_tools
-            else (
-                '11. `fs_edit` — args: `{"path":"<dosya>","target":"<eski metin>","replacement":"<yeni metin>","replace_all":false}` — Harici dosyada hedefli düzenleme yap (otomatik Geri Al yedeği).\n'
-                '12. `fs_write` — args: `{"path":"<dosya>","content":"<tam içerik>"}` — Harici dosya oluştur/yaz (otomatik Geri Al yedeği).\n'
-                '13. `fs_mkdir` — args: `{"path":"<klasör>"}` — Harici alt klasör oluştur.\n'
-            )
-        )
         cmd_line_tr = (
             (
-                '14. `cmd_run` — args: `{"command":"<geliştirici komutu: python, pytest, pip, npm, git, curl, script>","cwd":"workspace|<klasör>","timeout":60}` — TAM YETKİ geliştirici komut çalıştırıcı (ağ ve paket kurulumu açık; yıkıcı OS/kasa komutları engelli).\n'
+                '14. `cmd_run` — args: `{"command":"<geliştirici komutu: python, pytest, pip, npm, git, curl>","cwd":"workspace|<klasör>","timeout":60}` — TAM YETKİ geliştirici komut çalıştırıcı.\n'
                 if (full_access and not read_only_tools)
-                else '14. `cmd_run` — args: `{"command":"python -m unittest ...","cwd":"workspace|<izinli_klasör>","timeout":25}` — İzinli test/derleme/sözdizimi komutlarını çalıştır (`python -m unittest/pytest/py_compile`, `pytest`, `node --check/--test`, `npm test`, `dotnet/cargo/go test|build`). Yıkıcı kabuk komutları engellidir.\n'
+                else '14. `cmd_run` — args: `{"command":"python -m unittest ...","cwd":"workspace|<izinli_klasör>","timeout":25}` — İzinli test/derleme/sözdizimi komutlarını çalıştır (`python -m unittest/pytest/py_compile`, `pytest`, `node --check/--test`, `npm test`, `dotnet/cargo/go`).\n'
             )
             if allow_cmd
             else '(Bu görev için komut çalıştırma `cmd_run` KAPALIDIR.)\n'
         )
+        scope_tr = f"Harici PC Erişim Kapsamı:\n{roots_lines}\n" if has_external_fs else ""
         return (
             "## KULLANABİLECEĞİN ARAÇLAR (PolyOffice Evrensel Agent Protokolü)\n"
-            f"Araç çağırmak için tek adımda 1 ile {MAX_TOOLS_PER_TURN} arası bağımsız bloğu art arda döndürebilirsin "
-            "(salt-okunur çağrılar aynı anda paralel çalışır — dosya okuma ve aramaları toplu göndermek çok daha hızlıdır ve çok daha az token harcar):\n"
+            f"Tek adımda 1 ile {MAX_TOOLS_PER_TURN} arası bağımsız bloğu art arda gönderebilirsin "
+            "(salt-okunur çağrılar paralel çalışır — okuma/aramaları toplu göndererek tur ve token kazan):\n"
             "<<<TOOL_CALL>>>\n"
             '{"tool":"arac_adi","args":{...}}\n'
             "<<<END_TOOL_CALL>>>\n"
             + ws_block
-            + ("\nHarici PC & 2. Beyin Araçları:\n" if use_brain else "\nHarici PC Araçları:\n")
-            + '7. `fs_roots` — args: `{}` — İzinli harici PC klasörlerini listele.\n'
-            '8. `fs_list` — args: `{"path":"<klasör>","max_entries":80}` — Harici klasör içeriğini listele.\n'
-            '9. `fs_search` — args: `{"path":"<klasör>","query":"<metin>","glob":"*"}` — Dosya adı ve içerik ara.\n'
-            '10. `fs_read` — args: `{"path":"<dosya>","start_line":1,"end_line":250}` — Harici dosyadan satır oku (çağrı başına en fazla 400 satır).\n'
-            + fs_mut_tr
+            + fs_block_tr
             + cmd_line_tr
-            + '15. `git_status` — args: `{"path":"workspace|<izinli_klasör>"}` — Salt-okunur Git dal ve değişen dosya durumu.\n'
-            '16. `git_diff` — args: `{"path":"workspace|<izinli_klasör>","file":"","staged":false}` — Salt-okunur Git fark (diff) çıktısı.\n'
-            '17. `git_log` — args: `{"path":"workspace|<izinli_klasör>","limit":8}` — Salt-okunur son Git commit geçmişi.\n'
+            + git_block_tr
             + web_line_tr
             + mcp_lines_tr
             + brain_lines_tr
-            + f"Harici PC Erişim Kapsamı:\n{roots_lines}\n"
+            + scope_tr
             + f"Aktif Proje: {project}\n\n"
             + "Mühendislik ve Doğrulama Kuralları:\n"
-            f"- Bağımsız okuma/arama çağrılarını tek seferde TOPLU gönder (tek adımda {MAX_TOOLS_PER_TURN} adede kadar `<<<TOOL_CALL>>>` bloğu) — her dosya için ayrı tur harcama!\n"
-            "- Kod tabanını incelerken karmaşık tek satırlık `python -c` grep betikleri yazmak yerine doğrudan `ws_list`/`ws_search`/`ws_read` veya `fs_list`/`fs_search`/`fs_read` araçlarını kullan; `cmd_run`'ı gerçek test, derleme ve çalışma zamanı doğrulaması için ayır.\n"
-            "- Yalnızca ham anahtar kelime sayımına bakarak ASLA hata veya güvenlik açığı (`shell=True`, `0.0.0.0`, XSS, SQL enjeksiyonu, eksik test/CI/CSRF) raporlama! Önce ilgili satırların çevresini `fs_read`/`ws_read` ile okuyup bunun bir yorum satırı, test örneği veya koruyucu engel (allowlist/blocklist) olmadığını doğrula.\n"
-            "- Kod yazdıktan veya düzenledikten sonra mümkünse `cmd_run` ile test/sözdizimi doğrulaması yapıp sonucunu gerçek kanıtla raporla.\n"
-            "- Mevcut bir dosyayı düzenlemeden önce mutlaka `ws_read` veya `fs_read` ile güncel içeriğini oku. Sistem ve şifre kasası dosyalarına dokunma.\n"
-            "- Verimlilik: İnceleme/analiz görevlerini mümkünse 2–4 odaklı turda tamamla; kritik bulguları `dosya:satır` kanıtıyla doğruladığında ekstra keşif turları açmadan hemen nihai yanıtını ver.\n"
-            "- Görev tamamlandığında `<<<TOOL_CALL>>>` bloğu OLMADAN, doğruladığın `dosya:satır` kanıtlarıyla net Türkçe Markdown yanıt ver."
+            f"- Bağımsız okuma/arama çağrılarını tek seferde TOPLU gönder (en fazla {MAX_TOOLS_PER_TURN} `<<<TOOL_CALL>>>` bloğu).\n"
+            "- Kod incelemede `ws_list`/`ws_search`/`ws_read` (veya `fs_*`) kullan; test/derleme/sözdizimi için `cmd_run` çalıştır.\n"
+            "- Ham anahtar kelime sayısıyla (`shell=True`, `0.0.0.0`, XSS, SQL enjeksiyonu) hata raporlama; önce ilgili satırları okuyup doğrula.\n"
+            "- Kod düzenledikten sonra izinliyse `cmd_run` ile test et. Mevcut dosyayı düzenlemeden önce mutlaka oku.\n"
+            "- Görev tamamlandığında `<<<TOOL_CALL>>>` OLMADAN, `dosya:satır` kanıtlarıyla net Türkçe Markdown yanıt ver."
         )
 
     def _resolve_exec_dir(
@@ -2222,7 +2255,7 @@ class UniversalAgentRunner:
                 }
                 steps_trace.append(step_record)
 
-                if ok and tool_res.get("workspace_path"):
+                if ok and tool_res.get("workspace_path") and tool_name.lower() in _MUTATING_TOOLS:
                     wp = str(tool_res["workspace_path"])
                     if wp not in workspace_files:
                         workspace_files.append(wp)

@@ -4,6 +4,7 @@ Ensures child CLI processes (codex, gemini, claude) never survive cancellation,
 timeout, or parent crash, and resolves CLI binaries safely without shell
 interpolation of prompts.
 """
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import os
@@ -13,6 +14,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -502,6 +504,31 @@ def sanitized_cli_env(extra: dict[str, str] | None = None, *, strip_api_keys: bo
     if extra:
         env.update(extra)
     return env
+
+
+@contextmanager
+def cli_sandbox_cwd(kind: ProviderKind, explicit_workdir: str | None = None):
+    """Yield a deterministic empty sandbox directory as CLI CWD so provider system prompts
+    keep an identical prefix across turns (enabling ~80-85% server-side prompt caching on
+    resumed conversations instead of busting cache with a random temp path every turn).
+    """
+    if explicit_workdir:
+        yield explicit_workdir
+        return
+    uid_tag = f"-{os.getuid()}" if hasattr(os, "getuid") else ""
+    base = Path(tempfile.gettempdir()) / f"polyoffice-cli-cwd{uid_tag}"
+    target = base / kind.value
+    try:
+        if base.is_symlink() or target.is_symlink():
+            raise OSError("symlink rejected")
+        target.mkdir(parents=True, exist_ok=True)
+        if not target.is_dir() or target.is_symlink():
+            raise OSError("unsafe cli sandbox dir")
+        yield str(target.resolve())
+        return
+    except OSError:
+        with tempfile.TemporaryDirectory(prefix=f"polyoffice-{kind.value}-") as tmpdir:
+            yield tmpdir
 
 
 def run_streaming_cli(

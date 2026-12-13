@@ -659,6 +659,20 @@ class MultiAgentOrchestrator:
                 "güvenlik sınırlarını koruyarak bu onaylı Skill kurallarına uy."
             )
         wants_files = _goal_wants_files(job["goal"])
+        tool_cfg: dict = {}
+        raw_tc = job.get("tool_config")
+        if isinstance(raw_tc, str) and raw_tc.strip():
+            try:
+                parsed_tc = json.loads(raw_tc)
+                if isinstance(parsed_tc, dict):
+                    tool_cfg = parsed_tc
+            except ValueError:
+                tool_cfg = {}
+        elif isinstance(raw_tc, dict):
+            tool_cfg = raw_tc
+        live_tools_active = bool(tool_cfg.get("enabled"))
+        live_write_tools = live_tools_active and str(tool_cfg.get("access_mode") or "safe") in ("project", "full")
+
         if node["kind"] == "plan":
             specialists = [
                 {"id": a.id, "name": a.name, "role": a.role, "model": a.model, "department": a.department}
@@ -676,16 +690,29 @@ class MultiAgentOrchestrator:
                 if int(node.get("round") or 0) >= 1
                 else ""
             )
+            if live_tools_active and wants_files:
+                qa_env_note = (
+                    "CANLI ARAÇ DOĞRULAMA KURALI: Salt-okunur proje araçların (`ws_read`, gerekirse `cmd_run`) aktif! "
+                    "Görev kod/dosya değişikliği istiyorsa, uzman gerçekten dosyaları düzenleyip doğruladı mı diye çalışma alanını `ws_read` "
+                    "(ve izinliyse `cmd_run` testleri) ile kontrol et. Uzman yalnızca plan/analiz yazıp istenen dosyaları hiç değiştirmediyse 'reject' ver; "
+                    "dosyalar doğru güncellenip testler geçtiyse üslup/detay için reject verme, 'approve' dön."
+                )
+            else:
+                qa_env_note = (
+                    "ÖNEMLİ KURAL: Varsayılan karar 'approve' olmalıdır. Uzman ajanlar canlı internet/tarayıcı/kabuk erişimi olmadan "
+                    "(çevrimdışı salt-okunur modda) çalışabilir. Yalnızca canlı URL doğrulaması, güncel yıldız/tarih kontrolü, "
+                    "üslup/biçim tercihi veya isteğe bağlı ek örnek önerileri için ASLA 'reject' verme — içerik kullanıcının "
+                    "hedefini nitelikli biçimde karşılıyorsa bu notları 'findings' listesine uyarı olarak ekleyip 'approve' kararı ver. "
+                    "'reject' kararını YALNIZCA bozuk/çalışmayan kod, güvenlik açığı, somut mantık çelişkisi veya temel bir gereksinimin "
+                    "tamamen atlanması halinde kullan."
+                )
             instruction += (
                 '\nBağımsız kalite incelemesi yap. Yanıtının başında veya tamamında kısa ve geçerli JSON karar ver: '
                 '{"decision":"approve","summary":"...","findings":[]} veya gerçek bir bloklayıcı hata varsa '
                 '{"decision":"reject","summary":"...","findings":["somut hata 1","somut hata 2"]}.\n'
-                "ÖNEMLİ KURAL: Varsayılan karar 'approve' olmalıdır. Uzman ajanlar canlı internet/tarayıcı/kabuk erişimi olmadan "
-                "(çevrimdışı salt-okunur modda) çalışabilir. Yalnızca canlı URL doğrulaması, güncel yıldız/tarih kontrolü, "
-                "üslup/biçim tercihi veya isteğe bağlı ek örnek önerileri için ASLA 'reject' verme — içerik kullanıcının "
-                "hedefini nitelikli biçimde karşılıyorsa bu notları 'findings' listesine uyarı olarak ekleyip 'approve' kararı ver. "
-                "'reject' kararını YALNIZCA bozuk/çalışmayan kod, güvenlik açığı, somut mantık çelişkisi veya temel bir gereksinimin "
-                "tamamen atlanması halinde kullan." + rev_note + " Yanıtını kısa ve öz tut."
+                + qa_env_note
+                + rev_note
+                + " Yanıtını kısa ve öz tut."
             )
             extra = None
         elif node["kind"] == "final":
@@ -698,10 +725,18 @@ class MultiAgentOrchestrator:
             extra = None
         else:
             if agent.role == "Developer" or (agent.role in WORK_ROLES and wants_files):
-                instruction += (
-                    "\nKod, doküman veya tasarım dosyası üretiyorsan ya da güncelliyorsan her dosya için şu bloğu kullan "
-                    "(en fazla 256 KB):\n<<<FILE: goreli/dosya_yolu.ext>>>\n<tam dosya içeriği>\n<<<END_FILE>>>"
-                )
+                if live_write_tools:
+                    instruction += (
+                        "\nCANLI ÇALIŞMA ALANI ARAÇLARI AKTİF: Sadece plan/öneri yazmakla yetinme! "
+                        "Mevcut dosyaları `ws_read` ile oku, istenen kod/test değişikliklerini doğrudan `ws_write`/`ws_edit` ile uygula, "
+                        "izinliyse `cmd_run` ile testleri çalıştırıp doğrula. "
+                        "`ws_write`/`ws_edit` ile dosyaları zaten uyguladıysan ayrıca tekrar `<<<FILE:...>>>` bloğu yazarak token harcama."
+                    )
+                else:
+                    instruction += (
+                        "\nKod, doküman veya tasarım dosyası üretiyorsan ya da güncelliyorsan her dosya için şu bloğu kullan "
+                        "(en fazla 256 KB):\n<<<FILE: goreli/dosya_yolu.ext>>>\n<tam dosya içeriği>\n<<<END_FILE>>>"
+                    )
             elif agent.role in WORK_ROLES:
                 instruction += (
                     "\nKullanıcı doğrudan soru/araştırma cevabı istiyor: gereksiz <<<FILE:...>>> bloğu oluşturma; "
