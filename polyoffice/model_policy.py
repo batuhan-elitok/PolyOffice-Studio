@@ -23,12 +23,12 @@ VALID_FAMILIES = ("gemini", "anthropic", "openai", "ollama", "custom")
 VALID_EFFORTS = ("low", "medium", "high", "xhigh")
 VALID_NETWORK_MODES = ("default", "saver", "limit", "offline")
 VALID_ACCESS_MODES = ("safe", "project", "full")
-EFFORT_RANK = {"default": 1, "low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 4}
-_TIER_SUFFIXES = ("-low", "-medium", "-high", "-xhigh")
+EFFORT_RANK = {"default": 1, "low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 4, "ultra": 4}
+_TIER_SUFFIXES = ("-low", "-medium", "-high", "-xhigh", "-max", "-ultra")
 
 
 def model_base_id(model_id: str) -> str:
-    """Strip tier suffix (-low/-medium/-high/-xhigh) when matching base model rules."""
+    """Strip tier suffix (-low/-medium/-high/-xhigh/-max/-ultra) when matching base model rules."""
     low = (model_id or "").strip().lower()
     for suf in _TIER_SUFFIXES:
         if low.endswith(suf):
@@ -39,7 +39,7 @@ def model_base_id(model_id: str) -> str:
 def effective_effort_for_model(model_id: str, effort: str) -> str:
     """Resolve effective reasoning tier from model slug suffix or explicit effort."""
     low = (model_id or "").strip().lower()
-    for t in ("xhigh", "high", "medium", "low"):
+    for t in ("ultra", "max", "xhigh", "high", "medium", "low"):
         if low.endswith(f"-{t}"):
             return t
     eff = (effort or "default").strip().lower()

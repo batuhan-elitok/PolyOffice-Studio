@@ -79,7 +79,7 @@ ALLOWED_BILLING_BY_KIND = {
     ProviderKind.MOCK: frozenset({BillingMode.MOCK}),
 }
 
-EFFORT_LEVELS = ("default", "none", "minimal", "low", "medium", "high", "xhigh", "max")
+EFFORT_LEVELS = ("default", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 
 
 class GuardError(Exception):

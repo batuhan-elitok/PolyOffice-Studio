@@ -84,11 +84,15 @@ class TestLaunchersAndShortcutsV2100(unittest.TestCase):
         self.assertNotIn("baslat.bat --console\" &", vbs.lower())
         self.assertIn("pythonw", vbs.lower())
         self.assertIn("MsgBox", vbs)
-        # Explicit console debug option preserved in BASLAT.bat
+        # Explicit console debug option preserved in BASLAT.bat, and default launch uses pythonw.exe without WSH
         self.assertIn("--console", bat)
-        # Desktop shortcut creator points directly to BASLAT.vbs, never cmd.exe /c BASLAT.bat
-        self.assertIn("BASLAT.vbs", sc_bat)
+        self.assertIn("PO_PYW_EXE", bat)
+        self.assertNotIn("wscript.exe", bat.lower())
+        # Desktop shortcut creator points directly to pythonw.exe (no WSH, no cmd.exe /c BASLAT.bat)
+        self.assertIn("PO_PYW_EXE", sc_bat)
+        self.assertIn("-B -m polyoffice.web_server", sc_bat)
         self.assertNotIn("cmd.exe /c", sc_bat.lower())
+        self.assertNotIn("TargetPath = 'wscript.exe'", sc_bat)
         # Portable ZIP build script enforces BASLAT.vbs inclusion
         self.assertIn('"BASLAT.vbs"', zip_ps1)
 
@@ -130,9 +134,12 @@ class TestLaunchersAndShortcutsV2100(unittest.TestCase):
                 )
                 self.assertEqual(out.returncode, 0, out.stderr)
                 target, args, workdir = out.stdout.strip().split("|", 2)
-                self.assertTrue(target.lower().endswith("wscript.exe"), target)
-                self.assertIn("//nologo", args.lower())
-                self.assertIn("BASLAT.vbs", args)
+                self.assertTrue(
+                    target.lower().endswith(("pythonw.exe", "pyw.exe")),
+                    f"Expected WSH-free pythonw.exe/pyw.exe shortcut target, got: {target}",
+                )
+                self.assertTrue(res.get("wsh_free"))
+                self.assertIn("-B -m polyoffice.web_server", args)
                 self.assertNotIn("BASLAT.bat", args)
                 self.assertNotIn("BASLAT_UYGULAMA.vbs", args)
                 self.assertEqual(Path(workdir).resolve(), fake_repo.resolve())

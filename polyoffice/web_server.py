@@ -48,6 +48,7 @@ from .auto_planner import (
     PlanDraft,
     approved_skills_catalog,
     collect_model_pool,
+    dynamic_model_score,
     ensure_sample_skills_approved,
     infer_model_family,
     materialize_plan,
@@ -204,8 +205,8 @@ def _sanitize_yaml_scalar(raw: str, fallback: str) -> str:
     return clean
 
 KIND_LABELS = {
-    ProviderKind.ANTIGRAVITY_CLI: "Antigravity CLI (Gemini 4 Neon · Carbon · Claude 5.5)",
-    ProviderKind.CODEX_CLI: "Codex CLI (ChatGPT · GPT-5.4)",
+    ProviderKind.ANTIGRAVITY_CLI: "Antigravity CLI (Canlı Gemini & Claude Modelleri)",
+    ProviderKind.CODEX_CLI: "Codex CLI (ChatGPT · Canlı GPT Modelleri)",
     ProviderKind.GEMINI_CLI: "Gemini CLI (Google Abonelik)",
     ProviderKind.CLAUDE_CLI: "Claude Code CLI (Anthropic Abonelik)",
     ProviderKind.OLLAMA_LOCAL: "Ollama (Yerel Loopback)",
@@ -215,6 +216,21 @@ KIND_LABELS = {
     ProviderKind.OPENAI_COMPAT: "OpenAI-Uyumlu Model (LM Studio · DeepSeek · OpenRouter · Groq · vLLM)",
     ProviderKind.MOCK: "Yerel Simülasyon (Mock)",
 }
+
+LIVE_MODEL_SOURCES = frozenset({
+    "codex_app_server",
+    "agy_live_models",
+    "gemini_cli_live",
+    "openai_api",
+    "gemini_api",
+    "anthropic_api",
+    "openai_compat",
+    "ollama_local_tags",
+})
+
+
+def _is_live_model_source(source: str | None) -> bool:
+    return str(source or "").strip().lower() in LIVE_MODEL_SOURCES
 
 KIND_SHORT = {
     ProviderKind.ANTIGRAVITY_CLI: "Antigravity",
@@ -456,7 +472,9 @@ class StudioBackend:
         self.sse = SSEHub()
         self.approvals = ToolApprovalBroker(self.sse)
         self._lock = threading.RLock()
+        self._stop_event = threading.Event()
         self.model_cache: dict[str, list[ModelSpec]] = {}
+        self.model_sync_meta: dict[str, dict] = {}
         self.health_cache: dict[str, dict] = {}
         self._email_cache: dict[str, tuple[float, str]] = {}
         self.detected_cache: dict[str, dict] = {}
@@ -477,7 +495,9 @@ class StudioBackend:
         self._resuming_messages: set[str] = set()
         self._oauth_procs: dict[str, tuple[subprocess.Popen, ProcessTreeGuard]] = {}
         self._oauth_login_timeout: float = 300.0
+        self.model_sync_interval_sec: float = 1800.0
         self.closed = False
+        self._load_live_model_cache()
 
     def _normalize_allowed_root_ids(self, raw_ids, *, default_snapshot: bool = True) -> list[str]:
         """Strictly validate external PC folder scope — NEVER silently broaden on invalid types.
@@ -774,8 +794,154 @@ class StudioBackend:
             )
         return net_mode
 
+    def _live_model_cache_path(self) -> Path:
+        return self.base_dir / "live_model_cache.json"
+
+    def _load_live_model_cache(self) -> None:
+        """Restore previously live-synced provider model catalogs so restarts never regress to stale defaults."""
+        p = self._live_model_cache_path()
+        if not p.is_file():
+            return
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        accounts_map = raw.get("accounts")
+        if not isinstance(accounts_map, dict):
+            return
+        try:
+            valid_ids = {a.id for a in self.vault.list_accounts()}
+        except Exception:
+            valid_ids = None
+        loaded: dict[str, list[ModelSpec]] = {}
+        meta_loaded: dict[str, dict] = {}
+        for acc_id, entry in accounts_map.items():
+            if not isinstance(acc_id, str) or not isinstance(entry, dict):
+                continue
+            if valid_ids is not None and acc_id not in valid_ids:
+                continue
+            raw_models = entry.get("models")
+            if not isinstance(raw_models, list) or not raw_models:
+                continue
+            specs: list[ModelSpec] = []
+            for item in raw_models:
+                if not isinstance(item, dict):
+                    continue
+                mid = str(item.get("id") or "").strip()
+                prov_raw = str(item.get("provider") or "").strip()
+                if not mid or not prov_raw:
+                    continue
+                try:
+                    pk = ProviderKind(prov_raw)
+                except ValueError:
+                    continue
+                effs = tuple(str(e).strip() for e in (item.get("efforts") or ("default",)) if str(e).strip()) or ("default",)
+                specs.append(
+                    ModelSpec(
+                        id=mid,
+                        provider=pk,
+                        display_name=str(item.get("display_name") or mid),
+                        efforts=effs,
+                        supports_streaming=bool(item.get("supports_streaming", True)),
+                        supports_thinking=bool(item.get("supports_thinking", False)),
+                        supports_tools=bool(item.get("supports_tools", False)),
+                        context_window=item.get("context_window") if isinstance(item.get("context_window"), int) else None,
+                        source=str(item.get("source") or "live_cache"),
+                    )
+                )
+            if specs:
+                loaded[acc_id] = specs
+                meta_loaded[acc_id] = {
+                    "synced_at": int(entry.get("synced_at") or 0),
+                    "live": True,
+                }
+        with self._lock:
+            self.model_cache.update(loaded)
+            self.model_sync_meta.update(meta_loaded)
+
+    def _save_live_model_cache(self) -> None:
+        """Atomically persist live-discovered model catalogs per account."""
+        with self._lock:
+            payload_accounts: dict[str, dict] = {}
+            for acc_id, specs in self.model_cache.items():
+                meta = self.model_sync_meta.get(acc_id) or {}
+                if not specs or not meta.get("live"):
+                    continue
+                payload_accounts[acc_id] = {
+                    "synced_at": int(meta.get("synced_at") or int(time.time())),
+                    "models": [
+                        {
+                            "id": m.id,
+                            "provider": m.provider.value,
+                            "display_name": m.display_name,
+                            "efforts": list(m.efforts),
+                            "supports_streaming": bool(m.supports_streaming),
+                            "supports_thinking": bool(m.supports_thinking),
+                            "supports_tools": bool(m.supports_tools),
+                            "context_window": m.context_window,
+                            "source": m.source,
+                        }
+                        for m in specs
+                    ],
+                }
+        p = self._live_model_cache_path()
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            data = json.dumps({"version": 1, "accounts": payload_accounts}, ensure_ascii=False, indent=2).encode("utf-8")
+            fd, tmp_name = tempfile.mkstemp(prefix=".live-models-", dir=p.parent)
+            tmp = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, p)
+            finally:
+                tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _sync_live_accounts_once(self, *, force_models: bool = False) -> dict[str, list[str]]:
+        """Refresh live catalogs for all eligible enabled accounts and return aggregated model diff."""
+        accounts = self.vault.list_accounts()
+        eligible_ids = [
+            a.id
+            for a in accounts
+            if a.enabled
+            and (
+                a.kind in (
+                    ProviderKind.ANTIGRAVITY_CLI,
+                    ProviderKind.CODEX_CLI,
+                    ProviderKind.GEMINI_CLI,
+                    ProviderKind.CLAUDE_CLI,
+                    ProviderKind.OLLAMA_LOCAL,
+                )
+                or (a.kind is ProviderKind.OPENAI_COMPAT and (a.billing_mode is BillingMode.LOCAL_ZERO_COST or a.has_secret))
+                or (a.kind in (ProviderKind.OPENAI_API, ProviderKind.GEMINI_API, ProviderKind.ANTHROPIC_API) and a.has_secret)
+            )
+        ]
+        added_all: list[str] = []
+        removed_all: list[str] = []
+        for aid in eligible_ids:
+            if self.closed or self._stop_event.is_set():
+                break
+            try:
+                res = self.check_account_health(aid, publish=False, force_models=force_models)
+                diff = res.get("catalog_diff") or {}
+                for m in diff.get("added") or []:
+                    if m not in added_all:
+                        added_all.append(m)
+                for m in diff.get("removed") or []:
+                    if m not in removed_all:
+                        removed_all.append(m)
+            except Exception:
+                pass
+        return {"added": added_all, "removed": removed_all}
+
     def start_background_discovery(self) -> None:
-        """Warm up local CLI detection & live model/quota metadata in background without blocking startup."""
+        """Warm up local CLI detection & live model/quota metadata, then periodically sync new/retired models."""
         if not self.enabled:
             return
 
@@ -792,45 +958,44 @@ class StudioBackend:
                 except Exception:
                     pass
                 net_mode = self._network_mode()
-                if net_mode in ("limit", "offline"):
-                    # Minimal-data / offline modes: NEVER spawn cloud CLI probes or touch the network on startup!
-                    return
-                self.scan_local()
-                if net_mode == "saver":
-                    # Internet Saver mode: skip automatic background quota/health polling on startup
-                    self.sse.publish("providers_updated", {"reason": "startup_discovery_saver"})
-                    return
-                accounts = self.vault.list_accounts()
-                local_cli_ids = [
-                    a.id
-                    for a in accounts
-                    if a.enabled
-                    and (
-                        a.kind in (ProviderKind.ANTIGRAVITY_CLI, ProviderKind.CODEX_CLI, ProviderKind.GEMINI_CLI, ProviderKind.CLAUDE_CLI, ProviderKind.OLLAMA_LOCAL)
-                        or (a.kind is ProviderKind.OPENAI_COMPAT and a.billing_mode is BillingMode.LOCAL_ZERO_COST)
-                    )
-                ]
-                for aid in local_cli_ids:
+                if net_mode not in ("limit", "offline"):
+                    self.scan_local()
+                    if net_mode == "saver":
+                        # Internet Saver mode: skip automatic background quota/health polling on startup
+                        self.sse.publish("providers_updated", {"reason": "startup_discovery_saver"})
+                    else:
+                        diff = self._sync_live_accounts_once(force_models=False)
+                        if not self.closed:
+                            payload = {"reason": "startup_discovery"}
+                            if diff["added"] or diff["removed"]:
+                                payload["catalog_diff"] = diff
+                            self.sse.publish("providers_updated", payload)
+
+                # Periodic background live model sync (respects internet saving & exits immediately on close)
+                interval = max(60.0, float(self.model_sync_interval_sec or 1800.0))
+                while not self._stop_event.wait(interval):
                     if self.closed:
                         return
-                    try:
-                        self.check_account_health(aid, publish=False)
-                    except Exception:
-                        pass
-                self.sse.publish("providers_updated", {"reason": "startup_discovery"})
+                    if self._network_mode() != "default":
+                        continue
+                    diff = self._sync_live_accounts_once(force_models=True)
+                    if not self.closed and (diff["added"] or diff["removed"]):
+                        self.sse.publish(
+                            "providers_updated",
+                            {"reason": "periodic_model_sync", "catalog_diff": diff},
+                        )
             except Exception:
                 pass
 
         threading.Thread(target=worker, daemon=True, name="polyoffice-discovery").start()
 
     def create_desktop_shortcut(self, *, desktop_dir: Path | None = None, repo_dir: Path | None = None) -> dict:
-        """Create a standalone Windows Desktop shortcut (.lnk) launching PolyOffice directly via BASLAT.vbs (zero CMD)."""
+        """Create a standalone Windows Desktop shortcut (.lnk) launching PolyOffice directly via pythonw.exe (zero CMD, zero WSH)."""
         if os.name != "nt":
             raise ValueError("Masaüstü kısayolu yalnızca Windows üzerinde desteklenir.")
+        import shutil as _shutil
+
         base_repo = (Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parent.parent).resolve()
-        vbs = base_repo / "BASLAT.vbs"
-        if not vbs.is_file():
-            raise FileNotFoundError(f"Konsolsuz başlatıcı bulunamadı: {vbs}")
         # Upgrade any stale legacy BASLAT_UYGULAMA.vbs (older cmd.exe /c BASLAT.bat wrapper) in-place
         legacy_vbs = base_repo / "BASLAT_UYGULAMA.vbs"
         if legacy_vbs.is_file():
@@ -845,6 +1010,35 @@ class StudioBackend:
                 legacy_vbs.write_text(legacy_body, encoding="utf-8")
             except OSError:
                 pass
+
+        # Resolve console-free pythonw.exe directly so Windows Script Host (wscript.exe) is NEVER required!
+        target_path = ""
+        target_args = "-B -m polyoffice.web_server"
+        wsh_free = False
+        venv_pyw = base_repo / ".venv" / "Scripts" / "pythonw.exe"
+        sib_pyw = Path(sys.executable).with_name("pythonw.exe")
+        which_pyw = _shutil.which("pythonw.exe") or ""
+        which_pylauncher = _shutil.which("pyw.exe") or ""
+        if venv_pyw.is_file():
+            target_path = str(venv_pyw.resolve())
+            wsh_free = True
+        elif sib_pyw.is_file():
+            target_path = str(sib_pyw.resolve())
+            wsh_free = True
+        elif which_pyw and Path(which_pyw).is_file() and "WindowsApps" not in which_pyw:
+            target_path = str(Path(which_pyw).resolve())
+            wsh_free = True
+        elif which_pylauncher and Path(which_pylauncher).is_file():
+            target_path = str(Path(which_pylauncher).resolve())
+            target_args = "-3 -B -m polyoffice.web_server"
+            wsh_free = True
+        else:
+            vbs = base_repo / "BASLAT.vbs"
+            if not vbs.is_file():
+                raise FileNotFoundError(f"Konsolsuz başlatıcı bulunamadı (pythonw.exe veya {vbs}).")
+            target_path = "wscript.exe"
+            target_args = f'//nologo "{vbs}"'
+
         ico = base_repo / "polyoffice" / "web_ui" / "favicon.ico"
         if not ico.is_file():
             ico = WEB_UI_DIR / "favicon.ico"
@@ -853,15 +1047,16 @@ class StudioBackend:
             "$desk = if ($env:PO_DESK) { $env:PO_DESK } else { [Environment]::GetFolderPath('Desktop') }; "
             "$out = Join-Path $desk 'PolyOffice Studio.lnk'; "
             "$lnk = $ws.CreateShortcut($out); "
-            "$lnk.TargetPath = 'wscript.exe'; "
-            "$lnk.Arguments = '//nologo \"' + $env:PO_VBS + '\"'; "
+            "$lnk.TargetPath = $env:PO_TARGET; "
+            "$lnk.Arguments = $env:PO_ARGS; "
             "$lnk.WorkingDirectory = $env:PO_DIR; "
             "if ($env:PO_ICO -and (Test-Path -LiteralPath $env:PO_ICO)) { $lnk.IconLocation = $env:PO_ICO + ',0' }; "
             "$lnk.Description = 'PolyOffice Studio - Coklu AI Masaustu Calisma Alani'; "
             "$lnk.Save(); Write-Output $out"
         )
         env = dict(os.environ)
-        env["PO_VBS"] = str(vbs)
+        env["PO_TARGET"] = target_path
+        env["PO_ARGS"] = target_args
         env["PO_DIR"] = str(base_repo)
         env["PO_ICO"] = str(ico) if ico.is_file() else ""
         env["PO_DESK"] = str(Path(desktop_dir).resolve()) if desktop_dir is not None else ""
@@ -877,7 +1072,13 @@ class StudioBackend:
         if proc.returncode != 0:
             raise RuntimeError((proc.stderr or proc.stdout or "Kısayol oluşturulamadı.").strip()[:240])
         lnk_path = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else "Desktop\\PolyOffice Studio.lnk"
-        return {"created": True, "path": lnk_path, "launcher": str(vbs)}
+        return {
+            "created": True,
+            "path": lnk_path,
+            "launcher": target_path,
+            "arguments": target_args,
+            "wsh_free": wsh_free,
+        }
 
     def remote_status(self) -> dict:
         if self.remote_controller is None:
@@ -886,6 +1087,7 @@ class StudioBackend:
 
     def close(self) -> None:
         self.closed = True
+        self._stop_event.set()
         self.approvals.close()
         with self._lock:
             for ev in (
@@ -1016,6 +1218,7 @@ class StudioBackend:
         with self._lock:
             health = self.health_cache.get(acc.id)
             models = self.model_cache.get(acc.id)
+            sync_meta = dict(self.model_sync_meta.get(acc.id) or {})
         bound_email = self._detect_local_bound_email(acc)
         return {
             "id": acc.id,
@@ -1040,6 +1243,8 @@ class StudioBackend:
             "isolated": bool(acc.profile_dir),
             "health": health,
             "models_cached": len(models) if models is not None else 0,
+            "models_live": bool(sync_meta.get("live", False)),
+            "models_synced_at": int(sync_meta.get("synced_at") or 0),
         }
 
     def serialize_model_pool(self) -> list[dict]:
@@ -1166,7 +1371,7 @@ class StudioBackend:
         except Exception:
             return cur_label
 
-    def check_account_health(self, acc_id: str, *, publish: bool = True) -> dict:
+    def check_account_health(self, acc_id: str, *, publish: bool = True, force_models: bool = False) -> dict:
         if not self.enabled and acc_id != "mock-local":
             raise ValueError("İzole test modunda dış sağlayıcı taraması kapalı.")
         accounts = {a.id: a for a in self.all_accounts()}
@@ -1192,9 +1397,12 @@ class StudioBackend:
                     "checked_at": int(time.time()),
                 },
                 "models": [],
+                "catalog_diff": {"added": [], "removed": []},
             }
+        if force_models:
+            self.registry.invalidate_model_cache(acc_id)
         health = self.registry.health_check(acc_id)
-        models = self.registry.list_models(acc_id) if health.ok else []
+        models = self.registry.list_models(acc_id, force=False) if health.ok else []
         active_email = str((health.diagnostics or {}).get("active_email") or "").strip()
         if active_email and acc is not None and acc.kind in (
             ProviderKind.ANTIGRAVITY_CLI,
@@ -1205,6 +1413,7 @@ class StudioBackend:
             self._sync_account_label_to_active_email(acc, active_email)
         with self._lock:
             self._email_cache[acc_id] = (time.monotonic(), active_email)
+        now_ts = int(time.time())
         health_dict = {
             "ok": health.ok,
             "detail": health.detail,
@@ -1215,14 +1424,47 @@ class StudioBackend:
             "usage": (health.diagnostics or {}).get("usage") or [],
             "limits": (health.diagnostics or {}).get("limits") or {},
             "active_email": active_email,
-            "checked_at": int(time.time()),
+            "checked_at": now_ts,
         }
+        is_live_catalog = bool(models) and any(_is_live_model_source(m.source) for m in models)
+        catalog_diff = {"added": [], "removed": []}
+        healed_default = ""
         with self._lock:
             self.health_cache[acc_id] = health_dict
-            if models:
-                self.model_cache[acc_id] = models
+            prev_models = self.model_cache.get(acc_id)
+            prev_meta = self.model_sync_meta.get(acc_id) or {}
+            prev_was_live = bool(prev_meta.get("live"))
+            if models and (is_live_catalog or not prev_was_live):
+                if prev_models is not None:
+                    old_ids = {m.id for m in prev_models}
+                    new_ids = {m.id for m in models}
+                    catalog_diff["added"] = sorted(new_ids - old_ids)
+                    catalog_diff["removed"] = sorted(old_ids - new_ids)
+                # Atomic replacement: newly released models are added and retired models are pruned immediately!
+                self.model_cache[acc_id] = list(models)
+                self.model_sync_meta[acc_id] = {
+                    "synced_at": now_ts,
+                    "live": is_live_catalog,
+                }
+        if is_live_catalog:
+            self._save_live_model_cache()
+            # Auto-heal retired default_model in Vault so no account stays pinned to a deleted model
+            if acc is not None and acc.kind is not ProviderKind.MOCK:
+                cur_def = str(acc.default_model or "").strip()
+                live_ids = {m.id for m in models}
+                if cur_def and cur_def != "default" and cur_def not in live_ids:
+                    non_default = [m for m in models if m.id != "default"] or list(models)
+                    best_spec = max(non_default, key=lambda sp: (dynamic_model_score(sp.id, "Manager"), sp.id))
+                    try:
+                        self.vault.update_account(acc.id, default_model=best_spec.id)
+                        healed_default = best_spec.id
+                    except Exception:
+                        pass
         if publish:
-            self.sse.publish("providers_updated", {"account_id": acc_id})
+            ev_payload: dict = {"account_id": acc_id}
+            if catalog_diff["added"] or catalog_diff["removed"]:
+                ev_payload["catalog_diff"] = catalog_diff
+            self.sse.publish("providers_updated", ev_payload)
         return {
             "account_id": acc_id,
             "health": health_dict,
@@ -1237,6 +1479,8 @@ class StudioBackend:
                 }
                 for m in models
             ],
+            "catalog_diff": catalog_diff,
+            "healed_default_model": healed_default,
         }
 
     # ---- Bootstrap & Projects ----
@@ -1684,10 +1928,10 @@ class StudioBackend:
         existing = [a for a in self.vault.list_accounts() if a.kind is kind]
         nth = len(existing) + 1
         default_models = {
-            ProviderKind.CODEX_CLI: "gpt-5.4",
-            ProviderKind.GEMINI_CLI: "gemini-2.5-pro",
+            ProviderKind.CODEX_CLI: "",
+            ProviderKind.GEMINI_CLI: "auto",
             ProviderKind.CLAUDE_CLI: "sonnet",
-            ProviderKind.ANTIGRAVITY_CLI: "gemini-4-neon-medium",
+            ProviderKind.ANTIGRAVITY_CLI: "",
         }
         default_labels = {
             ProviderKind.CODEX_CLI: "GPT / ChatGPT",
@@ -1842,7 +2086,7 @@ class StudioBackend:
         if not npm_bin:
             raise ValueError("Node.js / npm bulunamadı. Önce https://nodejs.org üzerinden Node.js kurun.")
         proc = subprocess.run(
-            [npm_bin, "install", "-g", pkg],
+            [npm_bin, "install", "-g", f"{pkg}@latest"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -1854,10 +2098,37 @@ class StudioBackend:
         )
         if proc.returncode != 0:
             err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
-            raise ValueError(f"{pkg} kurulumu tamamlanamadı: {err_tail}")
+            raise ValueError(f"{pkg} kurulumu/güncellemesi tamamlanamadı: {err_tail}")
         detected = self.scan_local()
-        self.sse.publish("providers_updated", {"installed_cli": kind.value})
-        return {"installed": True, "package": pkg, "kind": kind.value, "detected": detected}
+        self.registry.invalidate_model_cache(None)
+        added_all: list[str] = []
+        removed_all: list[str] = []
+        for acc in self.vault.list_accounts():
+            if acc.kind is kind and acc.enabled:
+                try:
+                    res = self.check_account_health(acc.id, publish=False, force_models=True)
+                    diff = res.get("catalog_diff") or {}
+                    for m in diff.get("added") or []:
+                        if m not in added_all:
+                            added_all.append(m)
+                    for m in diff.get("removed") or []:
+                        if m not in removed_all:
+                            removed_all.append(m)
+                except Exception:
+                    pass
+        ev_payload: dict = {"installed_cli": kind.value}
+        if added_all or removed_all:
+            ev_payload["catalog_diff"] = {"added": added_all, "removed": removed_all}
+        self.sse.publish("providers_updated", ev_payload)
+        return {
+            "installed": True,
+            "package": pkg,
+            "kind": kind.value,
+            "detected": detected,
+            "catalog_diff": {"added": added_all, "removed": removed_all},
+            "accounts": [self.serialize_account(a) for a in self.all_accounts()],
+            "model_pool": self.serialize_model_pool(),
+        }
 
     # ---- Planning ----
 
@@ -6920,7 +7191,7 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
 
                 if path.startswith("/api/providers/accounts/") and path.endswith("/health"):
                     acc_id = urllib.parse.unquote(path[len("/api/providers/accounts/") : -len("/health")])
-                    res = backend.check_account_health(acc_id)
+                    res = backend.check_account_health(acc_id, force_models=True)
                     res["accounts"] = [backend.serialize_account(a) for a in backend.all_accounts()]
                     res["model_pool"] = backend.serialize_model_pool()
                     self._send_json(res)
@@ -6928,19 +7199,33 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
 
                 if path == "/api/providers/refresh-all":
                     results = []
+                    added_all: list[str] = []
+                    removed_all: list[str] = []
                     for acc in backend.all_accounts():
                         if acc.kind is ProviderKind.MOCK:
                             continue
                         if not backend.enabled:
                             continue
                         try:
-                            results.append(backend.check_account_health(acc.id, publish=False))
+                            r = backend.check_account_health(acc.id, publish=False, force_models=True)
+                            results.append(r)
+                            diff = r.get("catalog_diff") or {}
+                            for m in diff.get("added") or []:
+                                if m not in added_all:
+                                    added_all.append(m)
+                            for m in diff.get("removed") or []:
+                                if m not in removed_all:
+                                    removed_all.append(m)
                         except Exception as exc:
                             results.append({"account_id": acc.id, "error": str(exc)})
-                    backend.sse.publish("providers_updated", {"reason": "refresh_all"})
+                    ev_payload: dict = {"reason": "refresh_all"}
+                    if added_all or removed_all:
+                        ev_payload["catalog_diff"] = {"added": added_all, "removed": removed_all}
+                    backend.sse.publish("providers_updated", ev_payload)
                     self._send_json(
                         {
                             "results": results,
+                            "catalog_diff": {"added": added_all, "removed": removed_all},
                             "accounts": [backend.serialize_account(a) for a in backend.all_accounts()],
                             "model_pool": backend.serialize_model_pool(),
                         }
@@ -7480,7 +7765,9 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                             pass
                     with backend._lock:
                         backend.model_cache.pop(acc_id, None)
+                        backend.model_sync_meta.pop(acc_id, None)
                         backend.health_cache.pop(acc_id, None)
+                    backend._save_live_model_cache()
                     backend.sse.publish("providers_updated", {"deleted": acc_id})
                     self._send_json(
                         {

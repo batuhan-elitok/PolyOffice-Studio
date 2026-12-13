@@ -95,9 +95,35 @@ class ProviderRegistry:
         profile, secret = self.resolve_account(account_id)
         return self.adapter_for(profile.kind).health_check(profile, secret)
 
-    def list_models(self, account_id: str) -> list[ModelSpec]:
+    def list_models(self, account_id: str, *, force: bool = False) -> list[ModelSpec]:
         profile, secret = self.resolve_account(account_id)
-        return self.adapter_for(profile.kind).list_models(profile, secret)
+        adapter = self.adapter_for(profile.kind)
+        if force:
+            try:
+                return adapter.list_models(profile, secret, force=True)
+            except TypeError:
+                pass
+        return adapter.list_models(profile, secret)
+
+    def invalidate_model_cache(self, account_id: str | None = None) -> None:
+        if account_id is None:
+            for adapter in self._adapters.values():
+                if hasattr(adapter, "invalidate_cache"):
+                    try:
+                        adapter.invalidate_cache(None)
+                    except Exception:
+                        pass
+            return
+        try:
+            profile, _ = self.resolve_account(account_id)
+        except Exception:
+            return
+        adapter = self._adapters.get(profile.kind)
+        if adapter is not None and hasattr(adapter, "invalidate_cache"):
+            try:
+                adapter.invalidate_cache(profile)
+            except Exception:
+                pass
 
     @staticmethod
     def _infer_model_family(model: str, fallback_family: str) -> str:

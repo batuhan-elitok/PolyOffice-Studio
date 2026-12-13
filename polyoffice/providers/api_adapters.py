@@ -368,7 +368,7 @@ class GeminiApiAdapter:
             mid = raw_name.split("/", 1)[1] if raw_name.startswith("models/") else raw_name
             if not mid:
                 continue
-            thinking = "2.5" in mid or "3" in mid or "thinking" in mid
+            thinking = bool(re.search(r"gemini-(?:2\.5|[3-9]|\d{2,})", mid) or "thinking" in mid)
             models.append(
                 ModelSpec(
                     id=mid,
@@ -732,15 +732,15 @@ class OpenAiApiAdapter:
             if not isinstance(item, dict) or not isinstance(item.get("id"), str):
                 continue
             mid = item["id"]
-            if not re.match(r"^(gpt-|o1|o3|o4|codex)", mid):
+            if not re.match(r"^(gpt-|o[1-9]|codex)", mid):
                 continue
-            reasoning = mid.startswith(("o1", "o3", "o4", "gpt-5")) or "codex" in mid
+            reasoning = bool(re.match(r"^(o[1-9]|gpt-[5-9]|gpt-\d{2,})", mid)) or "codex" in mid
             models.append(
                 ModelSpec(
                     id=mid,
                     provider=self.kind,
                     display_name=mid,
-                    efforts=("default", "low", "medium", "high") if reasoning else ("default",),
+                    efforts=("default", "low", "medium", "high", "xhigh") if reasoning else ("default",),
                     supports_streaming=True,
                     supports_thinking=reasoning,
                     supports_tools=True,

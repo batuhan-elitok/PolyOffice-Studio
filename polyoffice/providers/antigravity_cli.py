@@ -57,7 +57,7 @@ ANTIGRAVITY_CLI_MODELS = (
     ("default", "Antigravity CLI Varsayılan", ("default",), None, True),
 )
 
-_TIER_SUFFIXES = ("-low", "-medium", "-high", "-xhigh")
+_TIER_SUFFIXES = ("-low", "-medium", "-high", "-xhigh", "-max", "-ultra")
 _TIERED_BASES = (
     "gemini-4-neon",
     "gemini-4-carbon",
@@ -68,28 +68,31 @@ _TIERED_BASES = (
 
 
 def resolve_agy_model_flag(model: str, effort: str) -> str | None:
-    """Resolve model + effort into exact official `agy --model` slug (e.g. gemini-4-neon-high)."""
+    """Resolve model + effort into exact official `agy --model` slug (future-proof for any tiered slug)."""
     if not model or model == "default":
         return None
     low = model.strip()
-    if low in _TIERED_BASES and effort in ("low", "medium", "high", "xhigh"):
-        if low.startswith(("claude-", "gemini-4-carbon")) and effort == "xhigh":
+    valid_tiers = ("low", "medium", "high", "xhigh", "max", "ultra")
+    if low in _TIERED_BASES and effort in valid_tiers:
+        if low.startswith(("claude-", "gemini-4-carbon")) and effort in ("xhigh", "max", "ultra"):
             effort = "high"
         return f"{low}-{effort}"
     for suf in _TIER_SUFFIXES:
-        if low.endswith(suf) and effort in ("low", "medium", "high", "xhigh"):
+        if low.endswith(suf) and effort in valid_tiers:
             base = low[: -len(suf)]
-            if base in _TIERED_BASES:
-                if base.startswith(("claude-", "gemini-4-carbon")) and effort == "xhigh":
+            if base in _TIERED_BASES or base.startswith(("gemini-", "claude-", "gpt-")):
+                if (base.startswith("claude-") or "carbon" in base) and effort in ("xhigh", "max", "ultra"):
                     effort = "high"
                 return f"{base}-{effort}"
     return low
 
 
 def parse_agy_models_output(text: str) -> list[ModelSpec]:
-    """Parse tab-separated `<slug>\\t<display_name>` lines from `agy models`."""
+    """Parse tab-separated `<slug>\\t<display_name>` lines from `agy models` (future-proof)."""
     specs: list[ModelSpec] = []
     seen = set()
+    raw_rows: list[tuple[str, str]] = []
+    tiers_by_base: dict[str, set[str]] = {}
     for raw_line in (text or "").splitlines():
         line = raw_line.strip()
         if not line or "\t" not in line:
@@ -100,15 +103,27 @@ def parse_agy_models_output(text: str) -> list[ModelSpec]:
         if not slug or slug in seen or " " in slug:
             continue
         seen.add(slug)
+        raw_rows.append((slug, display))
+        for t in ("ultra", "max", "xhigh", "high", "medium", "low"):
+            if slug.endswith(f"-{t}"):
+                tiers_by_base.setdefault(slug[: -(len(t) + 1)], set()).add(t)
+                break
+
+    tier_rank = ("high", "medium", "low", "xhigh", "max", "ultra")
+    for slug, display in raw_rows:
         is_claude = slug.startswith("claude-")
-        if is_claude or "carbon" in slug:
+        own_tier = next((t for t in ("ultra", "max", "xhigh", "high", "medium", "low") if slug.endswith(f"-{t}")), None)
+        base = slug[: -(len(own_tier) + 1)] if own_tier else slug
+        discovered = tiers_by_base.get(base)
+        if discovered:
+            base_efforts = tuple(t for t in tier_rank if t in discovered)
+        elif is_claude or "carbon" in slug:
             base_efforts = ("high", "medium", "low")
         elif "neon" in slug or "hydrogen" in slug:
             base_efforts = ("high", "medium", "low", "xhigh")
         else:
             base_efforts = ("default",)
         # Put the slug's own explicit tier first so selecting `-high` never silently promotes to `xhigh`.
-        own_tier = next((t for t in ("xhigh", "high", "medium", "low") if slug.endswith(f"-{t}")), None)
         if own_tier and own_tier in base_efforts:
             efforts = (own_tier, *(e for e in base_efforts if e != own_tier))
         else:

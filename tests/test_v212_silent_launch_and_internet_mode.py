@@ -24,7 +24,9 @@ class TestSilentLaunchAndInternetMode(unittest.TestCase):
         bat = REPO_ROOT / "BASLAT.bat"
         self.assertTrue(vbs.is_file(), "Missing silent BASLAT.vbs launcher")
         self.assertIn("pythonw", vbs.read_text(encoding="utf-8").lower())
-        self.assertIn("BASLAT.vbs", bat.read_text(encoding="utf-8"))
+        bat_txt = bat.read_text(encoding="utf-8")
+        self.assertIn("PO_PYW_EXE", bat_txt)
+        self.assertNotIn("wscript.exe", bat_txt.lower())
 
         kw = silent_windows_popen_kwargs()
         if os.name == "nt":

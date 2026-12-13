@@ -586,44 +586,60 @@
     high: 'Yüksek',
     xhigh: 'Maks',
     max: 'Maks',
+    ultra: 'Ultra',
   };
-  const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max', 'default'];
+  const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'default'];
 
   function stripTierSuffix(modelId) {
     const m = String(modelId || '').trim();
-    const match = m.match(/^(.*)-(low|medium|high|xhigh|max)$/i);
+    const match = m.match(/^(.*)-(low|medium|high|xhigh|max|ultra)$/i);
     if (match) return { base: match[1], tier: match[2].toLowerCase() };
     return { base: m, tier: '' };
+  }
+
+  function formatCatalogDiffText(diff) {
+    if (!diff || typeof diff !== 'object') return '';
+    const added = Array.isArray(diff.added) ? diff.added.filter(Boolean) : [];
+    const removed = Array.isArray(diff.removed) ? diff.removed.filter(Boolean) : [];
+    if (!added.length && !removed.length) return '';
+    const parts = [];
+    if (added.length) {
+      const sample = added.slice(0, 3).map((m) => `+${prettyModelName(stripTierSuffix(m).base)}`).join(', ');
+      parts.push(added.length > 3 ? `${sample} (+${added.length - 3})` : sample);
+    }
+    if (removed.length) {
+      const sample = removed.slice(0, 3).map((m) => `-${prettyModelName(stripTierSuffix(m).base)}`).join(', ');
+      parts.push(removed.length > 3 ? `${sample} (-${removed.length - 3})` : sample);
+    }
+    return parts.join(' · ');
   }
 
   function prettyModelName(baseSlug) {
     const raw = String(baseSlug || '').trim();
     const low = raw.toLowerCase();
     const known = {
-      'gemini-4-neon': 'Gemini 4 Neon',
-      'gemini-4-carbon': 'Gemini 4 Carbon',
-      'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
-      'gemini-2.5-pro': 'Gemini 2.5 Pro',
-      'gemini-2.5-flash': 'Gemini 2.5 Flash',
-      'claude-opus-5-5': 'Claude Opus 5.5',
-      'claude-sonnet-5-5': 'Claude Sonnet 5.5',
-      'claude-sonnet-4-6': 'Claude Sonnet 4.6',
-      'claude-opus-4-6': 'Claude Opus 4.6',
-      'gpt-6.2-sol': 'GPT-6.2 Sol',
-      'gpt-6.2-astra': 'GPT-6.2 Astra',
-      'gpt-6.1-terra': 'GPT-6.1 Terra',
-      'gpt-6.1-sol': 'GPT-6.1 Sol',
-      'gpt-6-sol': 'GPT-6 Sol',
-      'gpt-6-astra': 'GPT-6 Astra',
-      'gpt-6-luna': 'GPT-6 Luna',
-      'gpt-5.4': 'GPT-5.4',
-      'gpt-5.4-mini': 'GPT-5.4 Mini',
-      'gpt-5.3-codex': 'GPT-5.3 Codex',
       'mock-manager': curLang() === 'en' ? 'Mock Manager' : 'Mock Yönetici',
       'mock-coder': curLang() === 'en' ? 'Mock Developer' : 'Mock Geliştirici',
       'mock-qa': 'Mock QA',
+      auto: curLang() === 'en' ? 'Auto' : 'Otomatik',
     };
     if (known[low]) return known[low];
+    const mGpt = low.match(/^gpt-(\d+(?:\.\d+)?)(?:-(.+))?$/);
+    if (mGpt) {
+      const rest = mGpt[2]
+        ? ' ' + mGpt[2].split(/[-_]+/).map((w) => (w ? w[0].toUpperCase() + w.slice(1) : '')).join(' ')
+        : '';
+      return `GPT-${mGpt[1]}${rest}`;
+    }
+    const mClaude = low.match(/^claude-(opus|sonnet|haiku)-(\d+)(?:-(\d+))?(?:-(.+))?$/);
+    if (mClaude) {
+      const fam = mClaude[1][0].toUpperCase() + mClaude[1].slice(1);
+      const ver = mClaude[3] ? `${mClaude[2]}.${mClaude[3]}` : mClaude[2];
+      const extra = mClaude[4]
+        ? ' ' + mClaude[4].split(/[-_]+/).map((w) => (w ? w[0].toUpperCase() + w.slice(1) : '')).join(' ')
+        : '';
+      return `Claude ${fam} ${ver}${extra}`;
+    }
     return raw
       .split(/[-_]+/)
       .map((w) => (w.toLowerCase() === 'gpt' ? 'GPT' : w ? w[0].toUpperCase() + w.slice(1) : ''))
@@ -1092,21 +1108,29 @@
       return best ? `${best.account_id}::${best.model}::${best.effort}` : '';
     };
 
+    const pickFallbackForPrev = (sel, prevVal) => {
+      const opts = [...sel.options];
+      if (prevVal && opts.some((o) => o.value === prevVal)) return prevVal;
+      // If a retired model was removed during live sync, migrate cleanly to the top live model on the SAME account first!
+      const prevAcc = prevVal ? prevVal.split('::')[0] : '';
+      if (prevAcc) {
+        const sameAccItems = (liveItems.length ? liveItems : mockItems).filter((c) => c.account_id === prevAcc);
+        const sameAccBest = pickBalancedDefault(sameAccItems);
+        if (sameAccBest && opts.some((o) => o.value === sameAccBest)) return sameAccBest;
+      }
+      if (defaultVal && opts.some((o) => o.value === defaultVal)) return defaultVal;
+      return opts[0]?.value || '';
+    };
+
     const optsHtml = buildGrouped();
     const defaultVal = pickBalancedDefault(liveItems.length ? liveItems : mockItems);
     $('managerSelect').innerHTML = optsHtml;
-    if (prevMgr && [...$('managerSelect').options].some((o) => o.value === prevMgr)) {
-      $('managerSelect').value = prevMgr;
-    } else if (defaultVal && [...$('managerSelect').options].some((o) => o.value === defaultVal)) {
-      $('managerSelect').value = defaultVal;
-    }
+    const nextMgr = pickFallbackForPrev($('managerSelect'), prevMgr);
+    if (nextMgr) $('managerSelect').value = nextMgr;
 
     $('observerModelSelect').innerHTML = optsHtml;
-    if (prevObs && [...$('observerModelSelect').options].some((o) => o.value === prevObs)) {
-      $('observerModelSelect').value = prevObs;
-    } else if (defaultVal && [...$('observerModelSelect').options].some((o) => o.value === defaultVal)) {
-      $('observerModelSelect').value = defaultVal;
-    }
+    const nextObs = pickFallbackForPrev($('observerModelSelect'), prevObs);
+    if (nextObs) $('observerModelSelect').value = nextObs;
 
     syncModelPickerTrigger('manager');
     syncModelPickerTrigger('observer');
@@ -1223,15 +1247,25 @@
       $('sseStatus').innerHTML = `<span class="sb-dot"></span> ${esc(t('sb.reconnecting'))}`;
     };
 
-    es.addEventListener('providers_updated', async () => {
+    es.addEventListener('providers_updated', async (e) => {
+      let evData = {};
+      try { evData = JSON.parse(e?.data || '{}'); } catch {}
       const data = await api(`/api/bootstrap?project=${encodeURIComponent(state.project)}`);
       state.bootstrap = data;
-    state.remote = data.remote || null;
-    syncRemoteAccessPill();
+      state.remote = data.remote || null;
+      syncRemoteAccessPill();
       updateModelSelectors();
       updateTopbarQuotaAndCounts();
       renderPlannerQuickStats();
       if (state.view === 'providers') renderProvidersView();
+      const diffTxt = formatCatalogDiffText(evData.catalog_diff);
+      if (diffTxt && (evData.reason === 'startup_discovery' || evData.reason === 'periodic_model_sync')) {
+        toast(
+          curLang() === 'en' ? `Live models synced: ${diffTxt}` : `Canlı modeller otomatik güncellendi: ${diffTxt}`,
+          'ok',
+          5500
+        );
+      }
     });
 
     es.addEventListener('policy_updated', (e) => {
@@ -6042,7 +6076,7 @@
   ];
 
   function modelBaseId(mid) {
-    return String(mid || '').toLowerCase().replace(/-(low|medium|high|xhigh)$/, '');
+    return String(mid || '').toLowerCase().replace(/-(low|medium|high|xhigh|max|ultra)$/, '');
   }
 
   async function savePolicy(nextPolicy) {
@@ -6601,6 +6635,7 @@
             <button class="btn btn-sm btn-emerald acc-use-btn" data-aid="${esc(a.id)}">${esc(t('models.use_account'))}</button>
             ${a.kind.endsWith('_cli') ? `<button class="btn btn-sm btn-secondary acc-login-btn" data-aid="${esc(a.id)}">🔑 ${isEn ? 'Browser Sign-In' : 'Tarayıcıdan Giriş'}</button>` : ''}
             <button class="btn btn-sm btn-ghost acc-health-btn" data-aid="${esc(a.id)}">${isEn ? 'Check Health & Models' : 'Sağlık &amp; Modelleri Oku'}</button>
+            ${['codex_cli', 'gemini_cli', 'claude_cli'].includes(a.kind) ? `<button class="btn btn-sm btn-ghost acc-cli-upd-btn" data-kind="${esc(a.kind)}" title="${esc(isEn ? 'Upgrade CLI to latest version and pull newly released models' : 'CLI sürümünü en güncel sürüme yükselt ve yeni çıkan modelleri çek')}">⬆ ${isEn ? 'Update CLI' : 'CLI Güncelle'}</button>` : ''}
             ${a.id !== 'mock-local' ? `<button class="btn btn-sm btn-ghost acc-del-btn" data-aid="${esc(a.id)}">${isEn ? 'Delete' : 'Sil'}</button>` : ''}
           </div>
         </div>`;
@@ -6694,9 +6729,51 @@
           updateModelSelectors();
           updateTopbarQuotaAndCounts();
           renderProvidersView();
-          toast(res.health.detail || 'Sağlık kontrolü tamamlandı.', res.health.ok ? 'ok' : 'warn');
+          const diffTxt = formatCatalogDiffText(res.catalog_diff);
+          const msg = diffTxt
+            ? `${res.health.detail || 'Modeller güncellendi.'} (${diffTxt})`
+            : res.health.detail || 'Sağlık kontrolü tamamlandı.';
+          toast(msg, res.health.ok ? 'ok' : 'warn', diffTxt ? 5500 : 3500);
         } catch (err) {
           toast(err.message, 'err', 5000);
+          renderProvidersView();
+        }
+      };
+    });
+
+    document.querySelectorAll('.acc-cli-upd-btn').forEach((b) => {
+      b.onclick = async () => {
+        const kind = b.dataset.kind;
+        if (!kind) return;
+        b.disabled = true;
+        b.textContent = curLang() === 'en' ? 'Updating…' : 'Güncelleniyor…';
+        toast(
+          curLang() === 'en'
+            ? 'Updating official CLI to latest and syncing new models…'
+            : 'Resmî CLI en güncel sürüme yükseltiliyor ve yeni modeller çekiliyor…',
+          'info',
+          6000
+        );
+        try {
+          const res = await api('/api/providers/install-cli', { method: 'POST', body: { kind } });
+          if (state.bootstrap && res.accounts) {
+            state.bootstrap.accounts = res.accounts;
+            state.bootstrap.model_pool = res.model_pool || state.bootstrap.model_pool;
+            state.bootstrap.detected = res.detected || state.bootstrap.detected;
+          }
+          updateModelSelectors();
+          updateTopbarQuotaAndCounts();
+          renderProvidersView();
+          const diffTxt = formatCatalogDiffText(res.catalog_diff);
+          toast(
+            diffTxt
+              ? (curLang() === 'en' ? `CLI updated (${res.package}) · ${diffTxt}` : `CLI güncellendi (${res.package}) · ${diffTxt}`)
+              : (curLang() === 'en' ? `CLI updated (${res.package}) and live models synced.` : `CLI güncellendi (${res.package}) ve canlı modeller eşitlendi.`),
+            'ok',
+            5500
+          );
+        } catch (err) {
+          toast(err.message, 'err', 6000);
           renderProvidersView();
         }
       };
@@ -9961,7 +10038,14 @@
         updateModelSelectors();
         updateTopbarQuotaAndCounts();
         renderProvidersView();
-        toast('Canlı kota ve model katalogları güncellendi!', 'ok');
+        const diffTxt = formatCatalogDiffText(res.catalog_diff);
+        toast(
+          diffTxt
+            ? `Canlı modeller eşitlendi: ${diffTxt}`
+            : 'Canlı kota ve model katalogları güncellendi!',
+          'ok',
+          diffTxt ? 5500 : 3500
+        );
       } catch (err) {
         toast(err.message, 'err');
       }

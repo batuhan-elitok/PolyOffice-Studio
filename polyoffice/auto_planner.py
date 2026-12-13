@@ -259,12 +259,11 @@ _DEFAULT_MODELS_BY_KIND: dict[ProviderKind, tuple[tuple[str, str, str], ...]] = 
         ("gpt-6.2-sol", "high", "GPT-6.2 Sol (Codex CLI)"),
         ("gpt-6.2-astra", "high", "GPT-6.2 Astra (Codex CLI)"),
         ("gpt-6.1-terra", "high", "GPT-6.1 Terra (Codex CLI)"),
-        ("gpt-5.4", "high", "GPT-5.4 (Codex CLI)"),
     ),
     ProviderKind.GEMINI_CLI: (
-        ("gemini-4-neon-high", "high", "Gemini 4 Neon (Gemini CLI)"),
+        ("auto", "default", "Gemini CLI Otomatik"),
         ("gemini-2.5-pro", "high", "Gemini 2.5 Pro (Gemini CLI)"),
-        ("gemini-2.5-flash", "medium", "Gemini 2.5 Flash (Gemini CLI)"),
+        ("gemini-3.5-flash", "medium", "Gemini 3.5 Flash (Gemini CLI)"),
     ),
     ProviderKind.CLAUDE_CLI: (
         ("sonnet", "high", "Claude Sonnet (CLI)"),
@@ -284,7 +283,6 @@ _DEFAULT_MODELS_BY_KIND: dict[ProviderKind, tuple[tuple[str, str, str], ...]] = 
     ),
     ProviderKind.OPENAI_API: (
         ("gpt-5.4", "high", "GPT-5.4 (API)"),
-        ("gpt-5.3-codex", "high", "GPT-5.3 Codex (API)"),
     ),
     ProviderKind.OPENAI_COMPAT: (),
     ProviderKind.MOCK: (
@@ -293,6 +291,88 @@ _DEFAULT_MODELS_BY_KIND: dict[ProviderKind, tuple[tuple[str, str, str], ...]] = 
         ("mock-qa", "medium", "Mock QA"),
     ),
 }
+
+_VER_GPT_RE = re.compile(r"\bgpt[-_]?(\d+)(?:[._-](\d+))?")
+_VER_GEMINI_RE = re.compile(r"\bgemini[-_]?(\d+)(?:[._-](\d+))?")
+_VER_CLAUDE_RE = re.compile(r"\bclaude(?:[-_](?:opus|sonnet|haiku))?[-_](\d+)(?:[._-](\d+))?")
+_VER_O_SERIES_RE = re.compile(r"^o(\d+)(?:[._-](\d+))?(?:-|$)")
+
+
+def _parse_ver(m: re.Match | None) -> float | None:
+    if not m:
+        return None
+    maj = int(m.group(1))
+    minor_raw = m.group(2)
+    minor = int(minor_raw) / (10.0 ** len(minor_raw)) if minor_raw else 0.0
+    return maj + minor
+
+
+def dynamic_model_score(model_id: str, role: str = "Manager") -> int:
+    """Future-proof version & tier scorer so newly released models (e.g. gpt-6.3-astra,
+    gemini-5-neon, claude-opus-6-0) automatically outrank older generations."""
+    low = (model_id or "").strip().lower()
+    if not low or low == "default" or low.startswith("mock-"):
+        return 50
+
+    score = 55
+    mg = _VER_GPT_RE.search(low)
+    m_gem = _VER_GEMINI_RE.search(low)
+    m_cl = _VER_CLAUDE_RE.search(low)
+    m_o = _VER_O_SERIES_RE.match(low)
+
+    if mg:
+        gen = _parse_ver(mg) or 5.0
+        # Calibrated so current models keep exact _ROLE_BONUSES tuning while future releases
+        # (gpt-6.3+, gpt-7+) automatically outrank older generations:
+        # gpt-5.4 -> 82, gpt-6.1 -> 91, gpt-6.2 -> 93 (+3=96), gpt-6.3 -> 94 (+4=98), gpt-7.0 -> 104
+        score = 76 + int(round((gen - 5.0) * 14))
+        if "astra" in low:
+            score += 4 if (gen > 6.2 or role in ("Manager", "Prompt Architect", "Researcher", "Critic")) else 3
+        elif "sol" in low:
+            score += 4 if gen > 6.2 else 3
+        elif "terra" in low:
+            score += 2
+        elif any(k in low for k in ("luna", "mini", "nano")):
+            score -= 4 if role not in ("UX", "Researcher") else 1
+        elif "codex" in low:
+            score += 2 if role in ("Developer", "QA") else 0
+    elif m_gem:
+        gen = _parse_ver(m_gem) or 2.5
+        # gemini-2.5 -> 80, gemini-3.5 -> 88, gemini-4.0 -> 92 (+3=95), gemini-4.5 -> 96 (+3=99), gemini-5.0 -> 100 (+3=103)
+        score = 76 + int(round((gen - 2.0) * 8))
+        if "neon" in low or "ultra" in low:
+            score += 3
+        elif "carbon" in low or "pro" in low:
+            score += 2
+        elif "hydrogen" in low or "flash" in low:
+            score -= 3 if role not in ("UX", "Researcher") else 0
+        if "lite" in low:
+            score -= 6
+        if low.endswith(("-xhigh", "-ultra")):
+            score += 1
+        elif low.endswith("-medium"):
+            score -= 3
+        elif low.endswith("-low"):
+            score -= 5
+    elif m_cl:
+        gen = _parse_ver(m_cl) or 4.5
+        # claude-4.6 -> 85, claude-5.5 -> 92 (+2=94, preserving QA role weights), claude-6.0 -> 96 (+3=99)
+        score = 76 + int(round((gen - 3.5) * 8))
+        if "opus" in low:
+            score += (3 if gen >= 6.0 else 2) if role not in ("UX", "QA") else 0
+        elif "sonnet" in low:
+            score += (3 if gen >= 6.0 else 2) if role in ("UX", "QA", "Developer") else 1
+        elif "haiku" in low:
+            score -= 5
+    elif m_o:
+        gen = _parse_ver(m_o) or 3.0
+        score = 84 + int(round((gen - 2.0) * 5))
+        if "mini" in low:
+            score -= 4
+    elif "coder" in low or "deepseek-r1" in low or "qwq" in low:
+        score = 80
+
+    return max(40, min(125, score))
 
 
 def assess_task_complexity(goal: str, reference: str = "", *, override: str = "auto") -> dict:
@@ -457,13 +537,17 @@ def collect_model_pool(
     for acc in chosen_accounts:
         cached = cache.get(acc.id)
         if cached:
-            for spec in cached:
+            ordered_specs = sorted(
+                cached,
+                key=lambda sp: (-dynamic_model_score(sp.id, "Manager"), sp.id),
+            )
+            for spec in ordered_specs:
                 fam = infer_model_family(spec.id, acc.kind)
                 eff = acc.default_effort if acc.default_effort != "default" else (spec.efforts[0] if spec.efforts else "default")
                 if policy is not None and acc.kind is not ProviderKind.MOCK:
                     if not policy.allows(family=fam, model_id=spec.id, effort=eff):
                         # If the slug itself has no baked-in tier suffix, try clamping effort to highest allowed
-                        if not any(spec.id.lower().endswith(s) for s in ("-low", "-medium", "-high", "-xhigh")):
+                        if not any(spec.id.lower().endswith(s) for s in ("-low", "-medium", "-high", "-xhigh", "-max", "-ultra")):
                             clamped = policy.clamp_effort(eff, family=fam, model_id=spec.id)
                             if policy.allows(family=fam, model_id=spec.id, effort=clamped):
                                 eff = clamped
@@ -525,10 +609,17 @@ def score_candidate(
 ) -> int:
     low = cand.model.lower()
     base = 55
+    matched = False
     for needle, pts, _ in _ROLE_BONUSES.get(role, ()):
         if needle in low:
             base = max(base, pts)
+            matched = True
             break
+    dyn = dynamic_model_score(cand.model, role)
+    if matched:
+        base = max(base, dyn)
+    elif not (low.endswith(("-medium", "-low")) and dyn <= 95):
+        base = max(base, dyn)
     # Prefer subscription CLI / free tier / local over paid API when comparable
     if cand.billing_mode in (BillingMode.SUBSCRIPTION_CLI, BillingMode.LOCAL_ZERO_COST, BillingMode.FREE_TIER):
         base += 6
@@ -547,22 +638,22 @@ def score_candidate(
                 base += 24
             elif eff == "medium":
                 base += 8
-            elif eff == "xhigh" or "opus" in low:
+            elif eff in ("xhigh", "max", "ultra") or "opus" in low:
                 base -= 22
             elif eff == "high":
                 base -= 10
         elif target_effort == "medium":
             if eff == "medium" or any(k in low for k in ("-medium", "sonnet", "gpt-6.1-sol", "gpt-6-sol", "carbon-medium")):
                 base += 12
-            elif eff == "xhigh":
+            elif eff in ("xhigh", "max", "ultra"):
                 base -= 10
         elif target_effort == "high":
             if eff == "high":
                 base += 8
             elif eff == "low":
                 base -= 14
-        elif target_effort == "xhigh":
-            if eff == "xhigh" or "opus" in low or "gpt-6.2" in low:
+        elif target_effort in ("xhigh", "max", "ultra"):
+            if eff in ("xhigh", "max", "ultra") or "opus" in low or dynamic_model_score(cand.model, role) >= 96:
                 base += 12
             elif eff == "high":
                 base += 6

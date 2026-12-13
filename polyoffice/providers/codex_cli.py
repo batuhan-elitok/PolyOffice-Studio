@@ -36,8 +36,6 @@ FALLBACK_MODELS = (
     ("gpt-6.2-astra", ("high", "medium", "low", "xhigh")),
     ("gpt-6.1-terra", ("high", "medium", "low")),
     ("gpt-6-sol", ("high", "medium", "low")),
-    ("gpt-5.4", ("high", "medium", "low", "xhigh")),
-    ("gpt-5.3-codex", ("high", "medium", "low", "xhigh")),
     ("default", ("default",)),
 )
 
@@ -86,6 +84,14 @@ class CodexCliAdapter:
         self._runner = runner
         self._metadata_fn = metadata_fn
         self._meta_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+
+    def invalidate_cache(self, profile: AccountProfile | None = None) -> None:
+        if profile is None:
+            self._meta_cache.clear()
+            return
+        pdir = str(getattr(profile, "profile_dir", "") or "").strip()
+        for key in [k for k in self._meta_cache if k[1] == pdir]:
+            self._meta_cache.pop(key, None)
 
     def _command(self, profile: AccountProfile) -> list[str]:
         cmd = resolve_cli_command(self.kind, profile.cli_path)
@@ -170,14 +176,14 @@ class CodexCliAdapter:
                 diagnostics={"stages": diag, "meta_error": type(exc).__name__},
             )
 
-    def list_models(self, profile: AccountProfile, secret: str | None = None) -> list[ModelSpec]:
+    def list_models(self, profile: AccountProfile, secret: str | None = None, *, force: bool = False) -> list[ModelSpec]:
         cmd = resolve_cli_command(self.kind, profile.cli_path)
         if cmd:
             try:
-                meta = self._call_metadata(cmd[0], profile, use_cache=True)
+                meta = self._call_metadata(cmd[0], profile, use_cache=not force)
                 catalog = meta.get("catalog") or {}
                 if catalog:
-                    pref_order = ("high", "medium", "xhigh", "low", "default")
+                    pref_order = ("high", "medium", "xhigh", "low", "max", "ultra", "default")
                     models = []
                     for mid, efforts in sorted(catalog.items()):
                         eff_list = list(efforts) if efforts else ["default"]
