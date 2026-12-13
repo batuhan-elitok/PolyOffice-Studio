@@ -48,7 +48,7 @@ from .providers.base import (
 from .providers.registry import ProviderRegistry
 from .safe_cmd_tool import run_bounded_argv, run_developer_command, run_git_readonly, validate_safe_command
 from .second_brain import BRAIN_FENCE_NOTICE, SecondBrain
-from .web_fetch_tool import download_public_file, fetch_web_page
+from .web_fetch_tool import DEFAULT_FETCH_TIMEOUT, download_public_file, fetch_web_page, search_web_public
 
 _MUTATING_TOOLS = frozenset({
     "ws_write", "ws_edit", "ws_mkdir", "ws_delete",
@@ -59,6 +59,7 @@ _READ_ONLY_BATCH_TOOLS = frozenset({
     "fs_roots", "fs_list", "fs_search", "fs_read",
     "git_status", "git_diff", "git_log",
     "brain_search", "brain_read",
+    "web_fetch", "web_search",
     "mcp_list_tools",
 })
 # Subscription CLIs that support stateful conversation resume (--conversation / resume / -r / --resume)
@@ -293,6 +294,17 @@ def _compact_tool_result_for_llm(tool_name: str, tool_res: dict) -> dict:
         out = {k: v for k, v in tool_res.items() if k != "hits"}
         out["hits"] = compact_hits
         return out
+    if t == "web_fetch" and isinstance(tool_res.get("text"), str):
+        compact_web = {
+            "ok": bool(tool_res.get("ok", True)),
+            "url": tool_res.get("url", ""),
+            "status": tool_res.get("status", 200),
+            "title": tool_res.get("title", ""),
+            "text": _truncate_utf8(tool_res.get("text", ""), 5_500),
+        }
+        if tool_res.get("truncated") or _utf8_len(tool_res.get("text", "")) > 5_500:
+            compact_web["truncated"] = True
+        return compact_web
     return dict(tool_res)
 
 
@@ -774,7 +786,8 @@ class AgentToolRegistry:
                 else ""
             )
             web_line_en = (
-                '18. `web_fetch` — args: `{"url":"https://..."}` — Read-only SSRF-protected web page text reader (public HTTP/HTTPS only).\n'
+                '18a. `web_search` — args: `{"query":"<keywords>","max_results":8}` — Fast SSRF-protected web/news search returning structured titles, direct URLs & snippets.\n'
+                '18. `web_fetch` — args: `{"url":"https://..."}` — Fast read-only SSRF-protected web page text reader (8s hard deadline, parallel-safe).\n'
                 + (
                     '18b. `web_download` — args: `{"url":"https://...","path":"downloads/file.ext"}` — Download a public HTTP/HTTPS file into the active project workspace or allowed PC path (SSRF-protected, SHA-256 verified).\n'
                     if not read_only_tools
@@ -834,8 +847,9 @@ class AgentToolRegistry:
                 + scope_en
                 + f"Active Project: {project}\n\n"
                 + "Engineering & Evidence Rules:\n"
-                f"- BATCH independent read/search calls (up to {MAX_TOOLS_PER_TURN} `<<<TOOL_CALL>>>` blocks in one turn) instead of burning one turn per file!\n"
-                "- Prefer `ws_list`/`ws_search`/`ws_read` and `fs_list`/`fs_search`/`fs_read` for inspection; use `cmd_run` for tests, builds, or syntax checks.\n"
+                f"- BATCH independent read/search/web calls (up to {MAX_TOOLS_PER_TURN} `<<<TOOL_CALL>>>` blocks in one turn) instead of burning one turn per item!\n"
+                + ("- For web research: start with 1–2 `web_search` calls, then `web_fetch` ONLY the 3–6 most relevant verified URLs in parallel (do NOT crawl 15–30 speculative URLs; report unreachable/timed-out sites concisely).\n" if allow_web else "")
+                + "- Prefer `ws_list`/`ws_search`/`ws_read` and `fs_list`/`fs_search`/`fs_read` for inspection; use `cmd_run` for tests, builds, or syntax checks.\n"
                 "- NEVER report a bug or security issue (`shell=True`, `0.0.0.0`, XSS, SQLi) from a raw keyword count alone; read exact surrounding lines first.\n"
                 "- After editing code, run `cmd_run` (if enabled) to verify changes actually pass. Always read existing files before editing.\n"
                 "- When finished, reply WITHOUT `<<<TOOL_CALL>>>` in crisp, verified English Markdown citing exact `file:line` evidence."
@@ -867,7 +881,8 @@ class AgentToolRegistry:
             else ""
         )
         web_line_tr = (
-            '18. `web_fetch` — args: `{"url":"https://..."}` — Salt-okunur, SSRF korumalı web sayfası metin okuyucu (yalnızca genel HTTP/HTTPS).\n'
+            '18a. `web_search` — args: `{"query":"<anahtar kelimeler>","max_results":8}` — Hızlı, SSRF korumalı web/haber araması (başlık, doğrudan URL ve kısa özet döndürür).\n'
+            '18. `web_fetch` — args: `{"url":"https://..."}` — Salt-okunur, SSRF korumalı hızlı web sayfası okuyucu (8sn tavan, paralel çalışır).\n'
             + (
                 '18b. `web_download` — args: `{"url":"https://...","path":"downloads/dosya.ext"}` — Genel HTTP/HTTPS dosyasını aktif projeye veya izinli PC yoluna indir (SSRF korumalı, SHA-256 doğrulamalı).\n'
                 if not read_only_tools
@@ -927,8 +942,9 @@ class AgentToolRegistry:
             + scope_tr
             + f"Aktif Proje: {project}\n\n"
             + "Mühendislik ve Doğrulama Kuralları:\n"
-            f"- Bağımsız okuma/arama çağrılarını tek seferde TOPLU gönder (en fazla {MAX_TOOLS_PER_TURN} `<<<TOOL_CALL>>>` bloğu).\n"
-            "- Kod incelemede `ws_list`/`ws_search`/`ws_read` (veya `fs_*`) kullan; test/derleme/sözdizimi için `cmd_run` çalıştır.\n"
+            f"- Bağımsız okuma/arama/web çağrılarını tek seferde TOPLU gönder (en fazla {MAX_TOOLS_PER_TURN} `<<<TOOL_CALL>>>` bloğu).\n"
+            + ("- Web araştırmasında önce 1–2 `web_search` çağrısıyla güncel sonuç ve gerçek URL'leri bul; ardından YALNIZCA en ilgili 3–6 sayfayı paralel `web_fetch` ile oku (15–30 tahminî site gezme; açılmayan/zaman aşımına uğrayan siteleri kısa erişim notuyla geç).\n" if allow_web else "")
+            + "- Kod incelemede `ws_list`/`ws_search`/`ws_read` (veya `fs_*`) kullan; test/derleme/sözdizimi için `cmd_run` çalıştır.\n"
             "- Ham anahtar kelime sayısıyla (`shell=True`, `0.0.0.0`, XSS, SQL enjeksiyonu) hata raporlama; önce ilgili satırları okuyup doğrula.\n"
             "- Kod düzenledikten sonra izinliyse `cmd_run` ile test et. Mevcut dosyayı düzenlemeden önce mutlaka oku.\n"
             "- Görev tamamlandığında `<<<TOOL_CALL>>>` OLMADAN, `dosya:satır` kanıtlarıyla net Türkçe Markdown yanıt ver."
@@ -1390,6 +1406,29 @@ class AgentToolRegistry:
                 cnt = len(res["stdout"].splitlines()) if res["stdout"] else 0
                 return res["ok"], res, f"Git geçmişi ({cwd_dir.name}): {cnt} commit"
 
+            if t == "web_search":
+                q_str = str(a.get("query") or a.get("q") or "").strip()
+                if no_net_tools or not allow_web:
+                    reason = f"network_mode={eff_net}" if no_net_tools else "allow_web=False"
+                    self.pc_fs._log_audit("web_search", q_str[:200], "denied", reason, run_id=run_id, model=model)
+                    err_msg = (
+                        "✈ Çevrimdışı Mod (0 İnternet) açık; web araması engellendi."
+                        if eff_net == "offline"
+                        else "🪫 İnternet Limit Modu (0 İndirme) açık; web araması engellendi."
+                        if no_net_tools
+                        else "Web erişimi bu görevde kapalı. Composer Ayarları'ndan '🌐 Web' iznini açın."
+                    )
+                    return False, {"error": err_msg}, f"Engellendi: {err_msg}"
+                res = search_web_public(
+                    q_str,
+                    max_results=int(a.get("max_results") or 8),
+                    timeout=int(a.get("timeout") or DEFAULT_FETCH_TIMEOUT),
+                    language=str(a.get("language") or "tr"),
+                    cancel_event=cancel_event,
+                )
+                self.pc_fs._log_audit("web_search", q_str[:200], "ok", f"{res['count']} sonuc", run_id=run_id, model=model)
+                return True, res, f"Web araması: '{q_str[:48]}' ({res['count']} sonuç)"
+
             if t == "web_fetch":
                 url = str(a.get("url") or "").strip()
                 if no_net_tools or not allow_web:
@@ -1403,7 +1442,11 @@ class AgentToolRegistry:
                         else "Web erişimi bu görevde kapalı. Composer Ayarları'ndan '🌐 Web' iznini açın."
                     )
                     return False, {"error": err_msg}, f"Engellendi: {err_msg}"
-                res = fetch_web_page(url, timeout=int(a.get("timeout") or 12))
+                res = fetch_web_page(
+                    url,
+                    timeout=int(a.get("timeout") or DEFAULT_FETCH_TIMEOUT),
+                    cancel_event=cancel_event,
+                )
                 self.pc_fs._log_audit("web_fetch", res["url"][:200], "ok", f"{res['bytes']} B", run_id=run_id, model=model)
                 return True, res, f"Web okundu: {res['title'] or res['url'][:60]} ({res['bytes']} B)"
 
@@ -2282,8 +2325,20 @@ class UniversalAgentRunner:
                     per_tool_cap = 10_000
                 else:
                     per_tool_cap = 7_500
+                if tool_name.lower() == "web_fetch":
+                    per_tool_cap = min(per_tool_cap, 6_000)
                 serialized_res = _serialize_tool_result_for_llm(tool_name, tool_res, per_tool_cap)
                 nudge = ""
+                if tool_name.lower() == "web_fetch":
+                    total_web_fetches = sum(1 for s in steps_trace if str(s.get("tool") or "").lower() == "web_fetch")
+                    if total_web_fetches >= 8 and item is executed_results[-1][0]:
+                        nudge += (
+                            "\nℹ VERİMLİLİK NOTU: Bu görevde zaten 8+ web sayfası tarandı. "
+                            "Daha fazla tahminî URL açmak yerine elindeki doğrulanmış bulgularla artık net ve eksiksiz nihai yanıtını oluştur."
+                            if not is_en
+                            else "\nℹ EFFICIENCY NOTE: 8+ web pages have already been fetched in this run. "
+                            "Synthesize your verified findings into the final answer now instead of crawling more speculative URLs."
+                        )
                 if not ok:
                     fail_sig = (tool_name.lower(), args_preview)
                     if fail_sig == last_failed_sig:
