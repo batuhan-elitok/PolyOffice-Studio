@@ -1342,9 +1342,10 @@ class SecondBrain:
             (self.vault_dir / folder).mkdir(parents=True, exist_ok=True)
         self.db_path = self.vault_dir / "index.sqlite"
         self._lock = threading.RLock()
-        self.db = sqlite3.connect(self.db_path, check_same_thread=False)
+        self.db = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         with self._lock:
+            self.db.execute("PRAGMA busy_timeout=5000")
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA foreign_keys=ON")
             self.db.execute("PRAGMA synchronous=NORMAL")
