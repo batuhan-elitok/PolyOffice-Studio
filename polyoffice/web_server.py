@@ -2373,6 +2373,299 @@ class StudioBackend:
         self.sse.publish("chats_updated", {"project": chat["project"], "deleted": chat["id"]})
         return {"deleted": chat["id"], "chats": remaining}
 
+    def fork_chat(self, chat_id: str, body: dict) -> dict:
+        proj = self._ensure_project_exists(body.get("project") or "") if body.get("project") else None
+        up_to = str(body.get("up_to_message_id") or "").strip() or None
+        inc_target = bool(body.get("include_target", True))
+        custom_title = str(body.get("title") or "").strip() or None
+        forked = self.memory.fork_chat(
+            chat_id,
+            project=proj,
+            up_to_message_id=up_to,
+            include_target=inc_target,
+            title=custom_title,
+        )
+        all_chats = self.memory.list_chats(forked["project"])
+        self.sse.publish("chats_updated", {"project": forked["project"], "forked": forked["id"]})
+        return {"chat": forked, "chats": all_chats}
+
+    def export_chat_md(self, chat_id: str, project: str | None = None) -> tuple[str, str]:
+        proj = self._ensure_project_exists(project) if project else None
+        return self.memory.export_chat_markdown(chat_id, project=proj)
+
+    def unified_search(
+        self,
+        query: str,
+        *,
+        project: str = "",
+        allowed_projects: frozenset[str] | None = None,
+        limit: int = 24,
+    ) -> dict:
+        """Fast Ctrl+K local search across projects, chats, Second Brain notes, skills, and workspace files."""
+        q = str(query or "").strip()
+        q_low = q.lower()
+        cap_each = max(3, min(12, int(limit or 24) // 2))
+        proj_clean = str(project or "").strip()
+        if allowed_projects is not None and proj_clean and proj_clean not in allowed_projects:
+            raise PermissionError("Bu cihaz oturumu belirtilen projede arama yetkisine sahip değil.")
+
+        # 1) Projects
+        all_projs = self.office_actor.call(lambda o: o.projects())
+        proj_hits = []
+        for p in all_projs:
+            nm = str(p.get("name") or "")
+            if allowed_projects is not None and nm not in allowed_projects:
+                continue
+            if not q_low or q_low in nm.lower():
+                proj_hits.append({"name": nm, "autonomy": p.get("autonomy", 2)})
+                if len(proj_hits) >= 6:
+                    break
+
+        # 2) Chats & message snippets
+        chat_hits = (
+            self.memory.search_chats(q, project=proj_clean or None, allowed_projects=allowed_projects, limit=cap_each)
+            if q
+            else []
+        )
+
+        # 3) Second Brain notes (respects scope & project isolation!)
+        brain_hits = []
+        if q:
+            b_proj = proj_clean or (sorted(allowed_projects)[0] if allowed_projects else None)
+            for n in self.brain.list_notes(project=b_proj, query=q, limit=cap_each):
+                n_proj = str(n.get("project") or "").strip()
+                if allowed_projects is not None and n_proj and n_proj not in allowed_projects:
+                    continue
+                brain_hits.append(
+                    {
+                        "id": n["id"],
+                        "slug": n.get("slug", ""),
+                        "title": n.get("title", ""),
+                        "scope": n.get("scope", "global"),
+                        "project": n_proj,
+                        "para": n.get("para", "resources"),
+                        "snippet": str(n.get("excerpt") or n.get("summary") or "")[:140],
+                    }
+                )
+
+        # 4) Approved skills
+        skill_hits = []
+        if q:
+            for s in self.list_skills():
+                if s.get("status") != "approved":
+                    continue
+                blob = f"{s.get('name', '')} {s.get('description', '')} {s.get('category', '')}".lower()
+                if q_low in blob:
+                    skill_hits.append(
+                        {
+                            "id": s["id"],
+                            "name": s["name"],
+                            "category": s.get("category", "custom"),
+                            "description": str(s.get("description") or "")[:120],
+                        }
+                    )
+                    if len(skill_hits) >= 6:
+                        break
+
+        # 5) Active project workspace files
+        file_hits = []
+        if q and proj_clean:
+            try:
+                for rel_p, is_dir in self.workspace.entries(proj_clean):
+                    if is_dir:
+                        continue
+                    if q_low in str(rel_p).lower():
+                        file_hits.append({"project": proj_clean, "path": str(rel_p)})
+                        if len(file_hits) >= 8:
+                            break
+            except Exception:
+                pass
+
+        return {
+            "query": q,
+            "project": proj_clean,
+            "projects": proj_hits,
+            "chats": chat_hits,
+            "brain": brain_hits,
+            "skills": skill_hits,
+            "files": file_hits,
+        }
+
+    def run_model_compare(self, body: dict) -> dict:
+        """Run two AI models side-by-side in parallel on the exact same prompt & shared context."""
+        proj = self._ensure_project_exists(body.get("project") or "")
+        prompt = str(body.get("prompt") or "").strip()
+        if not prompt:
+            raise ValueError("Karşılaştırılacak soru/görev boş olamaz.")
+        if len(prompt) > 24_000:
+            raise ValueError("Karşılaştırma metni çok uzun (maks 24.000 karakter).")
+        reject_credentials(prompt)
+
+        left_spec = body.get("left") if isinstance(body.get("left"), dict) else {}
+        right_spec = body.get("right") if isinstance(body.get("right"), dict) else {}
+        allow_paid = bool(body.get("allow_paid_api", False))
+        use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(prompt)
+        tok_prof = resolve_token_profile(str(body.get("token_mode") or "default"), prompt=prompt)
+        policy = self.policy_store.load()
+        net_mode = str(body.get("network_mode") or policy.network_mode or "default").strip().lower()
+        accounts = {a.id: a for a in self.all_accounts()}
+
+        # Build shared Second Brain + Memory context ONCE so both models get an identical fair test
+        ctx_parts = [f"### Aktif Proje: {proj}"]
+        if use_brain and tok_prof["brain_notes"] > 0 and tok_prof["brain_bytes"] > 0:
+            b_ctx, _ = self.brain.retrieve_context(
+                prompt,
+                project=proj,
+                max_notes=tok_prof["brain_notes"],
+                max_bytes=tok_prof["brain_bytes"],
+            )
+            if b_ctx:
+                ctx_parts.append(b_ctx)
+        if tok_prof["mem_bytes"] > 0:
+            m_ctx, _ = self.memory.build_context_block(
+                proj,
+                max_memory_bytes=tok_prof["mem_bytes"],
+                max_history_turns=0,
+                max_history_bytes=0,
+            )
+            if m_ctx:
+                ctx_parts.append(m_ctx)
+        shared_ctx = "\n\n".join(ctx_parts)
+        instruction = (
+            "Sen PolyOffice Studio yan-yana model karşılaştırma oturumundaki bir yapay zeka asistanısın. "
+            "Verilen proje bağlamına sadık kalarak doğrudan, net ve yüksek kaliteli yanıt üret.\n\n"
+            + MEMORY_FENCE_NOTICE
+            + (f"\n{BRAIN_FENCE_NOTICE}" if use_brain else "")
+        )
+
+        def _validate_side(side: dict, label: str) -> tuple[AccountProfile, str, str]:
+            aid = str(side.get("account_id") or "mock-local").strip()
+            mid = str(side.get("model") or "mock-pro").strip()
+            eff = str(side.get("effort") or tok_prof["effort"] or "medium").strip() or "medium"
+            acc = accounts.get(aid)
+            if not acc:
+                raise ValueError(f"{label} için seçilen hesap bulunamadı: {aid}")
+            if acc.kind is not ProviderKind.MOCK:
+                if not self.enabled:
+                    raise ValueError(f"{label} test modunda yalnız Mock sağlayıcı çalışır.")
+                if net_mode == "offline" and acc.billing_mode is not BillingMode.LOCAL_ZERO_COST:
+                    raise ValueError(f"{label}: Çevrimdışı (0 İnternet) modda yalnızca yerel modeller kullanılabilir.")
+                if acc.is_paid_api and not allow_paid:
+                    raise ValueError(f"{label} ({acc.label}) ücretli API hesabı; devam için API izni gerekir.")
+                fam = infer_model_family(mid, acc.kind)
+                if not policy.allows(family=fam, model_id=mid, effort=eff):
+                    raise ValueError(f"{label} ({mid}) mevcut Model Politikası kurallarına göre kapalı.")
+            return acc, mid, eff
+
+        l_acc, l_mod, l_eff = _validate_side(left_spec, "Sol Model")
+        r_acc, r_mod, r_eff = _validate_side(right_spec, "Sağ Model")
+        cmp_id = "cmp-" + str(uuid4())[:10]
+
+        def _run_side(side_key: str, acc: AccountProfile, mid: str, eff: str) -> dict:
+            t0 = time.monotonic()
+            consent = ExecutionConsent(
+                allowed_accounts=frozenset({acc.id}),
+                allow_paid_api=bool(acc.is_paid_api and allow_paid),
+                allow_native_cli_tools=False,
+                max_calls=2,
+                expires_at=time.time() + 180,
+                confirmed_by_user=True,
+            )
+            req = TurnRequest(
+                account_id=acc.id,
+                model=mid,
+                effort=eff,
+                instruction=instruction,
+                prompt=f"{shared_ctx}\n\n---\n\n{prompt}",
+                max_output_tokens=tok_prof["chat_max_output"],
+                timeout_seconds=120,
+            )
+            try:
+                res = self.registry.execute_turn(
+                    request=req,
+                    consent=consent,
+                    job_id=f"{cmp_id}-{side_key}",
+                )
+                return {
+                    "ok": True,
+                    "side": side_key,
+                    "account_id": acc.id,
+                    "account_label": acc.label,
+                    "billing_mode": acc.billing_mode.value,
+                    "model": res.model or mid,
+                    "effort": eff,
+                    "text": res.text or "",
+                    "usage": dict(res.usage or {}),
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                    "error": "",
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "side": side_key,
+                    "account_id": acc.id,
+                    "account_label": acc.label,
+                    "billing_mode": acc.billing_mode.value,
+                    "model": mid,
+                    "effort": eff,
+                    "text": "",
+                    "usage": {},
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                    "error": str(exc)[:300],
+                }
+
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="polyoffice-cmp") as pool:
+            f_left = pool.submit(_run_side, "left", l_acc, l_mod, l_eff)
+            f_right = pool.submit(_run_side, "right", r_acc, r_mod, r_eff)
+            left_res = f_left.result()
+            right_res = f_right.result()
+
+        return {
+            "compare_id": cmp_id,
+            "project": proj,
+            "prompt": prompt,
+            "left": left_res,
+            "right": right_res,
+        }
+
+    def adopt_compare_result(self, chat_id: str, body: dict) -> dict:
+        """Persist a chosen Compare Arena winner (user prompt + winning reply) into an active chat."""
+        proj = self._ensure_project_exists(body.get("project") or "") if body.get("project") else None
+        chat = self.memory.get_chat(chat_id, project=proj)
+        prompt = str(body.get("prompt") or "").strip()
+        answer = str(body.get("answer") or "").strip()
+        if not prompt or not answer:
+            raise ValueError("Sohbete eklenecek soru ve seçilen yanıt boş olamaz.")
+        u_msg = self.memory.add_message(
+            chat["id"],
+            project=chat["project"],
+            role="user",
+            content=prompt,
+            mode="chat",
+        )
+        a_msg = self.memory.add_message(
+            chat["id"],
+            project=chat["project"],
+            role="assistant",
+            content=answer,
+            mode="chat",
+            account_id=str(body.get("account_id") or "")[:80],
+            account_label=str(body.get("account_label") or "")[:120],
+            model=str(body.get("model") or "AI")[:100],
+            effort=str(body.get("effort") or "default")[:24],
+            usage=body.get("usage") if isinstance(body.get("usage"), dict) else {},
+            meta={
+                "adopted_from_compare": True,
+                "winner_side": str(body.get("winner_side") or ""),
+                "compared_with": str(body.get("compared_with") or "")[:120],
+                "billing_mode": str(body.get("billing_mode") or ""),
+                "duration_ms": int(body.get("duration_ms") or 0),
+            },
+            auto_title=False,
+        )
+        self.sse.publish("chats_updated", {"project": chat["project"], "chat_id": chat["id"]})
+        return {"chat": self.memory.get_chat(chat["id"], project=chat["project"]), "user_message": u_msg, "assistant_message": a_msg}
+
     def stop_chat_turn(self, chat_id: str) -> dict:
         with self._lock:
             ev = self.chat_cancels.get(chat_id)
@@ -5567,12 +5860,49 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                         return
                     self._send_json(backend.analytics(proj))
                     return
+                if path == "/api/compare":
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(body.get("project")):
+                        self._send_error_json("Bu cihaz oturumu belirtilen projede karşılaştırma çalıştıramaz.", 403)
+                        return
+                    self._send_json(backend.run_model_compare(body))
+                    return
+
                 if path == "/api/chats":
                     proj = (query.get("project") or [""])[0]
                     if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj):
                         self._send_error_json("Bu cihaz oturumu belirtilen projeye erişim yetkisine sahip değil.", 403)
                         return
                     self._send_json({"project": proj, "chats": backend.list_chats(proj)})
+                    return
+                if path == "/api/search":
+                    q_s = (query.get("q") or [""])[0]
+                    proj_s = (query.get("project") or [""])[0]
+                    lim_s = int((query.get("limit") or ["24"])[0]) if (query.get("limit") or ["24"])[0].isdigit() else 24
+                    allowed_s = self._lan_allowed_projects()
+                    if allowed_s is not None and proj_s and proj_s not in allowed_s:
+                        self._send_error_json("Bu cihaz oturumu belirtilen projede arama yapamaz.", 403)
+                        return
+                    self._send_json(
+                        backend.unified_search(q_s, project=proj_s, allowed_projects=allowed_s, limit=lim_s)
+                    )
+                    return
+                if path.startswith("/api/chats/") and path.endswith("/export"):
+                    cid = urllib.parse.unquote(path[len("/api/chats/") : -len("/export")])
+                    proj = (query.get("project") or [None])[0]
+                    chat_chk = backend.memory.get_chat(cid, project=proj, limit=1)
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(chat_chk.get("project")):
+                        self._send_error_json("Bu cihaz oturumu bu sohbeti dışa aktaramaz.", 403)
+                        return
+                    md_text, fname = backend.export_chat_md(cid, project=chat_chk.get("project"))
+                    if (query.get("json") or ["0"])[0] in ("1", "true"):
+                        self._send_json({"filename": fname, "markdown": md_text})
+                        return
+                    raw_md = md_text.encode("utf-8")
+                    self.send_response(200)
+                    self._send_common_headers("text/markdown; charset=utf-8", len(raw_md))
+                    self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                    self.end_headers()
+                    self.wfile.write(raw_md)
                     return
                 if path.startswith("/api/chats/"):
                     cid = urllib.parse.unquote(path[len("/api/chats/"):])
@@ -6093,6 +6423,13 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                     self._send_json({"cleared": True})
                     return
 
+                if path == "/api/compare":
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(body.get("project")):
+                        self._send_error_json("Bu cihaz oturumu belirtilen projede karşılaştırma çalıştıramaz.", 403)
+                        return
+                    self._send_json(backend.run_model_compare(body))
+                    return
+
                 if path == "/api/chats":
                     if self._lan_allowed_projects() is not None and not self._lan_project_ok(body.get("project")):
                         self._send_error_json("Bu cihaz oturumu belirtilen projede sohbet oluşturamaz.", 403)
@@ -6143,6 +6480,26 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                             self._send_error_json("Bu cihaz oturumu bu sohbetin projesini yönetemez.", 403)
                             return
                     self._send_json(backend.stop_chat_turn(cid))
+                    return
+
+                if path.startswith("/api/chats/") and path.endswith("/fork"):
+                    cid = urllib.parse.unquote(path[len("/api/chats/") : -len("/fork")])
+                    if self._lan_allowed_projects() is not None:
+                        ch_check = backend.memory.get_chat(cid, limit=1)
+                        if not self._lan_project_ok(ch_check.get("project")):
+                            self._send_error_json("Bu cihaz oturumu bu sohbeti dallandıramaz.", 403)
+                            return
+                    self._send_json(backend.fork_chat(cid, body))
+                    return
+
+                if path.startswith("/api/chats/") and path.endswith("/adopt-compare"):
+                    cid = urllib.parse.unquote(path[len("/api/chats/") : -len("/adopt-compare")])
+                    if self._lan_allowed_projects() is not None:
+                        ch_check = backend.memory.get_chat(cid, limit=1)
+                        if not self._lan_project_ok(ch_check.get("project")):
+                            self._send_error_json("Bu cihaz oturumu bu sohbete karşılaştırma sonucu ekleyemez.", 403)
+                            return
+                    self._send_json(backend.adopt_compare_result(cid, body))
                     return
 
                 if path.startswith("/api/chats/") and path.endswith("/update"):
@@ -6459,6 +6816,36 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                             "model_pool": backend.serialize_model_pool(),
                         }
                     )
+                    return
+                if path == "/api/search":
+                    q_s = (query.get("q") or [""])[0]
+                    proj_s = (query.get("project") or [""])[0]
+                    lim_s = int((query.get("limit") or ["24"])[0]) if (query.get("limit") or ["24"])[0].isdigit() else 24
+                    allowed_s = self._lan_allowed_projects()
+                    if allowed_s is not None and proj_s and proj_s not in allowed_s:
+                        self._send_error_json("Bu cihaz oturumu belirtilen projede arama yapamaz.", 403)
+                        return
+                    self._send_json(
+                        backend.unified_search(q_s, project=proj_s, allowed_projects=allowed_s, limit=lim_s)
+                    )
+                    return
+                if path.startswith("/api/chats/") and path.endswith("/export"):
+                    cid = urllib.parse.unquote(path[len("/api/chats/") : -len("/export")])
+                    proj = (query.get("project") or [None])[0]
+                    chat_chk = backend.memory.get_chat(cid, project=proj, limit=1)
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(chat_chk.get("project")):
+                        self._send_error_json("Bu cihaz oturumu bu sohbeti dışa aktaramaz.", 403)
+                        return
+                    md_text, fname = backend.export_chat_md(cid, project=chat_chk.get("project"))
+                    if (query.get("json") or ["0"])[0] in ("1", "true"):
+                        self._send_json({"filename": fname, "markdown": md_text})
+                        return
+                    raw_md = md_text.encode("utf-8")
+                    self.send_response(200)
+                    self._send_common_headers("text/markdown; charset=utf-8", len(raw_md))
+                    self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                    self.end_headers()
+                    self.wfile.write(raw_md)
                     return
                 if path.startswith("/api/chats/"):
                     cid = urllib.parse.unquote(path[len("/api/chats/"):])

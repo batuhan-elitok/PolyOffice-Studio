@@ -33,6 +33,7 @@ jobs:
         run: |
           node --check polyoffice/web_ui/i18n.js
           node --check polyoffice/web_ui/markdown.js
+          node --check polyoffice/web_ui/palette.js
           node --check polyoffice/web_ui/app.js
 
       - name: Compile-check all Python modules

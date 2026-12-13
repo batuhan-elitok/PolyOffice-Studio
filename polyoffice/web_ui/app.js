@@ -3976,6 +3976,8 @@
               </div>
               <div class="chat-turn-actions">
                 ${jobCtrlHeaderHtml}
+                <button type="button" class="copy-out-btn" data-regen-msg="${esc(m.id)}" title="${isEnMsg ? 'Regenerate with currently selected model' : 'Şu an seçili modelle yeniden üret'}">↻ ${isEnMsg ? 'Retry' : 'Tekrar'}</button>
+                <button type="button" class="copy-out-btn" data-fork-msg="${esc(m.id)}" title="${isEnMsg ? 'Fork chat from this turn into a new branch' : 'Sohbeti bu adımdan yeni bir dala ayır (Fork)'}">⑂ ${isEnMsg ? 'Fork' : 'Dal'}</button>
                 <button type="button" class="copy-out-btn" data-brain-msg="${esc(m.id)}">${esc(t('turn.distill'))}</button>
                 <button type="button" class="copy-out-btn" data-pin-msg="${esc(m.id)}">${esc(t('turn.pin'))}</button>
                 <button type="button" class="copy-out-btn" data-copy-msg="${esc(m.id)}">${esc(t('turn.copy'))}</button>
@@ -4128,6 +4130,51 @@
     });
     list.querySelectorAll('[data-copy-msg]').forEach((btn) => {
       btn.onclick = () => copyPlainText(rawByMsg[btn.dataset.copyMsg] || '', btn);
+    });
+    list.querySelectorAll('[data-regen-msg]').forEach((btn) => {
+      btn.onclick = async () => {
+        const mid = btn.dataset.regenMsg;
+        const mIdx = msgs.findIndex((x) => x.id === mid);
+        let prevUser = null;
+        for (let k = mIdx - 1; k >= 0; k -= 1) {
+          if (msgs[k]?.role === 'user' && String(msgs[k].content || '').trim()) {
+            prevUser = msgs[k];
+            break;
+          }
+        }
+        if (!prevUser) {
+          toast(curLang() === 'en' ? 'No preceding user prompt found.' : 'Yeniden üretilecek önceki kullanıcı mesajı bulunamadı.', 'warn');
+          return;
+        }
+        $('goalInput').value = prevUser.content;
+        autoSizeGoalInput();
+        setWorkMode('chat', { persist: false });
+        await sendDirectChat();
+      };
+    });
+    list.querySelectorAll('[data-fork-msg]').forEach((btn) => {
+      btn.onclick = async () => {
+        if (!chat?.id) return;
+        const mid = btn.dataset.forkMsg;
+        const isEn = curLang() === 'en';
+        try {
+          const res = await api(`/api/chats/${encodeURIComponent(chat.id)}/fork`, {
+            method: 'POST',
+            body: { project: state.project, up_to_message_id: mid, include_target: true },
+          });
+          if (res.chats) state.chats = res.chats;
+          if (res.chat) {
+            state.activeChat = res.chat;
+            state.activeChatId = res.chat.id;
+            renderChatList();
+            renderChatThread();
+            syncActiveChatHeader();
+            toast(isEn ? `⑂ Forked into "${res.chat.title}"` : `⑂ Yeni sohbet dalı açıldı: "${res.chat.title}"`, 'ok', 3200);
+          }
+        } catch (err) {
+          toast(err.message || 'Dallandırma başarısız oldu.', 'err');
+        }
+      };
     });
     list.querySelectorAll('[data-brain-msg]').forEach((btn) => {
       btn.onclick = () => {
@@ -8380,6 +8427,140 @@
         if (state.activeChat) openRenameChatModal(state.activeChat);
       };
     }
+    if ($('btnExportActiveChat')) {
+      $('btnExportActiveChat').onclick = async () => {
+        if (!state.activeChatId) return;
+        try {
+          const res = await api(`/api/chats/${encodeURIComponent(state.activeChatId)}/export?project=${encodeURIComponent(state.project || '')}&json=1`);
+          const blob = new Blob([res.markdown || ''], { type: 'text/markdown;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = res.filename || 'sohbet.md';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          toast(curLang() === 'en' ? `Exported ${res.filename}` : `Markdown indirildi: ${res.filename}`, 'ok', 2800);
+        } catch (err) {
+          toast(err.message || 'Dışa aktarma başarısız.', 'err');
+        }
+      };
+    }
+
+    function openCompareModal(prefillPrompt = '') {
+      const isEn = curLang() === 'en';
+      const pool = (state.bootstrap?.model_pool || []).filter((m) => m.policy_allowed !== false);
+      const opts = pool.length
+        ? pool
+        : [{ account_id: 'mock-local', account_label: 'Mock', model_id: 'mock-pro', label: 'Mock Pro' }];
+      const renderOpts = (selectedIdx) =>
+        opts
+          .map(
+            (m, i) =>
+              `<option value="${esc(m.account_id)}::${esc(m.model_id)}" ${i === selectedIdx ? 'selected' : ''}>${esc(m.label || m.model_id)} (${esc(m.account_label || m.account_id)})</option>`
+          )
+          .join('');
+      const rightIdx = opts.length > 1 ? 1 : 0;
+      openModal(
+        isEn ? '⚖ Side-by-Side Model Compare (Arena)' : '⚖ Yan-Yana 2 Model Karşılaştır (Arena)',
+        `<div style="font-size:13px;">
+           <div class="cmp-pickers">
+             <label class="field-lbl"><span>${isEn ? 'Left Model (A)' : 'Sol Model (A)'}</span><select id="_cmpLeft" class="select-compact">${renderOpts(0)}</select></label>
+             <label class="field-lbl"><span>${isEn ? 'Right Model (B)' : 'Sağ Model (B)'}</span><select id="_cmpRight" class="select-compact">${renderOpts(rightIdx)}</select></label>
+           </div>
+           <textarea id="_cmpPrompt" class="input" rows="3" placeholder="${esc(isEn ? 'Enter the exact prompt to test on both models in parallel…' : 'İki modele aynı anda gönderilecek soruyu veya görevi yaz…')}">${esc(prefillPrompt)}</textarea>
+           <div id="_cmpResultHost"></div>
+         </div>`,
+        `<button class="btn btn-ghost" id="_cmpClose">${isEn ? 'Close' : 'Kapat'}</button>
+         <button class="btn btn-primary" id="_cmpRun">⚖ ${isEn ? 'Compare in Parallel' : 'Paralel Karşılaştır'}</button>`
+      );
+      $('_cmpClose').onclick = closeModal;
+      $('_cmpRun').onclick = async () => {
+        const prompt = String($('_cmpPrompt')?.value || '').trim();
+        if (!prompt) {
+          toast(isEn ? 'Enter a prompt first.' : 'Önce bir soru/görev yazın.', 'warn');
+          return;
+        }
+        const [la, lm] = String($('_cmpLeft').value || 'mock-local::mock-pro').split('::');
+        const [ra, rm] = String($('_cmpRight').value || 'mock-local::mock-coder').split('::');
+        const btn = $('_cmpRun');
+        btn.disabled = true;
+        btn.textContent = isEn ? 'Running both models…' : 'İki model paralel çalışıyor…';
+        $('_cmpResultHost').innerHTML = `<div class="empty-inline" style="padding:18px;">⏳ ${esc(isEn ? 'Waiting for both responses…' : 'Her iki modelin yanıtı bekleniyor…')}</div>`;
+        try {
+          const res = await api('/api/compare', {
+            method: 'POST',
+            body: {
+              project: state.project,
+              prompt,
+              left: { account_id: la, model: lm, effort: currentEffort() },
+              right: { account_id: ra, model: rm, effort: currentEffort() },
+              use_brain: isBrainEnabled(),
+              token_mode: currentTokenMode(),
+              allow_paid_api: Boolean($('chkAllowPaid')?.checked),
+            },
+          });
+          const renderSide = (sideKey, r) => {
+            const tok = Number(r.usage?.total_tokens || 0);
+            const bodyHtml = r.ok ? formatRichText(r.text || '') : `<div class="pill pill-red">${esc(r.error || 'Hata')}</div>`;
+            return `
+              <div class="cmp-col">
+                <div class="cmp-head">
+                  <strong>${esc(r.model)} <span class="muted-sm">(${esc(r.account_label)})</span></strong>
+                  <span class="mono muted-sm">${fmtNum(r.duration_ms)} ms${tok ? ` · ${fmtNum(tok)} tok` : ''}</span>
+                </div>
+                <div class="cmp-body">${bodyHtml}</div>
+                <div class="cmp-foot">
+                  ${r.ok && state.activeChatId ? `<button type="button" class="btn btn-sm btn-emerald" data-cmp-adopt="${sideKey}">✓ ${isEn ? 'Adopt into Chat' : 'Sohbete Al'}</button>` : ''}
+                </div>
+              </div>`;
+          };
+          $('_cmpResultHost').innerHTML = `<div class="cmp-grid">${renderSide('left', res.left)}${renderSide('right', res.right)}</div>`;
+          $('_cmpResultHost').querySelectorAll('[data-cmp-adopt]').forEach((abtn) => {
+            abtn.onclick = async () => {
+              const sideKey = abtn.dataset.cmpAdopt;
+              const win = sideKey === 'left' ? res.left : res.right;
+              const oth = sideKey === 'left' ? res.right : res.left;
+              try {
+                const adopted = await api(`/api/chats/${encodeURIComponent(state.activeChatId)}/adopt-compare`, {
+                  method: 'POST',
+                  body: {
+                    project: state.project,
+                    prompt: res.prompt,
+                    answer: win.text,
+                    account_id: win.account_id,
+                    account_label: win.account_label,
+                    model: win.model,
+                    effort: win.effort,
+                    usage: win.usage,
+                    billing_mode: win.billing_mode,
+                    duration_ms: win.duration_ms,
+                    winner_side: sideKey,
+                    compared_with: oth.model,
+                  },
+                });
+                if (adopted.chat) {
+                  state.activeChat = adopted.chat;
+                  renderChatThread();
+                  scrollChatToBottom(true);
+                }
+                closeModal();
+                toast(isEn ? `Adopted ${win.model} reply into chat.` : `${win.model} yanıtı sohbete eklendi.`, 'ok', 3200);
+              } catch (e2) {
+                toast(e2.message || 'Sohbete eklenemedi.', 'err');
+              }
+            };
+          });
+        } catch (err) {
+          $('_cmpResultHost').innerHTML = `<div class="notice-banner" style="margin-top:10px;border-color:#ef4444;">${esc(err.message)}</div>`;
+        } finally {
+          btn.disabled = false;
+          btn.textContent = isEn ? '⚖ Compare in Parallel' : '⚖ Paralel Karşılaştır';
+        }
+      };
+    }
+    if ($('btnCompareModels')) $('btnCompareModels').onclick = () => openCompareModal($('goalInput')?.value || '');
     if ($('btnAddMemory')) $('btnAddMemory').onclick = () => openMemoryModal({}, false);
     if ($('btnOpenMemoryQuick')) {
       $('btnOpenMemoryQuick').onclick = () => {
@@ -8669,6 +8850,12 @@
       { cmd: '/brain', icon: '◈', desc_tr: '2. Beyin bilgi kasasını aç', desc_en: 'Open Second Brain vault' },
       { cmd: '/clear', icon: '✨', desc_tr: 'Yeni temiz sohbet aç', desc_en: 'Start a fresh chat' },
       { cmd: '/status', icon: '📊', desc_tr: 'Aktif proje, klasör ve yetki özetini göster', desc_en: 'Show active project, folder & mode status' },
+      { cmd: '/karsilastir', icon: '⚖', desc_tr: 'Yan-yana 2 model karşılaştırma penceresini aç', desc_en: 'Open Side-by-Side Model Compare Arena' },
+      { cmd: '/incele', icon: '🔍', desc_tr: 'Kod inceleme şablonu ekle (bug, güvenlik, performans)', desc_en: 'Insert code review prompt template' },
+      { cmd: '/test', icon: '🧪', desc_tr: 'Birim/regresyon testi yazma şablonu ekle', desc_en: 'Insert unit & regression test prompt template' },
+      { cmd: '/bug', icon: '🐞', desc_tr: 'Kök neden analizi ve düzeltme şablonu ekle', desc_en: 'Insert root-cause debugging prompt template' },
+      { cmd: '/ozetle', icon: '📝', desc_tr: 'Kısa maddeli yönetici özeti şablonu ekle', desc_en: 'Insert concise bullet-summary template' },
+      { cmd: '/dokumante', icon: '📚', desc_tr: 'Net dokümantasyon / README şablonu ekle', desc_en: 'Insert clean documentation template' },
     ];
     let suggestItems = [];
     let suggestIdx = 0;
@@ -8864,6 +9051,30 @@
       if (cmd === '/undo') { setView('agent'); return true; }
       if (cmd === '/brain') { setView('brain'); return true; }
       if (cmd === '/clear') { await createNewChat(); return true; }
+      if (cmd === '/karsilastir' || cmd === '/compare') { openCompareModal(rest); return true; }
+      const PROMPT_PRESETS = {
+        '/incele': isEn
+          ? 'Review this code for bugs, security risks, edge cases, and maintainability improvements: '
+          : 'Bu kodu hata, güvenlik açığı, uç durumlar ve bakım kolaylığı açısından derinlemesine incele: ',
+        '/test': isEn
+          ? 'Write comprehensive unit and regression tests covering happy paths and edge cases for: '
+          : 'Aşağıdaki yapı için normal akışları ve kritik uç durumları kapsayan birim/regresyon testleri yaz: ',
+        '/bug': isEn
+          ? 'Perform root-cause analysis and propose the smallest safe fix for this issue: '
+          : 'Bu sorunun kök neden analizini yap ve en küçük güvenli düzeltmeyi öner: ',
+        '/ozetle': isEn
+          ? 'Summarize concisely in structured bullet points with actionable takeaways: '
+          : 'Aşağıdakini kısa, net ve aksiyon odaklı maddeler halinde özetle: ',
+        '/dokumante': isEn
+          ? 'Write clear, practical documentation with usage examples for: '
+          : 'Aşağıdaki bileşen için anlaşılır dokümantasyon ve kullanım örnekleri hazırla: ',
+      };
+      if (PROMPT_PRESETS[cmd]) {
+        $('goalInput').value = PROMPT_PRESETS[cmd] + rest;
+        autoSizeGoalInput();
+        $('goalInput').focus();
+        return true;
+      }
       if (cmd === '/status') {
         const folder = state.activeProjectFolder || (isEn ? '(managed workspace)' : '(uygulama içi klasör)');
         const mode = state.policy?.access_mode || 'safe';
@@ -8880,22 +9091,58 @@
     $('goalInput').addEventListener('blur', () => {
       setTimeout(closeComposerSuggest, 160);
     });
-    document.addEventListener('keydown', (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setView('planner');
-        setOfficeSubTab('chat');
-        const inp = $('goalInput');
-        if (inp) {
-          inp.focus();
-          if (!inp.value.trim().startsWith('/')) {
-            inp.value = '/';
-            inp.setSelectionRange(1, 1);
-          }
-          updateComposerSuggest();
-        }
-      }
-    });
+    // Bind Ctrl+K Universal Command & Search Palette (palette.js)
+    const paletteCtrl = window.PolyOfficePalette
+      ? window.PolyOfficePalette.createPaletteController({
+          esc,
+          api,
+          getProject: () => state.project,
+          isEnglish: () => curLang() === 'en',
+          getCommands: () => {
+            const isEn = curLang() === 'en';
+            const cmds = [
+              { icon: '✨', title: isEn ? 'New Chat' : 'Yeni Sohbet Aç', subtitle: state.project || '', keywords: 'new chat yeni sohbet', run: () => createNewChat() },
+              { icon: '⚖', title: isEn ? 'Compare 2 Models Side-by-Side' : 'Yan-Yana 2 Model Karşılaştır (Arena)', subtitle: 'Gemini · GPT · Claude · Ollama', keywords: 'compare arena karsilastir model', run: () => openCompareModal('') },
+              { icon: '⬇', title: isEn ? 'Export Active Chat (.md)' : 'Aktif Sohbeti Markdown (.md) İndir', subtitle: state.activeChat?.title || '', keywords: 'export markdown indir md', run: () => $('btnExportActiveChat')?.click() },
+              { icon: '◈', title: isEn ? 'Open Second Brain Vault' : '2. Beyin Bilgi Kasasını Aç', keywords: 'brain beyin hafiza not', run: () => setView('brain') },
+              { icon: '🤖', title: isEn ? 'Open Agent & PC Folders' : 'Agent & PC Klasörleri / Geri Al', keywords: 'agent pc undo geri al', run: () => setView('agent') },
+              { icon: '📄', title: isEn ? 'Open Files & Diff Editor' : 'Dosyalar & Diff Ekranı', keywords: 'files dosya diff', run: () => setView('files') },
+              { icon: '✦', title: isEn ? 'Open Skills Library' : 'Skill Setleri Kütüphanesi', keywords: 'skills beceri', run: () => setView('skills') },
+              { icon: '⚙', title: isEn ? 'Open Models & Accounts' : 'Modeller, Hesaplar ve Politika', keywords: 'models accounts hesap politika', run: () => setView('models') },
+            ];
+            if (!state.clientIsRemote) {
+              cmds.push({ icon: '🩺', title: isEn ? 'Diagnostics Report (Credential-Free)' : 'Tanılama Raporu (Sır İçermez)', keywords: 'diagnostics tanilama saglik db', run: () => $('btnDiagnosticsReport')?.click() });
+              cmds.push({ icon: '💾', title: isEn ? 'Export Profile Backup (ZIP)' : 'Profil Yedeği İndir (ZIP)', keywords: 'backup yedek zip', run: () => $('btnExportProfileBackup')?.click() });
+            }
+            return cmds;
+          },
+          onSelectResult: async (item) => {
+            if (item.kind === 'project' && item.payload?.name) {
+              await selectProject(item.payload.name);
+              setView('planner');
+            } else if (item.kind === 'chat' && item.payload?.chat_id) {
+              if (item.payload.project && item.payload.project !== state.project) {
+                await selectProject(item.payload.project);
+              }
+              setView('planner');
+              setOfficeSubTab('chat');
+              await loadChat(item.payload.chat_id);
+            } else if (item.kind === 'brain' && item.payload?.id) {
+              setView('brain');
+              await loadBrainScreen();
+              await openBrainNote(item.payload.id);
+            } else if (item.kind === 'file' && item.payload?.path) {
+              await openWorkspaceFile(item.payload.path);
+            } else if (item.kind === 'skill') {
+              setView('skills');
+            }
+          },
+        })
+      : null;
+    if (paletteCtrl) {
+      paletteCtrl.bind();
+      if ($('btnCmdPalette')) $('btnCmdPalette').onclick = () => paletteCtrl.open('');
+    }
     $('goalInput').addEventListener('paste', (e) => {
       const items = Array.from(e.clipboardData?.items || []);
       const files = items

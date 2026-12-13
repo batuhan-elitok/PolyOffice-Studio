@@ -391,6 +391,7 @@ _LAN_GET_EXACT = frozenset(
         "/api/memory",
         "/api/brain/notes",
         "/api/brain/graph",
+        "/api/search",
     }
 )
 _LAN_GET_PREFIXES = (
@@ -403,6 +404,7 @@ _LAN_GET_PREFIXES = (
 _LAN_POST_EXACT = frozenset(
     {
         "/api/chats",
+        "/api/compare",
         "/api/observer/ask",
         "/api/observer/clear",
         "/api/attachments/upload",
@@ -429,7 +431,7 @@ def _is_lan_route_allowed(method: str, path: str) -> bool:
         if p.startswith("/api/chats/"):
             rest = p[len("/api/chats/") :]
             parts = rest.split("/")
-            if len(parts) == 2 and parts[0] and parts[1] in ("send", "pause", "stop", "update"):
+            if len(parts) == 2 and parts[0] and parts[1] in ("send", "pause", "stop", "update", "fork", "adopt-compare"):
                 return True
             return False
         if p.startswith("/api/jobs/"):

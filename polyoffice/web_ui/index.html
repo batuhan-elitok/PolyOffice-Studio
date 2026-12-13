@@ -53,6 +53,11 @@
       </div>
 
       <div class="topbar-center">
+        <button id="btnCmdPalette" class="cmd-palette-trigger" title="Evrensel Arama &amp; Hızlı Komutlar (Ctrl+K)">
+          <span>🔍</span>
+          <span class="cp-trig-lbl">Ara / Komut</span>
+          <kbd>Ctrl+K</kbd>
+        </button>
         <button id="globalStatusPill" class="status-pill status-ready" title="Canlı Durum">
           <span class="status-dot"></span>
           <span id="globalStatusText" data-i18n="topbar.connecting">Başlatılıyor…</span>
@@ -195,12 +200,17 @@
                 <div class="chat-ws-head-left">
                   <h1 class="chat-ws-title" id="activeChatTitle">Genel Mimari &amp; Sohbet</h1>
                   <button type="button" id="btnRenameActiveChat" class="icon-btn-sm" title="Sohbeti Yeniden Adlandır" aria-label="Sohbeti Yeniden Adlandır">✎</button>
+                  <button type="button" id="btnExportActiveChat" class="icon-btn-sm" title="Sohbeti Markdown (.md) Olarak İndir" aria-label="Sohbeti Dışa Aktar">⬇</button>
                   <div class="seg-toggle seg-sm" id="officeSubTabs" role="tablist">
                     <button type="button" class="seg-btn active" data-osub="chat"><span data-i18n="office.tab_chat">💬 Sohbet</span> <span id="chatThreadMeta" class="inline-count">0</span></button>
                     <button type="button" class="seg-btn" data-osub="team"><span data-i18n="office.tab_team">🧩 Ekip &amp; Mimari</span> <span id="teamTabBadge" class="inline-count hidden">0</span></button>
                   </div>
                 </div>
                 <div class="chat-ws-head-right">
+                  <button type="button" id="btnCompareModels" class="btn-collapse-pill" title="Aynı soruyu 2 farklı yapay zeka modelinde yan yana karşılaştır">
+                    <span>⚖</span>
+                    <span class="collapse-lbl">Karşılaştır</span>
+                  </button>
                   <button type="button" id="btnOpenBrainQuick" class="brain-pill-btn" title="Uygulama geneli 2. Beyin kasasını aç">
                     <span>◈</span>
                     <span id="brainPillLabel">2. Beyin (0)</span>
@@ -1015,8 +1025,20 @@
   <!-- NATIVE STUDIO CONTEXT MENU (Replaces Edge browser right-click menu) -->
   <div id="studioContextMenu" class="studio-ctx-menu hidden" role="menu" aria-label="PolyOffice Bağlam Menüsü"></div>
 
+  <!-- CTRL+K UNIVERSAL COMMAND & SEARCH PALETTE (v2.18.0) -->
+  <div id="cmdPaletteBackdrop" class="cp-backdrop hidden">
+    <div class="cp-dialog" role="dialog" aria-modal="true" aria-label="Komut ve Arama Paleti">
+      <div class="cp-input-row">
+        <span>🔍</span>
+        <input id="cmdPaletteInput" type="text" autocomplete="off" spellcheck="false" placeholder="Sohbet, 2. Beyin notu, dosya, skill veya komut ara… (↑↓ · Enter · Esc)" />
+      </div>
+      <div id="cmdPaletteList" class="cp-list" role="listbox"></div>
+    </div>
+  </div>
+
   <script src="/assets/i18n.js"></script>
   <script src="/assets/markdown.js"></script>
+  <script src="/assets/palette.js"></script>
   <script src="/assets/app.js"></script>
 </body>
 </html>

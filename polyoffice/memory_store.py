@@ -13,6 +13,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import json
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
@@ -534,6 +535,162 @@ class MemoryStore:
                 (existing["id"], existing["project"]),
             )
             return cur.rowcount > 0
+
+    def fork_chat(
+        self,
+        chat_id: str,
+        *,
+        project: str | None = None,
+        up_to_message_id: str | None = None,
+        include_target: bool = True,
+        title: str | None = None,
+    ) -> dict:
+        """Create a new branched chat thread copying messages up to `up_to_message_id`."""
+        src = self.get_chat(chat_id, project=project)
+        msgs = list(src.get("messages") or [])
+        if up_to_message_id:
+            target_id = str(up_to_message_id).strip()
+            cut_idx = -1
+            for idx, m in enumerate(msgs):
+                if m.get("id") == target_id:
+                    cut_idx = idx
+                    break
+            if cut_idx < 0:
+                raise LookupError("Dallandırılacak kaynak mesaj bulunamadı.")
+            msgs = msgs[: cut_idx + 1] if include_target else msgs[:cut_idx]
+
+        base_title = str(title or "").strip() or f"{src['title']} (Dal)"
+        new_chat = self.create_chat(
+            src["project"],
+            title=base_title,
+            mode=src["mode"],
+            model_choice=dict(src.get("model_choice") or {}),
+            skills=list(src.get("skills") or []),
+        )
+        new_cid = new_chat["id"]
+        now = int(time.time())
+        with self._tx() as conn:
+            for m in msgs:
+                meta = dict(m.get("meta") or {})
+                meta["forked_from"] = src["id"]
+                conn.execute(
+                    """INSERT INTO chat_message(
+                           id, chat_id, project, role, content, mode,
+                           account_id, account_label, model, effort,
+                           thinking, usage_json, job_id, meta_json, created_at
+                       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        "msg-" + str(uuid4())[:12],
+                        new_cid,
+                        src["project"],
+                        str(m.get("role") or "user"),
+                        str(m.get("content") or ""),
+                        str(m.get("mode") or "chat"),
+                        str(m.get("account_id") or ""),
+                        str(m.get("account_label") or ""),
+                        str(m.get("model") or ""),
+                        str(m.get("effort") or ""),
+                        str(m.get("thinking") or ""),
+                        json.dumps(m.get("usage") or {}, ensure_ascii=False),
+                        str(m.get("job_id") or ""),
+                        json.dumps(meta, ensure_ascii=False),
+                        int(m.get("created_at") or now),
+                    ),
+                )
+            conn.execute("UPDATE chat_thread SET updated_at = ? WHERE id = ?", (now, new_cid))
+        return self.get_chat(new_cid, project=src["project"])
+
+    def export_chat_markdown(self, chat_id: str, *, project: str | None = None) -> tuple[str, str]:
+        """Render a chat thread as clean, portable UTF-8 Markdown and return `(markdown, filename)`."""
+        chat = self.get_chat(chat_id, project=project)
+        lines: list[str] = [
+            f"# {chat['title']}",
+            "",
+            f"- **Proje:** {chat['project']}",
+            f"- **Mod:** {chat['mode']}",
+            f"- **Mesaj Sayısı:** {len(chat.get('messages') or [])}",
+            f"- **Dışa Aktarım:** {time.strftime('%Y-%m-%d %H:%M')}",
+            "",
+            "---",
+            "",
+        ]
+        for m in chat.get("messages") or []:
+            role = m.get("role") or "user"
+            ts = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(m.get("created_at") or 0))) if m.get("created_at") else ""
+            if role == "user":
+                hdr = f"## Kullanıcı" + (f" · {ts}" if ts else "")
+            else:
+                model_tag = str(m.get("model") or "AI")
+                acc_tag = f" ({m['account_label']})" if m.get("account_label") else ""
+                hdr = f"## {model_tag}{acc_tag}" + (f" · {ts}" if ts else "")
+            lines.append(hdr)
+            lines.append("")
+            lines.append(str(m.get("content") or "").strip())
+            lines.append("")
+            lines.append("---")
+            lines.append("")
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(chat["title"] or "sohbet")).strip("_")[:48] or "sohbet"
+        return "\n".join(lines).strip() + "\n", f"{slug}.md"
+
+    def search_chats(
+        self,
+        query: str,
+        *,
+        project: str | None = None,
+        allowed_projects: frozenset[str] | None = None,
+        limit: int = 12,
+    ) -> list[dict]:
+        """Fast case-insensitive search across chat titles and message bodies."""
+        q = str(query or "").strip()
+        if not q:
+            return []
+        cap = max(1, min(40, int(limit or 12)))
+        like = f"%{q}%"
+        hits: list[dict] = []
+        seen_cids: set[str] = set()
+        with self._lock:
+            params: list = [like, like]
+            proj_clause = ""
+            if project:
+                proj_clause = " AND t.project = ?"
+                params.append(_clean_project(project))
+            rows = self.db.execute(
+                f"""SELECT t.id AS chat_id, t.project, t.title, t.mode, t.updated_at,
+                           m.content AS matched_content
+                    FROM chat_thread t
+                    LEFT JOIN chat_message m ON m.chat_id = t.id AND m.content LIKE ?
+                    WHERE (t.title LIKE ? OR m.id IS NOT NULL){proj_clause}
+                    ORDER BY t.updated_at DESC, m.rowid DESC
+                    LIMIT ?""",
+                (*params, cap * 3),
+            ).fetchall()
+            for r in rows:
+                cid = r["chat_id"]
+                proj_val = r["project"]
+                if allowed_projects is not None and proj_val not in allowed_projects:
+                    continue
+                if cid in seen_cids:
+                    continue
+                seen_cids.add(cid)
+                raw_c = str(r["matched_content"] or "")
+                snippet = ""
+                if raw_c:
+                    pos = raw_c.lower().find(q.lower())
+                    start = max(0, pos - 40) if pos >= 0 else 0
+                    snippet = " ".join(raw_c[start : start + 140].split())
+                hits.append(
+                    {
+                        "chat_id": cid,
+                        "project": proj_val,
+                        "title": r["title"],
+                        "mode": r["mode"],
+                        "snippet": snippet,
+                        "updated_at": r["updated_at"],
+                    }
+                )
+                if len(hits) >= cap:
+                    break
+        return hits
 
     # ------------------------------------------------------------------
     # CHAT MESSAGES
