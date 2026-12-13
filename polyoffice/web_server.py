@@ -136,7 +136,7 @@ from .workspace import Workspace
 
 WEB_UI_DIR = Path(__file__).resolve().parent / "web_ui"
 MAX_BODY_BYTES = 2 * 1024 * 1024
-MAX_UPLOAD_BODY_BYTES = 6_500_000
+MAX_UPLOAD_BODY_BYTES = 56_000_000
 MAX_DIRECT_CHAT_SKILLS_BYTES = 48_000
 _SKILL_SLUG_FOLD = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosucgiosu")
 
@@ -5505,7 +5505,7 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
             self.send_header("Cache-Control", "no-store")
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'",
+                "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'",
             )
             if length is not None:
                 self.send_header("Content-Length", str(length))
@@ -6029,9 +6029,38 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                     if self._lan_allowed_projects() is not None and att_proj and not self._lan_project_ok(att_proj):
                         self._send_error_json("Bu cihaz oturumu başka bir projeye ait eke erişemez.", 403)
                         return
+                    kind = str(rec.get("kind") or "text")
+                    ctype = str(rec.get("mime") or "application/octet-stream")
+                    # Force download header on non-media documents/archives so browser never executes active content
+                    extra_hdrs: list[tuple[str, str]] = [("Accept-Ranges", "bytes")]
+                    if kind in ("document", "archive"):
+                        safe_dl_name = re.sub(r'[^A-Za-z0-9._\- ]+', '_', str(rec.get("name") or "file"))[:80] or "file"
+                        extra_hdrs.append(("Content-Disposition", f'attachment; filename="{safe_dl_name}"'))
+                    total_sz = fpath.stat().st_size
+                    range_hdr = (self.headers.get("Range") or "").strip()
+                    if range_hdr.startswith("bytes=") and total_sz > 0:
+                        spec = range_hdr[len("bytes="):].split(",", 1)[0].strip()
+                        parts_r = spec.split("-", 1)
+                        try:
+                            start_b = int(parts_r[0]) if parts_r[0] else 0
+                            end_b = int(parts_r[1]) if len(parts_r) > 1 and parts_r[1] else (total_sz - 1)
+                        except ValueError:
+                            start_b, end_b = 0, total_sz - 1
+                        start_b = max(0, min(start_b, total_sz - 1))
+                        end_b = max(start_b, min(end_b, total_sz - 1))
+                        chunk_len = (end_b - start_b) + 1
+                        with fpath.open("rb") as fp:
+                            fp.seek(start_b)
+                            chunk = fp.read(chunk_len)
+                        extra_hdrs.append(("Content-Range", f"bytes {start_b}-{end_b}/{total_sz}"))
+                        self.send_response(206)
+                        self._send_common_headers(ctype, len(chunk), extra_headers=extra_hdrs)
+                        self.end_headers()
+                        self.wfile.write(chunk)
+                        return
                     raw = fpath.read_bytes()
                     self.send_response(200)
-                    self._send_common_headers(str(rec.get("mime") or "application/octet-stream"), len(raw))
+                    self._send_common_headers(ctype, len(raw), extra_headers=extra_hdrs)
                     self.end_headers()
                     self.wfile.write(raw)
                     return
@@ -6079,7 +6108,7 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
 
             try:
                 max_b = (
-                    MAX_UPLOAD_BODY_BYTES * 16
+                    128 * 1024 * 1024
                     if path == "/api/profile/restore"
                     else (MAX_UPLOAD_BODY_BYTES if path == "/api/attachments/upload" else MAX_BODY_BYTES)
                 )

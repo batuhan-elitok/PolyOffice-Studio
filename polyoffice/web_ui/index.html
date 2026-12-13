@@ -80,6 +80,10 @@
           <button type="button" class="lang-btn" data-lang="en">EN</button>
         </div>
 
+        <button id="btnThemeCycle" class="icon-btn" title="Tema Değiştir (Koyu / Açık / Yüksek Kontrast)" aria-label="Tema Değiştir">
+          <span id="themeCycleIcon" style="font-size:13px;">🌙</span>
+        </button>
+
         <button id="btnOpenHelp" class="icon-btn" title="Hızlı Başlangıç Rehberi & Kısayollar" data-i18n-title="topbar.help_title" aria-label="Help">
           <span style="font-weight:700;font-size:13px;">?</span>
         </button>
@@ -480,15 +484,19 @@
                 <!-- Active In-Chat Skills Strip (visible whenever 1+ skills are attached to this chat) -->
                 <div id="chatActiveSkillsStrip" class="chat-skills-strip hidden" aria-label="Aktif sohbet Skill'leri"></div>
 
-                <!-- Pending File & Screenshot Attachments Strip (📎 / Drag & Drop / Ctrl+V) -->
-                <input type="file" id="chatAttachFileInput" multiple accept="image/png,image/jpeg,image/webp,image/gif,.txt,.md,.py,.js,.ts,.tsx,.jsx,.json,.yaml,.yml,.toml,.html,.css,.sql,.cs,.cpp,.c,.h,.rs,.go,.java,.v,.sv,.csv,.log,.xml,.ini,.bat,.sh" class="hidden" />
+                <!-- Detected Blue URL Chips Strip (Antigravity-style pasted links) -->
+                <div id="composerLinkTray" class="composer-link-tray hidden" aria-label="Algılanan bağlantılar"></div>
+
+                <!-- Pending Universal File, Office Doc, PDF, Audio, Video & Screenshot Attachments Strip -->
+                <input type="file" id="chatAttachFileInput" multiple class="hidden" />
                 <div id="pendingAttachmentsStrip" class="pending-att-strip hidden" aria-label="Ekli dosyalar"></div>
 
                 <div class="composer-input-row" style="position:relative;">
                   <div id="composerSuggestPopover" class="composer-suggest-pop hidden" role="listbox" aria-label="Dosya ve Komut Önerileri"></div>
-                  <textarea id="goalInput" class="composer-textarea dock-textarea" rows="2" spellcheck="false" autocomplete="off" data-ms-editor="false" placeholder="Mesajını yaz… (@dosya ekle · /komut · Ctrl+K · Enter gönder · Ctrl+V görsel)"></textarea>
+                  <textarea id="goalInput" class="composer-textarea dock-textarea" rows="2" spellcheck="false" autocomplete="off" data-ms-editor="false" placeholder="Mesajını yaz… (@dosya · /komut · Ctrl+K · link yapıştır · görsel/PDF/Word/PPTX/ses/video sürükle veya Ctrl+V)"></textarea>
                   <div class="composer-actions dock-actions">
-                    <button type="button" id="btnAttachFile" class="btn-attach-icon" title="Görsel veya kod/metin dosyası ekle (veya sürükle-bırak / Ctrl+V)" aria-label="Dosya veya görsel ekle">📎</button>
+                    <button type="button" id="btnAttachFile" class="btn-attach-icon" title="Herhangi bir dosya ekle: Görsel, PDF, Word, PowerPoint, Excel, MP3/Ses, MP4/Video, ZIP veya kod (sürükle-bırak / Ctrl+V)" aria-label="Dosya, belge veya medya ekle">📎</button>
+                    <button type="button" id="btnVoiceInput" class="btn-attach-icon btn-voice-icon" title="Sesli Komut / Dikte (Mikrofon → Metin · 0 API maliyeti)" aria-label="Sesli girdi">🎙</button>
                     <button id="btnPlanLocal" class="btn btn-sm btn-ghost team-only-ctrl" data-i18n="composer.quick_plan">Hızlı Plan</button>
                     <button id="btnPlanAI" class="btn btn-sm btn-secondary team-only-ctrl">
                       <span class="spark-icon">✦</span> <span data-i18n="composer.ai_plan">AI Planla</span>
@@ -1039,6 +1047,7 @@
   <script src="/assets/i18n.js"></script>
   <script src="/assets/markdown.js"></script>
   <script src="/assets/palette.js"></script>
+  <script src="/assets/annotator.js"></script>
   <script src="/assets/app.js"></script>
 </body>
 </html>

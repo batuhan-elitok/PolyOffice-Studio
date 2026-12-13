@@ -252,6 +252,8 @@
     renderMarkdownSegment,
     formatRichText,
     sanitizeLocalQrSvg,
+    extractUrls,
+    formatUserTextWithLinks,
   } = window.PolyOfficeMd;
 
   function stateLabel(st) {
@@ -2851,6 +2853,7 @@
       state.liveStreamByNode[res.job_id] = {};
       state.liveNodeActivity[res.job_id] = {};
       $('goalInput').value = '';
+      syncComposerLinkChips();
       renderInlinePlanReadyCard();
       setOfficeSubTab('chat');
       if (state.activeChatId) await selectChat(state.activeChatId, { silent: true, keepDraft: true });
@@ -3141,6 +3144,7 @@
       await selectChat(res.chat.id, { silent: true });
       setView('planner');
       $('goalInput').value = '';
+      syncComposerLinkChips();
       $('goalInput').focus();
       toast('Yeni sohbet açıldı — bağımsız mimari ve ortak hafıza hazır.', 'ok', 2800);
     } catch (err) {
@@ -3293,6 +3297,22 @@
     return `${v} B`;
   }
 
+  function attachmentKindIcon(a) {
+    if (!a) return '📄';
+    if (a.kind === 'audio') return '🎵';
+    if (a.kind === 'video') return '🎬';
+    if (a.kind === 'archive') return '📦';
+    if (a.kind === 'document') {
+      const dt = String(a.doc_type || '').toLowerCase();
+      if (dt === 'pdf') return '📕';
+      if (dt === 'docx' || dt === 'doc' || dt === 'odt' || dt === 'rtf') return '📘';
+      if (dt === 'pptx' || dt === 'ppt' || dt === 'odp') return '📙';
+      if (dt === 'xlsx' || dt === 'xls' || dt === 'ods') return '📗';
+      return '📑';
+    }
+    return '📄';
+  }
+
   function renderPendingAttachments() {
     const strip = $('pendingAttachmentsStrip');
     const btn = $('btnAttachFile');
@@ -3303,14 +3323,16 @@
       strip.classList.add('hidden');
       return;
     }
+    const isEn = curLang() === 'en';
     strip.classList.remove('hidden');
     strip.innerHTML = state.pendingAttachments
       .map(
         (a) => `
       <span class="att-chip" data-att-id="${esc(a.id)}">
-        ${a.kind === 'image' ? `<img class="att-thumb" src="${esc(a.url)}" alt="${esc(a.name)}" />` : '<span>📄</span>'}
+        ${a.kind === 'image' ? `<img class="att-thumb" src="${esc(a.url)}" alt="${esc(a.name)}" />` : `<span>${attachmentKindIcon(a)}</span>`}
         <span class="att-name" title="${esc(a.name)}">${esc(a.name)}</span>
         <span class="att-size">${esc(formatBytesShort(a.size))}</span>
+        ${a.kind === 'image' ? `<button type="button" class="att-edit-btn" data-edit-att="${esc(a.id)}" title="${isEn ? 'Draw & annotate on image' : 'Görsel üzerine çizim yap / düzenle'}">✏ ${isEn ? 'Edit' : 'Düzenle'}</button>` : ''}
         <button type="button" class="att-rm" data-rm-att="${esc(a.id)}" title="Kaldır" aria-label="Kaldır">×</button>
       </span>`
       )
@@ -3322,6 +3344,59 @@
         renderPendingAttachments();
       };
     });
+    strip.querySelectorAll('[data-edit-att]').forEach((b) => {
+      b.onclick = () => {
+        const aid = b.dataset.editAtt;
+        const att = state.pendingAttachments.find((x) => x.id === aid);
+        if (!att || !window.PolyOfficeAnnotator) return;
+        window.PolyOfficeAnnotator.open({
+          imageUrl: att.url,
+          filename: att.name,
+          isEn,
+          esc,
+          onSave: async (dataUrl) => {
+            const baseNm = String(att.name || 'annotated.png').replace(/\.[^.]+$/, '');
+            const res = await api('/api/attachments/upload', {
+              method: 'POST',
+              body: {
+                project: state.project,
+                filename: `${baseNm}-duzenli.png`,
+                mime: 'image/png',
+                data_b64: dataUrl,
+              },
+            });
+            if (res?.attachment) {
+              const idx = state.pendingAttachments.findIndex((x) => x.id === aid);
+              if (idx >= 0) state.pendingAttachments[idx] = res.attachment;
+              else state.pendingAttachments.push(res.attachment);
+              renderPendingAttachments();
+              toast(isEn ? 'Annotated image saved!' : 'Düzenlenmiş görsel güncellendi!', 'ok', 2600);
+            }
+          },
+        });
+      };
+    });
+  }
+
+  function syncComposerLinkChips() {
+    const tray = $('composerLinkTray');
+    const inp = $('goalInput');
+    if (!tray || !inp) return;
+    const urls = extractUrls(inp.value || '');
+    if (!urls.length) {
+      tray.innerHTML = '';
+      tray.classList.add('hidden');
+      return;
+    }
+    tray.classList.remove('hidden');
+    tray.innerHTML = urls
+      .slice(0, 6)
+      .map((u) => {
+        let lbl = u.replace(/^https?:\/\//i, '');
+        if (lbl.length > 48) lbl = lbl.slice(0, 45) + '…';
+        return `<a class="composer-link-chip" href="${esc(u)}" target="_blank" rel="noopener noreferrer" title="${esc(u)}">🔗 ${esc(lbl)} ↗</a>`;
+      })
+      .join('');
   }
 
   async function uploadAttachmentFile(file) {
@@ -3329,8 +3404,8 @@
     if (state.pendingAttachments.length >= 5) {
       return toast(curLang() === 'en' ? 'Maximum 5 attachments per message.' : 'Mesaj başına en fazla 5 dosya eklenebilir.', 'warn');
     }
-    if (file.size > 4.2 * 1024 * 1024) {
-      return toast(curLang() === 'en' ? 'File exceeds the 4 MB limit.' : 'Dosya 4 MB sınırını aşıyor.', 'err');
+    if (file.size > 40 * 1024 * 1024) {
+      return toast(curLang() === 'en' ? 'File exceeds the 40 MB limit.' : 'Dosya 40 MB sınırını aşıyor.', 'err');
     }
     const dataUrl = await new Promise((resolve, reject) => {
       const reader = new FileReader();
@@ -3404,6 +3479,7 @@
     const displayText = text || (curLang() === 'en' ? 'Inspect the attached file(s).' : 'Ekli dosya/görselleri incele.');
     $('goalInput').value = '';
     autoSizeGoalInput();
+    syncComposerLinkChips();
     state.pendingAttachments = [];
     renderPendingAttachments();
     const cid = state.activeChatId;
@@ -3522,6 +3598,7 @@
     const displayText = text || (curLang() === 'en' ? 'Inspect the attached file(s).' : 'Ekli dosya/görselleri incele.');
     $('goalInput').value = '';
     autoSizeGoalInput();
+    syncComposerLinkChips();
     state.pendingAttachments = [];
     renderPendingAttachments();
     const cid = state.activeChatId;
@@ -3786,11 +3863,18 @@
           const userAtts = Array.isArray(m.meta?.attachments) ? m.meta.attachments : [];
           const attHtml = userAtts.length
             ? `<div class="msg-attachments-row">${userAtts
-                .map((a) =>
-                  a.kind === 'image'
-                    ? `<a href="${esc(a.url)}" target="_blank" rel="noopener" class="msg-att-chip is-img"><img class="msg-att-thumb" src="${esc(a.url)}" alt="${esc(a.name)}" /><span>${esc(a.name)}</span></a>`
-                    : `<span class="msg-att-chip">📄 ${esc(a.name)}</span>`
-                )
+                .map((a) => {
+                  if (a.kind === 'image') {
+                    return `<a href="${esc(a.url)}" target="_blank" rel="noopener" class="msg-att-chip is-img"><img class="msg-att-thumb" src="${esc(a.url)}" alt="${esc(a.name)}" /><span>${esc(a.name)}</span></a>`;
+                  }
+                  if (a.kind === 'audio') {
+                    return `<div class="msg-media-card"><span class="muted-sm">🎵 ${esc(a.name)}</span><audio class="msg-media-audio" controls preload="metadata" src="${esc(a.url)}"></audio></div>`;
+                  }
+                  if (a.kind === 'video') {
+                    return `<div class="msg-media-card"><span class="muted-sm">🎬 ${esc(a.name)}</span><video class="msg-media-video" controls preload="metadata" src="${esc(a.url)}"></video></div>`;
+                  }
+                  return `<a href="${esc(a.url)}" target="_blank" rel="noopener" class="msg-att-chip">${attachmentKindIcon(a)} ${esc(a.name)}${a.extracted_chars ? ` <span class="muted-sm">(${fmtNum(a.extracted_chars)} krk)</span>` : ''}</a>`;
+                })
                 .join('')}</div>`
             : '';
           return `
@@ -3799,7 +3883,7 @@
                 <span>${esc(t('turn.you'))} · ${esc(uMode)}</span>
                 <span>${fmtTime(m.created_at)}</span>
               </div>
-              <div>${esc(m.content).replace(/\n/g, '<br>')}</div>
+              <div>${formatUserTextWithLinks(m.content)}</div>
               ${attHtml}
             </div>`;
         }
@@ -9087,6 +9171,7 @@
     $('goalInput').addEventListener('input', () => {
       autoSizeGoalInput();
       updateComposerSuggest();
+      syncComposerLinkChips();
     });
     $('goalInput').addEventListener('blur', () => {
       setTimeout(closeComposerSuggest, 160);
@@ -9157,6 +9242,93 @@
     if ($('btnAttachFile')) {
       $('btnAttachFile').onclick = () => $('chatAttachFileInput')?.click();
     }
+    // Theme Cycling (Dark / Light / High Contrast — persisted in localStorage)
+    const THEME_ORDER = ['dark', 'light', 'contrast'];
+    const THEME_ICONS = { dark: '🌙', light: '☀', contrast: '◐' };
+    function applyTheme(theme) {
+      const th = THEME_ORDER.includes(theme) ? theme : 'dark';
+      document.documentElement.setAttribute('data-theme', th);
+      try { localStorage.setItem('po_theme', th); } catch {}
+      if ($('themeCycleIcon')) $('themeCycleIcon').textContent = THEME_ICONS[th] || '🌙';
+    }
+    try { applyTheme(localStorage.getItem('po_theme') || 'dark'); } catch { applyTheme('dark'); }
+    if ($('btnThemeCycle')) {
+      $('btnThemeCycle').onclick = () => {
+        const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+        const next = THEME_ORDER[(THEME_ORDER.indexOf(cur) + 1) % THEME_ORDER.length];
+        applyTheme(next);
+        const lbls = { dark: '🌙 Koyu Tema', light: '☀ Açık Tema', contrast: '◐ Yüksek Kontrast' };
+        toast(lbls[next] || next, 'info', 1800);
+      };
+    }
+    // Voice Dictation (Web Speech API — works on Desktop Chrome/Edge & Mobile Chrome, 0 API cost!)
+    let voiceRec = null;
+    if ($('btnVoiceInput')) {
+      $('btnVoiceInput').onclick = () => {
+        const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+        const isEn = curLang() === 'en';
+        if (!SpeechRec) {
+          return toast(isEn ? 'Speech recognition is not supported in this browser.' : 'Bu tarayıcıda sesli dikte desteklenmiyor.', 'warn');
+        }
+        if (voiceRec) {
+          try { voiceRec.stop(); } catch {}
+          voiceRec = null;
+          $('btnVoiceInput').classList.remove('is-recording');
+          return;
+        }
+        const rec = new SpeechRec();
+        rec.lang = isEn ? 'en-US' : 'tr-TR';
+        rec.interimResults = false;
+        rec.continuous = false;
+        rec.onstart = () => {
+          $('btnVoiceInput').classList.add('is-recording');
+          toast(isEn ? '🎙 Listening… speak now' : '🎙 Dinleniyor… konuşabilirsiniz', 'info', 2200);
+        };
+        rec.onresult = (ev) => {
+          const transcript = Array.from(ev.results || [])
+            .map((r) => r[0]?.transcript || '')
+            .join(' ')
+            .trim();
+          if (transcript && $('goalInput')) {
+            const prev = $('goalInput').value;
+            $('goalInput').value = prev ? `${prev.trimEnd()} ${transcript}` : transcript;
+            autoSizeGoalInput();
+            syncComposerLinkChips();
+            $('goalInput').focus();
+          }
+        };
+        rec.onerror = () => {
+          $('btnVoiceInput').classList.remove('is-recording');
+          voiceRec = null;
+        };
+        rec.onend = () => {
+          $('btnVoiceInput').classList.remove('is-recording');
+          voiceRec = null;
+        };
+        voiceRec = rec;
+        try { rec.start(); } catch { voiceRec = null; $('btnVoiceInput').classList.remove('is-recording'); }
+      };
+    }
+    // Drag & Drop ANY supported file onto the chat composer dock
+    const composerDockEl = document.querySelector('.chat-composer-dock');
+    if (composerDockEl) {
+      ['dragenter', 'dragover'].forEach((evt) => {
+        composerDockEl.addEventListener(evt, (e) => {
+          e.preventDefault();
+          composerDockEl.classList.add('is-drop-active');
+        });
+      });
+      ['dragleave', 'drop'].forEach((evt) => {
+        composerDockEl.addEventListener(evt, (e) => {
+          e.preventDefault();
+          composerDockEl.classList.remove('is-drop-active');
+        });
+      });
+      composerDockEl.addEventListener('drop', (e) => {
+        const files = e.dataTransfer?.files;
+        if (files && files.length) handleAttachFiles(files);
+      });
+    }
     if ($('chatAttachFileInput')) {
       $('chatAttachFileInput').onchange = (e) => {
         if (e.target.files?.length) handleAttachFiles(e.target.files);
@@ -9212,6 +9384,7 @@
         const rawCmd = $('goalInput').value.trim();
         $('goalInput').value = '';
         autoSizeGoalInput();
+        syncComposerLinkChips();
         closeComposerSuggest();
         runSlashCommand(rawCmd);
         return;

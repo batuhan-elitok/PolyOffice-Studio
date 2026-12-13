@@ -267,6 +267,40 @@
     return raw;
   }
 
+  function extractUrls(text) {
+    const raw = String(text || '');
+    const seen = new Set();
+    const out = [];
+    const re = /https?:\/\/[^\s<>"')\]]+/gi;
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+      let clean = m[0];
+      while (/[.,;:!?]$/.test(clean)) clean = clean.slice(0, -1);
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+    return out;
+  }
+
+  function formatUserTextWithLinks(text) {
+    // Antigravity-style luminous blue clickable links inside user chat bubbles (strictly HTML-escaped!)
+    const s = esc(String(text || ''));
+    const linked = s.replace(/(https?:\/\/[^\s<>"')\]]+)/gi, (match) => {
+      let clean = match;
+      let trailing = '';
+      while (/[.,;:!?]$/.test(clean)) {
+        trailing = clean.slice(-1) + trailing;
+        clean = clean.slice(0, -1);
+      }
+      let shortLbl = clean.replace(/^https?:\/\//i, '');
+      if (shortLbl.length > 56) shortLbl = shortLbl.slice(0, 53) + '…';
+      return `<a class="md-link md-link-pill" href="${clean}" target="_blank" rel="noopener noreferrer" title="${clean}">🔗 ${shortLbl} ↗</a>${trailing}`;
+    });
+    return linked.replace(/\n/g, '<br>');
+  }
+
   const api = {
     esc,
     fmtNum,
@@ -279,6 +313,8 @@
     renderMarkdownSegment,
     formatRichText,
     sanitizeLocalQrSvg,
+    extractUrls,
+    formatUserTextWithLinks,
   };
 
   if (typeof module !== 'undefined' && module.exports) {
