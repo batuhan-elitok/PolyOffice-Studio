@@ -83,6 +83,16 @@
 
   const $ = (id) => document.getElementById(id);
   const I18N = window.PO_I18N;
+  const ops = window.POAsyncOps
+    ? window.POAsyncOps.createTracker({ maxHistory: 100 })
+    : {
+        begin: ({ kind, project, chatId, autoLaunch }) => ({ reqId: `${kind}-${Date.now()}`, serverId: '', project, chatId, autoLaunch }),
+        active: () => null,
+        bindServerId: () => ({ bound: true, alreadyFinalized: false, shouldCancelServer: false }),
+        cancelActive: () => null,
+        handleEvent: () => ({ matched: true, duplicate: false, autoLaunch: false }),
+        historySize: () => 0,
+      };
   const t = (key, vars) => (I18N ? I18N.t(key, vars) : key);
   const curLang = () => (I18N ? I18N.getLang() : 'tr');
   const effortLabel = (ef) => {
@@ -1273,7 +1283,18 @@
 
     es.addEventListener('plan_delta', (e) => {
       const d = JSON.parse(e.data);
+      const ev = ops.handleEvent({
+        kind: 'plan',
+        phase: 'delta',
+        serverId: d.plan_id,
+        clientRequestId: d.client_request_id,
+      });
+      if (!ev.matched) return;
       if (state.activePlanning) {
+        if (d.plan_id && state.activePlanning.planId === 'pending') {
+          state.activePlanning.planId = d.plan_id;
+          state.activePlanId = d.plan_id;
+        }
         if (d.text) {
           state.activePlanning.preview = (state.activePlanning.preview + d.text).slice(-420);
         }
@@ -1603,9 +1624,16 @@
 
     es.addEventListener('observer_delta', (e) => {
       const d = JSON.parse(e.data);
-      if (d.project !== state.project) return;
+      if (d.project && d.project !== state.project) return;
+      const ev = ops.handleEvent({
+        kind: 'observer',
+        phase: 'delta',
+        serverId: d.ask_id,
+        clientRequestId: d.client_request_id,
+      });
+      if (!ev.matched) return;
       if (d.kind === 'text_delta' && d.text) {
-        state.observerStreamingId = d.ask_id;
+        if (d.ask_id) state.observerStreamingId = d.ask_id;
         state.observerStreamingText += d.text;
         renderObserverMessages();
       }
@@ -2207,12 +2235,14 @@
   async function applyPlanDone(d) {
     if (!d || !d.draft) return;
     const pid = String(d.plan_id || '');
-    if (pid && state.finalizedPlanIds[pid]) return;
-    if (pid) state.finalizedPlanIds[pid] = 'done';
-    const autoLaunching = Boolean(
-      (state.activePlanning && state.activePlanning.autoLaunch && (!pid || state.activePlanning.planId === 'pending' || state.activePlanning.planId === pid))
-      || (state.pendingAutoLaunchPlanId && (!pid || state.pendingAutoLaunchPlanId === pid))
-    );
+    const ev = ops.handleEvent({
+      kind: 'plan',
+      phase: 'done',
+      serverId: pid,
+      clientRequestId: d.client_request_id,
+    });
+    if (!ev.matched) return;
+    const autoLaunching = Boolean(ev.autoLaunch);
     stopPlanningTimer();
     state.activePlanId = null;
     state.activePlanning = null;
@@ -2241,8 +2271,13 @@
 
   function applyPlanError(d) {
     const pid = String(d?.plan_id || '');
-    if (pid && state.finalizedPlanIds[pid]) return;
-    if (pid) state.finalizedPlanIds[pid] = d?.cancelled ? 'cancelled' : 'error';
+    const ev = ops.handleEvent({
+      kind: 'plan',
+      phase: d?.cancelled ? 'cancelled' : 'error',
+      serverId: pid,
+      clientRequestId: d?.client_request_id,
+    });
+    if (!ev.matched) return;
     const prevGoal = state.activePlanning?.goal || '';
     stopPlanningTimer();
     state.activePlanId = null;
@@ -2263,17 +2298,19 @@
   async function reconcileActivePlan(planId) {
     if (!planId || planId === 'pending') return;
     const st = await api(`/api/plan/${encodeURIComponent(planId)}`);
+    const cid = st.client_request_id || ops.active('plan')?.reqId || '';
     if (st.status === 'done' && st.draft) {
-      await applyPlanDone({ plan_id: planId, draft: st.draft });
+      await applyPlanDone({ plan_id: planId, client_request_id: cid, draft: st.draft });
     } else if (st.status === 'error' || st.status === 'cancelled') {
-      applyPlanError({ plan_id: planId, error: st.error, cancelled: st.status === 'cancelled' });
+      applyPlanError({ plan_id: planId, client_request_id: cid, error: st.error, cancelled: st.status === 'cancelled' });
     } else if (st.status === 'unknown' && state.activePlanId === planId) {
-      applyPlanError({ plan_id: planId, error: 'Planlama durumu sunucuda bulunamadı (yeniden deneyin).' });
+      applyPlanError({ plan_id: planId, client_request_id: cid, error: 'Planlama durumu sunucuda bulunamadı (yeniden deneyin).' });
     }
   }
 
   async function cancelActiveAIPlan(fallbackLocal = false) {
-    const pid = state.activePlanId;
+    const cancelledOp = ops.cancelActive('plan');
+    const pid = cancelledOp?.serverId || state.activePlanId;
     const prevGoal = state.activePlanning?.goal || '';
     if (pid && pid !== 'pending') {
       try {
@@ -2378,7 +2415,14 @@
     syncComposerLinkChips();
 
     const wantAutoLaunch = state.execMode === 'auto';
+    const planOp = ops.begin({
+      kind: 'plan',
+      project: state.project,
+      chatId: state.activeChatId || '',
+      autoLaunch: wantAutoLaunch,
+    });
     state.activePlanning = {
+      reqId: planOp.reqId,
       planId: 'pending',
       goal,
       model: mgr.model,
@@ -2403,6 +2447,7 @@
         body: {
           project: state.project,
           chat_id: state.activeChatId || '',
+          client_request_id: planOp.reqId,
           skills: state.activeChat?.skills || [],
           goal,
           manager_choice: mgr,
@@ -2416,10 +2461,16 @@
         },
       });
       const pid = res?.plan_id || '';
-      // Guard against fast SSE completion arriving BEFORE POST /api/plan/ai returned
-      if (pid && !state.finalizedPlanIds[pid]) {
+      const bind = ops.bindServerId('plan', planOp.reqId, pid);
+      if (bind.shouldCancelServer && pid) {
+        api(`/api/plan/${encodeURIComponent(pid)}/cancel`, { method: 'POST', body: {} }).catch(() => {});
+        return;
+      }
+      if (bind.bound && pid) {
         state.activePlanId = pid;
-        if (state.activePlanning) state.activePlanning.planId = pid;
+        if (state.activePlanning && state.activePlanning.reqId === planOp.reqId) {
+          state.activePlanning.planId = pid;
+        }
         if (wantAutoLaunch) {
           state.pendingAutoLaunchPlanId = pid;
         }
@@ -2428,7 +2479,7 @@
         }
       }
     } catch (err) {
-      applyPlanError({ error: err.message });
+      applyPlanError({ client_request_id: planOp.reqId, error: err.message });
     }
   }
 
@@ -8303,8 +8354,13 @@
     if (!d) return;
     if (d.project && d.project !== state.project) return;
     const aid = String(d.ask_id || d.message?.id || '');
-    if (aid && state.finalizedObserverIds[aid]) return;
-    if (aid) state.finalizedObserverIds[aid] = 'done';
+    const ev = ops.handleEvent({
+      kind: 'observer',
+      phase: 'done',
+      serverId: aid,
+      clientRequestId: d.client_request_id,
+    });
+    if (!ev.matched) return;
     state.observerStreamingId = null;
     state.observerStreamingText = '';
     stopObserverTimer();
@@ -8318,8 +8374,13 @@
     if (!d) return;
     if (d.project && d.project !== state.project) return;
     const aid = String(d.ask_id || '');
-    if (aid && state.finalizedObserverIds[aid]) return;
-    if (aid) state.finalizedObserverIds[aid] = d.cancelled ? 'cancelled' : 'error';
+    const ev = ops.handleEvent({
+      kind: 'observer',
+      phase: d.cancelled ? 'cancelled' : 'error',
+      serverId: aid,
+      clientRequestId: d.client_request_id,
+    });
+    if (!ev.matched) return;
     state.observerStreamingId = null;
     state.observerStreamingText = '';
     stopObserverTimer();
@@ -8330,17 +8391,19 @@
   async function reconcileActiveObserver(askId) {
     if (!askId || askId === 'pending') return;
     const st = await api(`/api/observer/${encodeURIComponent(askId)}`);
+    const cid = st.client_request_id || ops.active('observer')?.reqId || '';
     if (st.status === 'done' && st.message) {
-      applyObserverDone({ ask_id: askId, project: st.project || state.project, message: st.message });
+      applyObserverDone({ ask_id: askId, client_request_id: cid, project: st.project || state.project, message: st.message });
     } else if (st.status === 'error' || st.status === 'cancelled') {
       applyObserverError({
         ask_id: askId,
+        client_request_id: cid,
         project: st.project || state.project,
         error: st.error || 'Danışman isteği tamamlanamadı.',
         cancelled: st.status === 'cancelled' || Boolean(st.cancelled),
       });
     } else if (st.status === 'unknown' && state.observerStreamingId === askId) {
-      applyObserverError({ ask_id: askId, project: state.project, error: 'Danışman isteği sunucuda bulunamadı.' });
+      applyObserverError({ ask_id: askId, client_request_id: cid, project: state.project, error: 'Danışman isteği sunucuda bulunamadı.' });
     }
   }
 
@@ -8363,9 +8426,9 @@
   }
 
   async function cancelActiveObserver() {
-    const aid = state.observerStreamingId;
+    const cancelledOp = ops.cancelActive('observer');
+    const aid = cancelledOp?.serverId || state.observerStreamingId;
     if (aid && aid !== 'pending') {
-      state.finalizedObserverIds[aid] = 'cancelled';
       try {
         await api(`/api/observer/${encodeURIComponent(aid)}/cancel`, { method: 'POST', body: {} });
       } catch {}
@@ -8440,6 +8503,7 @@
     }
 
     $('observerInput').value = '';
+    const obsOp = ops.begin({ kind: 'observer', project: state.project });
     const tmpId = `tmp-${Date.now()}`;
     state.observerMessages.push({ id: tmpId, role: 'user', text: prompt });
     state.observerStreamingId = 'pending';
@@ -8455,6 +8519,7 @@
         method: 'POST',
         body: {
           project: state.project,
+          client_request_id: obsOp.reqId,
           prompt,
           account_id,
           model,
@@ -8467,16 +8532,20 @@
         },
       });
       const aid = res?.ask_id || '';
-      if (aid && state.finalizedObserverIds[aid]) {
+      const bind = ops.bindServerId('observer', obsOp.reqId, aid);
+      if (bind.shouldCancelServer && aid) {
+        api(`/api/observer/${encodeURIComponent(aid)}/cancel`, { method: 'POST', body: {} }).catch(() => {});
         return;
       }
-      if (state.observerStreamingId === 'pending' && aid) {
+      if (bind.bound && aid) {
         state.observerStreamingId = aid;
-      }
-      if (aid && state.sseHadDisconnect) {
-        reconcileActiveObserver(aid).catch(() => {});
+        if (state.sseHadDisconnect) {
+          reconcileActiveObserver(aid).catch(() => {});
+        }
       }
     } catch (err) {
+      const ev = ops.handleEvent({ kind: 'observer', phase: 'error', clientRequestId: obsOp.reqId });
+      if (!ev.matched) return;
       state.observerStreamingId = null;
       stopObserverTimer();
       state.observerMessages = state.observerMessages.filter((m) => m.id !== tmpId);

@@ -287,7 +287,8 @@ def _iter_sse(stream, *, deadline: float, cancel_event=None):
                 if payload_bytes.strip() == b"[DONE]":
                     data_lines = []
                     event_name = ""
-                    continue
+                    yield "__done__", {"_sse_done": True}
+                    return
                 try:
                     parsed = json.loads(payload_bytes.decode("utf-8"))
                 except (ValueError, UnicodeError):
@@ -421,10 +422,21 @@ class GeminiApiAdapter:
         parts: list[str] = []
         thinking_parts: list[str] = []
         usage: dict = {}
-        finish_reason = "completed"
+        finish_reason = ""
+        got_finish = False
         try:
             with _cancellable_open(self._opener, req, timeout=request.timeout_seconds, deadline=deadline, cancel_event=cancel_event) as stream:
                 for _, payload in _iter_sse(stream, deadline=deadline, cancel_event=cancel_event):
+                    if isinstance(payload.get("error"), dict):
+                        err_obj = payload["error"]
+                        ecode = err_obj.get("code")
+                        estatus = str(err_obj.get("status") or "").upper()
+                        emsg = str(err_obj.get("message") or estatus or "stream_error")[:200]
+                        if ecode in (401, 403) or estatus in ("UNAUTHENTICATED", "PERMISSION_DENIED"):
+                            raise ProviderAuthError(f"Gemini API yetki hatası: {emsg}", reason="gemini_stream_auth")
+                        if ecode == 429 or estatus == "RESOURCE_EXHAUSTED":
+                            raise ProviderQuotaError(f"Gemini API kota/hız sınırı: {emsg}", reason="gemini_stream_quota", retryable=True)
+                        raise ProviderUncertainError(f"Gemini API akış hatası: {emsg}", reason="gemini_stream_error")
                     for cand in payload.get("candidates") or []:
                         if not isinstance(cand, dict):
                             continue
@@ -440,6 +452,7 @@ class GeminiApiAdapter:
                                 safe_emit(on_event, TurnEvent("text_delta", text=p["text"]))
                         if cand.get("finishReason"):
                             finish_reason = str(cand["finishReason"]).lower()
+                            got_finish = True
                     u = payload.get("usageMetadata")
                     if isinstance(u, dict):
                         usage = normalize_usage(
@@ -463,6 +476,19 @@ class GeminiApiAdapter:
             if cancel_event is not None and cancel_event.is_set():
                 raise ProviderCancelledError("Gemini API akışı kullanıcı tarafından durduruldu.", reason="user_cancelled") from None
             raise ProviderNetworkError("Gemini API bağlantısı kesildi.", reason="network_error") from None
+
+        if not got_finish:
+            raise ProviderUncertainError(
+                "Gemini API akışı tamamlanma sinyali (finishReason) olmadan kesildi.",
+                reason="incomplete_stream",
+            )
+        if finish_reason in ("safety", "recitation", "blocklist", "prohibited_content", "spii", "other", "malformed_function_call"):
+            raise ProviderUncertainError(
+                f"Gemini API yanıtı filtre/güvenlik nedeniyle tamamlanmadı ({finish_reason}).",
+                reason=f"finish_{finish_reason}",
+            )
+        if finish_reason == "max_tokens":
+            finish_reason = "length"
 
         final_text = check_output_safety("".join(parts))
         sid = request.session_id or ("gemini-" + str(uuid4()))
@@ -632,6 +658,7 @@ class AnthropicApiAdapter:
                             raw_usage["output_tokens"] = u["output_tokens"]
                     elif etype == "message_stop":
                         stopped = True
+                        break
                     elif etype == "error":
                         err = ev.get("error") if isinstance(ev.get("error"), dict) else {}
                         if err.get("type") in ("rate_limit_error", "overloaded_error"):
@@ -804,6 +831,7 @@ class OpenAiApiAdapter:
                                 "total_tokens": u.get("total_tokens"),
                             }
                         )
+                        break
                     elif etype in ("response.failed", "response.incomplete", "error"):
                         err = resp.get("error") or ev.get("error") or {}
                         code = err.get("code") if isinstance(err, dict) else ""
@@ -986,7 +1014,9 @@ class OpenAiCompatAdapter:
         thinking_parts: list[str] = []
         usage: dict = {}
         actual_model = model
-        finish_reason = "completed"
+        finish_reason = ""
+        saw_done = False
+        saw_finish = False
         comp_id = request.session_id or ("compat-" + str(uuid4())[:12])
 
         try:
@@ -998,11 +1028,15 @@ class OpenAiCompatAdapter:
                     if len(raw) > MAX_API_CATALOG_BYTES:
                         raise ProviderUncertainError("Model yanıtı çok büyük.", reason="response_too_large")
                     data = json.loads(raw.decode("utf-8"))
+                    if isinstance(data.get("error"), dict):
+                        emsg = str(data["error"].get("message") or data["error"].get("type") or "api_error")[:200]
+                        raise ProviderUncertainError(f"OpenAI-uyumlu API hatası: {emsg}", reason="compat_error")
                     if isinstance(data.get("id"), str) and data["id"]:
                         comp_id = data["id"]
                     if isinstance(data.get("model"), str) and data["model"]:
                         actual_model = data["model"]
-                    for ch in data.get("choices") or []:
+                    choices = data.get("choices") or []
+                    for ch in choices:
                         msg = ch.get("message") if isinstance(ch, dict) else {}
                         if isinstance(msg, dict):
                             rc = msg.get("reasoning_content") or msg.get("reasoning") or ""
@@ -1015,6 +1049,8 @@ class OpenAiCompatAdapter:
                                 safe_emit(on_event, TurnEvent("text_delta", text=txt))
                         if isinstance(ch, dict) and ch.get("finish_reason"):
                             finish_reason = str(ch["finish_reason"]).lower()
+                            saw_finish = True
+                    saw_done = bool(choices)
                     u = data.get("usage")
                     if isinstance(u, dict):
                         usage = normalize_usage(
@@ -1025,7 +1061,17 @@ class OpenAiCompatAdapter:
                             }
                         )
                 else:
-                    for _, ev in _iter_sse(stream, deadline=deadline, cancel_event=cancel_event):
+                    for ev_name, ev in _iter_sse(stream, deadline=deadline, cancel_event=cancel_event):
+                        if ev_name == "__done__":
+                            saw_done = True
+                            break
+                        if ev_name == "error" or ev.get("error"):
+                            err_obj = ev.get("error") if isinstance(ev.get("error"), dict) else {"message": str(ev.get("error") or "stream_error")}
+                            etype = str(err_obj.get("type") or err_obj.get("code") or "").lower()
+                            emsg = str(err_obj.get("message") or etype or "stream_error")[:200]
+                            if etype in ("rate_limit_exceeded", "insufficient_quota"):
+                                raise ProviderQuotaError(f"Sağlayıcı hız/kota sınırı: {emsg}", reason=etype, retryable=True)
+                            raise ProviderUncertainError(f"OpenAI-uyumlu akış hatası: {emsg}", reason=etype or "compat_stream_error")
                         if isinstance(ev.get("id"), str) and ev["id"]:
                             comp_id = ev["id"]
                         if isinstance(ev.get("model"), str) and ev["model"]:
@@ -1044,6 +1090,7 @@ class OpenAiCompatAdapter:
                                 safe_emit(on_event, TurnEvent("text_delta", text=txt))
                             if ch.get("finish_reason"):
                                 finish_reason = str(ch["finish_reason"]).lower()
+                                saw_finish = True
                         u = ev.get("usage")
                         if isinstance(u, dict):
                             usage = normalize_usage(
@@ -1065,6 +1112,24 @@ class OpenAiCompatAdapter:
             if cancel_event is not None and cancel_event.is_set():
                 raise ProviderCancelledError("OpenAI-uyumlu API akışı kullanıcı tarafından durduruldu.", reason="user_cancelled") from None
             raise ProviderNetworkError("OpenAI-uyumlu uç noktaya ulaşılamadı.", reason="network_error") from None
+
+        if not saw_done and not saw_finish:
+            raise ProviderUncertainError(
+                "OpenAI-uyumlu API akışı tamamlanma sinyali ([DONE]/finish_reason) olmadan kesildi.",
+                reason="incomplete_stream",
+            )
+        if finish_reason in ("content_filter", "error"):
+            raise ProviderUncertainError(
+                f"OpenAI-uyumlu yanıt tamamlanmadı ({finish_reason}).",
+                reason=f"finish_{finish_reason}",
+            )
+        if not parts and not thinking_parts and not saw_finish:
+            raise ProviderUncertainError(
+                "OpenAI-uyumlu API boş yanıt döndürdü.",
+                reason="empty_response",
+            )
+        if not finish_reason:
+            finish_reason = "completed"
 
         final_text = check_output_safety("".join(parts))
         if usage:

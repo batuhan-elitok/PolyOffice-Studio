@@ -102,7 +102,11 @@ from .second_brain import (
     SecondBrain,
     distill_candidate_from_text,
     should_bypass_brain,
+    should_skip_brain_save,
 )
+import logging
+
+_LOG = logging.getLogger(__name__)
 from .profile_backup import (
     STUDIO_PROFILE_BACKUP_FORMAT,
     STUDIO_PROFILE_SCHEMA_VERSION,
@@ -1929,6 +1933,32 @@ class StudioBackend:
         complexity_mode = str(body.get("complexity_mode") or "auto").strip().lower()
         preferred_skills = self._chat_preferred_skills(project, body)
         policy = self.policy_store.load()
+        chat_id = str(body.get("chat_id") or "").strip()
+        client_req_id = str(body.get("client_request_id") or "").strip()[:64]
+        use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(goal)
+        tok_prof = resolve_token_profile(str(body.get("token_mode") or "default"), prompt=goal, effort=mgr_effort)
+        if policy.network_mode == "limit":
+            tok_prof = resolve_token_profile("limit", prompt=goal, effort=mgr_effort)
+        elif policy.network_mode == "saver" and tok_prof["mode"] in ("default", "ultra"):
+            tok_prof = resolve_token_profile("saver", prompt=goal, effort=mgr_effort)
+        brain_block = ""
+        mem_block = ""
+        if use_brain:
+            if tok_prof["brain_notes"] > 0 and tok_prof["brain_bytes"] > 0:
+                brain_block, _ = self.brain.retrieve_context(
+                    goal,
+                    project=project,
+                    max_notes=tok_prof["brain_notes"],
+                    max_bytes=tok_prof["brain_bytes"],
+                )
+            if tok_prof["mem_bytes"] > 0 or tok_prof["hist_turns"] > 0:
+                mem_block, _ = self.memory.build_context_block(
+                    project,
+                    chat_id or None,
+                    max_memory_bytes=tok_prof["mem_bytes"],
+                    max_history_turns=min(4, tok_prof["hist_turns"]),
+                    max_history_bytes=min(3000, tok_prof["hist_bytes"]),
+                )
         ref = self.collect_reference_context(project, include_files, include_pc_roots=include_files)
         plan_id = "plan-" + str(uuid4())[:8]
         cancel_ev = threading.Event()
@@ -1936,8 +1966,10 @@ class StudioBackend:
             self.plan_cancels[plan_id] = cancel_ev
             self.plan_states[plan_id] = {
                 "plan_id": plan_id,
+                "client_request_id": client_req_id,
                 "status": "planning",
                 "project": project,
+                "chat_id": chat_id,
                 "goal": goal,
                 "model": mgr_model,
                 "account_label": mgr_acc.label,
@@ -1964,7 +1996,14 @@ class StudioBackend:
             if ev.kind in ("text_delta", "thinking_delta", "progress") and (ev.text or ev.detail):
                 self.sse.publish(
                     "plan_delta",
-                    {"plan_id": plan_id, "kind": ev.kind, "text": ev.text or "", "detail": ev.detail or ""},
+                    {
+                        "plan_id": plan_id,
+                        "client_request_id": client_req_id,
+                        "project": project,
+                        "kind": ev.kind,
+                        "text": ev.text or "",
+                        "detail": ev.detail or "",
+                    },
                 )
 
         def worker():
@@ -1974,6 +2013,8 @@ class StudioBackend:
                     "plan_delta",
                     {
                         "plan_id": plan_id,
+                        "client_request_id": client_req_id,
+                        "project": project,
                         "kind": "progress",
                         "detail": "stage",
                         "text": f"Model ({mgr_model}) ve onaylı Skill havuzu analiz ediliyor…\n",
@@ -1991,6 +2032,8 @@ class StudioBackend:
                     model_cache=cache_copy,
                     allow_paid_api=allow_paid,
                     reference=ref,
+                    brain_context=brain_block,
+                    memory_context=mem_block,
                     max_revisions=max_revisions,
                     policy=policy,
                     complexity_mode=complexity_mode,
@@ -2004,7 +2047,10 @@ class StudioBackend:
                     if st is not None:
                         st["status"] = "done"
                         st["draft"] = ser_draft
-                self.sse.publish("plan_done", {"plan_id": plan_id, "draft": ser_draft})
+                self.sse.publish(
+                    "plan_done",
+                    {"plan_id": plan_id, "client_request_id": client_req_id, "project": project, "draft": ser_draft},
+                )
             except Exception as exc:
                 err_msg = "Yönetici AI planlama iptal edildi." if cancel_ev.is_set() else str(exc)
                 with self._lock:
@@ -2012,7 +2058,16 @@ class StudioBackend:
                     if st is not None:
                         st["status"] = "cancelled" if cancel_ev.is_set() else "error"
                         st["error"] = err_msg
-                self.sse.publish("plan_error", {"plan_id": plan_id, "error": err_msg, "cancelled": cancel_ev.is_set()})
+                self.sse.publish(
+                    "plan_error",
+                    {
+                        "plan_id": plan_id,
+                        "client_request_id": client_req_id,
+                        "project": project,
+                        "error": err_msg,
+                        "cancelled": cancel_ev.is_set(),
+                    },
+                )
             finally:
                 if local_office is not None:
                     try:
@@ -2023,7 +2078,7 @@ class StudioBackend:
                     self.plan_cancels.pop(plan_id, None)
 
         threading.Thread(target=worker, daemon=True, name=f"polyoffice-{plan_id}").start()
-        return {"plan_id": plan_id, "status": "planning"}
+        return {"plan_id": plan_id, "client_request_id": client_req_id, "status": "planning"}
 
     def get_ai_plan_status(self, plan_id: str) -> dict:
         with self._lock:
@@ -2571,7 +2626,7 @@ class StudioBackend:
             )
             if b_ctx:
                 ctx_parts.append(b_ctx)
-        if tok_prof["mem_bytes"] > 0:
+        if use_brain and tok_prof["mem_bytes"] > 0:
             m_ctx, _ = self.memory.build_context_block(
                 proj,
                 max_memory_bytes=tok_prof["mem_bytes"],
@@ -2787,7 +2842,13 @@ class StudioBackend:
         resolved_skills, skipped_skills = self._resolve_approved_skills(requested_skills, project=proj)
         active_skill_names = [s["name"] for s in resolved_skills]
 
-        user_meta: dict = {}
+        use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(content)
+        allow_brain_write = bool(use_brain and not should_skip_brain_save(content))
+        user_meta: dict = {
+            "brain_read_allowed": use_brain,
+            "brain_write_allowed": allow_brain_write,
+            "brain_harvest_allowed": allow_brain_write,
+        }
         if active_skill_names:
             user_meta["skills"] = active_skill_names
         if att_public:
@@ -2814,7 +2875,6 @@ class StudioBackend:
             update_kwargs["skills"] = body.get("skills")
         self.memory.update_chat(chat["id"], **update_kwargs)
 
-        use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(content)
         if use_brain and (tok_prof["hist_turns"] > 0 or tok_prof["mem_bytes"] > 0):
             mem_block, mem_stats = self.memory.build_context_block(
                 proj,
@@ -3118,7 +3178,13 @@ class StudioBackend:
         resolved_skills, skipped_skills = self._resolve_approved_skills(requested_skills, project=proj)
         active_skill_names = [s["name"] for s in resolved_skills]
 
-        agent_user_meta: dict = {}
+        use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(content)
+        allow_brain_write = bool(use_brain and not should_skip_brain_save(content))
+        agent_user_meta: dict = {
+            "brain_read_allowed": use_brain,
+            "brain_write_allowed": allow_brain_write,
+            "brain_harvest_allowed": allow_brain_write,
+        }
         if active_skill_names:
             agent_user_meta["skills"] = active_skill_names
         if att_public:
@@ -3145,7 +3211,6 @@ class StudioBackend:
             upd_kw["skills"] = body.get("skills")
         self.memory.update_chat(chat["id"], **upd_kw)
 
-        use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(content)
         if use_brain and (tok_prof["hist_turns"] > 0 or tok_prof["mem_bytes"] > 0):
             mem_block, mem_stats = self.memory.build_context_block(
                 proj,
@@ -3268,6 +3333,7 @@ class StudioBackend:
                     pause_event=pause_ev,
                     language=language,
                     use_brain=use_brain,
+                    allow_brain_write=allow_brain_write,
                     allow_web=allow_web,
                     allow_cmd=allow_cmd,
                     allowed_root_ids=allowed_root_ids,
@@ -3306,6 +3372,7 @@ class StudioBackend:
                     "workspace_files": res.workspace_files,
                     "stopped_reason": res.stopped_reason,
                     "use_brain": use_brain,
+                    "allow_brain_write": allow_brain_write,
                     "allowed_root_ids": allowed_root_ids,
                     "agent_paused": is_paused,
                     "next_step": res.next_step,
@@ -3325,6 +3392,7 @@ class StudioBackend:
                         "next_step": res.next_step,
                         "remaining_steps": remaining_budget,
                         "use_brain": use_brain,
+                        "allow_brain_write": allow_brain_write,
                         "skills": active_skill_names,
                         "include_files": include_files,
                         "allow_web": allow_web,
@@ -3463,6 +3531,9 @@ class StudioBackend:
                 ckpt_use_brain = not bool(target_meta.get("brain_bypassed", False))
             req_use_brain = bool(body.get("use_brain", ckpt_use_brain))
             use_brain = bool(ckpt_use_brain and req_use_brain) and not should_bypass_brain(follow_up)
+            ckpt_allow_bw = bool(ckpt.get("allow_brain_write", ckpt_use_brain))
+            req_allow_bw = bool(body.get("allow_brain_write", ckpt_allow_bw))
+            allow_brain_write = bool(use_brain and ckpt_allow_bw and req_allow_bw) and not should_skip_brain_save(follow_up)
 
             include_files = bool(ckpt.get("include_files", False))
             if "include_files" in body:
@@ -3628,6 +3699,7 @@ class StudioBackend:
                         initial_workspace_files=list(ckpt.get("workspace_files") or []),
                         language=language,
                         use_brain=use_brain,
+                        allow_brain_write=allow_brain_write,
                         allow_web=allow_web,
                         allow_cmd=allow_cmd,
                         allowed_root_ids=allowed_root_ids,
@@ -3646,7 +3718,7 @@ class StudioBackend:
                         project=proj,
                         model=res.model or model,
                         chat_id=chat["id"],
-                        use_brain=use_brain,
+                        use_brain=allow_brain_write,
                     )
                     new_steps_done = max(steps_already_done, res.next_step - 1)
                     new_remaining = max(0, effective_total_budget - new_steps_done)
@@ -3665,8 +3737,9 @@ class StudioBackend:
                         "workspace_files": res.workspace_files,
                         "stopped_reason": res.stopped_reason,
                         "use_brain": use_brain,
-                    "allowed_root_ids": allowed_root_ids,
-                    "agent_paused": is_paused,
+                        "allow_brain_write": allow_brain_write,
+                        "allowed_root_ids": allowed_root_ids,
+                        "agent_paused": is_paused,
                         "next_step": res.next_step,
                         "remaining_steps": new_remaining,
                         "resumed_from": target_id,
@@ -3684,6 +3757,7 @@ class StudioBackend:
                             "next_step": res.next_step,
                             "remaining_steps": new_remaining,
                             "use_brain": use_brain,
+                            "allow_brain_write": allow_brain_write,
                             "include_files": include_files,
                             "allow_web": allow_web,
                             "allow_cmd": allow_cmd,
@@ -3858,8 +3932,9 @@ class StudioBackend:
                     },
                 )
             return res
-        except Exception:
-            return {"captured": 0, "updated": 0, "notes": []}
+        except Exception as exc:
+            _LOG.warning("2. Beyin otomatik öğrenme hatası (project=%s): %s", project, exc)
+            return {"captured": 0, "updated": 0, "notes": [], "error": str(exc)[:200]}
 
     # ---- App-Wide Second Brain (2. Beyin) ----
 
@@ -3976,6 +4051,7 @@ class StudioBackend:
         superseded = 0
         attempted_messages = 0
         succeeded_messages = 0
+        skipped_disallowed = 0
         failed_messages = 0
         harvest_errors: list[str] = []
         chats_seen: set[str] = set()
@@ -3985,6 +4061,15 @@ class StudioBackend:
         for m in msgs:
             attempted_messages += 1
             chats_seen.add(m["chat_id"])
+            m_meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
+            # Respect user's original privacy / brain-off / skip-save preference on stored messages!
+            if m_meta.get("brain_harvest_allowed") is False or m_meta.get("brain_write_allowed") is False:
+                skipped_disallowed += 1
+                succeeded_messages += 1
+                last_ts = int(m.get("created_at") or 0)
+                last_rid = int(m.get("_rowid") or 0)
+                advanced = True
+                continue
             try:
                 res = self.brain.auto_capture_from_turn(
                     m["content"],
@@ -4024,6 +4109,7 @@ class StudioBackend:
             "scanned_messages": succeeded_messages,
             "attempted_messages": attempted_messages,
             "succeeded_messages": succeeded_messages,
+            "skipped_disallowed": skipped_disallowed,
             "pending_messages": pending_messages,
             "stopped_on_error": stopped_on_error,
             "scanned_chats": len(chats_seen),
@@ -4206,12 +4292,14 @@ class StudioBackend:
                 confirmed=confirmed,
                 max_calls=100 if enable_team_tools else 40,
             )
+            team_allow_brain_write = bool(use_brain and not should_skip_brain_save(draft.goal))
             team_tool_cfg = {
                 "enabled": enable_team_tools,
                 "access_mode": access_mode,
                 "network_mode": policy.network_mode,
                 "offline_mode": (policy.network_mode in ("limit", "offline")),
                 "use_brain": use_brain,
+                "allow_brain_write": team_allow_brain_write,
                 "allow_web": bool(body.get("allow_web", access_mode == "full")) and (policy.network_mode not in ("limit", "offline")),
                 "allow_cmd": bool(body.get("allow_cmd", access_mode in ("project", "full"))),
                 "language": str(body.get("language") or "tr").strip().lower(),
@@ -4248,6 +4336,11 @@ class StudioBackend:
                     account_label=draft.manager.account_label,
                     model=draft.manager.model,
                     effort=draft.manager.effort,
+                    meta={
+                        "brain_read_allowed": use_brain,
+                        "brain_write_allowed": team_allow_brain_write,
+                        "brain_harvest_allowed": team_allow_brain_write,
+                    },
                 )
                 user_msg_id = um["id"]
 
@@ -4589,6 +4682,7 @@ class StudioBackend:
                 cancel_event=cancel_event,
                 language=str(cfg.get("language") or "tr"),
                 use_brain=bool(cfg.get("use_brain", True)),
+                allow_brain_write=bool(cfg.get("allow_brain_write", cfg.get("use_brain", True))),
                 allow_web=bool(cfg.get("allow_web", False)) and (node_net not in ("limit", "offline")),
                 allow_cmd=bool(cfg.get("allow_cmd", False)),
                 allowed_root_ids=cfg.get("allowed_root_ids"),
@@ -5118,10 +5212,10 @@ class StudioBackend:
                 )
             sections.append("#### Ekip (DAG) Görev Geçmişi\n" + "\n".join(job_lines))
 
-        # 3. Second Brain catalog (strictly omitted when use_brain is disabled!)
+        # 3. Second Brain catalog (strictly model-visible active notes only; omitted when use_brain is disabled!)
         if use_brain:
             try:
-                brain_notes = self.brain.list_notes(project=project)[:15]
+                brain_notes = self.brain.list_model_visible_notes(project=project, limit=15)
             except Exception:
                 brain_notes = []
             if brain_notes:
@@ -5130,7 +5224,7 @@ class StudioBackend:
                     scope_lbl = "Global" if n.get("scope") == "global" else f"Proje:{project}"
                     tags = ", ".join(n.get("tags") or [])
                     tag_str = f" [{tags}]" if tags else ""
-                    snippet = _safe_text(n.get("excerpt") or n.get("content") or "", 110)
+                    snippet = _safe_text(n.get("excerpt") or n.get("active_content") or "", 110)
                     bn_lines.append(f"- ({scope_lbl}/{n.get('para', 'inbox')}) {_safe_text(n.get('title', ''), 70)}{tag_str}: {snippet}")
                 sections.append("#### 2. Beyin Not Kataloğu\n" + "\n".join(bn_lines))
 
@@ -5267,6 +5361,7 @@ class StudioBackend:
                 raise ValueError(f"Seçilen Danışman hesabı ({acc.label}) ücretli API kullanıyor; 'API İzni' seçeneğini onaylayın.")
 
         ask_id = "obs-" + str(uuid4())[:8]
+        client_req_id = str(body.get("client_request_id") or "").strip()[:64]
         use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(prompt)
         ref = self.collect_reference_context(project, include_files)
         snapshot = self._build_observer_project_snapshot(project, include_files=include_files, use_brain=use_brain)
@@ -5300,7 +5395,16 @@ class StudioBackend:
 
         def on_event(ev: TurnEvent):
             if ev.kind in ("text_delta", "thinking_delta") and ev.text:
-                self.sse.publish("observer_delta", {"ask_id": ask_id, "project": project, "kind": ev.kind, "text": ev.text})
+                self.sse.publish(
+                    "observer_delta",
+                    {
+                        "ask_id": ask_id,
+                        "client_request_id": client_req_id,
+                        "project": project,
+                        "kind": ev.kind,
+                        "text": ev.text,
+                    },
+                )
 
         lang = str(body.get("language") or "tr").strip().lower()
         if lang == "en":
@@ -5331,6 +5435,7 @@ class StudioBackend:
             self.observer_cancels[ask_id] = cancel_ev
             self.observer_states[ask_id] = {
                 "ask_id": ask_id,
+                "client_request_id": client_req_id,
                 "project": project,
                 "status": "running",
                 "started_at": time.time(),
@@ -5375,7 +5480,10 @@ class StudioBackend:
                     if st is not None:
                         st["status"] = "done"
                         st["message"] = msg
-                self.sse.publish("observer_done", {"ask_id": ask_id, "project": project, "message": msg})
+                self.sse.publish(
+                    "observer_done",
+                    {"ask_id": ask_id, "client_request_id": client_req_id, "project": project, "message": msg},
+                )
             except Exception as exc:
                 is_cancelled = cancel_ev.is_set() or isinstance(exc, ProviderCancelledError)
                 err_msg = "Danışman yanıtı iptal edildi." if is_cancelled else str(exc)
@@ -5385,13 +5493,22 @@ class StudioBackend:
                         st["status"] = "cancelled" if is_cancelled else "error"
                         st["error"] = err_msg
                         st["cancelled"] = is_cancelled
-                self.sse.publish("observer_error", {"ask_id": ask_id, "project": project, "error": err_msg, "cancelled": is_cancelled})
+                self.sse.publish(
+                    "observer_error",
+                    {
+                        "ask_id": ask_id,
+                        "client_request_id": client_req_id,
+                        "project": project,
+                        "error": err_msg,
+                        "cancelled": is_cancelled,
+                    },
+                )
             finally:
                 with self._lock:
                     self.observer_cancels.pop(ask_id, None)
 
         threading.Thread(target=worker, daemon=True, name=f"polyoffice-{ask_id}").start()
-        return {"ask_id": ask_id}
+        return {"ask_id": ask_id, "client_request_id": client_req_id}
 
     def get_observer_status(self, ask_id: str) -> dict:
         with self._lock:

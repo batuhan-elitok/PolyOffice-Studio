@@ -638,12 +638,14 @@ class AgentToolRegistry:
         project: str,
         language: str = "tr",
         use_brain: bool = True,
+        allow_brain_write: bool | None = None,
         allow_web: bool = False,
         allow_cmd: bool = False,
         allowed_root_ids: list[str] | None = None,
         full_access: bool = False,
         read_only_tools: bool = False,
     ) -> str:
+        eff_brain_write = bool(use_brain and (use_brain if allow_brain_write is None else allow_brain_write))
         roots = self.pc_fs.list_roots(allowed_root_ids=allowed_root_ids)
         is_en = (language or "tr").lower().startswith("en")
         if full_access:
@@ -755,7 +757,11 @@ class AgentToolRegistry:
             brain_lines = (
                 '21. `brain_search` — args: `{"query":"<query or empty for roadmap>"}` — Search active Second Brain notes (or pass `""` to view the Roadmap index of available notes & when to open them).\n'
                 '22. `brain_read` — args: `{"slug":"<note-slug>"}` — Read full Second Brain note (treat preferences/taste as creative direction, not rigid bans).\n'
-                '23. `brain_save` — args: `{"title":"<title>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<when to open cue>","tags":["tag"]}` — Save note to Second Brain.\n\n'
+                + (
+                    '23. `brain_save` — args: `{"title":"<title>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<when to open cue>","tags":["tag"]}` — Save note to Second Brain.\n\n'
+                    if eff_brain_write
+                    else "(Saving new Second Brain notes is DISABLED for this task — read-only memory access only; do not attempt to save.)\n\n"
+                )
                 if use_brain
                 else "(Second Brain is DISABLED for this task — do not attempt to read or write Second Brain memory notes.)\n\n"
             )
@@ -836,7 +842,11 @@ class AgentToolRegistry:
         brain_lines_tr = (
             '21. `brain_search` — args: `{"query":"<sorgu veya yol haritası için boş>"}` — Aktif 2. Beyin notlarında ara (boş sorgu verirsen Yol Haritası indeksini döndürür).\n'
             '22. `brain_read` — args: `{"slug":"<not-slug>"}` — 2. Beyin notunun tam içeriğini oku (tercih/zevk notlarını katı yasak değil yön pusulası olarak kullan).\n'
-            '23. `brain_save` — args: `{"title":"<başlık>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<ne zaman aç ipucu>","tags":["etiket"]}` — 2. Beyin\'e kalıcı not ekle.\n\n'
+            + (
+                '23. `brain_save` — args: `{"title":"<başlık>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<ne zaman aç ipucu>","tags":["etiket"]}` — 2. Beyin\'e kalıcı not ekle.\n\n'
+                if eff_brain_write
+                else "(Bu görevde kullanıcı 2. Beyin'e YAZMAYI kapattı — yalnızca okuma izni var; yeni hafıza kaydı oluşturma.)\n\n"
+            )
             if use_brain
             else "(Bu görev için 2. Beyin KAPALI — hafıza notlarını okuma veya kaydetme araçları devre dışıdır.)\n\n"
         )
@@ -923,6 +933,7 @@ class AgentToolRegistry:
         model: str,
         account_label: str,
         use_brain: bool = True,
+        allow_brain_write: bool | None = None,
         allow_web: bool = False,
         allow_cmd: bool = False,
         allowed_root_ids: list[str] | None = None,
@@ -935,6 +946,7 @@ class AgentToolRegistry:
         """Run one validated tool call. Returns `(ok, result_dict, short_human_summary)`."""
         t = (tool or "").strip().lower()
         a = args if isinstance(args, dict) else {}
+        eff_brain_write = bool(use_brain and (use_brain if allow_brain_write is None else allow_brain_write))
         raw_net = str(network_mode or "default").strip().lower()
         eff_net = "offline" if (offline_mode and raw_net == "default") else raw_net
         no_net_tools = bool(offline_mode or eff_net in ("limit", "offline"))
@@ -1484,6 +1496,12 @@ class AgentToolRegistry:
                 return True, {"note": note}, f"2. Beyin notu okundu: {note['title']}"
 
             if t == "brain_save":
+                if not eff_brain_write:
+                    return (
+                        False,
+                        {"error": "Kullanıcı bu görevde 2. Beyin'e kayıt yapılmasını yasakladı (salt-okunur hafıza)."},
+                        "Engellendi: 2. Beyin yazma izni bu görevde kapalı.",
+                    )
                 sc = str(a.get("scope") or "global").strip().lower()
                 note = self.brain.create_note(
                     title=str(a.get("title") or "").strip(),
@@ -1574,6 +1592,7 @@ class UniversalAgentRunner:
         initial_workspace_files: list[str] | None = None,
         language: str = "tr",
         use_brain: bool = True,
+        allow_brain_write: bool | None = None,
         allow_web: bool = False,
         allow_cmd: bool = False,
         allowed_root_ids: list[str] | None = None,
@@ -1624,6 +1643,7 @@ class UniversalAgentRunner:
                 project=project,
                 language=language,
                 use_brain=use_brain,
+                allow_brain_write=allow_brain_write,
                 allow_web=allow_web,
                 allow_cmd=allow_cmd,
                 allowed_root_ids=allowed_root_ids,
@@ -2143,6 +2163,7 @@ class UniversalAgentRunner:
                     model=actual_model,
                     account_label=account.label,
                     use_brain=use_brain,
+                    allow_brain_write=allow_brain_write,
                     allow_web=step_allow_web,
                     allow_cmd=step_allow_cmd,
                     allowed_root_ids=step_roots,

@@ -35,6 +35,7 @@ jobs:
           node --check polyoffice/web_ui/markdown.js
           node --check polyoffice/web_ui/palette.js
           node --check polyoffice/web_ui/annotator.js
+          node --check polyoffice/web_ui/async_ops.js
           node --check polyoffice/web_ui/app.js
 
       - name: Compile-check all Python modules

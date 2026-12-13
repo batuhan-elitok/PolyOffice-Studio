@@ -267,7 +267,7 @@ class MemoryStore:
             if project:
                 proj = _clean_project(project)
                 rows = self.db.execute(
-                    """SELECT m.rowid AS _rowid, m.id, m.chat_id, t.project, m.content, m.created_at
+                    """SELECT m.rowid AS _rowid, m.id, m.chat_id, t.project, m.content, m.meta_json, m.created_at
                        FROM chat_message m
                        JOIN chat_thread t ON t.id = m.chat_id
                        WHERE m.role = 'user' AND t.project = ? AND length(trim(m.content)) >= 16
@@ -278,7 +278,7 @@ class MemoryStore:
                 ).fetchall()
             else:
                 rows = self.db.execute(
-                    """SELECT m.rowid AS _rowid, m.id, m.chat_id, t.project, m.content, m.created_at
+                    """SELECT m.rowid AS _rowid, m.id, m.chat_id, t.project, m.content, m.meta_json, m.created_at
                        FROM chat_message m
                        JOIN chat_thread t ON t.id = m.chat_id
                        WHERE m.role = 'user' AND length(trim(m.content)) >= 16
@@ -287,7 +287,19 @@ class MemoryStore:
                        LIMIT ?""",
                     (ts_cur, ts_cur, rid_cur, cap),
                 ).fetchall()
-            return [dict(r) for r in rows]
+            out: list[dict] = []
+            for r in rows:
+                d = dict(r)
+                raw_meta = d.pop("meta_json", "") or ""
+                try:
+                    parsed_meta = json.loads(raw_meta) if raw_meta else {}
+                    if not isinstance(parsed_meta, dict):
+                        parsed_meta = {}
+                except Exception:
+                    parsed_meta = {}
+                d["meta"] = parsed_meta
+                out.append(d)
+            return out
 
     def create_chat(
         self,
