@@ -23,9 +23,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 PKG_ROOT = REPO_ROOT / "polyoffice"
 
 # Only genuinely interactive UI launchers are allowed to show a window on Windows:
-# - web_server.py: launch_desktop_window (Edge/Chrome GUI window) & _spawn_cli_login (explicit interactive OAuth login)
+# - desktop_launcher.py: launch_desktop_window (Edge/Chrome GUI window)
+# - web_server.py: _spawn_cli_login (explicit interactive OAuth login)
 _ALLOWED_INTERACTIVE_FUNCTIONS = {
-    ("web_server.py", "launch_desktop_window"),
+    ("desktop_launcher.py", "launch_desktop_window"),
     ("web_server.py", "_spawn_cli_login"),
 }
 

@@ -85,6 +85,7 @@ from .orchestrator import AgentBinding, MultiAgentOrchestrator
 from .safe_cmd_tool import probe_cmd_isolation
 from .pc_fs_tool import PCFilesystemGuard, UndoConflictError, _path_within
 from .providers import INSTALL_HINTS, ModelSpec, ProviderRegistry, TurnEvent, TurnRequest, TurnResult
+from .providers.base import ProviderCancelledError
 from .providers.process_guard import (
     ProcessTreeGuard,
     cli_login_command,
@@ -456,6 +457,7 @@ class StudioBackend:
         self.job_node_steps: dict[str, dict[str, list[dict]]] = {}
         self.observer_history: dict[str, list[dict]] = {}
         self.observer_cancels: dict[str, threading.Event] = {}
+        self.observer_states: dict[str, dict] = {}
         self.plan_cancels: dict[str, threading.Event] = {}
         self.plan_states: dict[str, dict] = {}
         self.chat_cancels: dict[str, threading.Event] = {}
@@ -5327,6 +5329,19 @@ class StudioBackend:
         cancel_ev = threading.Event()
         with self._lock:
             self.observer_cancels[ask_id] = cancel_ev
+            self.observer_states[ask_id] = {
+                "ask_id": ask_id,
+                "project": project,
+                "status": "running",
+                "started_at": time.time(),
+                "message": None,
+                "error": "",
+                "cancelled": False,
+            }
+            if len(self.observer_states) > 30:
+                oldest = sorted(self.observer_states.items(), key=lambda kv: kv[1].get("started_at", 0))[:-30]
+                for k, _ in oldest:
+                    self.observer_states.pop(k, None)
 
         def worker():
             try:
@@ -5356,10 +5371,21 @@ class StudioBackend:
                 }
                 with self._lock:
                     self.observer_history.setdefault(project, []).append(msg)
+                    st = self.observer_states.get(ask_id)
+                    if st is not None:
+                        st["status"] = "done"
+                        st["message"] = msg
                 self.sse.publish("observer_done", {"ask_id": ask_id, "project": project, "message": msg})
             except Exception as exc:
-                err_msg = "Danışman yanıtı iptal edildi." if cancel_ev.is_set() else str(exc)
-                self.sse.publish("observer_error", {"ask_id": ask_id, "project": project, "error": err_msg, "cancelled": cancel_ev.is_set()})
+                is_cancelled = cancel_ev.is_set() or isinstance(exc, ProviderCancelledError)
+                err_msg = "Danışman yanıtı iptal edildi." if is_cancelled else str(exc)
+                with self._lock:
+                    st = self.observer_states.get(ask_id)
+                    if st is not None:
+                        st["status"] = "cancelled" if is_cancelled else "error"
+                        st["error"] = err_msg
+                        st["cancelled"] = is_cancelled
+                self.sse.publish("observer_error", {"ask_id": ask_id, "project": project, "error": err_msg, "cancelled": is_cancelled})
             finally:
                 with self._lock:
                     self.observer_cancels.pop(ask_id, None)
@@ -5367,9 +5393,18 @@ class StudioBackend:
         threading.Thread(target=worker, daemon=True, name=f"polyoffice-{ask_id}").start()
         return {"ask_id": ask_id}
 
+    def get_observer_status(self, ask_id: str) -> dict:
+        with self._lock:
+            st = self.observer_states.get(str(ask_id or "").strip())
+            return dict(st) if st else {"ask_id": str(ask_id or ""), "status": "unknown"}
+
     def cancel_observer(self, ask_id: str) -> dict:
         with self._lock:
-            ev = self.observer_cancels.get(str(ask_id or "").strip())
+            aid = str(ask_id or "").strip()
+            ev = self.observer_cancels.get(aid)
+            st = self.observer_states.get(aid)
+            if st is not None and st.get("status") == "running":
+                st["status"] = "cancelling"
         if ev:
             ev.set()
             return {"cancelled": True, "ask_id": ask_id}
@@ -5923,6 +5958,16 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                     with backend._lock:
                         msgs = list(backend.observer_history.get(proj, []))
                     self._send_json({"project": proj, "messages": msgs})
+                    return
+                if path.startswith("/api/observer/") and path.count("/") == 3:
+                    aid = urllib.parse.unquote(path[len("/api/observer/"):])
+                    st = backend.get_observer_status(aid)
+                    if self._lan_allowed_projects() is not None:
+                        st_proj = st.get("project") or ""
+                        if st_proj and not self._lan_project_ok(st_proj):
+                            self._send_error_json("Bu cihaz oturumu belirtilen projenin danışman durumuna erişemez.", 403)
+                            return
+                    self._send_json(st)
                     return
                 if path == "/api/analytics":
                     proj = (query.get("project") or [""])[0]
@@ -6513,6 +6558,11 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
 
                 if path.startswith("/api/observer/") and path.endswith("/cancel"):
                     aid = urllib.parse.unquote(path[len("/api/observer/") : -len("/cancel")])
+                    if self._lan_allowed_projects() is not None:
+                        st_proj = backend.get_observer_status(aid).get("project") or ""
+                        if st_proj and not self._lan_project_ok(st_proj):
+                            self._send_error_json("Bu cihaz oturumu belirtilen projenin danışmanını iptal edemez.", 403)
+                            return
                     self._send_json(backend.cancel_observer(aid))
                     return
 

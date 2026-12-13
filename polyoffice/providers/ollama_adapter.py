@@ -175,6 +175,12 @@ class OllamaLocalAdapter:
                     sock.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
+                real_close = getattr(sock, "_real_close", None)
+                if callable(real_close):
+                    try:
+                        real_close()
+                    except OSError:
+                        pass
                 try:
                     sock.close()
                 except OSError:

@@ -64,11 +64,13 @@
     observerStreamingText: '',
     observerStartedAt: 0,
     observerTimer: null,
+    finalizedObserverIds: {},
     analytics: null,
     activePlanId: null,
     activePlanning: null,
     planningTimer: null,
     pendingAutoLaunchPlanId: null,
+    finalizedPlanIds: {},
     userToggledExplorer: false,
     userToggledObserver: false,
     sse: null,
@@ -1187,15 +1189,7 @@
           reconcileActivePlan(state.activePlanId).catch(() => {});
         }
         if (state.observerStreamingId) {
-          loadObserverHistory().then(() => {
-            const last = state.observerMessages[state.observerMessages.length - 1];
-            if (last && last.role === 'assistant') {
-              state.observerStreamingId = null;
-              state.observerStreamingText = '';
-              stopObserverTimer();
-              renderObserverMessages();
-            }
-          }).catch(() => {});
+          reconcileActiveObserver(state.observerStreamingId).catch(() => {});
         }
       }
     });
@@ -1619,24 +1613,12 @@
 
     es.addEventListener('observer_done', (e) => {
       const d = JSON.parse(e.data);
-      if (d.project !== state.project) return;
-      state.observerStreamingId = null;
-      state.observerStreamingText = '';
-      stopObserverTimer();
-      if (!state.observerMessages.some((m) => m.id === d.message?.id)) {
-        state.observerMessages.push(d.message);
-      }
-      renderObserverMessages();
+      applyObserverDone(d);
     });
 
     es.addEventListener('observer_error', (e) => {
       const d = JSON.parse(e.data);
-      if (d.project !== state.project) return;
-      state.observerStreamingId = null;
-      state.observerStreamingText = '';
-      stopObserverTimer();
-      toast(d.cancelled ? 'Danışman yanıtı iptal edildi.' : `Danışman hatası: ${d.error}`, d.cancelled ? 'warn' : 'err', 5000);
-      renderObserverMessages();
+      applyObserverError(d);
     });
   }
 
@@ -2215,8 +2197,8 @@
       const secs = Math.max(0, Math.floor((Date.now() - state.activePlanning.startedAt) / 1000));
       const el = $('livePlanTimerEl');
       if (el) el.textContent = `${secs}s`;
-      // Safety reconcile every 10s in case SSE missed a completion event
-      if (ticks % 10 === 0 && state.activePlanId && state.activePlanId !== 'pending') {
+      // Safety reconcile every 5s in case SSE missed a completion/error event
+      if (ticks % 5 === 0 && state.activePlanId && state.activePlanId !== 'pending') {
         reconcileActivePlan(state.activePlanId).catch(() => {});
       }
     }, 1000);
@@ -2224,9 +2206,17 @@
 
   async function applyPlanDone(d) {
     if (!d || !d.draft) return;
+    const pid = String(d.plan_id || '');
+    if (pid && state.finalizedPlanIds[pid]) return;
+    if (pid) state.finalizedPlanIds[pid] = 'done';
+    const autoLaunching = Boolean(
+      (state.activePlanning && state.activePlanning.autoLaunch && (!pid || state.activePlanning.planId === 'pending' || state.activePlanning.planId === pid))
+      || (state.pendingAutoLaunchPlanId && (!pid || state.pendingAutoLaunchPlanId === pid))
+    );
     stopPlanningTimer();
     state.activePlanId = null;
     state.activePlanning = null;
+    state.pendingAutoLaunchPlanId = null;
     $('aiPlanningBanner').classList.add('hidden');
     $('btnPlanAI').disabled = false;
     state.draft = d.draft;
@@ -2236,7 +2226,6 @@
     renderInlinePlanReadyCard();
     saveActiveChatDraft();
     scrollChatToBottom(true);
-    const autoLaunching = Boolean(state.pendingAutoLaunchPlanId && state.pendingAutoLaunchPlanId === d.plan_id);
     toast(
       autoLaunching
         ? 'Yönetici AI planı hazır, ajanlar başlatılıyor…'
@@ -2246,12 +2235,14 @@
     );
     setGlobalStatus('Ekip planı hazır · Cevabı üretmek için "Planı Başlat" tıklayın', 'ready');
     if (autoLaunching) {
-      state.pendingAutoLaunchPlanId = null;
       await startPlan();
     }
   }
 
   function applyPlanError(d) {
+    const pid = String(d?.plan_id || '');
+    if (pid && state.finalizedPlanIds[pid]) return;
+    if (pid) state.finalizedPlanIds[pid] = d?.cancelled ? 'cancelled' : 'error';
     const prevGoal = state.activePlanning?.goal || '';
     stopPlanningTimer();
     state.activePlanId = null;
@@ -2276,6 +2267,8 @@
       await applyPlanDone({ plan_id: planId, draft: st.draft });
     } else if (st.status === 'error' || st.status === 'cancelled') {
       applyPlanError({ plan_id: planId, error: st.error, cancelled: st.status === 'cancelled' });
+    } else if (st.status === 'unknown' && state.activePlanId === planId) {
+      applyPlanError({ plan_id: planId, error: 'Planlama durumu sunucuda bulunamadı (yeniden deneyin).' });
     }
   }
 
@@ -2384,6 +2377,7 @@
     autoSizeGoalInput();
     syncComposerLinkChips();
 
+    const wantAutoLaunch = state.execMode === 'auto';
     state.activePlanning = {
       planId: 'pending',
       goal,
@@ -2393,6 +2387,7 @@
       startedAt: Date.now(),
       preview: '',
       stage: 'Yönetici AI bağlanıyor…',
+      autoLaunch: wantAutoLaunch,
     };
 
     try {
@@ -2420,10 +2415,17 @@
           confirmed: true,
         },
       });
-      state.activePlanId = res.plan_id;
-      if (state.activePlanning) state.activePlanning.planId = res.plan_id;
-      if (state.execMode === 'auto') {
-        state.pendingAutoLaunchPlanId = res.plan_id;
+      const pid = res?.plan_id || '';
+      // Guard against fast SSE completion arriving BEFORE POST /api/plan/ai returned
+      if (pid && !state.finalizedPlanIds[pid]) {
+        state.activePlanId = pid;
+        if (state.activePlanning) state.activePlanning.planId = pid;
+        if (wantAutoLaunch) {
+          state.pendingAutoLaunchPlanId = pid;
+        }
+        if (state.sseHadDisconnect) {
+          reconcileActivePlan(pid).catch(() => {});
+        }
       }
     } catch (err) {
       applyPlanError({ error: err.message });
@@ -8297,6 +8299,51 @@
     }
   }
 
+  function applyObserverDone(d) {
+    if (!d) return;
+    if (d.project && d.project !== state.project) return;
+    const aid = String(d.ask_id || d.message?.id || '');
+    if (aid && state.finalizedObserverIds[aid]) return;
+    if (aid) state.finalizedObserverIds[aid] = 'done';
+    state.observerStreamingId = null;
+    state.observerStreamingText = '';
+    stopObserverTimer();
+    if (d.message && !state.observerMessages.some((m) => m.id === d.message.id)) {
+      state.observerMessages.push(d.message);
+    }
+    renderObserverMessages();
+  }
+
+  function applyObserverError(d) {
+    if (!d) return;
+    if (d.project && d.project !== state.project) return;
+    const aid = String(d.ask_id || '');
+    if (aid && state.finalizedObserverIds[aid]) return;
+    if (aid) state.finalizedObserverIds[aid] = d.cancelled ? 'cancelled' : 'error';
+    state.observerStreamingId = null;
+    state.observerStreamingText = '';
+    stopObserverTimer();
+    toast(d.cancelled ? 'Danışman yanıtı iptal edildi.' : `Danışman hatası: ${d.error || 'Bilinmeyen hata'}`, d.cancelled ? 'warn' : 'err', 5000);
+    renderObserverMessages();
+  }
+
+  async function reconcileActiveObserver(askId) {
+    if (!askId || askId === 'pending') return;
+    const st = await api(`/api/observer/${encodeURIComponent(askId)}`);
+    if (st.status === 'done' && st.message) {
+      applyObserverDone({ ask_id: askId, project: st.project || state.project, message: st.message });
+    } else if (st.status === 'error' || st.status === 'cancelled') {
+      applyObserverError({
+        ask_id: askId,
+        project: st.project || state.project,
+        error: st.error || 'Danışman isteği tamamlanamadı.',
+        cancelled: st.status === 'cancelled' || Boolean(st.cancelled),
+      });
+    } else if (st.status === 'unknown' && state.observerStreamingId === askId) {
+      applyObserverError({ ask_id: askId, project: state.project, error: 'Danışman isteği sunucuda bulunamadı.' });
+    }
+  }
+
   function startObserverTimer() {
     stopObserverTimer();
     let ticks = 0;
@@ -8309,16 +8356,8 @@
       const secs = Math.max(0, Math.floor((Date.now() - (state.observerStartedAt || Date.now())) / 1000));
       const el = $('obsLiveElapsed');
       if (el) el.textContent = `${curLang() === 'en' ? 'Answering…' : 'Yanıtlıyor…'} ${secs}s`;
-      if (ticks % 12 === 0) {
-        loadObserverHistory().then(() => {
-          const aid = state.observerStreamingId;
-          if (aid && aid !== 'pending' && state.observerMessages.some((m) => m.id === aid)) {
-            state.observerStreamingId = null;
-            state.observerStreamingText = '';
-            stopObserverTimer();
-            renderObserverMessages();
-          }
-        }).catch(() => {});
+      if (ticks % 5 === 0 && state.observerStreamingId && state.observerStreamingId !== 'pending') {
+        reconcileActiveObserver(state.observerStreamingId).catch(() => {});
       }
     }, 1000);
   }
@@ -8326,6 +8365,7 @@
   async function cancelActiveObserver() {
     const aid = state.observerStreamingId;
     if (aid && aid !== 'pending') {
+      state.finalizedObserverIds[aid] = 'cancelled';
       try {
         await api(`/api/observer/${encodeURIComponent(aid)}/cancel`, { method: 'POST', body: {} });
       } catch {}
@@ -8426,8 +8466,15 @@
           confirmed: true,
         },
       });
-      if (state.observerStreamingId === 'pending' && res?.ask_id) {
-        state.observerStreamingId = res.ask_id;
+      const aid = res?.ask_id || '';
+      if (aid && state.finalizedObserverIds[aid]) {
+        return;
+      }
+      if (state.observerStreamingId === 'pending' && aid) {
+        state.observerStreamingId = aid;
+      }
+      if (aid && state.sseHadDisconnect) {
+        reconcileActiveObserver(aid).catch(() => {});
       }
     } catch (err) {
       state.observerStreamingId = null;

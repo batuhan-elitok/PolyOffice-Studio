@@ -4,13 +4,16 @@ Priority-2 routes behind official subscription CLIs and local Ollama. Uses only
 the Python standard library (TLS verified, no redirects, no ambient proxies,
 bounded stream reads, live SSE deltas, and strict BudgetGuard / DLP enforcement).
 """
+from contextlib import contextmanager
 import http.client
 import json
 import re
+import socket
+import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import HTTPHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 from uuid import uuid4
 
 from ..budget_guard import AccountProfile, ProviderKind
@@ -41,6 +44,189 @@ MAX_SSE_EVENTS = 100_000
 
 def _opener():
     return build_opener(ProxyHandler({}), NoRedirect())
+
+
+class _AbortTracker:
+    """Tracks active HTTPConnection and response sockets so cancel_event aborts blocking reads in ~30ms."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._conns: list = []
+        self._streams: list = []
+        self.aborted_reason: str | None = None
+
+    def add_conn(self, conn) -> None:
+        with self._lock:
+            self._conns.append(conn)
+            reason = self.aborted_reason
+        if reason is not None:
+            self._kill_conn(conn)
+
+    def add_stream(self, stream) -> None:
+        with self._lock:
+            self._streams.append(stream)
+            reason = self.aborted_reason
+        if reason is not None:
+            self._kill_stream(stream)
+
+    @staticmethod
+    def _kill_sock(sock) -> None:
+        if sock is None:
+            return
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        # urllib's AbstractHTTPHandler.do_open() calls HTTPConnection.close(), leaving
+        # socket._closed=True with _io_refs=1 (held by SocketIO). A plain sock.close()
+        # is a no-op while _io_refs > 0, so on Windows a blocked recv() would stall until
+        # timeout. Calling _real_close() closes the underlying Winsock/OS handle immediately.
+        real_close = getattr(sock, "_real_close", None)
+        if callable(real_close):
+            try:
+                real_close()
+            except OSError:
+                pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    @classmethod
+    def _kill_conn(cls, conn) -> None:
+        try:
+            cls._kill_sock(getattr(conn, "sock", None))
+        except Exception:
+            pass
+
+    @classmethod
+    def _kill_stream(cls, stream) -> None:
+        # Walk nested wrappers (addinfourl -> HTTPResponse -> BufferedReader -> SocketIO -> socket)
+        # WITHOUT calling BufferedReader.close() from the watchdog thread (which could block on its lock).
+        seen: set[int] = set()
+        stack = [stream]
+        found_sock = False
+        while stack:
+            obj = stack.pop()
+            if obj is None or id(obj) in seen:
+                continue
+            seen.add(id(obj))
+            if isinstance(obj, socket.socket):
+                cls._kill_sock(obj)
+                found_sock = True
+                continue
+            for attr in ("_sock", "sock", "raw", "fp"):
+                child = getattr(obj, attr, None)
+                if child is not None and id(child) not in seen:
+                    stack.append(child)
+        if not found_sock:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def abort(self, reason: str) -> None:
+        with self._lock:
+            if self.aborted_reason is None:
+                self.aborted_reason = reason
+            conns = list(self._conns)
+            streams = list(self._streams)
+        for c in conns:
+            self._kill_conn(c)
+        for s in streams:
+            self._kill_stream(s)
+
+
+class _TrackedHTTPHandler(HTTPHandler):
+    def __init__(self, tracker: _AbortTracker):
+        super().__init__()
+        self._tracker = tracker
+
+    def do_open(self, http_class, req, **http_conn_args):
+        tracker = self._tracker
+
+        def _factory(*args, **kwargs):
+            conn = http_class(*args, **kwargs)
+            tracker.add_conn(conn)
+            return conn
+
+        return super().do_open(_factory, req, **http_conn_args)
+
+
+class _TrackedHTTPSHandler(HTTPSHandler):
+    def __init__(self, tracker: _AbortTracker):
+        super().__init__()
+        self._tracker = tracker
+
+    def do_open(self, http_class, req, **http_conn_args):
+        tracker = self._tracker
+
+        def _factory(*args, **kwargs):
+            conn = http_class(*args, **kwargs)
+            tracker.add_conn(conn)
+            return conn
+
+        return super().do_open(_factory, req, **http_conn_args)
+
+
+def _tracked_opener(tracker: _AbortTracker):
+    return build_opener(
+        ProxyHandler({}),
+        NoRedirect(),
+        _TrackedHTTPHandler(tracker),
+        _TrackedHTTPSHandler(tracker),
+    )
+
+
+@contextmanager
+def _cancellable_open(custom_opener, req: Request, *, timeout: float, deadline: float, cancel_event=None):
+    """Open an HTTP/HTTPS stream with active ~30ms cancellation and wall-clock deadline enforcement."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise ProviderCancelledError("API akışı kullanıcı tarafından durduruldu.", reason="user_cancelled")
+    remaining = max(0.05, min(float(timeout), deadline - time.monotonic()))
+    if deadline - time.monotonic() <= 0:
+        raise ProviderUncertainError("API akış zaman aşımı.", reason="stream_timeout")
+
+    tracker = _AbortTracker()
+    done_flag = threading.Event()
+    opener = custom_opener if custom_opener is not None else _tracked_opener(tracker)
+
+    def _watchdog():
+        while not done_flag.wait(0.03):
+            if cancel_event is not None and cancel_event.is_set():
+                tracker.abort("user_cancelled")
+                return
+            if time.monotonic() >= deadline:
+                tracker.abort("stream_timeout")
+                return
+
+    watch = threading.Thread(target=_watchdog, daemon=True, name="polyoffice-api-watchdog")
+    watch.start()
+    stream = None
+    try:
+        stream = opener.open(req, timeout=remaining)
+        tracker.add_stream(stream)
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProviderCancelledError("API akışı kullanıcı tarafından durduruldu.", reason="user_cancelled")
+        yield stream
+    except HTTPError:
+        if tracker.aborted_reason == "user_cancelled" or (cancel_event is not None and cancel_event.is_set()):
+            raise ProviderCancelledError("API akışı kullanıcı tarafından durduruldu.", reason="user_cancelled") from None
+        raise
+    except (URLError, OSError, TimeoutError, http.client.HTTPException, ValueError):
+        if tracker.aborted_reason == "user_cancelled" or (cancel_event is not None and cancel_event.is_set()):
+            raise ProviderCancelledError("API akışı kullanıcı tarafından durduruldu.", reason="user_cancelled") from None
+        if tracker.aborted_reason == "stream_timeout" or time.monotonic() >= deadline:
+            raise ProviderUncertainError("API akış zaman aşımı.", reason="stream_timeout") from None
+        raise
+    finally:
+        done_flag.set()
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
+        watch.join(timeout=0.5)
 
 
 def _http_json(url: str, headers: dict[str, str], *, timeout: int = 15, opener=None) -> dict:
@@ -78,8 +264,19 @@ def _iter_sse(stream, *, deadline: float, cancel_event=None):
         count += 1
         if count > MAX_SSE_EVENTS:
             raise ProviderUncertainError("API akış olay sınırı aşıldı.", reason="stream_event_limit")
-        raw = stream.readline(MAX_SSE_LINE_BYTES + 1)
+        try:
+            raw = stream.readline(MAX_SSE_LINE_BYTES + 1)
+        except (OSError, TimeoutError, http.client.HTTPException, ValueError):
+            if cancel_event is not None and cancel_event.is_set():
+                raise ProviderCancelledError("API akışı kullanıcı tarafından durduruldu.", reason="user_cancelled") from None
+            if time.monotonic() >= deadline:
+                raise ProviderUncertainError("API akış zaman aşımı.", reason="stream_timeout") from None
+            raise
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProviderCancelledError("API akışı kullanıcı tarafından durduruldu.", reason="user_cancelled")
         if not raw:
+            if time.monotonic() >= deadline:
+                raise ProviderUncertainError("API akış zaman aşımı.", reason="stream_timeout")
             break
         if len(raw) > MAX_SSE_LINE_BYTES:
             raise ProviderUncertainError("SSE satırı çok büyük.", reason="sse_line_limit")
@@ -226,7 +423,7 @@ class GeminiApiAdapter:
         usage: dict = {}
         finish_reason = "completed"
         try:
-            with (self._opener or _opener()).open(req, timeout=request.timeout_seconds) as stream:
+            with _cancellable_open(self._opener, req, timeout=request.timeout_seconds, deadline=deadline, cancel_event=cancel_event) as stream:
                 for _, payload in _iter_sse(stream, deadline=deadline, cancel_event=cancel_event):
                     for cand in payload.get("candidates") or []:
                         if not isinstance(cand, dict):
@@ -263,6 +460,8 @@ class GeminiApiAdapter:
                 raise ProviderQuotaError("Gemini API kota/hız sınırı aşıldı.", reason="http_429", retryable=True) from None
             raise ProviderUncertainError(f"Gemini API HTTP {code} hatası.", reason=f"http_{code}") from None
         except (URLError, OSError, TimeoutError, http.client.HTTPException):
+            if cancel_event is not None and cancel_event.is_set():
+                raise ProviderCancelledError("Gemini API akışı kullanıcı tarafından durduruldu.", reason="user_cancelled") from None
             raise ProviderNetworkError("Gemini API bağlantısı kesildi.", reason="network_error") from None
 
         final_text = check_output_safety("".join(parts))
@@ -400,7 +599,7 @@ class AnthropicApiAdapter:
         stop_reason = "completed"
         stopped = False
         try:
-            with (self._opener or _opener()).open(req, timeout=request.timeout_seconds) as stream:
+            with _cancellable_open(self._opener, req, timeout=request.timeout_seconds, deadline=deadline, cancel_event=cancel_event) as stream:
                 for _, ev in _iter_sse(stream, deadline=deadline, cancel_event=cancel_event):
                     etype = ev.get("type")
                     if etype == "message_start":
@@ -447,6 +646,8 @@ class AnthropicApiAdapter:
                 raise ProviderQuotaError("Claude API kota/yoğunluk sınırı.", reason=f"http_{code}", retryable=True) from None
             raise ProviderUncertainError(f"Claude API HTTP {code} hatası.", reason=f"http_{code}") from None
         except (URLError, OSError, TimeoutError, http.client.HTTPException):
+            if cancel_event is not None and cancel_event.is_set():
+                raise ProviderCancelledError("Claude API akışı kullanıcı tarafından durduruldu.", reason="user_cancelled") from None
             raise ProviderNetworkError("Claude API bağlantısı kesildi.", reason="network_error") from None
 
         if not stopped:
@@ -575,7 +776,7 @@ class OpenAiApiAdapter:
         actual_model = model
         completed = False
         try:
-            with (self._opener or _opener()).open(req, timeout=request.timeout_seconds) as stream:
+            with _cancellable_open(self._opener, req, timeout=request.timeout_seconds, deadline=deadline, cancel_event=cancel_event) as stream:
                 for _, ev in _iter_sse(stream, deadline=deadline, cancel_event=cancel_event):
                     etype = ev.get("type")
                     resp = ev.get("response") if isinstance(ev.get("response"), dict) else {}
@@ -618,6 +819,8 @@ class OpenAiApiAdapter:
                 raise ProviderQuotaError("OpenAI API hız/kota sınırı (HTTP 429).", reason="http_429", retryable=True) from None
             raise ProviderUncertainError(f"OpenAI API HTTP {code} hatası.", reason=f"http_{code}") from None
         except (URLError, OSError, TimeoutError, http.client.HTTPException):
+            if cancel_event is not None and cancel_event.is_set():
+                raise ProviderCancelledError("OpenAI API akışı kullanıcı tarafından durduruldu.", reason="user_cancelled") from None
             raise ProviderNetworkError("OpenAI API bağlantısı kesildi.", reason="network_error") from None
 
         if not completed:
@@ -787,7 +990,7 @@ class OpenAiCompatAdapter:
         comp_id = request.session_id or ("compat-" + str(uuid4())[:12])
 
         try:
-            with (self._opener or _opener()).open(req, timeout=request.timeout_seconds) as stream:
+            with _cancellable_open(self._opener, req, timeout=request.timeout_seconds, deadline=deadline, cancel_event=cancel_event) as stream:
                 ctype = str(getattr(stream, "headers", {}).get("Content-Type", "")).lower()
                 if "application/json" in ctype and "text/event-stream" not in ctype:
                     # Non-streaming JSON fallback for local servers that ignore stream=true
@@ -859,6 +1062,8 @@ class OpenAiCompatAdapter:
                 raise ProviderQuotaError("Sağlayıcı hız/kota sınırı aşıldı (HTTP 429).", reason="http_429", retryable=True) from None
             raise ProviderUncertainError(f"Sağlayıcı HTTP {code} hatası.", reason=f"http_{code}") from None
         except (URLError, OSError, TimeoutError, http.client.HTTPException):
+            if cancel_event is not None and cancel_event.is_set():
+                raise ProviderCancelledError("OpenAI-uyumlu API akışı kullanıcı tarafından durduruldu.", reason="user_cancelled") from None
             raise ProviderNetworkError("OpenAI-uyumlu uç noktaya ulaşılamadı.", reason="network_error") from None
 
         final_text = check_output_safety("".join(parts))
