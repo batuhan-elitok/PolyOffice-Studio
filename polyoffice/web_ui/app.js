@@ -62,8 +62,12 @@
     observerMessages: [],
     observerStreamingId: null,
     observerStreamingText: '',
+    observerStartedAt: 0,
+    observerTimer: null,
     analytics: null,
     activePlanId: null,
+    activePlanning: null,
+    planningTimer: null,
     pendingAutoLaunchPlanId: null,
     userToggledExplorer: false,
     userToggledObserver: false,
@@ -1179,6 +1183,20 @@
         if (state.currentJobId) {
           refreshJob(state.currentJobId).catch(() => {});
         }
+        if (state.activePlanId) {
+          reconcileActivePlan(state.activePlanId).catch(() => {});
+        }
+        if (state.observerStreamingId) {
+          loadObserverHistory().then(() => {
+            const last = state.observerMessages[state.observerMessages.length - 1];
+            if (last && last.role === 'assistant') {
+              state.observerStreamingId = null;
+              state.observerStreamingText = '';
+              stopObserverTimer();
+              renderObserverMessages();
+            }
+          }).catch(() => {});
+        }
       }
     });
 
@@ -1261,46 +1279,33 @@
 
     es.addEventListener('plan_delta', (e) => {
       const d = JSON.parse(e.data);
+      if (state.activePlanning) {
+        if (d.text) {
+          state.activePlanning.preview = (state.activePlanning.preview + d.text).slice(-420);
+        }
+        if (d.detail && d.detail !== 'stage') {
+          state.activePlanning.stage = String(d.detail);
+        }
+        const liveEl = $('livePlanStreamEl');
+        if (liveEl) {
+          liveEl.textContent = state.activePlanning.preview || state.activePlanning.stage;
+          liveEl.scrollTop = liveEl.scrollHeight;
+        }
+      }
       const box = $('aiPlanningStream');
-      if (d.text) {
+      if (box && d.text) {
         box.textContent = (box.textContent + d.text).slice(-320);
       }
     });
 
     es.addEventListener('plan_done', async (e) => {
       const d = JSON.parse(e.data);
-      state.activePlanId = null;
-      $('aiPlanningBanner').classList.add('hidden');
-      $('btnPlanAI').disabled = false;
-      state.draft = d.draft;
-      state.draftStarted = false;
-      renderDraft();
-      renderInlinePlanReadyCard();
-      saveActiveChatDraft();
-      scrollChatToBottom(true);
-      const autoLaunching = Boolean(state.pendingAutoLaunchPlanId && state.pendingAutoLaunchPlanId === d.plan_id);
-      toast(
-        autoLaunching
-          ? 'Yönetici AI planı hazır, ajanlar başlatılıyor…'
-          : 'Ekip planı hazır! Ajanları çalıştırıp cevabı görmek için "▶ Çalıştır ve Cevabı Gör" tıklayın.',
-        'ok',
-        5500
-      );
-      setGlobalStatus('Ekip planı hazır · Cevabı üretmek için "Planı Başlat" tıklayın', 'ready');
-      if (autoLaunching) {
-        state.pendingAutoLaunchPlanId = null;
-        await startPlan();
-      }
+      await applyPlanDone(d);
     });
 
     es.addEventListener('plan_error', (e) => {
       const d = JSON.parse(e.data);
-      state.activePlanId = null;
-      $('aiPlanningBanner').classList.add('hidden');
-      $('btnPlanAI').disabled = false;
-      state.pendingAutoLaunchPlanId = null;
-      toast(`Planlama hatası: ${d.error}`, 'err', 6000);
-      setGlobalStatus('Planlama hatası', 'err');
+      applyPlanError(d);
     });
 
     es.addEventListener('stream', (e) => {
@@ -1617,7 +1622,10 @@
       if (d.project !== state.project) return;
       state.observerStreamingId = null;
       state.observerStreamingText = '';
-      state.observerMessages.push(d.message);
+      stopObserverTimer();
+      if (!state.observerMessages.some((m) => m.id === d.message?.id)) {
+        state.observerMessages.push(d.message);
+      }
       renderObserverMessages();
     });
 
@@ -1626,7 +1634,8 @@
       if (d.project !== state.project) return;
       state.observerStreamingId = null;
       state.observerStreamingText = '';
-      toast(`Danışman hatası: ${d.error}`, 'err', 5000);
+      stopObserverTimer();
+      toast(d.cancelled ? 'Danışman yanıtı iptal edildi.' : `Danışman hatası: ${d.error}`, d.cancelled ? 'warn' : 'err', 5000);
       renderObserverMessages();
     });
   }
@@ -2187,9 +2196,125 @@
     return (state.bootstrap?.accounts || []).find((a) => a.id === id);
   }
 
-  async function runLocalPlan() {
-    const goal = $('goalInput').value.trim();
+  function stopPlanningTimer() {
+    if (state.planningTimer) {
+      clearInterval(state.planningTimer);
+      state.planningTimer = null;
+    }
+  }
+
+  function startPlanningTimer() {
+    stopPlanningTimer();
+    let ticks = 0;
+    state.planningTimer = setInterval(() => {
+      ticks += 1;
+      if (!state.activePlanning) {
+        stopPlanningTimer();
+        return;
+      }
+      const secs = Math.max(0, Math.floor((Date.now() - state.activePlanning.startedAt) / 1000));
+      const el = $('livePlanTimerEl');
+      if (el) el.textContent = `${secs}s`;
+      // Safety reconcile every 10s in case SSE missed a completion event
+      if (ticks % 10 === 0 && state.activePlanId && state.activePlanId !== 'pending') {
+        reconcileActivePlan(state.activePlanId).catch(() => {});
+      }
+    }, 1000);
+  }
+
+  async function applyPlanDone(d) {
+    if (!d || !d.draft) return;
+    stopPlanningTimer();
+    state.activePlanId = null;
+    state.activePlanning = null;
+    $('aiPlanningBanner').classList.add('hidden');
+    $('btnPlanAI').disabled = false;
+    state.draft = d.draft;
+    state.draftStarted = false;
+    renderChatThread();
+    renderDraft();
+    renderInlinePlanReadyCard();
+    saveActiveChatDraft();
+    scrollChatToBottom(true);
+    const autoLaunching = Boolean(state.pendingAutoLaunchPlanId && state.pendingAutoLaunchPlanId === d.plan_id);
+    toast(
+      autoLaunching
+        ? 'Yönetici AI planı hazır, ajanlar başlatılıyor…'
+        : 'Ekip planı hazır! Ajanları çalıştırıp cevabı görmek için "▶ Çalıştır ve Cevabı Gör" tıklayın.',
+      'ok',
+      5500
+    );
+    setGlobalStatus('Ekip planı hazır · Cevabı üretmek için "Planı Başlat" tıklayın', 'ready');
+    if (autoLaunching) {
+      state.pendingAutoLaunchPlanId = null;
+      await startPlan();
+    }
+  }
+
+  function applyPlanError(d) {
+    const prevGoal = state.activePlanning?.goal || '';
+    stopPlanningTimer();
+    state.activePlanId = null;
+    state.activePlanning = null;
+    $('aiPlanningBanner').classList.add('hidden');
+    $('btnPlanAI').disabled = false;
+    state.pendingAutoLaunchPlanId = null;
+    if (prevGoal && !$('goalInput').value.trim()) {
+      $('goalInput').value = prevGoal;
+      autoSizeGoalInput();
+      syncComposerLinkChips();
+    }
+    renderChatThread();
+    toast(d?.cancelled ? 'Yönetici AI planlama iptal edildi.' : `Planlama hatası: ${d?.error || 'Bilinmeyen hata'}`, d?.cancelled ? 'warn' : 'err', 6000);
+    setGlobalStatus(d?.cancelled ? 'Planlama iptal edildi' : 'Planlama hatası', d?.cancelled ? 'ready' : 'err');
+  }
+
+  async function reconcileActivePlan(planId) {
+    if (!planId || planId === 'pending') return;
+    const st = await api(`/api/plan/${encodeURIComponent(planId)}`);
+    if (st.status === 'done' && st.draft) {
+      await applyPlanDone({ plan_id: planId, draft: st.draft });
+    } else if (st.status === 'error' || st.status === 'cancelled') {
+      applyPlanError({ plan_id: planId, error: st.error, cancelled: st.status === 'cancelled' });
+    }
+  }
+
+  async function cancelActiveAIPlan(fallbackLocal = false) {
+    const pid = state.activePlanId;
+    const prevGoal = state.activePlanning?.goal || '';
+    if (pid && pid !== 'pending') {
+      try {
+        await api(`/api/plan/${encodeURIComponent(pid)}/cancel`, { method: 'POST', body: {} });
+      } catch {}
+    }
+    stopPlanningTimer();
+    state.activePlanId = null;
+    state.activePlanning = null;
+    state.pendingAutoLaunchPlanId = null;
+    $('aiPlanningBanner').classList.add('hidden');
+    $('btnPlanAI').disabled = false;
+    renderChatThread();
+    if (fallbackLocal && prevGoal) {
+      toast('Hızlı yerel plana geçiliyor…', 'info', 2600);
+      await runLocalPlan(prevGoal);
+      return;
+    }
+    if (prevGoal && !$('goalInput').value.trim()) {
+      $('goalInput').value = prevGoal;
+      autoSizeGoalInput();
+      syncComposerLinkChips();
+    }
+    toast('Yönetici AI planlama iptal edildi.', 'warn', 3000);
+  }
+
+  async function runLocalPlan(explicitGoal = '') {
+    const goal = String(explicitGoal || $('goalInput').value || '').trim();
     if (!goal) return toast('Önce görev hedefini yazın.', 'warn');
+    if (!explicitGoal) {
+      $('goalInput').value = '';
+      autoSizeGoalInput();
+      syncComposerLinkChips();
+    }
     try {
       const res = await api('/api/plan/local', {
         method: 'POST',
@@ -2209,6 +2334,7 @@
       });
       state.draft = res.draft;
       state.draftStarted = false;
+      renderChatThread();
       renderDraft();
       renderInlinePlanReadyCard();
       saveActiveChatDraft();
@@ -2225,6 +2351,11 @@
         await startPlan();
       }
     } catch (err) {
+      if (!$('goalInput').value.trim()) {
+        $('goalInput').value = goal;
+        autoSizeGoalInput();
+        syncComposerLinkChips();
+      }
       toast(err.message, 'err', 5000);
     }
   }
@@ -2232,16 +2363,16 @@
   async function runAIPlan() {
     const goal = $('goalInput').value.trim();
     if (!goal) return toast('Önce görev hedefini yazın.', 'warn');
+    if (state.activePlanning) return toast('Yönetici AI zaten bir plan oluşturuyor.', 'warn');
     const mgr = selectedManagerChoice();
     const acc = accountById(mgr.account_id);
     if (!acc) return toast('Seçilen Yönetici hesabı bulunamadı.', 'err');
 
     let confirmed = true;
-    if (acc.kind !== 'mock') {
+    if (acc.is_paid_api) {
       confirmed = await confirmModal(
-        'Yönetici AI Planlama Onayı',
-        `<p>Seçilen Yönetici modeli (<strong>${esc(acc.label)} · <span class="mono">${esc(mgr.model)}</span></strong>),
-        tüm kurulu sağlayıcı modellerini ve onaylı Skill havuzunu inceleyerek optimal karma ekip ve paralel DAG planı üretecek.</p>
+        'Ücretli API Planlama Onayı',
+        `<p>Seçilen Yönetici modeli (<strong>${esc(acc.label)} · <span class="mono">${esc(mgr.model)}</span></strong>) ücretli API üzerinden paralel DAG planı üretecek.</p>
         <p class="muted-sm">Plan hazır olduğunda her ajanı, modeli ve Skill'i başlatmadan önce manuel düzenleyebilirsin.</p>`,
         'Yönetici AI ile Planla',
         'btn-primary'
@@ -2249,12 +2380,28 @@
       if (!confirmed) return;
     }
 
+    $('goalInput').value = '';
+    autoSizeGoalInput();
+    syncComposerLinkChips();
+
+    state.activePlanning = {
+      planId: 'pending',
+      goal,
+      model: mgr.model,
+      accountLabel: acc.label,
+      effort: mgr.effort || 'default',
+      startedAt: Date.now(),
+      preview: '',
+      stage: 'Yönetici AI bağlanıyor…',
+    };
+
     try {
       $('btnPlanAI').disabled = true;
-      $('aiPlanningStream').textContent = '';
-      $('aiPlanningBanner').classList.remove('hidden');
+      $('aiPlanningBanner').classList.add('hidden');
       setOfficeSubTab('chat');
+      renderChatThread();
       scrollChatToBottom(true);
+      startPlanningTimer();
       setGlobalStatus(`Yönetici AI (${mgr.model}) planlıyor…`, 'running');
       const res = await api('/api/plan/ai', {
         method: 'POST',
@@ -2264,7 +2411,7 @@
           skills: state.activeChat?.skills || [],
           goal,
           manager_choice: mgr,
-          allow_paid_api: $('chkAllowPaid').checked,
+          allow_paid_api: $('chkAllowPaid').checked || Boolean(acc.is_paid_api),
           include_files: $('chkIncludeFiles').checked,
           use_brain: isBrainEnabled(),
           token_mode: currentTokenMode(),
@@ -2274,14 +2421,12 @@
         },
       });
       state.activePlanId = res.plan_id;
+      if (state.activePlanning) state.activePlanning.planId = res.plan_id;
       if (state.execMode === 'auto') {
         state.pendingAutoLaunchPlanId = res.plan_id;
       }
     } catch (err) {
-      $('aiPlanningBanner').classList.add('hidden');
-      $('btnPlanAI').disabled = false;
-      setGlobalStatus('Planlama başlatılamadı', 'err');
-      toast(err.message, 'err', 5000);
+      applyPlanError({ error: err.message });
     }
   }
 
@@ -3831,6 +3976,8 @@
     const chat = state.activeChat;
     const stream = chat ? state.directChatStreaming[chat.id] : null;
     const agentStream = chat ? state.agentStreaming[chat.id] : null;
+    const planning = state.activePlanning;
+    const hasPendingDraft = Boolean(state.draft && !state.draftStarted);
     const msgs = chat?.messages || [];
 
     if ($('chatThreadMeta')) {
@@ -3838,7 +3985,7 @@
       $('chatThreadMeta').textContent = totalCnt > msgs.length ? `${msgs.length}/${totalCnt}` : String(msgs.length);
     }
 
-    if (!msgs.length && !stream && !agentStream) {
+    if (!msgs.length && !stream && !agentStream && !planning && !hasPendingDraft) {
       sec.classList.add('hidden');
       if (emptyEl) emptyEl.classList.remove('hidden');
       return;
@@ -4128,6 +4275,48 @@
         </article>`;
     }
 
+    if (planning) {
+      const elapsedS = Math.max(0, Math.floor((Date.now() - (planning.startedAt || Date.now())) / 1000));
+      const { base: pBase } = stripTierSuffix(planning.model || '');
+      const isEn = curLang() === 'en';
+      html += `
+        <div class="chat-turn-user">
+          <div class="chat-turn-user-meta">
+            <span>${esc(t('turn.you'))} · ⚡ ${isEn ? 'Team Plan Request' : 'Ekip Planı İsteği'}</span>
+            <span>${fmtTime(Math.floor((planning.startedAt || Date.now()) / 1000))}</span>
+          </div>
+          <div>${formatUserTextWithLinks(planning.goal)}</div>
+        </div>
+        <div class="plan-live-card" id="livePlanningCard">
+          <div class="plan-live-head">
+            <div class="plan-live-title">
+              <span class="home-answer-dot running"></span>
+              <span>${isEn ? 'Manager AI is building the team & parallel DAG plan…' : 'Yönetici AI ekip ve paralel DAG planı oluşturuyor…'}</span>
+            </div>
+            <div class="plan-live-meta">
+              <span class="pill pill-sky">${esc(prettyModelName(pBase || planning.model || 'Manager'))}</span>
+              ${planning.accountLabel ? `<span>· ${esc(planning.accountLabel)}</span>` : ''}
+              <span id="livePlanTimerEl" class="plan-live-timer">${elapsedS}s</span>
+            </div>
+          </div>
+          <div id="livePlanStreamEl" class="plan-live-stream">${esc(planning.preview || planning.stage || (isEn ? 'Analyzing skills, models, and project context…' : 'Skill, model havuzu ve proje bağlamı analiz ediliyor…'))}</div>
+          <div class="plan-live-actions">
+            <button type="button" id="btnFallbackLocalPlan" class="btn btn-sm btn-ghost">⚡ ${isEn ? 'Switch to Instant Local Plan' : 'Hızlı Yerel Plana Geç'}</button>
+            <button type="button" id="btnCancelLivePlan" class="btn btn-sm btn-danger">■ ${isEn ? 'Cancel' : 'İptal Et'}</button>
+          </div>
+        </div>`;
+    } else if (hasPendingDraft && state.draft?.goal && !msgs.some((m) => m.role === 'user' && m.content === state.draft.goal)) {
+      const isEn = curLang() === 'en';
+      html += `
+        <div class="chat-turn-user">
+          <div class="chat-turn-user-meta">
+            <span>${esc(t('turn.you'))} · ⚡ ${isEn ? 'Team Task' : 'Ekip Görevi'}</span>
+            <span>${isEn ? 'Plan Ready' : 'Plan Hazır'}</span>
+          </div>
+          <div>${formatUserTextWithLinks(state.draft.goal)}</div>
+        </div>`;
+    }
+
     const errChatId = chat?.id || state.activeChatId;
     const chatErr = errChatId ? state.chatErrors[errChatId] : null;
     if (chatErr && !stream && !agentStream) {
@@ -4149,6 +4338,12 @@
     }
 
     list.innerHTML = html;
+    if ($('btnCancelLivePlan')) {
+      $('btnCancelLivePlan').onclick = () => cancelActiveAIPlan(false);
+    }
+    if ($('btnFallbackLocalPlan')) {
+      $('btnFallbackLocalPlan').onclick = () => cancelActiveAIPlan(true);
+    }
     if ($('btnLoadOlderMsgs')) {
       $('btnLoadOlderMsgs').onclick = loadOlderChatMessages;
     }
@@ -8095,6 +8290,53 @@
     renderObserverMessages();
   }
 
+  function stopObserverTimer() {
+    if (state.observerTimer) {
+      clearInterval(state.observerTimer);
+      state.observerTimer = null;
+    }
+  }
+
+  function startObserverTimer() {
+    stopObserverTimer();
+    let ticks = 0;
+    state.observerTimer = setInterval(() => {
+      ticks += 1;
+      if (!state.observerStreamingId) {
+        stopObserverTimer();
+        return;
+      }
+      const secs = Math.max(0, Math.floor((Date.now() - (state.observerStartedAt || Date.now())) / 1000));
+      const el = $('obsLiveElapsed');
+      if (el) el.textContent = `${curLang() === 'en' ? 'Answering…' : 'Yanıtlıyor…'} ${secs}s`;
+      if (ticks % 12 === 0) {
+        loadObserverHistory().then(() => {
+          const aid = state.observerStreamingId;
+          if (aid && aid !== 'pending' && state.observerMessages.some((m) => m.id === aid)) {
+            state.observerStreamingId = null;
+            state.observerStreamingText = '';
+            stopObserverTimer();
+            renderObserverMessages();
+          }
+        }).catch(() => {});
+      }
+    }, 1000);
+  }
+
+  async function cancelActiveObserver() {
+    const aid = state.observerStreamingId;
+    if (aid && aid !== 'pending') {
+      try {
+        await api(`/api/observer/${encodeURIComponent(aid)}/cancel`, { method: 'POST', body: {} });
+      } catch {}
+    }
+    state.observerStreamingId = null;
+    state.observerStreamingText = '';
+    stopObserverTimer();
+    renderObserverMessages();
+    toast('Danışman yanıtı iptal edildi.', 'warn', 2800);
+  }
+
   function renderObserverMessages() {
     const box = $('observerMessages');
     if (!state.observerMessages.length && !state.observerStreamingId) {
@@ -8116,14 +8358,21 @@
       )
       .join('');
     if (state.observerStreamingId) {
+      const secs = Math.max(0, Math.floor((Date.now() - (state.observerStartedAt || Date.now())) / 1000));
       html += `
         <div class="obs-msg assistant">
-          <div class="obs-msg-meta">Yanıtlanıyor…</div>
+          <div class="obs-live-head">
+            <span class="obs-live-status"><span class="home-answer-dot running"></span><span id="obsLiveElapsed">${curLang() === 'en' ? 'Answering…' : 'Yanıtlıyor…'} ${secs}s</span></span>
+            <button type="button" id="btnCancelObserver" class="obs-cancel-btn">■ ${curLang() === 'en' ? 'Cancel' : 'İptal'}</button>
+          </div>
           <div class="obs-msg-body">${formatRichText(state.observerStreamingText || '…')}</div>
         </div>`;
     }
     const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 90;
     box.innerHTML = html;
+    if ($('btnCancelObserver')) {
+      $('btnCancelObserver').onclick = cancelActiveObserver;
+    }
     if (nearBottom || !state.observerStreamingId) {
       box.scrollTop = box.scrollHeight;
     }
@@ -8133,7 +8382,7 @@
     const prompt = $('observerInput').value.trim();
     if (!prompt) return;
     if (state.observerStreamingId) {
-      return toast('Danışman zaten yanıt üretiyor; lütfen bekleyin.', 'warn');
+      return toast('Danışman zaten yanıt üretiyor; lütfen bekleyin veya İptal tıklayın.', 'warn');
     }
     const raw = $('observerModelSelect').value || 'mock-local::mock-coder::medium';
     const [account_id, model, effort] = raw.split('::');
@@ -8155,12 +8404,14 @@
     state.observerMessages.push({ id: tmpId, role: 'user', text: prompt });
     state.observerStreamingId = 'pending';
     state.observerStreamingText = '';
+    state.observerStartedAt = Date.now();
     renderObserverMessages();
+    startObserverTimer();
     const obsBox = $('observerMessages');
     if (obsBox) obsBox.scrollTop = obsBox.scrollHeight;
 
     try {
-      await api('/api/observer/ask', {
+      const res = await api('/api/observer/ask', {
         method: 'POST',
         body: {
           project: state.project,
@@ -8175,8 +8426,12 @@
           confirmed: true,
         },
       });
+      if (state.observerStreamingId === 'pending' && res?.ask_id) {
+        state.observerStreamingId = res.ask_id;
+      }
     } catch (err) {
       state.observerStreamingId = null;
+      stopObserverTimer();
       state.observerMessages = state.observerMessages.filter((m) => m.id !== tmpId);
       if (!$('observerInput').value.trim()) $('observerInput').value = prompt;
       toast(err.message, 'err', 5000);
@@ -8856,17 +9111,9 @@
         $('goalInput').focus();
       };
     });
-    $('btnPlanLocal').onclick = runLocalPlan;
+    $('btnPlanLocal').onclick = () => runLocalPlan();
     $('btnPlanAI').onclick = runAIPlan;
-    $('btnCancelAIPlan').onclick = async () => {
-      if (!state.activePlanId) return;
-      try {
-        await api(`/api/plan/${encodeURIComponent(state.activePlanId)}/cancel`, { method: 'POST', body: {} });
-        toast('Yönetici AI planlama iptal ediliyor…', 'warn');
-      } catch (err) {
-        toast(err.message, 'err');
-      }
-    };
+    $('btnCancelAIPlan').onclick = () => cancelActiveAIPlan(false);
     $('btnStartPlan').onclick = startPlan;
     if ($('btnSendAgent')) $('btnSendAgent').onclick = sendAgentTurn;
     if ($('btnAgentRootsDock')) $('btnAgentRootsDock').onclick = openAgentRootScopeModal;
@@ -9389,10 +9636,12 @@
         runSlashCommand(rawCmd);
         return;
       }
-      if ((state.workMode === 'chat' || state.workMode === 'agent') && e.key === 'Enter' && !e.shiftKey) {
+      if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         if (state.workMode === 'agent') sendAgentTurn();
-        else sendDirectChat();
+        else if (state.workMode === 'chat') sendDirectChat();
+        else if (($('goalInput').value || '').trim()) runAIPlan();
+        else if (state.draft && !state.draftStarted) startPlan();
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {

@@ -84,7 +84,7 @@
       'mode.tip_team': '⚡ Ekip Modu: Birden fazla modeli paralel DAG olarak çalıştırır. Önce "Hızlı Plan" veya "AI Planla" ile ekibi görüp düzenleyebilirsin.',
       'composer.ph_chat': 'Mesajını yaz… (Enter gönder · Shift+Enter alt satır)',
       'composer.ph_agent': 'Proje içinde veya izinli PC klasöründe ne geliştireyim? (örn: "src/app.py oluştur ve testini yaz")',
-      'composer.ph_team': 'Ekibin paralel olarak yürüteceği kapsamlı görevi yaz… (Ctrl+Enter planla/başlat)',
+      'composer.ph_team': 'Ekibin paralel olarak yürüteceği kapsamlı görevi yaz… (Enter AI Planla · Shift+Enter alt satır)',
       'composer.skills': "Skill'ler",
       'composer.steps': 'Derinlik',
       'composer.steps_tip': 'Agent’ın tek görevde yapabileceği otonom dosya/araç işlem sınırı (sonsuz döngü koruması).',

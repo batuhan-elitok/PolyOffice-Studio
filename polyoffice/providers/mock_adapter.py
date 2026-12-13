@@ -83,12 +83,54 @@ class MockProviderAdapter:
                 return response
             text = str(response)
         else:
+            meta_kind = (request.metadata or {}).get("kind")
             if (request.metadata or {}).get("role") in ("QA", "Critic"):
                 text = json.dumps(
                     {
                         "decision": "approve",
                         "summary": f"[SİMÜLASYON · {request.model}/{request.effort}] Çevrimdışı QA incelemesi onaylandı.",
                         "findings": [],
+                    },
+                    ensure_ascii=False,
+                )
+            elif meta_kind == "auto_plan":
+                text = json.dumps(
+                    {
+                        "rationale": f"[SİMÜLASYON · {request.model}] Çevrimdışı paralel araştırma, geliştirme ve QA ekip planı üretildi.",
+                        "team": [
+                            {
+                                "id": "m1",
+                                "name": "Mimari Araştırmacı",
+                                "role": "Researcher",
+                                "account_id": profile.id,
+                                "model": "mock-research",
+                                "effort": "medium",
+                                "skills": [],
+                            },
+                            {
+                                "id": "m2",
+                                "name": "Uygulama Geliştirici",
+                                "role": "Developer",
+                                "account_id": profile.id,
+                                "model": "mock-coder",
+                                "effort": "medium",
+                                "skills": [],
+                            },
+                            {
+                                "id": "m3",
+                                "name": "QA Denetçisi",
+                                "role": "QA",
+                                "account_id": profile.id,
+                                "model": "mock-qa",
+                                "effort": "medium",
+                                "skills": [],
+                            },
+                        ],
+                        "tasks": [
+                            {"id": "t1", "member": "m1", "task": "Hedef gereksinimleri ve dosya yapısını analiz et.", "depends_on": []},
+                            {"id": "t2", "member": "m2", "task": "Temiz ve test edilebilir çözümü üret.", "depends_on": ["t1"]},
+                            {"id": "t3", "member": "m3", "task": "Çıktıyı doğruluk ve kenar durumlar açısından denetle.", "depends_on": ["t2"]},
+                        ],
                     },
                     ensure_ascii=False,
                 )

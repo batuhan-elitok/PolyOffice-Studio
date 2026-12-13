@@ -267,6 +267,107 @@ console.log('V2190_NODE_OK');
         self.assertIn("javascript", hdr_an.get("content-type", ""))
         self.assertIn(b"PolyOfficeAnnotator", raw_an)
 
+    # 4) Real-Browser SSE /api/events + Cross-Port Blocking + Plan & Observer Reconcile (v2.19.1)
+    def test_real_browser_sse_and_plan_observer_reconcile(self):
+        import time
+
+        cookie = f"po_session={self.server.backend.token}"
+        # Real Chromium/Edge EventSource sends Cookie + Sec-Fetch-Site: same-origin + Sec-Fetch-Mode: cors
+        # WITHOUT X-PolyOffice-Client or Content-Type headers -> MUST connect cleanly with 200!
+        req_sse = urllib.request.Request(
+            f"{self.server.base_url}/api/events",
+            headers={
+                "Cookie": cookie,
+                "Sec-Fetch-Site": "same-origin",
+                "Sec-Fetch-Mode": "cors",
+                "Accept": "text/event-stream",
+            },
+            method="GET",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req_sse, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            first_line = resp.readline().decode("utf-8", "replace")
+            second_line = resp.readline().decode("utf-8", "replace")
+            self.assertIn("event: hello", first_line)
+            self.assertIn('"type": "hello"', second_line)
+
+        # Cross-port same-site browser GET to /api/events MUST still be rejected with 401!
+        st_bad_ss, _, _ = _http_call(
+            f"{self.server.base_url}/api/events",
+            headers={
+                "Cookie": cookie,
+                "Sec-Fetch-Site": "same-site",
+                "Sec-Fetch-Mode": "cors",
+            },
+        )
+        self.assertEqual(st_bad_ss, 401)
+
+        # End-to-end Mock AI Plan + GET /api/plan/<id> status reconciliation
+        st_p, _, raw_p = _http_call(
+            f"{self.server.base_url}/api/plan/ai",
+            method="POST",
+            headers=self.hdrs,
+            body={
+                "project": "Demo",
+                "goal": "Basit bir Python hesap makinesi tasarla",
+                "manager_choice": {"account_id": "mock-local", "model": "mock-coder", "effort": "medium"},
+                "confirmed": True,
+            },
+        )
+        self.assertEqual(st_p, 200, raw_p)
+        plan_id = json.loads(raw_p.decode("utf-8"))["plan_id"]
+        final_st = {}
+        for _ in range(40):
+            st_chk, _, raw_chk = _http_call(f"{self.server.base_url}/api/plan/{plan_id}", headers=self.hdrs)
+            self.assertEqual(st_chk, 200)
+            final_st = json.loads(raw_chk.decode("utf-8"))
+            if final_st.get("status") in ("done", "error", "cancelled"):
+                break
+            time.sleep(0.1)
+        self.assertEqual(final_st.get("status"), "done", final_st)
+        self.assertIsInstance(final_st.get("draft"), dict)
+
+        # End-to-end Mock Observer (Danışman) + /api/observer history check
+        active_proj = self.server.backend.bootstrap()["active_project"]
+        st_o, _, raw_o = _http_call(
+            f"{self.server.base_url}/api/observer/ask",
+            method="POST",
+            headers=self.hdrs,
+            body={
+                "project": active_proj,
+                "prompt": "Projeyi kısaca özetle",
+                "account_id": "mock-local",
+                "model": "mock-coder",
+                "effort": "medium",
+                "confirmed": True,
+            },
+        )
+        self.assertEqual(st_o, 200, raw_o)
+        ask_id = json.loads(raw_o.decode("utf-8"))["ask_id"]
+        found_msg = None
+        for _ in range(40):
+            st_oh, _, raw_oh = _http_call(
+                f"{self.server.base_url}/api/observer?project={urllib.parse.quote(active_proj)}",
+                headers=self.hdrs,
+            )
+            self.assertEqual(st_oh, 200)
+            msgs = json.loads(raw_oh.decode("utf-8")).get("messages", [])
+            found_msg = next((m for m in msgs if m.get("id") == ask_id), None)
+            if found_msg:
+                break
+            time.sleep(0.1)
+        self.assertIsNotNone(found_msg, "Observer answer should complete and persist")
+        self.assertTrue(found_msg.get("text"))
+
+        # Verify Light & Contrast theme CSS overrides ALL core root background tokens
+        css_txt = (WEB_UI_DIR / "styles.css").read_text(encoding="utf-8")
+        light_idx = css_txt.find('html[data-theme="light"]')
+        self.assertGreater(light_idx, 0)
+        light_block = css_txt[light_idx : light_idx + 1200]
+        for tok in ("color-scheme: light", "--bg-void", "--bg-canvas", "--bg-panel", "--bg-surface", "--bg-elevated", "--text-primary"):
+            self.assertIn(tok, light_block, f"Light theme missing token {tok}")
+
 
 if __name__ == "__main__":
     unittest.main()
