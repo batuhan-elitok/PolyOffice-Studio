@@ -13,6 +13,9 @@
     skillFilter: 'all',
     skillCategory: 'all',
     bootstrap: null,
+    policy: null,
+    activeModalResolver: null,
+    lastFocusedBeforeModal: null,
     project: '',
     projectLinks: {},
     activeProjectFolder: '',
@@ -47,6 +50,7 @@
     startingPlan: false,
     expandedMsgIds: {},
     jobs: [],
+    jobDetails: {}, // { jobId: jobSummaryOrDetail }
     currentJobId: null,
     currentJob: null,
     selectedNodeTab: '__final__',
@@ -282,7 +286,7 @@
   function renderApprovalDock() {
     const dock = $('agentApprovalDock');
     if (!dock) return;
-    const list = state.clientIsRemote ? [] : (state.pendingApprovals || []);
+    const list = state.remote?.client_is_remote ? [] : (state.pendingApprovals || []);
     if (!list.length) {
       dock.innerHTML = '';
       dock.classList.add('hidden');
@@ -587,12 +591,13 @@
     xhigh: 'Maks',
     max: 'Maks',
     ultra: 'Ultra',
+    persistent: 'Sürekli',
   };
-  const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'default'];
+  const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent', 'default'];
 
   function stripTierSuffix(modelId) {
     const m = String(modelId || '').trim();
-    const match = m.match(/^(.*)-(low|medium|high|xhigh|max|ultra)$/i);
+    const match = m.match(/^(.*)-(low|medium|high|xhigh|max|ultra|persistent)$/i);
     if (match) return { base: match[1], tier: match[2].toLowerCase() };
     return { base: m, tier: '' };
   }
@@ -4293,7 +4298,10 @@
         } else if (mMeta.model_confirmed === false && m.mode === 'team') {
           modelNoteHtml = `<span class="pill pill-amber">${isEnMsg ? 'Model unreported' : 'Model bildirilmedi'}</span>`;
         }
-        const teamModeLabel = m.mode === 'team' ? formatTeamSummaryTag(mMeta, m.job_id ? state.jobDetails[m.job_id] : null) : '';
+        const jobInfoForMsg = m.job_id
+          ? (state.jobDetails?.[m.job_id] || (state.jobs || []).find((j) => j && j.id === m.job_id) || null)
+          : null;
+        const teamModeLabel = m.mode === 'team' ? formatTeamSummaryTag(mMeta, jobInfoForMsg) : '';
         const thinkHtml = m.thinking
           ? `<details class="thinking-details" style="margin:10px 16px 0;"><summary>${esc(t('turn.thinking'))}</summary><pre>${esc(m.thinking)}</pre></details>`
           : '';
@@ -5030,6 +5038,10 @@
     const prevJobId = state.currentJobId;
     const res = await api(`/api/jobs?project=${encodeURIComponent(state.project)}`);
     state.jobs = res.jobs || [];
+    state.jobDetails ||= {};
+    for (const j of state.jobs) {
+      if (j && j.id && !state.jobDetails[j.id]) state.jobDetails[j.id] = j;
+    }
 
     // Sync active-job running badge with ground truth from server
     if (state.bootstrap) {
@@ -5071,6 +5083,10 @@
 
     const detail = await api(`/api/jobs/${encodeURIComponent(chosen)}`);
     state.currentJob = detail;
+    if (detail && detail.id) {
+      state.jobDetails ||= {};
+      state.jobDetails[detail.id] = detail;
+    }
     updateRunningBadge(detail.id, Boolean(detail.is_active));
     const hasFinalDone = (detail.nodes || []).some((n) => n.kind === 'final' && (n.state === 'completed' || n.answer));
     if (chosen !== prevJobId || (state.selectedNodeTab === '__latest__' && !(detail.round > 0))) {
@@ -9674,7 +9690,7 @@
               { icon: '✦', title: isEn ? 'Open Skills Library' : 'Skill Setleri Kütüphanesi', keywords: 'skills beceri', run: () => setView('skills') },
               { icon: '⚙', title: isEn ? 'Open Models & Accounts' : 'Modeller, Hesaplar ve Politika', keywords: 'models accounts hesap politika', run: () => setView('models') },
             ];
-            if (!state.clientIsRemote) {
+            if (!state.remote?.client_is_remote) {
               cmds.push({ icon: '🩺', title: isEn ? 'Diagnostics Report (Credential-Free)' : 'Tanılama Raporu (Sır İçermez)', keywords: 'diagnostics tanilama saglik db', run: () => $('btnDiagnosticsReport')?.click() });
               cmds.push({ icon: '💾', title: isEn ? 'Export Profile Backup (ZIP)' : 'Profil Yedeği İndir (ZIP)', keywords: 'backup yedek zip', run: () => $('btnExportProfileBackup')?.click() });
             }
@@ -9690,7 +9706,7 @@
               }
               setView('planner');
               setOfficeSubTab('chat');
-              await loadChat(item.payload.chat_id);
+              await selectChat(item.payload.chat_id);
             } else if (item.kind === 'brain' && item.payload?.id) {
               setView('brain');
               await loadBrainScreen();

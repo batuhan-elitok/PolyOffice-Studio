@@ -160,7 +160,7 @@ class CliConsent:
 
 
 def arguments(exe, model, effort, session=None):
-    if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}',model) or effort not in ('default','none','minimal','low','medium','high','xhigh','max','ultra'):
+    if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}',model) or effort not in ('default','none','minimal','low','medium','high','xhigh','max','ultra','persistent'):
         raise LiveBlocked('CLI model/efor geçersiz.')
     args=[exe,'exec','--json','--sandbox','read-only','--skip-git-repo-check','--ignore-user-config','--strict-config']
     for entry in CONFIG:args+=['-c',entry]

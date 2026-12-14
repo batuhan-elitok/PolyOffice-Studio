@@ -32,6 +32,7 @@ from .process_guard import (
 )
 
 FALLBACK_MODELS = (
+    ("gpt-6.3-astra", ("high", "medium", "low", "xhigh", "max", "ultra", "persistent")),
     ("gpt-6.2-sol", ("high", "medium", "low", "xhigh")),
     ("gpt-6.2-astra", ("high", "medium", "low", "xhigh")),
     ("gpt-6.1-terra", ("high", "medium", "low")),
@@ -183,7 +184,7 @@ class CodexCliAdapter:
                 meta = self._call_metadata(cmd[0], profile, use_cache=not force)
                 catalog = meta.get("catalog") or {}
                 if catalog:
-                    pref_order = ("high", "medium", "xhigh", "low", "max", "ultra", "default")
+                    pref_order = ("high", "medium", "xhigh", "low", "max", "ultra", "persistent", "default")
                     models = []
                     for mid, efforts in sorted(catalog.items()):
                         eff_list = list(efforts) if efforts else ["default"]

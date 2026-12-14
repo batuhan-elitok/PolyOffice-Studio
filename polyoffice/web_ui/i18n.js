@@ -225,6 +225,8 @@
       'eff.high': 'Yüksek',
       'eff.xhigh': 'Maks',
       'eff.max': 'Maks',
+      'eff.ultra': 'Ultra',
+      'eff.persistent': 'Sürekli',
 
       // States
       'st.ready': 'Hazır',
@@ -626,6 +628,8 @@
       'eff.high': 'High',
       'eff.xhigh': 'Max',
       'eff.max': 'Max',
+      'eff.ultra': 'Ultra',
+      'eff.persistent': 'Persistent',
 
       // States
       'st.ready': 'Ready',

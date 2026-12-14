@@ -268,6 +268,95 @@ def _resolve_cmd_shim(shim_path: Path) -> list[str] | None:
     return None
 
 
+_CODEX_BEST_CACHE_LOCK = threading.Lock()
+_CODEX_BEST_CACHE: dict[tuple[str, ...], tuple[float, str]] = {}
+_CODEX_BEST_TTL_SEC = 60.0
+
+
+def _parse_semver_tuple(text: str) -> tuple[int, ...]:
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?", str(text or ""))
+    if not m:
+        return ()
+    return tuple(int(g) for g in m.groups() if g is not None)
+
+
+def _discover_codex_desktop_binaries() -> list[str]:
+    """Locate newer codex.exe bundled with OpenAI Codex Desktop app on Windows."""
+    if os.name != "nt":
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        try:
+            if p.is_file() and p.name.lower() == "codex.exe":
+                resolved = str(p.resolve())
+                key = resolved.lower()
+                if key not in seen:
+                    seen.add(key)
+                    found.append(resolved)
+        except OSError:
+            pass
+
+    # 1. Explicit CODEX_CLI_PATH recorded by Codex Desktop in ~/.codex/config.toml
+    try:
+        cfg_path = Path.home() / ".codex" / "config.toml"
+        if cfg_path.is_file():
+            raw = cfg_path.read_text(encoding="utf-8", errors="ignore")
+            for m in re.finditer(r"CODEX_CLI_PATH\s*=\s*['\"]([^'\"\r\n]+codex\.exe)['\"]", raw, re.I):
+                cand = m.group(1).replace("\\\\", "\\")
+                _add(Path(cand))
+    except OSError:
+        pass
+
+    # 2. WindowsApps OpenAI.Codex_* packages (handles auto-updates to newer Desktop versions)
+    try:
+        winapps = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "WindowsApps"
+        if winapps.is_dir():
+            for pkg in sorted(winapps.glob("OpenAI.Codex_*"), reverse=True):
+                _add(pkg / "app" / "resources" / "codex.exe")
+                _add(pkg / "resources" / "codex.exe")
+    except OSError:
+        pass
+    return found
+
+
+def _pick_newest_codex_binary(candidates: list[str]) -> str | None:
+    """Pick the highest-semver codex binary when both npm and Codex Desktop CLIs are installed."""
+    unique: list[str] = []
+    seen: set[str] = set()
+    for c in candidates:
+        if not c:
+            continue
+        key = c.lower() if os.name == "nt" else c
+        if key not in seen:
+            seen.add(key)
+            unique.append(c)
+    if not unique:
+        return None
+    if len(unique) == 1:
+        return unique[0]
+
+    cache_key = tuple(unique)
+    now = time.monotonic()
+    with _CODEX_BEST_CACHE_LOCK:
+        cached = _CODEX_BEST_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < _CODEX_BEST_TTL_SEC and Path(cached[1]).is_file():
+            return cached[1]
+
+    best_path = unique[0]
+    best_ver: tuple[int, ...] = ()
+    for idx, exe in enumerate(unique):
+        ver = _parse_semver_tuple(probe_cli_version([exe], timeout=5.0))
+        if ver > best_ver or (idx == 0 and not best_ver):
+            best_ver = ver
+            best_path = exe
+
+    with _CODEX_BEST_CACHE_LOCK:
+        _CODEX_BEST_CACHE[cache_key] = (now, best_path)
+    return best_path
+
+
 def resolve_cli_command(kind: ProviderKind, override_path: str = "") -> list[str] | None:
     """Return an argv prefix (no shell=True) for the requested official CLI."""
     if override_path:
@@ -309,16 +398,21 @@ def resolve_cli_command(kind: ProviderKind, override_path: str = "") -> list[str
         return None
 
     if kind is ProviderKind.CODEX_CLI:
+        candidates: list[str] = []
         direct = shutil.which("codex.exe" if os.name == "nt" else "codex")
         if direct and (os.name != "nt" or Path(direct).suffix.lower() == ".exe"):
-            return [str(Path(direct).resolve())]
+            candidates.append(str(Path(direct).resolve()))
         if os.name == "nt":
             shim = shutil.which("codex.cmd") or shutil.which("codex.ps1")
             import platform
             arch = os.environ.get("PROCESSOR_ARCHITEW6432") or os.environ.get("PROCESSOR_ARCHITECTURE") or platform.machine()
             found = codex_windows_native(_npm_roots(shim), arch)
             if found:
-                return [found]
+                candidates.append(found)
+            candidates.extend(_discover_codex_desktop_binaries())
+        best = _pick_newest_codex_binary(candidates)
+        if best:
+            return [best]
         return None
 
     if kind is ProviderKind.GEMINI_CLI:
