@@ -15,6 +15,7 @@ from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import ipaddress
 import json
 import mimetypes
 import os
@@ -6220,7 +6221,54 @@ class StudioBackend:
         }
 
 
-def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
+_TUNNEL_LOGIN_HTML = """<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>PolyOffice Studio · Ev Dışı Giriş</title>
+<link rel="icon" href="/favicon.ico">
+<style>
+  :root{color-scheme:dark;--bg:#070b14;--card:#0f172a;--border:rgba(148,163,184,.18);--text:#f1f5f9;--muted:#94a3b8;--accent:#38bdf8;--ok:#34d399;--err:#fb7185;}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:20px;background:radial-gradient(circle at top,#13203d 0%,var(--bg) 62%);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}
+  .card{width:100%;max-width:380px;background:rgba(15,23,42,.92);border:1px solid var(--border);border-radius:18px;padding:26px 22px;box-shadow:0 24px 60px rgba(0,0,0,.55);text-align:center;}
+  .badge{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:11.5px;font-weight:600;color:#7dd3fc;background:rgba(56,189,248,.12);border:1px solid rgba(56,189,248,.28);margin-bottom:14px;}
+  h1{margin:0 0 6px;font-size:20px;font-weight:700;letter-spacing:-.01em;}
+  p{margin:0 0 18px;font-size:13.5px;line-height:1.5;color:var(--muted);}
+  .pin-input{width:100%;padding:14px 16px;border-radius:12px;border:1px solid rgba(148,163,184,.28);background:#090f1d;color:var(--text);font-size:26px;font-weight:700;letter-spacing:.35em;text-align:center;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;outline:none;transition:border-color .15s;}
+  .pin-input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(56,189,248,.18);}
+  .btn{margin-top:14px;width:100%;padding:13px 16px;border:0;border-radius:12px;background:linear-gradient(135deg,#0284c7,#2563eb);color:#fff;font-size:15px;font-weight:600;cursor:pointer;transition:opacity .15s;}
+  .btn:disabled{opacity:.55;cursor:not-allowed;}
+  .pin-msg{min-height:20px;margin-top:12px;font-size:13px;line-height:1.4;}
+  .pin-msg.is-err{color:var(--err);}
+  .pin-msg.is-ok{color:var(--ok);}
+  .pin-msg.is-info{color:#7dd3fc;}
+  .foot{margin-top:16px;padding-top:14px;border-top:1px solid var(--border);font-size:11.5px;color:var(--muted);line-height:1.45;}
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="badge">🌍 Cloudflare HTTPS Tüneli · Korumalı Erişim</div>
+    <h1>PolyOffice Studio</h1>
+    <p>Bilgisayardaki PolyOffice ekranında görünen <strong>6 haneli PIN</strong> kodunu girin veya tek kullanımlık QR kodu okutun.</p>
+    <form id="pinForm" autocomplete="off">
+      <input id="pinInput" class="pin-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" placeholder="••••••" aria-label="6 haneli PIN" required>
+      <button id="pinSubmit" class="btn" type="submit">Giriş Yap</button>
+    </form>
+    <div id="pinMsg" class="pin-msg" role="alert"></div>
+    <div class="foot">Güvenlik: 5 hatalı denemede geçici kilit uygulanır. Uzak oturumlar salt-okunur + sohbet ile sınırlıdır; PC klasörleri ve tam yetki kapalıdır.</div>
+  </main>
+  <script src="/assets/tunnel_login.js" defer></script>
+</body>
+</html>
+""".encode("utf-8")
+
+
+def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode: bool = False):
+    if tunnel_mode:
+        lan_mode = True
+
     class StudioHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -6248,11 +6296,24 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                 return h_part, (int(p_part) if p_part.isdigit() else None)
             return host, None
 
+        def _active_tunnel_host(self) -> str:
+            if backend.remote_controller is None:
+                return ""
+            return str(backend.remote_controller.active_tunnel_host or "").strip().lower()
+
         def _host_ok(self) -> bool:
             hostname, hport = self._host_parts()
             if not hostname:
-                return True
+                return not tunnel_mode
             srv_port = self._server_port()
+            if tunnel_mode:
+                thost = self._active_tunnel_host()
+                if thost and hostname == thost and hport in (None, 443):
+                    return True
+                has_cf = bool((self.headers.get("CF-Connecting-IP") or "").strip())
+                if not has_cf and hostname in ("127.0.0.1", "localhost") and (hport is None or hport == srv_port):
+                    return True
+                return False
             if srv_port and hport is not None and hport != srv_port:
                 return False
             if lan_mode:
@@ -6270,19 +6331,36 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
             host_name, _ = self._host_parts()
             if origin:
                 parsed = urllib.parse.urlparse(origin)
+                org_host = (parsed.hostname or "").strip().lower()
                 org_port = parsed.port or (443 if parsed.scheme == "https" else (80 if parsed.scheme == "http" else 0))
-                if srv_port and org_port != srv_port:
-                    return False
-                if lan_mode:
+                if tunnel_mode:
+                    thost = self._active_tunnel_host()
+                    has_cf = bool((self.headers.get("CF-Connecting-IP") or "").strip())
+                    if thost and parsed.scheme == "https" and org_host == thost and org_port == 443 and host_name == thost:
+                        pass
+                    elif (
+                        not has_cf
+                        and parsed.scheme == "http"
+                        and org_host in ("127.0.0.1", "localhost")
+                        and (not srv_port or org_port == srv_port)
+                        and (not host_name or org_host == host_name.strip("[]"))
+                    ):
+                        pass
+                    else:
+                        return False
+                elif lan_mode:
+                    if srv_port and org_port != srv_port:
+                        return False
                     tls_on = bool(backend.remote_controller and backend.remote_controller.tls_enabled)
                     expected_scheme = "https" if tls_on else "http"
-                    org_host = (parsed.hostname or "").strip().lower()
                     if parsed.scheme != expected_scheme or not is_private_lan_host(org_host):
                         return False
                     if host_name and org_host != host_name.strip("[]"):
                         return False
                 else:
-                    if parsed.scheme != "http" or (parsed.hostname or "").lower() not in ("127.0.0.1", "localhost"):
+                    if srv_port and org_port != srv_port:
+                        return False
+                    if parsed.scheme != "http" or org_host not in ("127.0.0.1", "localhost"):
                         return False
             if for_mutation:
                 ctype_raw = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
@@ -6320,9 +6398,10 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
             hdr = self.headers.get("X-PolyOffice-Token", "").strip()
             if hdr:
                 return hdr
-            qtok = (query.get("token") or [""])[0].strip()
-            if qtok:
-                return qtok
+            if not tunnel_mode:
+                qtok = (query.get("token") or [""])[0].strip()
+                if qtok:
+                    return qtok
             raw_cookie = self.headers.get("Cookie", "")
             cookie_name = "po_remote_session" if lan_mode else "po_session"
             if raw_cookie:
@@ -6337,12 +6416,54 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
 
         def _client_ip(self) -> str:
             addr = getattr(self, "client_address", None)
-            return str(addr[0]) if isinstance(addr, tuple) and addr else "unknown"
+            peer = str(addr[0]) if isinstance(addr, tuple) and addr else "unknown"
+            if tunnel_mode and peer in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                cf_ip = (self.headers.get("CF-Connecting-IP") or "").strip()
+                if cf_ip:
+                    try:
+                        return str(ipaddress.ip_address(cf_ip))
+                    except ValueError:
+                        pass
+            return peer
+
+        def _active_auth_guard(self):
+            if backend.remote_controller is None:
+                return None
+            return backend.remote_controller.tunnel_auth_guard if tunnel_mode else backend.remote_controller.auth_guard
+
+        def _remote_cookie_secure_attr(self) -> str:
+            if tunnel_mode:
+                host_name, _ = self._host_parts()
+                thost = self._active_tunnel_host()
+                xfp = (self.headers.get("X-Forwarded-Proto") or "").strip().lower()
+                if (thost and host_name == thost) or xfp == "https":
+                    return "; Secure"
+                return ""
+            return "; Secure" if (backend.remote_controller and backend.remote_controller.tls_enabled) else ""
+
+        def _scrub_remote_status(self, raw_status: dict) -> dict:
+            rst = {**raw_status, "client_is_remote": lan_mode, "via_tunnel": tunnel_mode}
+            if lan_mode:
+                rst["url"] = ""
+                rst["pairing_url"] = ""
+                rst["qr_svg"] = ""
+                rst["tunnel_pin"] = ""
+                rst["tunnel_pairing_url"] = ""
+                rst["tunnel_qr_svg"] = ""
+                rst["tunnel_url"] = ""
+                rst["tunnel_host"] = ""
+                rst["cloudflared_path"] = ""
+                rst["sessions"] = []
+                rst["clients"] = []
+            return rst
 
         def _lan_rate_limited(self) -> int:
-            if not lan_mode or backend.remote_controller is None:
+            if not lan_mode:
                 return 0
-            locked, retry_s = backend.remote_controller.auth_guard.is_locked(self._client_ip())
+            guard = self._active_auth_guard()
+            if guard is None:
+                return 0
+            locked, retry_s = guard.is_locked(self._client_ip())
             return retry_s if locked else 0
 
         def _is_session_token_valid(self, tok: str, *, touch_device: bool = False) -> bool:
@@ -6353,6 +6474,18 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                 return bool(backend.token) and secrets.compare_digest(raw, backend.token)
             if not backend.remote_token:
                 return False
+            if tunnel_mode:
+                # Tunnel strictly requires a revocable per-device tunnel session (never static remote_token)
+                if backend.remote_controller is None or not backend.remote_controller.tunnel_active:
+                    return False
+                rec = (
+                    backend.remote_controller.validate_device_session(
+                        raw, self._client_ip(), self.headers.get("User-Agent", "")
+                    )
+                    if touch_device
+                    else backend.remote_controller.validate_device_session(raw)
+                )
+                return bool(rec and (rec.get("via") == "tunnel" or raw.startswith("tun-")))
             if secrets.compare_digest(raw, backend.remote_token):
                 return True
             if backend.remote_controller is not None:
@@ -6367,22 +6500,21 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
             return False
 
         def _authorized(self, query: dict[str, list[str]]) -> bool:
-            if lan_mode and backend.remote_controller is not None:
-                locked, _ = backend.remote_controller.auth_guard.is_locked(self._client_ip())
+            guard = self._active_auth_guard() if lan_mode else None
+            if guard is not None:
+                locked, _ = guard.is_locked(self._client_ip())
                 if locked:
                     return False
             tok = self._extract_token(query)
             ok = self._is_session_token_valid(tok, touch_device=True)
             if ok:
                 self._active_auth_token = tok
-            if lan_mode and backend.remote_controller is not None:
+            if guard is not None:
                 ip = self._client_ip()
                 if ok:
-                    backend.remote_controller.auth_guard.record_success(
-                        ip, self.headers.get("User-Agent", "")
-                    )
+                    guard.record_success(ip, self.headers.get("User-Agent", ""))
                 else:
-                    backend.remote_controller.auth_guard.record_failure(ip)
+                    guard.record_failure(ip)
             return ok
 
         def _send_common_headers(self, content_type: str, length: int | None = None, *, extra_headers: list[tuple[str, str]] | None = None):
@@ -6448,9 +6580,9 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
             extra = []
             if set_cookie:
                 if lan_mode:
-                    ck_val = str(getattr(self, "_active_auth_token", "") or backend.remote_token or "")
+                    ck_val = str(getattr(self, "_active_auth_token", "") or ("" if tunnel_mode else (backend.remote_token or "")))
                     if ck_val:
-                        sec_attr = "; Secure" if (backend.remote_controller and backend.remote_controller.tls_enabled) else ""
+                        sec_attr = self._remote_cookie_secure_attr()
                         extra.append(("Set-Cookie", f"po_remote_session={ck_val}; HttpOnly; SameSite=Strict{sec_attr}; Path=/"))
                 else:
                     extra.append(("Set-Cookie", f"po_session={backend.token}; HttpOnly; SameSite=Strict; Path=/"))
@@ -6519,6 +6651,9 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
             if path in ("/assets/favicon.ico", "/assets/favicon.svg", "/assets/icon-256.png", "/assets/manifest.json"):
                 self._serve_static(path[len("/assets/"):])
                 return
+            if tunnel_mode and path == "/assets/tunnel_login.js":
+                self._serve_static("tunnel_login.js")
+                return
 
             if path == "/" or path == "/index.html":
                 if self._lan_rate_limited():
@@ -6553,12 +6688,13 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                             pair_code,
                             self._client_ip(),
                             self.headers.get("User-Agent", ""),
+                            via=("tunnel" if tunnel_mode else "lan"),
                         )
                         if backend.remote_controller is not None
                         else None
                     )
                     if rec:
-                        sec_attr = "; Secure" if (backend.remote_controller and backend.remote_controller.tls_enabled) else ""
+                        sec_attr = self._remote_cookie_secure_attr()
                         self.send_response(302)
                         self._send_common_headers(
                             "text/plain; charset=utf-8",
@@ -6570,8 +6706,9 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                         )
                         self.end_headers()
                         return
-                    if backend.remote_controller is not None:
-                        backend.remote_controller.auth_guard.record_failure(self._client_ip())
+                    guard = self._active_auth_guard()
+                    if guard is not None:
+                        guard.record_failure(self._client_ip())
                     if self._lan_rate_limited():
                         self._send_error_json("Çok fazla hatalı erişim denemesi; IP geçici olarak engellendi.", 429)
                         return
@@ -6580,6 +6717,31 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                     self._send_common_headers("text/html; charset=utf-8", len(body))
                     self.end_headers()
                     self.wfile.write(body)
+                    return
+                if tunnel_mode:
+                    tok = self._extract_token(query)
+                    if tok and self._is_session_token_valid(tok, touch_device=True):
+                        self._active_auth_token = tok
+                        guard = self._active_auth_guard()
+                        if guard is not None:
+                            guard.record_success(self._client_ip(), self.headers.get("User-Agent", ""))
+                        self._serve_static("index.html", set_cookie=True)
+                        return
+                    # Explicit static ?token= attempt on tunnel counts as an invalid auth attempt
+                    if (query.get("token") or [""])[0].strip():
+                        guard = self._active_auth_guard()
+                        if guard is not None:
+                            guard.record_failure(self._client_ip())
+                        if self._lan_rate_limited():
+                            self._send_error_json("Çok fazla hatalı erişim denemesi; IP geçici olarak engellendi.", 429)
+                            return
+                    extra_clear = []
+                    if tok:
+                        extra_clear.append(("Set-Cookie", f"po_remote_session=; HttpOnly; SameSite=Strict{self._remote_cookie_secure_attr()}; Max-Age=0; Path=/"))
+                    self.send_response(401)
+                    self._send_common_headers("text/html; charset=utf-8", len(_TUNNEL_LOGIN_HTML), extra_headers=extra_clear)
+                    self.end_headers()
+                    self.wfile.write(_TUNNEL_LOGIN_HTML)
                     return
                 if not self._authorized(query):
                     if self._lan_rate_limited():
@@ -6632,11 +6794,8 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                         if not proj:
                             proj = sorted(allowed_projs)[0] if allowed_projs else None
                     boot = backend.bootstrap(proj)
-                    rst = {**backend.remote_status(), "client_is_remote": lan_mode}
+                    rst = self._scrub_remote_status(backend.remote_status())
                     if lan_mode:
-                        rst["url"] = ""
-                        rst["pairing_url"] = ""
-                        rst["qr_svg"] = ""
                         boot["agent_roots"] = []
                         boot["mcp_servers"] = []
                         boot["project_links"] = {}
@@ -6655,12 +6814,7 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                     self._send_json(boot)
                     return
                 if path == "/api/remote/status":
-                    rst = {**backend.remote_status(), "client_is_remote": lan_mode}
-                    if lan_mode:
-                        rst["url"] = ""
-                        rst["pairing_url"] = ""
-                        rst["qr_svg"] = ""
-                    self._send_json(rst)
+                    self._send_json(self._scrub_remote_status(backend.remote_status()))
                     return
                 if path == "/api/policy":
                     self._send_json({"policy": backend.policy_store.load().to_dict()})
@@ -6989,6 +7143,67 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             query = urllib.parse.parse_qs(parsed.query)
+
+            # Tunnel 6-digit PIN login endpoint (strictly only on the isolated tunnel listener)
+            if tunnel_mode and path == "/api/remote/pin-login":
+                retry_s = self._lan_rate_limited()
+                if retry_s:
+                    self._drain_small_body()
+                    self._send_json(
+                        {
+                            "error": f"Çok fazla hatalı PIN denemesi; güvenlik kilidi aktif ({retry_s} sn).",
+                            "locked": True,
+                            "retry_after": retry_s,
+                        },
+                        status=429,
+                    )
+                    return
+                if not self._origin_ok(for_mutation=True):
+                    self._drain_small_body()
+                    self._send_error_json("Geçersiz Origin/Host başlığı.", 403)
+                    return
+                try:
+                    pin_body = self._read_json(max_bytes=4096)
+                except Exception as exc:
+                    self._send_error_json(str(exc), 400)
+                    return
+                pin_val = str(pin_body.get("pin") or "").strip()
+                rec = (
+                    backend.remote_controller.verify_tunnel_pin(
+                        pin_val,
+                        self._client_ip(),
+                        self.headers.get("User-Agent", ""),
+                    )
+                    if backend.remote_controller is not None
+                    else None
+                )
+                if not rec:
+                    retry_after = self._lan_rate_limited()
+                    if retry_after:
+                        self._send_json(
+                            {
+                                "error": f"5 hatalı PIN denemesi sonrası IP geçici olarak kilitlendi ({retry_after} sn).",
+                                "locked": True,
+                                "retry_after": retry_after,
+                            },
+                            status=429,
+                        )
+                        return
+                    self._send_error_json("PIN hatalı. Bilgisayardaki PolyOffice ekranından 6 haneli kodu kontrol edin.", 401)
+                    return
+                sec_attr = self._remote_cookie_secure_attr()
+                payload = json.dumps({"ok": True, "session_id": rec["id"]}, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self._send_common_headers(
+                    "application/json; charset=utf-8",
+                    len(payload),
+                    extra_headers=[
+                        ("Set-Cookie", f"po_remote_session={rec['token']}; HttpOnly; SameSite=Strict{sec_attr}; Path=/"),
+                    ],
+                )
+                self.end_headers()
+                self.wfile.write(payload)
+                return
 
             if self._lan_rate_limited():
                 self._drain_small_body()
@@ -7552,8 +7767,43 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False):
                         return
                     if backend.remote_controller is None:
                         raise ValueError("Uzak erişim denetleyicisi başlatılmamış.")
-                    st = backend.remote_controller.disable()
-                    backend.sse.publish("remote_updated", {"enabled": False, "port": 0})
+                    st = (
+                        backend.remote_controller.disable_lan()
+                        if bool(body.get("lan_only", False))
+                        else backend.remote_controller.disable()
+                    )
+                    backend.sse.publish(
+                        "remote_updated",
+                        {"enabled": st["enabled"], "tunnel_enabled": st.get("tunnel_enabled", False), "port": st["port"]},
+                    )
+                    self._send_json({**st, "client_is_remote": False})
+                    return
+
+                if path == "/api/remote/tunnel/enable":
+                    if lan_mode:
+                        self._send_error_json("Ev dışı tünel ayarı yalnızca bilgisayar ekranından değiştirilebilir.", 403)
+                        return
+                    if backend.remote_controller is None:
+                        raise ValueError("Uzak erişim denetleyicisi başlatılmamış.")
+                    st = backend.remote_controller.enable_tunnel(port=int(body.get("port") or 0))
+                    backend.sse.publish(
+                        "remote_updated",
+                        {"enabled": st["enabled"], "tunnel_enabled": True, "port": st["port"]},
+                    )
+                    self._send_json({**st, "client_is_remote": False})
+                    return
+
+                if path == "/api/remote/tunnel/disable":
+                    if lan_mode:
+                        self._send_error_json("Ev dışı tünel ayarı yalnızca bilgisayar ekranından değiştirilebilir.", 403)
+                        return
+                    if backend.remote_controller is None:
+                        raise ValueError("Uzak erişim denetleyicisi başlatılmamış.")
+                    st = backend.remote_controller.disable_tunnel()
+                    backend.sse.publish(
+                        "remote_updated",
+                        {"enabled": st["enabled"], "tunnel_enabled": False, "port": st["port"]},
+                    )
                     self._send_json({**st, "client_is_remote": False})
                     return
 

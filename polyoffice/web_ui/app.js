@@ -10457,14 +10457,23 @@
     if (!btn || !txt) return;
     const isEn = curLang() === 'en';
     const rem = state.remote || {};
-    const active = Boolean(rem.enabled);
-    btn.classList.toggle('is-active', active);
+    const lanActive = Boolean(rem.enabled);
+    const tunActive = Boolean(rem.tunnel_enabled);
+    const anyActive = lanActive || tunActive;
+    btn.classList.toggle('is-active', anyActive);
     if (rem.client_is_remote) {
-      txt.textContent = isEn ? '📱 Connected' : '📱 Bağlı';
+      txt.textContent = rem.via_tunnel
+        ? (isEn ? '🌍 Remote' : '🌍 Uzaktan Bağlı')
+        : (isEn ? '📱 Connected' : '📱 Bağlı');
       if ($('btnExportProfileBackup')) $('btnExportProfileBackup').classList.add('hidden');
       if ($('btnDiagnosticsReport')) $('btnDiagnosticsReport').classList.add('hidden');
       if ($('btnRestoreProfileBackup')) $('btnRestoreProfileBackup').classList.add('hidden');
-    } else if (active) {
+    } else if (tunActive) {
+      txt.textContent = isEn ? '🌍 Tunnel ON' : '🌍 Ev Dışı Açık';
+      if ($('btnExportProfileBackup')) $('btnExportProfileBackup').classList.remove('hidden');
+      if ($('btnDiagnosticsReport')) $('btnDiagnosticsReport').classList.remove('hidden');
+      if ($('btnRestoreProfileBackup')) $('btnRestoreProfileBackup').classList.remove('hidden');
+    } else if (lanActive) {
       txt.textContent = isEn ? '📱 Phone ON' : '📱 Telefon Açık';
       if ($('btnExportProfileBackup')) $('btnExportProfileBackup').classList.remove('hidden');
       if ($('btnDiagnosticsReport')) $('btnDiagnosticsReport').classList.remove('hidden');
@@ -10486,17 +10495,93 @@
     const rem = state.remote || {};
     const isRemoteClient = Boolean(rem.client_is_remote);
     const active = Boolean(rem.enabled);
+    const tunActive = Boolean(rem.tunnel_enabled);
+    const fmtPin = (p) => {
+      const s = String(p || '').replace(/\D+/g, '');
+      return s.length === 6 ? `${s.slice(0, 3)} ${s.slice(3)}` : s;
+    };
 
     const renderBody = () => {
       if (isRemoteClient) {
+        const viaTun = Boolean(rem.via_tunnel);
         return `
           <div style="padding:10px 12px;border-radius:10px;background:rgba(52,211,153,0.1);border:1px solid rgba(52,211,153,0.3);margin-bottom:10px;">
-            <strong style="color:#6ee7b7;">✓ ${isEn ? 'Connected to your PC over private Wi-Fi / LAN' : 'Bilgisayarındaki PolyOffice sunucusuna özel Wi-Fi / LAN üzerinden bağlısın'}</strong>
-            <div class="muted-sm" style="margin-top:4px;">${isEn ? 'You can view live status, check quotas, read answers, and send new replies from your phone. PC folder permissions stay locked to the desktop screen for security.' : 'Canlı durumu, kotaları ve gelen yanıtları izleyebilir, yeni mesaj veya yanıt gönderebilirsin. Güvenlik gereği PC klasör izinleri yalnızca bilgisayar ekranından değiştirilebilir.'}</div>
+            <strong style="color:#6ee7b7;">✓ ${
+              viaTun
+                ? (isEn ? 'Connected from anywhere via encrypted Cloudflare HTTPS Tunnel' : 'Ev dışından şifreli Cloudflare HTTPS Tüneli ile bağlısın')
+                : (isEn ? 'Connected to your PC over private Wi-Fi / LAN' : 'Bilgisayarındaki PolyOffice sunucusuna özel Wi-Fi / LAN üzerinden bağlısın')
+            }</strong>
+            <div class="muted-sm" style="margin-top:4px;">${isEn ? 'You can view live status, check quotas, read answers, and send new replies from your phone. PC folders, Full Access, commands, and vault controls stay locked to the desktop screen for security.' : 'Canlı durumu, kotaları ve gelen yanıtları izleyebilir, yeni mesaj veya yanıt gönderebilirsin. Güvenlik gereği PC klasör izinleri, Tam Yetki, komut çalıştırma ve kasa ayarları yalnızca bilgisayar ekranından değiştirilebilir.'}</div>
           </div>`;
       }
       const pairUrl = rem.pairing_url || rem.url || '';
       const sessionsList = Array.isArray(rem.sessions) ? rem.sessions : [];
+
+      const tunnelBlock = tunActive
+        ? `
+          <div class="remote-qr-box" style="margin-bottom:12px;border-color:rgba(56,189,248,0.35);">
+            <span class="pill pill-emerald">🌍 ${isEn ? 'ANYWHERE ACCESS LIVE · CLOUDFLARE HTTPS' : 'EV DIŞI ERİŞİM AKTİF · CLOUDFLARE HTTPS'}</span>
+            <div class="remote-qr-frame">${sanitizeLocalQrSvg(rem.tunnel_qr_svg)}</div>
+            <div class="remote-url-box mono">${esc(rem.tunnel_url || '')}</div>
+            <div style="display:flex;align-items:center;justify-content:center;gap:10px;padding:8px 14px;border-radius:10px;background:rgba(15,23,42,0.85);border:1px solid rgba(56,189,248,0.35);width:100%;">
+              <span class="muted-sm" style="font-weight:600;">🔐 ${isEn ? '6-Digit PIN:' : '6 Haneli PIN:'}</span>
+              <span class="mono" style="font-size:20px;font-weight:800;letter-spacing:0.18em;color:#7dd3fc;">${esc(fmtPin(rem.tunnel_pin))}</span>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
+              <button type="button" class="btn btn-sm btn-secondary" id="_remTunCopyUrl">📋 ${isEn ? 'Copy Link' : 'Linki Kopyala'}</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="_remTunCopyPair">🔗 ${isEn ? 'Copy 1-Time QR Link' : 'Tek Kullanımlık QR Linki'}</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="_remTunNewPair">+ ${isEn ? 'Fresh QR' : 'Yeni QR'}</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="_remTunRotate">↻ ${isEn ? 'New PIN & Revoke' : 'PIN Yenile & İptal Et'}</button>
+              <button type="button" class="btn btn-sm btn-danger" id="_remTunDisable">⏹ ${isEn ? 'Stop Tunnel' : 'Tüneli Kapat'}</button>
+            </div>
+            <div class="muted-sm" style="text-align:center;line-height:1.45;">
+              ${isEn
+                ? 'Works over cellular data or any Wi-Fi with zero phone app install. Runs on an isolated loopback port (PIN + 5-attempt lockout, read-only + chat only) and shuts down automatically when PolyOffice closes.'
+                : 'Mobil veri veya herhangi bir Wi-Fi’dan uygulama kurmadan çalışır. Ana masaüstü portundan izole ayrı portta (PIN + 5 hatalı deneme kilidi, yalnız sohbet + izleme) çalışır ve PolyOffice kapanınca tünel de anında kapanır.'}
+            </div>
+          </div>`
+        : `
+          <div style="padding:12px 14px;border-radius:10px;background:var(--bg-void);border:1px solid rgba(56,189,248,0.28);margin-bottom:12px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <div style="font-weight:700;">🌍 ${isEn ? 'Outside Home / Anywhere Access (Cloudflare HTTPS)' : 'Ev Dışı Erişim · Her Yerden Yönet (Cloudflare HTTPS)'}</div>
+              <span class="pill ${rem.cloudflared_available ? 'pill-emerald' : ''}" style="font-size:11px;">${
+                rem.cloudflared_available
+                  ? (isEn ? '✓ cloudflared ready' : '✓ cloudflared hazır')
+                  : (isEn ? 'cloudflared.exe needed' : 'cloudflared.exe gerekli')
+              }</span>
+            </div>
+            <p class="muted-sm" style="margin:0 0 10px;line-height:1.5;">
+              ${isEn
+                ? 'Manage PolyOffice from your phone even after leaving home (cellular data / outside Wi-Fi) with zero phone app install. Opens an isolated tunnel-only port protected by one-time QR + 6-digit PIN + 5-attempt lockout; closes automatically on exit.'
+                : 'Evden çıktıktan sonra da mobil veriden veya dış Wi-Fi’dan telefona uygulama kurmadan PolyOffice’i yönet. Tek kullanımlık QR + 6 haneli PIN + 5 deneme kilidiyle ayrı izole portta açılır; uygulamayı kapattığın an tünel de kapanır.'}
+            </p>
+            ${
+              rem.cloudflared_available
+                ? ''
+                : `<div class="muted-sm" style="margin:0 0 10px;padding:7px 9px;border-radius:8px;background:rgba(251,191,36,0.08);border:1px solid rgba(251,191,36,0.28);line-height:1.4;">
+                    ${isEn
+                      ? 'Place portable <code>cloudflared.exe</code> into <code>bin/cloudflared.exe</code> or run <code>winget install Cloudflare.cloudflared</code>.'
+                      : 'Taşınabilir <code>cloudflared.exe</code> dosyasını <code>bin/cloudflared.exe</code> içine koy veya <code>winget install Cloudflare.cloudflared</code> ile kur.'}
+                  </div>`
+            }
+            <button type="button" class="btn btn-primary" id="_remTunEnable" style="width:100%;" ${rem.cloudflared_available ? '' : 'disabled'}>🌍 ${isEn ? 'Start Anywhere Tunnel (QR + 6-Digit PIN)' : 'Ev Dışı Erişimi Aç (QR + 6 Haneli PIN)'}</button>
+          </div>`;
+
+      const sessionsBlock = sessionsList.length
+        ? `<div style="width:100%;margin-bottom:12px;padding:8px 10px;border-radius:8px;background:rgba(15,23,42,0.7);border:1px solid var(--border-subtle);text-align:left;">
+            <div class="muted-sm" style="font-weight:700;margin-bottom:4px;">${isEn ? `Paired Devices (${sessionsList.length})` : `Eşleşmiş Cihazlar (${sessionsList.length})`}</div>
+            ${sessionsList
+              .map(
+                (s) =>
+                  `<div class="muted-sm mono" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:3px 0;">
+                    <span>${s.via === 'tunnel' ? '🌍' : '📶'} ${esc(s.device)} (${esc(s.ip)}) · ${fmtTime(s.last_seen)}</span>
+                    <button type="button" class="btn btn-xs btn-danger _remRevokeSess" data-sid="${esc(s.id)}">${isEn ? 'Remove' : 'Kaldır'}</button>
+                  </div>`
+              )
+              .join('')}
+          </div>`
+        : '';
+
       const qrBlock = active
         ? `
           <div class="remote-qr-box">
@@ -10508,53 +10593,21 @@
               <button type="button" class="btn btn-sm btn-secondary" id="_remCopyUrl">📋 ${isEn ? 'Copy One-Time Link' : 'Tek Kullanımlık Linki Kopyala'}</button>
               <button type="button" class="btn btn-sm btn-ghost" id="_remNewPair">+ ${isEn ? 'Fresh QR' : 'Yeni QR'}</button>
               <button type="button" class="btn btn-sm btn-ghost" id="_remRotate">↻ ${isEn ? 'Revoke All' : 'Tümünü İptal Et'}</button>
-              <button type="button" class="btn btn-sm btn-danger" id="_remDisable">⏹ ${isEn ? 'Turn Off' : 'Erişimi Kapat'}</button>
+              <button type="button" class="btn btn-sm btn-danger" id="_remDisable">⏹ ${isEn ? 'Turn Off Wi-Fi' : 'Wi-Fi Erişimini Kapat'}</button>
             </div>
             <div class="muted-sm" style="text-align:center;line-height:1.45;">
               ${isEn
                 ? `One-time QR pairing link (expires in ~${Math.max(1, Math.round((rem.pairing_expires_in || 180) / 60))} min). Issues an HttpOnly per-device cookie and clears the URL automatically. Phone sessions are restricted to read-only + chat.`
                 : `Tek kullanımlık QR eşleştirme bağlantısı (~${Math.max(1, Math.round((rem.pairing_expires_in || 180) / 60))} dk geçerli). Cihaza özel HttpOnly oturum verir ve adresten kodu temizler. Telefon oturumu salt-okunur + sohbet ile sınırlıdır.`}
             </div>
-            ${
-              sessionsList.length
-                ? `<div style="width:100%;margin-top:8px;padding:8px 10px;border-radius:8px;background:rgba(15,23,42,0.7);border:1px solid var(--border-subtle);text-align:left;">
-                    <div class="muted-sm" style="font-weight:700;margin-bottom:4px;">${isEn ? `Paired Devices (${sessionsList.length})` : `Eşleşmiş Cihazlar (${sessionsList.length})`}</div>
-                    ${sessionsList
-                      .map(
-                        (s) =>
-                          `<div class="muted-sm mono" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:3px 0;">
-                            <span>📱 ${esc(s.device)} (${esc(s.ip)}) · ${fmtTime(s.last_seen)}</span>
-                            <button type="button" class="btn btn-xs btn-danger _remRevokeSess" data-sid="${esc(s.id)}">${isEn ? 'Remove' : 'Kaldır'}</button>
-                          </div>`
-                      )
-                      .join('')}
-                  </div>`
-                : (rem.clients || []).length
-                ? `<div style="width:100%;margin-top:8px;padding:8px 10px;border-radius:8px;background:rgba(15,23,42,0.7);border:1px solid var(--border-subtle);text-align:left;">
-                    <div class="muted-sm" style="font-weight:700;margin-bottom:4px;">${isEn ? `Connected Devices (${rem.clients.length})` : `Bağlı Cihazlar (${rem.clients.length})`}</div>
-                    ${rem.clients
-                      .map(
-                        (c) =>
-                          `<div class="muted-sm mono" style="display:flex;justify-content:space-between;gap:8px;"><span>📱 ${esc(c.device)} (${esc(c.ip)})</span><span>${fmtTime(c.last_seen)}</span></div>`
-                      )
-                      .join('')}
-                  </div>`
-                : ''
-            }
-            <div class="muted-sm" style="margin-top:6px;padding:7px 9px;border-radius:8px;background:rgba(56,189,248,0.06);border:1px solid rgba(56,189,248,0.2);text-align:left;line-height:1.4;">
-              <strong>🔐 ${isEn ? 'Outside Home / Public Wi-Fi?' : 'Ev Dışından / Ortak Wi-Fi Güvenliği:'}</strong>
-              ${isEn
-                ? 'Keep LAN mode for trusted private Wi-Fi. For encrypted access from anywhere over cellular, install free Tailscale on PC + phone and open your PC’s 100.x Tailscale IP.'
-                : 'Ortak Wi-Fi yerine güvenli ev/özel ağ kullanın. Ev dışından şifreli erişim için PC + telefona ücretsiz Tailscale kurup özel VPN üzerinden bağlanabilirsiniz.'}
-            </div>
           </div>`
         : `
           <div style="padding:12px 14px;border-radius:10px;background:var(--bg-void);border:1px solid var(--border-subtle);margin-bottom:12px;">
-            <div style="font-weight:700;margin-bottom:6px;">📱 ${isEn ? 'Monitor & Reply from Your Phone (Wi-Fi / LAN)' : 'Telefondan Takip Et & Yanıt Ver (Aynı Wi-Fi)'}</div>
+            <div style="font-weight:700;margin-bottom:6px;">📶 ${isEn ? 'Same Wi-Fi / Local LAN Access (0 Internet)' : 'Aynı Wi-Fi / Yerel Ağ Erişimi (İnternetsiz)'}</div>
             <p class="muted-sm" style="margin:0 0 10px;line-height:1.5;">
               ${isEn
-                ? 'By default PolyOffice runs strictly on 127.0.0.1. Turn this on whenever you want to track tasks, check model limits, and send replies from your phone over private Wi-Fi using a revocable token + QR code.'
-                : 'PolyOffice varsayılan olarak yalnızca 127.0.0.1’de kapalı çalışır. İstediğinde tek tıkla açıp aynı Wi-Fi’daki telefonundan limitleri, canlı akışı ve gelen yanıtları takip edebilir, telefondan yeni mesaj gönderebilirsin. İstediğin an tek tıkla kapatırsın.'}
+                ? 'Fast direct connection over your home Wi-Fi without touching the internet. Uses a revocable one-time QR code.'
+                : 'İnternete çıkmadan yalnız evdeki aynı Wi-Fi üzerinden doğrudan bağlanmak için tek kullanımlık QR kod üretir.'}
             </p>
             <label class="chip-toggle" style="margin-bottom:6px;display:inline-flex;">
               <input type="checkbox" id="_remUseTls" ${rem.tls_available ? 'checked' : 'disabled'} />
@@ -10569,7 +10622,7 @@
                   ? 'OpenSSL was not found on this PC; connection will use local Wi-Fi HTTP.'
                   : 'Bu PC’de OpenSSL bulunamadığı için yalnızca yerel Wi-Fi HTTP kullanılabilir.')}
             </div>
-            <button type="button" class="btn btn-emerald" id="_remEnable" style="width:100%;">▶ ${isEn ? 'Enable Phone Access & Generate QR' : 'Telefon Erişimini Aç & QR Kod Üret'}</button>
+            <button type="button" class="btn btn-emerald" id="_remEnable" style="width:100%;">▶ ${isEn ? 'Enable Local Wi-Fi Access & QR' : 'Yerel Wi-Fi Erişimini Aç & QR Üret'}</button>
           </div>`;
 
       const desktopBlock = `
@@ -10582,16 +10635,77 @@
             <button type="button" class="btn btn-sm btn-secondary" id="_btnCreateShortcut">${isEn ? 'Create Desktop Icon' : 'Masaüstü Kısayolu Oluştur'}</button>
           </div>
         </div>`;
-      return qrBlock + desktopBlock;
+      return tunnelBlock + sessionsBlock + qrBlock + desktopBlock;
     };
 
     openModal(
-      isEn ? 'Phone Access & Desktop App' : 'Telefon Erişimi & Masaüstü Uygulaması',
+      isEn ? 'Phone Access (Anywhere & Wi-Fi)' : 'Telefon Erişimi (Ev Dışı & Wi-Fi)',
       renderBody(),
       `<button type="button" class="btn btn-ghost" id="_remClose">${esc(t('help.close'))}</button>`
     );
 
     if ($('_remClose')) $('_remClose').onclick = closeModal;
+    if ($('_remTunEnable')) {
+      $('_remTunEnable').onclick = async () => {
+        const b = $('_remTunEnable');
+        b.disabled = true;
+        b.textContent = isEn ? '⏳ Starting Cloudflare HTTPS Tunnel (~3-5s)...' : '⏳ Cloudflare HTTPS Tüneli açılıyor (~3-5 sn)...';
+        try {
+          state.remote = await api('/api/remote/tunnel/enable', { method: 'POST', body: {} });
+          syncRemoteAccessPill();
+          toast(isEn ? 'Anywhere HTTPS tunnel is live!' : 'Ev Dışı HTTPS tüneli açıldı! QR okut veya 6 haneli PIN ile bağlan.', 'ok', 4800);
+          openRemoteAccessModal();
+        } catch (err) {
+          toast(err.message, 'err', 6500);
+          b.disabled = false;
+          b.textContent = isEn ? '🌍 Start Anywhere Tunnel (QR + 6-Digit PIN)' : '🌍 Ev Dışı Erişimi Aç (QR + 6 Haneli PIN)';
+        }
+      };
+    }
+    if ($('_remTunDisable')) {
+      $('_remTunDisable').onclick = async () => {
+        $('_remTunDisable').disabled = true;
+        try {
+          state.remote = await api('/api/remote/tunnel/disable', { method: 'POST', body: {} });
+          syncRemoteAccessPill();
+          toast(isEn ? 'Cloudflare tunnel stopped and remote sessions revoked.' : 'Ev Dışı tünel kapatıldı ve tünel oturumları sonlandırıldı.', 'ok');
+          openRemoteAccessModal();
+        } catch (err) {
+          toast(err.message, 'err', 5000);
+          $('_remTunDisable').disabled = false;
+        }
+      };
+    }
+    if ($('_remTunCopyUrl')) {
+      $('_remTunCopyUrl').onclick = () => copyPlainText(rem.tunnel_url || '', $('_remTunCopyUrl'));
+    }
+    if ($('_remTunCopyPair')) {
+      $('_remTunCopyPair').onclick = () => copyPlainText(rem.tunnel_pairing_url || '', $('_remTunCopyPair'));
+    }
+    if ($('_remTunNewPair')) {
+      $('_remTunNewPair').onclick = async () => {
+        try {
+          state.remote = await api('/api/remote/pair-code', { method: 'POST', body: {} });
+          syncRemoteAccessPill();
+          toast(isEn ? 'Fresh single-use QR pairing code created.' : 'Yeni tek kullanımlık QR eşleştirme kodu üretildi.', 'ok');
+          openRemoteAccessModal();
+        } catch (err) {
+          toast(err.message, 'err', 5000);
+        }
+      };
+    }
+    if ($('_remTunRotate')) {
+      $('_remTunRotate').onclick = async () => {
+        try {
+          state.remote = await api('/api/remote/rotate', { method: 'POST', body: {} });
+          syncRemoteAccessPill();
+          toast(isEn ? 'PIN & tokens rotated — all phone sessions revoked.' : 'PIN ve kodlar yenilendi — tüm telefon oturumları iptal edildi.', 'ok', 4500);
+          openRemoteAccessModal();
+        } catch (err) {
+          toast(err.message, 'err', 5000);
+        }
+      };
+    }
     if ($('_remEnable')) {
       $('_remEnable').onclick = async () => {
         $('_remEnable').disabled = true;
@@ -10612,9 +10726,9 @@
     if ($('_remDisable')) {
       $('_remDisable').onclick = async () => {
         try {
-          state.remote = await api('/api/remote/disable', { method: 'POST', body: {} });
+          state.remote = await api('/api/remote/disable', { method: 'POST', body: { lan_only: Boolean(rem.tunnel_enabled) } });
           syncRemoteAccessPill();
-          toast(isEn ? 'Phone access turned off.' : 'Telefon erişimi kapatıldı.', 'ok');
+          toast(isEn ? 'Wi-Fi phone access turned off.' : 'Yerel Wi-Fi telefon erişimi kapatıldı.', 'ok');
           openRemoteAccessModal();
         } catch (err) {
           toast(err.message, 'err', 5000);

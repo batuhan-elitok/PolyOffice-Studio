@@ -13,6 +13,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
@@ -22,7 +23,57 @@ import threading
 import time
 from http.server import ThreadingHTTPServer
 
-from .providers.process_guard import silent_windows_popen_kwargs
+from .providers.process_guard import ProcessTreeGuard, silent_windows_popen_kwargs
+
+TUNNEL_MAX_FAILURES = 5
+TUNNEL_RATE_WINDOW_SEC = 300.0
+TUNNEL_LOCKOUT_SEC = 300.0
+_TRYCF_URL_RE = re.compile(r"https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com)(?:/|\b)", re.IGNORECASE)
+
+
+def parse_trycloudflare_url(text: str) -> tuple[str, str]:
+    """Extract a strictly validated `(https_url, hostname)` from cloudflared Quick Tunnel output."""
+    m = _TRYCF_URL_RE.search(str(text or ""))
+    if not m:
+        return "", ""
+    host = m.group(1).lower()
+    return f"https://{host}", host
+
+
+def find_cloudflared(base_dir: Path | None = None) -> str | None:
+    """Locate portable or system `cloudflared` executable without admin privileges."""
+    repo_root = Path(__file__).resolve().parent.parent
+    cands: list[Path] = []
+    exe_name = "cloudflared.exe" if os.name == "nt" else "cloudflared"
+    if base_dir is not None:
+        bd = Path(base_dir)
+        cands.extend([bd / "bin" / exe_name, bd / exe_name])
+    cands.extend([repo_root / "bin" / exe_name, repo_root / exe_name])
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            cands.append(Path(local_app) / "PolyOffice" / exe_name)
+            cands.append(Path(local_app) / "PolyOfficeDemo" / "bin" / exe_name)
+    for c in cands:
+        try:
+            if c.is_file():
+                return str(c.resolve())
+        except OSError:
+            continue
+    which_hit = shutil.which("cloudflared")
+    if which_hit and Path(which_hit).is_file():
+        return str(Path(which_hit).resolve())
+    if os.name == "nt":
+        for sys_c in (
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "cloudflared" / "cloudflared.exe",
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "cloudflared" / "cloudflared.exe",
+        ):
+            try:
+                if sys_c.is_file():
+                    return str(sys_c.resolve())
+            except OSError:
+                continue
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -595,7 +646,7 @@ def ensure_local_tls_cert(tls_dir: Path, ips: list[str] | None = None) -> tuple[
 
 
 class RemoteAccessController:
-    """Manages an opt-in private Wi-Fi/LAN HTTP/HTTPS listener with revocable per-device sessions."""
+    """Manages opt-in private Wi-Fi/LAN AND Cloudflare Quick Tunnel (anywhere) listeners with revocable per-device sessions."""
 
     def __init__(self, backend, handler_factory):
         self._backend = backend
@@ -609,6 +660,22 @@ class RemoteAccessController:
         self._tls_mode: str = "http"
         self._tls_fingerprint: str = ""
         self.auth_guard = LanAuthGuard()
+        # Dedicated loopback-only Cloudflare Quick Tunnel state (completely isolated from desktop port!)
+        self._tunnel_httpd: ThreadingHTTPServer | None = None
+        self._tunnel_thread: threading.Thread | None = None
+        self._tunnel_port: int = 0
+        self._tunnel_proc: subprocess.Popen | None = None
+        self._tunnel_guard: ProcessTreeGuard | None = None
+        self._tunnel_url: str = ""
+        self._tunnel_host: str = ""
+        self._tunnel_started_at: int = 0
+        self._tunnel_pin: str = ""
+        self._tunnel_last_error: str = ""
+        self.tunnel_auth_guard = LanAuthGuard(
+            max_failures=TUNNEL_MAX_FAILURES,
+            window_sec=TUNNEL_RATE_WINDOW_SEC,
+            lockout_sec=TUNNEL_LOCKOUT_SEC,
+        )
         self._pairing_codes: dict[str, dict] = {}  # code -> {expires: float, allowed_projects: list[str] | None}
         self._device_sessions: dict[str, dict] = {}  # session_token -> device record
 
@@ -616,6 +683,21 @@ class RemoteAccessController:
     def tls_enabled(self) -> bool:
         with self._lock:
             return bool(self._tls_enabled)
+
+    @property
+    def tunnel_active(self) -> bool:
+        with self._lock:
+            return bool(self._tunnel_httpd is not None and self._tunnel_host)
+
+    @property
+    def active_tunnel_host(self) -> str:
+        with self._lock:
+            return self._tunnel_host if self._tunnel_httpd is not None else ""
+
+    @property
+    def tunnel_port(self) -> int:
+        with self._lock:
+            return int(self._tunnel_port) if self._tunnel_httpd is not None else 0
 
     def create_pairing_code(
         self,
@@ -643,11 +725,20 @@ class RemoteAccessController:
             }
             return code, max(15, int(ttl_sec))
 
-    def redeem_pairing_code(self, code: str, ip: str, user_agent: str = "", *, session_ttl_sec: int = 43_200) -> dict | None:
+    def redeem_pairing_code(
+        self,
+        code: str,
+        ip: str,
+        user_agent: str = "",
+        *,
+        session_ttl_sec: int = 43_200,
+        via: str = "lan",
+    ) -> dict | None:
         """Atomically consume a single-use pairing code and issue a per-device revocable session."""
         raw = str(code or "").strip()
         if not raw:
             return None
+        via_norm = "tunnel" if str(via or "").strip().lower() == "tunnel" else "lan"
         now_m = time.monotonic()
         wall = int(time.time())
         with self._lock:
@@ -658,20 +749,26 @@ class RemoteAccessController:
             allowed_projs = entry.get("allowed_projects") if isinstance(entry, dict) else None
             if exp <= now_m:
                 return None
-            sess_tok = "dev-" + secrets.token_urlsafe(24)
-            sess_id = "d-" + secrets.token_hex(4)
+            tok_prefix = "tun-" if via_norm == "tunnel" else "dev-"
+            id_prefix = "t-" if via_norm == "tunnel" else "d-"
+            sess_tok = tok_prefix + secrets.token_urlsafe(24)
+            sess_id = id_prefix + secrets.token_hex(4)
             rec = {
                 "id": sess_id,
                 "token": sess_tok,
                 "ip": str(ip or "unknown"),
                 "device": _short_ua(user_agent),
+                "via": via_norm,
                 "allowed_projects": list(allowed_projs) if allowed_projs is not None else None,
                 "created_at": wall,
                 "last_seen": wall,
                 "expires_at": wall + max(300, int(session_ttl_sec)),
             }
             self._device_sessions[sess_tok] = rec
-            self.auth_guard.record_success(ip, user_agent)
+            if via_norm == "tunnel":
+                self.tunnel_auth_guard.record_success(ip, user_agent)
+            else:
+                self.auth_guard.record_success(ip, user_agent)
             return dict(rec)
 
     def validate_device_session(self, token: str, ip: str = "", user_agent: str = "") -> dict | None:
@@ -706,6 +803,7 @@ class RemoteAccessController:
                     "id": v["id"],
                     "ip": v["ip"],
                     "device": v["device"],
+                    "via": v.get("via", "lan"),
                     "created_at": v["created_at"],
                     "last_seen": v["last_seen"],
                     "expires_at": v["expires_at"],
@@ -729,10 +827,47 @@ class RemoteAccessController:
             return True
         return False
 
+    def verify_tunnel_pin(
+        self,
+        pin: str,
+        ip: str,
+        user_agent: str = "",
+        *,
+        session_ttl_sec: int = 43_200,
+    ) -> dict | None:
+        """Verify the 6-digit Cloudflare Tunnel PIN with constant-time compare & 5-attempt lockout."""
+        locked, _ = self.tunnel_auth_guard.is_locked(ip)
+        if locked:
+            return None
+        clean_pin = re.sub(r"[\s-]+", "", str(pin or "").strip())
+        wall = int(time.time())
+        with self._lock:
+            expected = self._tunnel_pin
+            tunnel_up = self._tunnel_httpd is not None and bool(self._tunnel_host)
+            if not tunnel_up or not expected or len(clean_pin) != 6 or not secrets.compare_digest(clean_pin, expected):
+                self.tunnel_auth_guard.record_failure(ip)
+                return None
+            sess_tok = "tun-" + secrets.token_urlsafe(24)
+            sess_id = "t-" + secrets.token_hex(4)
+            rec = {
+                "id": sess_id,
+                "token": sess_tok,
+                "ip": str(ip or "unknown"),
+                "device": _short_ua(user_agent),
+                "via": "tunnel",
+                "allowed_projects": None,
+                "created_at": wall,
+                "last_seen": wall,
+                "expires_at": wall + max(300, int(session_ttl_sec)),
+            }
+            self._device_sessions[sess_tok] = rec
+            self.tunnel_auth_guard.record_success(ip, user_agent)
+            return dict(rec)
+
     @property
     def active(self) -> bool:
         with self._lock:
-            return self._httpd is not None
+            return self._httpd is not None or self._tunnel_httpd is not None
 
     def enable_with_default_policy(
         self,
@@ -818,21 +953,267 @@ class RemoteAccessController:
             self.create_pairing_code(ttl_sec=180)
             return self.status()
 
+    def enable_tunnel(
+        self,
+        *,
+        port: int = 0,
+        cloudflared_bin: str | None = None,
+        startup_timeout: float = 20.0,
+        tunnel_runner=None,
+    ) -> dict:
+        """Start an isolated loopback-only `lan_mode=True, tunnel_mode=True` server behind a
+        Cloudflare Quick Tunnel (`https://<random>.trycloudflare.com`) guarded by ProcessTreeGuard + 6-digit PIN."""
+        with self._lock:
+            if self._tunnel_httpd is not None and self._tunnel_host:
+                return self.status()
+
+        # Respect Offline (0-internet) mode strictly
+        net_fn = getattr(self._backend, "_network_mode", None)
+        if callable(net_fn) and str(net_fn() or "").lower() == "offline":
+            raise ValueError(
+                "✈ Çevrimdışı Mod (0 İnternet) aktif — Ev Dışı Cloudflare Tüneli açılamaz. "
+                "Önce Ayarlar'dan İnternet modunu değiştirin."
+            )
+
+        base_dir = Path(getattr(self._backend, "base_dir", Path(".")))
+        cf_bin = str(cloudflared_bin).strip() if cloudflared_bin else (find_cloudflared(base_dir) or "")
+        if not cf_bin and tunnel_runner is None:
+            raise FileNotFoundError(
+                "cloudflared.exe bulunamadı. Taşınabilir cloudflared.exe dosyasını "
+                f"'{base_dir / 'bin' / 'cloudflared.exe'}' içine koyabilir veya `winget install Cloudflare.cloudflared` ile kurabilirsiniz."
+            )
+
+        # 1. Start dedicated loopback-only remote listener (NEVER touches desktop 127.0.0.1:18765!)
+        try:
+            handler_cls = self._handler_factory(self._backend, lan_mode=True, tunnel_mode=True)
+        except TypeError:
+            handler_cls = self._handler_factory(self._backend, lan_mode=True)
+        t_httpd = ThreadingHTTPServer(("127.0.0.1", int(port or 0)), handler_cls)
+        t_httpd.daemon_threads = True
+        t_port = int(t_httpd.server_address[1])
+        t_thread = threading.Thread(target=t_httpd.serve_forever, daemon=True, name="polyoffice-tunnel-http")
+        t_thread.start()
+
+        proc: subprocess.Popen | None = None
+        guard: ProcessTreeGuard | None = None
+        found_url = ""
+        found_host = ""
+        err_tail: list[str] = []
+        ready_ev = threading.Event()
+
+        def _cleanup_failed() -> None:
+            if proc is not None and guard is not None:
+                try:
+                    guard.terminate(proc)
+                except Exception:
+                    pass
+                try:
+                    guard.close()
+                except Exception:
+                    pass
+            elif proc is not None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            try:
+                t_httpd.shutdown()
+                t_httpd.server_close()
+            except Exception:
+                pass
+
+        try:
+            if tunnel_runner is not None:
+                # Deterministic test hook: returns (url, proc_or_none, guard_or_none)
+                raw_u, proc, guard = tunnel_runner(t_port)
+                found_url, found_host = parse_trycloudflare_url(raw_u)
+                if not found_host:
+                    raise RuntimeError(f"Geçersiz tünel adresi döndürüldü: {raw_u}")
+            else:
+                cmd = [
+                    cf_bin,
+                    "tunnel",
+                    "--url",
+                    f"http://127.0.0.1:{t_port}",
+                    "--no-autoupdate",
+                ]
+                guard = ProcessTreeGuard()
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    **silent_windows_popen_kwargs(),
+                )
+                guard.assign(proc)
+
+                def _watch_tunnel_output() -> None:
+                    nonlocal found_url, found_host
+                    stream = proc.stdout if proc is not None else None
+                    if stream is None:
+                        ready_ev.set()
+                        return
+                    try:
+                        for raw_line in iter(stream.readline, b""):
+                            if not raw_line:
+                                break
+                            line = raw_line.decode("utf-8", errors="replace").strip()
+                            if line:
+                                err_tail.append(line[:200])
+                                if len(err_tail) > 20:
+                                    del err_tail[:-20]
+                                if not found_host:
+                                    u, h = parse_trycloudflare_url(line)
+                                    if h:
+                                        found_url, found_host = u, h
+                                        ready_ev.set()
+                    except Exception:
+                        pass
+                    finally:
+                        ready_ev.set()
+
+                threading.Thread(target=_watch_tunnel_output, daemon=True, name="polyoffice-cloudflared-log").start()
+                ready_ev.wait(timeout=max(3.0, float(startup_timeout or 20.0)))
+                if not found_host:
+                    tail_txt = " | ".join(err_tail[-4:])[:260]
+                    raise RuntimeError(
+                        "Cloudflare Quick Tunnel adresi alınamadı (internet bağlantısını kontrol edin)."
+                        + (f" Detay: {tail_txt}" if tail_txt else "")
+                    )
+        except Exception:
+            _cleanup_failed()
+            raise
+
+        with self._lock:
+            if not getattr(self._backend, "remote_token", ""):
+                self._backend.remote_token = secrets.token_urlsafe(24)
+            self._tunnel_httpd = t_httpd
+            self._tunnel_thread = t_thread
+            self._tunnel_port = t_port
+            self._tunnel_proc = proc
+            self._tunnel_guard = guard
+            self._tunnel_url = found_url
+            self._tunnel_host = found_host
+            self._tunnel_started_at = int(time.time())
+            self._tunnel_pin = f"{secrets.randbelow(1_000_000):06d}"
+            self._tunnel_last_error = ""
+            self.create_pairing_code(ttl_sec=180)
+        return self.status()
+
+    def disable_tunnel(self) -> dict:
+        """Stop the Cloudflare Quick Tunnel immediately and revoke all tunnel device sessions."""
+        removed_tokens: list[str] = []
+        with self._lock:
+            t_httpd = self._tunnel_httpd
+            proc = self._tunnel_proc
+            guard = self._tunnel_guard
+            self._tunnel_httpd = None
+            self._tunnel_thread = None
+            self._tunnel_port = 0
+            self._tunnel_proc = None
+            self._tunnel_guard = None
+            self._tunnel_url = ""
+            self._tunnel_host = ""
+            self._tunnel_started_at = 0
+            self._tunnel_pin = ""
+            self.tunnel_auth_guard.clear_clients()
+            for tok, rec in list(self._device_sessions.items()):
+                if rec.get("via") == "tunnel" or tok.startswith("tun-"):
+                    self._device_sessions.pop(tok, None)
+                    removed_tokens.append(tok)
+            if self._httpd is None:
+                self._backend.remote_token = ""
+                self._pairing_codes.clear()
+                self._device_sessions.clear()
+        sse = getattr(self._backend, "sse", None)
+        if sse is not None and hasattr(sse, "revoke_lan"):
+            if self._httpd is None:
+                sse.revoke_lan()
+            else:
+                for tok in removed_tokens:
+                    sse.revoke_lan(session_token=tok)
+        if proc is not None and guard is not None:
+            try:
+                guard.terminate(proc)
+            except Exception:
+                pass
+            try:
+                guard.close()
+            except Exception:
+                pass
+        elif proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        elif guard is not None:
+            try:
+                guard.close()
+            except Exception:
+                pass
+        if t_httpd is not None:
+            try:
+                t_httpd.shutdown()
+                t_httpd.server_close()
+            except Exception:
+                pass
+        return self.status()
+
     def rotate_token(self) -> dict:
         with self._lock:
-            if self._httpd is None:
+            if self._httpd is None and self._tunnel_httpd is None:
                 raise ValueError("Önce Telefon / Uzak Erişim modunu açın.")
             self._backend.remote_token = secrets.token_urlsafe(24)
+            if self._tunnel_httpd is not None:
+                self._tunnel_pin = f"{secrets.randbelow(1_000_000):06d}"
             self._pairing_codes.clear()
             self._device_sessions.clear()
             self.auth_guard.clear_clients()
+            self.tunnel_auth_guard.clear_clients()
             self.create_pairing_code(ttl_sec=180)
         sse = getattr(self._backend, "sse", None)
         if sse is not None and hasattr(sse, "revoke_lan"):
             sse.revoke_lan()
         return self.status()
 
+    def disable_lan(self) -> dict:
+        """Stop ONLY the local Wi-Fi/LAN listener while keeping an active Cloudflare Tunnel intact."""
+        removed_tokens: list[str] = []
+        with self._lock:
+            httpd = self._httpd
+            self._httpd = None
+            self._port = 0
+            self._started_at = 0
+            self._tls_enabled = False
+            self._tls_mode = "http"
+            self._tls_fingerprint = ""
+            self.auth_guard.clear_clients()
+            for tok, rec in list(self._device_sessions.items()):
+                if rec.get("via", "lan") != "tunnel" and not tok.startswith("tun-"):
+                    self._device_sessions.pop(tok, None)
+                    removed_tokens.append(tok)
+            if self._tunnel_httpd is None:
+                self._backend.remote_token = ""
+                self._pairing_codes.clear()
+                self._device_sessions.clear()
+        sse = getattr(self._backend, "sse", None)
+        if sse is not None and hasattr(sse, "revoke_lan"):
+            if self._tunnel_httpd is None:
+                sse.revoke_lan()
+            else:
+                for tok in removed_tokens:
+                    sse.revoke_lan(session_token=tok)
+        if httpd is not None:
+            try:
+                httpd.shutdown()
+                httpd.server_close()
+            except Exception:
+                pass
+        return self.status()
+
     def disable(self) -> dict:
+        # Always stop Cloudflare Tunnel + child process tree first
+        self.disable_tunnel()
         with self._lock:
             httpd = self._httpd
             self._httpd = None
@@ -859,14 +1240,22 @@ class RemoteAccessController:
     def status(self) -> dict:
         ips = detect_lan_ipv4()
         primary_ip = ips[0] if ips else "127.0.0.1"
+        base_dir = Path(getattr(self._backend, "base_dir", Path(".")))
+        cf_path = find_cloudflared(base_dir) or ""
         now_m = time.monotonic()
         with self._lock:
-            enabled = self._httpd is not None
+            lan_enabled = self._httpd is not None
             port = self._port
             started_at = self._started_at
             tls_enabled = self._tls_enabled
             tls_mode = self._tls_mode
             tls_fp = self._tls_fingerprint
+            tun_enabled = self._tunnel_httpd is not None and bool(self._tunnel_host)
+            tun_url = self._tunnel_url if tun_enabled else ""
+            tun_host = self._tunnel_host if tun_enabled else ""
+            tun_port = self._tunnel_port if tun_enabled else 0
+            tun_started_at = self._tunnel_started_at if tun_enabled else 0
+            tun_pin = self._tunnel_pin if tun_enabled else ""
             tok = str(getattr(self._backend, "remote_token", "") or "")
             self._pairing_codes = {
                 c: info
@@ -880,9 +1269,13 @@ class RemoteAccessController:
                 pair_rem = int(max(0, exp_v - now_m))
             else:
                 pair_rem = 0
-        if not enabled or not port or not tok:
+
+        any_active = (lan_enabled and port and tok) or (tun_enabled and tun_url and tok)
+        if not any_active:
             return {
                 "enabled": False,
+                "lan_enabled": False,
+                "any_remote_enabled": False,
                 "scheme": "http",
                 "tls_enabled": False,
                 "tls_mode": "http",
@@ -899,15 +1292,30 @@ class RemoteAccessController:
                 "clients": [],
                 "sessions": [],
                 "blocked_ips": 0,
+                "cloudflared_available": bool(cf_path),
+                "cloudflared_path": cf_path,
+                "tunnel_enabled": False,
+                "tunnel_url": "",
+                "tunnel_host": "",
+                "tunnel_port": 0,
+                "tunnel_started_at": 0,
+                "tunnel_pin": "",
+                "tunnel_pairing_url": "",
+                "tunnel_qr_svg": "",
+                "tunnel_blocked_ips": 0,
             }
         if not active_pair_code:
             active_pair_code, pair_rem = self.create_pairing_code(ttl_sec=180)
         scheme = "https" if tls_enabled else "http"
-        url = f"{scheme}://{primary_ip}:{port}/?token={tok}"
-        pairing_url = f"{scheme}://{primary_ip}:{port}/?pair={active_pair_code}"
-        svg = qr_svg(pairing_url)
+        url = f"{scheme}://{primary_ip}:{port}/?token={tok}" if (lan_enabled and port) else ""
+        pairing_url = f"{scheme}://{primary_ip}:{port}/?pair={active_pair_code}" if (lan_enabled and port) else ""
+        svg = qr_svg(pairing_url) if pairing_url else ""
+        tun_pairing_url = f"{tun_url}/?pair={active_pair_code}" if tun_enabled else ""
+        tun_qr_svg = qr_svg(tun_pairing_url) if tun_pairing_url else ""
         return {
-            "enabled": True,
+            "enabled": bool(lan_enabled),
+            "lan_enabled": bool(lan_enabled),
+            "any_remote_enabled": bool(lan_enabled or tun_enabled),
             "scheme": scheme,
             "tls_enabled": tls_enabled,
             "tls_mode": tls_mode,
@@ -919,10 +1327,21 @@ class RemoteAccessController:
             "url": url,
             "pairing_url": pairing_url,
             "pairing_expires_in": pair_rem,
-            "base_url": f"{scheme}://{primary_ip}:{port}",
+            "base_url": f"{scheme}://{primary_ip}:{port}" if (lan_enabled and port) else tun_url,
             "qr_svg": svg,
-            "started_at": started_at,
-            "clients": self.auth_guard.list_clients(),
+            "started_at": started_at or tun_started_at,
+            "clients": self.auth_guard.list_clients() + self.tunnel_auth_guard.list_clients(),
             "sessions": self.list_device_sessions(),
-            "blocked_ips": self.auth_guard.blocked_count(),
+            "blocked_ips": self.auth_guard.blocked_count() + self.tunnel_auth_guard.blocked_count(),
+            "cloudflared_available": bool(cf_path),
+            "cloudflared_path": cf_path,
+            "tunnel_enabled": bool(tun_enabled),
+            "tunnel_url": tun_url,
+            "tunnel_host": tun_host,
+            "tunnel_port": tun_port,
+            "tunnel_started_at": tun_started_at,
+            "tunnel_pin": tun_pin,
+            "tunnel_pairing_url": tun_pairing_url,
+            "tunnel_qr_svg": tun_qr_svg,
+            "tunnel_blocked_ips": self.tunnel_auth_guard.blocked_count(),
         }
