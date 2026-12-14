@@ -2,11 +2,11 @@
 
 > **Your private, all-in-one AI workspace on Windows** — bring your existing **Gemini, Antigravity, ChatGPT (Codex), Claude, and local AI (Ollama / LM Studio)** subscriptions into a single desktop studio with **multi-account auto-failover**, an **automatic Neural Second Brain**, **29 ready-to-use Skills**, **in-project AI coding with 1-click Undo**, and full **English / Turkish** support.
 
-**[🇬🇧 English](#-english) · [🇹🇷 Türkçe](#-türkçe)**
+**[🇬🇧 English](#english) · [🇹🇷 Türkçe](#turkce)**
 
 ---
 
-<a id="-english"></a>
+<a id="english"></a>
 ## 🇬🇧 English
 
 ### Why PolyOffice Studio?
@@ -99,8 +99,10 @@ python -B -m unittest discover -s tests -p "test_*.py"
 
 ---
 
-<a id="-türkçe"></a>
+<a id="turkce"></a>
 ## 🇹🇷 Türkçe
+
+*[⬆ Jump to English](#english)*
 
 ### PolyOffice Studio Nedir?
 
