@@ -7,23 +7,32 @@ concurrently via SQLite WAL + busy_timeout.
 
 Run:
     python -B -m polyoffice.brain_mcp_server
+    python -B -m polyoffice.brain_mcp_server --codex
+    python -B -m polyoffice.brain_mcp_server --codex-project PolyOffice
 Environment:
     POLYOFFICE_BRAIN_DIR   Path to second_brain vault (default: %LOCALAPPDATA%/PolyOfficeDemo/second_brain)
 """
 from __future__ import annotations
 
+import argparse
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 
 from . import __version__
+from .data_guard import reject_credentials
 from .second_brain import SecondBrain, should_bypass_brain, should_skip_brain_save
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "polyoffice-second-brain"
 _SYNC_INTERVAL_SEC = 5.0
+_SECRET_ASSIGNMENT = re.compile(
+    r"\b(?:password|passwd|parola|şifre|sifre|token|api[ _-]?key|secret)\b[\s'\"-]*[:=]\s*\S", re.I
+)
 
 
 def default_brain_dir() -> Path:
@@ -121,11 +130,55 @@ TOOLS_SPEC: list[dict] = [
 ]
 
 
+def _codex_workspace(cwd: Path) -> str:
+    """Use the session's Git root, or its working folder for a non-Git project."""
+    cwd = cwd.resolve()
+    root = next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), cwd)
+    if root == Path(__file__).resolve().parents[1]:
+        return "PolyOffice"
+    return root.name
+
+
+def _codex_tools(*, global_memory: bool) -> list[dict]:
+    tools = deepcopy(TOOLS_SPEC)
+    for tool in tools:
+        schema = tool["inputSchema"]
+        for field in ("project", "scope", "supersedes", "source_model", "assistant_reply"):
+            schema["properties"].pop(field, None)
+        schema["additionalProperties"] = False
+        if global_memory and tool["name"] in ("brain_capture", "brain_save"):
+            schema["properties"]["scope"] = {
+                "type": "string", "enum": ["global", "project"],
+                "description": "Global for shared user preferences and profile facts, project for workspace decisions.",
+            }
+            schema["required"].append("scope")
+        if tool["name"] == "brain_capture":
+            tool["description"] = (
+                "Learn one durable preference, profile fact or confirmed decision in the selected scope."
+                if global_memory else "Learn a short, durable preference or confirmed decision for this project only."
+            )
+            schema["properties"]["user_message"]["description"] = (
+                "One fact on a single line, up to 340 UTF-8 bytes. No secrets or transcripts."
+            )
+    return tools
+
+
 class BrainMcpServer:
     """Stateless-friendly JSON-RPC 2.0 MCP handler over a live PolyOffice SecondBrain vault."""
 
-    def __init__(self, brain_dir: Path | str | None = None):
+    def __init__(self, brain_dir: Path | str | None = None, *, codex_project: str | None = None,
+                 codex: bool = False):
         self.brain_dir = Path(brain_dir).expanduser().resolve() if brain_dir else default_brain_dir()
+        self.global_memory = codex
+        if codex:
+            codex_project = _codex_workspace(Path.cwd())
+        self.codex_project = codex_project.strip() if codex_project is not None else None
+        if self.codex_project is not None:
+            if not self.codex_project or len(self.codex_project) > 120:
+                raise ValueError("Geçersiz Codex proje adı.")
+            if not (self.brain_dir / "index.sqlite").is_file():
+                raise FileNotFoundError("PolyOffice 2. Beyin bulunamadı. POLYOFFICE_BRAIN_DIR yolunu kontrol et.")
+        self.tools = _codex_tools(global_memory=codex) if self.codex_project else TOOLS_SPEC
         self.brain = SecondBrain(self.brain_dir)
         self._last_sync = 0.0
 
@@ -144,6 +197,26 @@ class BrainMcpServer:
     def _call_tool(self, name: str, args: dict | None) -> tuple[bool, dict]:
         a = args if isinstance(args, dict) else {}
         t = str(name or "").strip()
+        if self.codex_project:
+            spec = next((tool for tool in self.tools if tool["name"] == t), None)
+            if not spec or a.keys() - spec["inputSchema"]["properties"].keys():
+                return False, {"error": "Bu araç veya parametre Codex proje bağlantısında desteklenmiyor."}
+            if t in ("brain_capture", "brain_save"):
+                if self.global_memory and a.get("scope") not in ("project", "global"):
+                    return False, {"error": "scope alanı global veya project olmalı."}
+                for value in a.values():
+                    text = str(value).strip()
+                    if not text:
+                        continue
+                    if should_skip_brain_save(text):
+                        return True, {"saved": False, "captured": 0, "updated": 0, "skipped_by_user_cue": True}
+                    reject_credentials(text)
+                    if _SECRET_ASSIGNMENT.search(text):
+                        return False, {"error": "Olası kimlik bilgisi kaydedilmedi."}
+                self._maybe_sync()
+            a = dict(a, project=self.codex_project)
+            if not self.global_memory:
+                a["scope"] = "project"
 
         if t == "brain_roadmap":
             self._maybe_sync()
@@ -163,6 +236,7 @@ class BrainMcpServer:
             )
             return True, {
                 "vault_dir": str(self.brain_dir),
+                **({"project": proj} if self.codex_project else {}),
                 "context": ctx,
                 "stats": st,
                 "total_active_notes": self.brain.stats(project=proj).get("active", 0),
@@ -222,8 +296,9 @@ class BrainMcpServer:
                 msg,
                 str(a.get("assistant_reply") or ""),
                 project=str(a.get("project") or "").strip(),
-                model=str(a.get("source_model") or "antigravity").strip() or "antigravity",
-                chat_id="antigravity-mcp",
+                model="codex" if self.codex_project else (str(a.get("source_model") or "antigravity").strip() or "antigravity"),
+                chat_id="codex-mcp" if self.codex_project else "antigravity-mcp",
+                codex_scope=a["scope"] if self.codex_project else None,
             )
             return True, dict(res)
 
@@ -249,8 +324,8 @@ class BrainMcpServer:
                 tags=[str(x).strip() for x in tags if str(x).strip()][:12],
                 use_when=str(a.get("use_when") or "").strip()[:160],
                 supersedes=str(a.get("supersedes") or "").strip(),
-                source_model="antigravity-mcp",
-                source_chat_id="antigravity-mcp",
+                source_model="codex-mcp" if self.codex_project else "antigravity-mcp",
+                source_chat_id="codex-mcp" if self.codex_project else "antigravity-mcp",
             )
             return True, {
                 "saved": True,
@@ -291,7 +366,7 @@ class BrainMcpServer:
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS_SPEC}}
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": self.tools}}
 
         if method == "tools/call":
             t_name = str(params.get("name") or "")
@@ -363,8 +438,9 @@ def _write_framed_message(stream, payload: dict, *, use_content_length: bool) ->
     stream.flush()
 
 
-def serve_stdio(brain_dir: Path | str | None = None) -> int:
-    srv = BrainMcpServer(brain_dir=brain_dir)
+def serve_stdio(brain_dir: Path | str | None = None, *, codex_project: str | None = None,
+                codex: bool = False) -> int:
+    srv = BrainMcpServer(brain_dir=brain_dir, codex_project=codex_project, codex=codex)
     stdin_buf = sys.stdin.buffer
     stdout_buf = sys.stdout.buffer
     try:
@@ -417,12 +493,17 @@ def install_antigravity_mcp_config(*, config_path: Path | None = None, brain_dir
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
-    if "--install-agy" in args:
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--install-agy", action="store_true")
+    mode.add_argument("--codex", action="store_true", help="Use global memory and the current workspace")
+    mode.add_argument("--codex-project", metavar="NAME")
+    args = parser.parse_args(argv)
+    if args.install_agy:
         info = install_antigravity_mcp_config()
         print(json.dumps(info, ensure_ascii=False, indent=2))
         return 0
-    return serve_stdio()
+    return serve_stdio(codex_project=args.codex_project, codex=args.codex)
 
 
 if __name__ == "__main__":

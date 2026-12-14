@@ -27,7 +27,7 @@ REVIEW = 'SELFDEV_REVIEW.json'
 # This is a preview-layer restriction, not a runtime sandbox or proof of safe code.
 TRUST_ROOT = frozenset({
     '__init__.py', '__main__.py', 'account.py', 'agent_runtime.py', 'agent_tools.py', 'backup_bundle.py',
-    'cli_pilot.py', 'cli_runtime.py', 'cli_team_pilot.py', 'codex_probe.py',
+    'brain_mcp_server.py', 'cli_pilot.py', 'cli_runtime.py', 'cli_team_pilot.py', 'codex_probe.py',
     'conversations.py', 'data_guard.py', 'demo.py', 'dispatch_context.py',
     'functional_check.py', 'fs_atomic.py', 'limits.py', 'live_bridge.py', 'live_lock.py',
     'live_management.py', 'live_office.py', 'live_panel.py', 'live_pilot.py', 'live_runtime.py',

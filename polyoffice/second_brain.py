@@ -70,7 +70,7 @@ NOTE_VISIBILITIES = ("public", "internal", "private")
 FTS_INDEX_VERSION = 2
 METADATA_PARSER_VERSION = 2
 
-_MIXED_PROVENANCE_RE = re.compile(r"_\([^)]*?\bproje:([^·)_]+)", re.IGNORECASE)
+_MIXED_PROVENANCE_RE = re.compile(r"_\([^)]*?\bproje:([^·)]+)", re.IGNORECASE)
 
 
 def _detect_foreign_projects_in_note(scope: str, project: str, content: str) -> set[str]:
@@ -2971,6 +2971,7 @@ class SecondBrain:
         timestamp: int | None = None,
         harvest_mode: bool = False,
         message_id: str = "",
+        codex_scope: str | None = None,
     ) -> dict:
         """Automatically learn durable user preferences, taste, decisions, and boundaries from conversation
         with ZERO extra LLM tokens, wiring [[wikilink]] branches into the local Markdown vault.
@@ -2982,6 +2983,13 @@ class SecondBrain:
         - In `harvest_mode=True`, re-scanning an already-processed message is strictly idempotent
           (zero duplicate entries, zero decision rewrites, zero counter drift).
         """
+        if codex_scope not in (None, "global", "project"):
+            raise ValueError("Geçersiz Codex hafıza kapsamı.")
+        if codex_scope == "global":
+            # Global facts must not carry this workspace's links or provenance.
+            project = ""
+        if codex_scope == "project" and not project.strip():
+            raise ValueError("Proje kapsamlı öğrenme için proje adı gerekli.")
         if harvest_mode and message_id and self.has_harvested_message(message_id):
             return {"captured": 0, "updated": 0, "superseded": 0, "notes": [], "skipped_seen": True}
 
@@ -2991,8 +2999,13 @@ class SecondBrain:
                 self.mark_harvested_message(message_id)
             return {"captured": 0, "updated": 0, "superseded": 0, "notes": []}
 
-        # Split into clean sentences while PRESERVING trailing '?' so question clauses are filtered reliably!
-        chunks = [c.strip() for c in re.split(r"(?:\r?\n+|(?<=[.!?])\s+)", raw) if len(c.strip()) >= 14]
+        # The scoped client supplies one distilled fact. Keep names like "2. Beyin" intact.
+        if codex_scope:
+            if len(raw.splitlines()) != 1 or len(raw.encode("utf-8")) > 340:
+                raise ValueError("Tek satırda en fazla 340 baytlık bir bilgi gönder.")
+            chunks = [raw]
+        else:
+            chunks = [c.strip() for c in re.split(r"(?:\r?\n+|(?<=[.!?])\s+)", raw) if len(c.strip()) >= 14]
         matched: list[tuple[str, str, str, str]] = []  # (kind, para, scope, sentence)
         seen_norm: set[str] = set()
         for ch in chunks:
@@ -3174,6 +3187,10 @@ class SecondBrain:
         stamp_full = f"{stamp_date} {stamp_time}"
 
         for kind, para, scope, sentence in matched:
+            if codex_scope:
+                if codex_scope == "project" and kind == "profile":
+                    continue
+                scope = codex_scope
             hub_title, hub_slug, hub_use_when, hub_para, hub_pinned = _resolve_hub(kind, scope, para)
             eff_proj = project if scope == "project" else ""
             hub_key = f"project:{eff_proj}:{kind}" if scope == "project" else f"global:{kind}"
@@ -3191,6 +3208,12 @@ class SecondBrain:
                            LIMIT 1""",
                         (scope, eff_proj, hub_key, hub_slug, hub_key),
                     ).fetchone()
+                    if existing and codex_scope:
+                        # Respect manual, private, retired and superseded notes in the shared vault.
+                        if existing["hub_key"] != hub_key:
+                            existing = None
+                        else:
+                            self.get_note(existing["id"], project=project, model_visible_only=True)
                     exclude_sl = existing["slug"] if existing else hub_slug
                     related = self._find_related_slugs(self.db, sentence, project=project, exclude_slug=exclude_sl, limit=3)
 
