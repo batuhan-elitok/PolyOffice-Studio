@@ -104,10 +104,13 @@ from .remote_access import RemoteAccessController, is_private_lan_host
 from .safe_cmd_tool import run_git_readonly
 from .second_brain import (
     BRAIN_FENCE_NOTICE,
+    BrainLearnStreamFilter,
     PARA_BUCKETS,
     PARA_LABELS,
     SecondBrain,
+    build_brain_learn_instruction,
     distill_candidate_from_text,
+    extract_brain_learn_blocks,
     should_bypass_brain,
     should_skip_brain_save,
 )
@@ -3226,14 +3229,20 @@ class StudioBackend:
             )
         else:
             brain_block, brain_stats = "", {"notes_used": 0, "notes": [], "branches": [], "bytes": 0, "bypassed": not use_brain}
-        # Capture user's own facts/preferences immediately (zero tokens) so a provider error never loses them
-        pre_auto_cap = self._maybe_auto_capture_brain(
-            content,
-            "",
-            project=proj,
-            model=model,
-            chat_id=chat["id"],
-            use_brain=use_brain,
+        # Live AI providers distill clean Second Brain insights themselves (via <<<BRAIN_LEARN>>>,
+        # matching Codex & Antigravity quality) instead of blindly dumping raw chat sentences via regex.
+        # Keep immediate regex capture only for offline MockProvider compatibility.
+        pre_auto_cap = (
+            self._maybe_auto_capture_brain(
+                content,
+                "",
+                project=proj,
+                model=model,
+                chat_id=chat["id"],
+                use_brain=allow_brain_write,
+            )
+            if acc.kind is ProviderKind.MOCK
+            else {"captured": 0, "updated": 0, "notes": []}
         )
         ref_files = self.collect_reference_context(proj, include_files)
         raw_mentions = body.get("mentioned_files") if isinstance(body.get("mentioned_files"), list) else None
@@ -3272,6 +3281,11 @@ class StudioBackend:
         )
         brain_notice = (" " + BRAIN_FENCE_NOTICE) if brain_block else ""
         lang = str(body.get("language") or "tr").strip().lower()
+        brain_learn_notice = (
+            build_brain_learn_instruction(lang)
+            if (allow_brain_write and not tok_prof["small_talk"] and tok_prof["mode"] != "limit")
+            else ""
+        )
         if tok_prof["small_talk"]:
             instruction = "Reply naturally in 1–2 short sentences." if lang.startswith("en") else "1–2 kısa ve samimi cümleyle Türkçe yanıt ver."
         elif tok_prof["mode"] == "limit":
@@ -3282,7 +3296,7 @@ class StudioBackend:
         elif tok_prof["mode"] == "saver":
             instruction = (
                 ("Reply concisely in clear English Markdown with zero repetition." if lang.startswith("en") else "Kısa, öz, tekrarsız ve okunaklı Türkçe Markdown yanıt ver.")
-                + skill_notice + ((" " + MEMORY_FENCE_NOTICE) if mem_block else "") + brain_notice
+                + skill_notice + ((" " + MEMORY_FENCE_NOTICE) if mem_block else "") + brain_notice + brain_learn_notice
             )
         elif lang.startswith("en"):
             ultra_add = " Provide deep, thorough analysis, edge cases, and high-precision engineering detail." if tok_prof["mode"] == "ultra" else ""
@@ -3296,6 +3310,7 @@ class StudioBackend:
                 + " "
                 + MEMORY_FENCE_NOTICE
                 + brain_notice
+                + brain_learn_notice
             )
         else:
             ultra_add = " Token sınırı olmadan derinlemesine analiz, sınır durumları ve üst düzey mühendislik kalitesiyle kapsamlı yanıt ver." if tok_prof["mode"] == "ultra" else ""
@@ -3309,6 +3324,7 @@ class StudioBackend:
                 + " "
                 + MEMORY_FENCE_NOTICE
                 + brain_notice
+                + brain_learn_notice
             )
 
         consent = ExecutionConsent(
@@ -3374,8 +3390,11 @@ class StudioBackend:
                 ):
                     reuse_entry = dict(cand_sess)
 
+        stream_filter = BrainLearnStreamFilter()
+
         def on_event(ev: TurnEvent):
             if ev.kind == "attempt_reset":
+                stream_filter.reset()
                 self.sse.publish(
                     "chat_delta",
                     {
@@ -3387,7 +3406,21 @@ class StudioBackend:
                     },
                 )
                 return
-            if ev.kind in ("text_delta", "thinking_delta") and ev.text:
+            if ev.kind == "text_delta" and ev.text:
+                visible = stream_filter.feed(ev.text)
+                if visible:
+                    self.sse.publish(
+                        "chat_delta",
+                        {
+                            "chat_id": chat["id"],
+                            "project": proj,
+                            "ask_id": ask_id,
+                            "kind": "text_delta",
+                            "text": visible,
+                        },
+                    )
+                return
+            if ev.kind == "thinking_delta" and ev.text:
                 self.sse.publish(
                     "chat_delta",
                     {
@@ -3417,7 +3450,7 @@ class StudioBackend:
                         "Continue this PolyOffice Studio chat naturally and concisely in English Markdown."
                         if lang.startswith("en")
                         else "Bu PolyOffice Studio sohbetini aynı bağlamda, kısa ve net Türkçe Markdown ile sürdür."
-                    )
+                    ) + brain_learn_notice
                     resumed_req = TurnRequest(
                         account_id=acc.id,
                         model=model,
@@ -3486,8 +3519,39 @@ class StudioBackend:
                         cancel_event=cancel_ev,
                     )
 
+                tail_vis = stream_filter.flush()
+                if tail_vis:
+                    self.sse.publish(
+                        "chat_delta",
+                        {
+                            "chat_id": chat["id"],
+                            "project": proj,
+                            "ask_id": ask_id,
+                            "kind": "text_delta",
+                            "text": tail_vis,
+                        },
+                    )
                 elapsed_ms = max(1, int(round((time.monotonic() - turn_started_mono) * 1000)))
-                auto_cap = pre_auto_cap
+                clean_reply, learned_items = extract_brain_learn_blocks(res.text)
+                distilled_cap = self._apply_distilled_brain_learnings(
+                    learned_items,
+                    user_prompt=content,
+                    project=proj,
+                    model=res.model or model,
+                    chat_id=chat["id"],
+                    allow_write=allow_brain_write,
+                )
+                merged_notes = list(pre_auto_cap.get("notes") or [])
+                seen_nids = {n.get("id") for n in merged_notes if isinstance(n, dict)}
+                for dn in (distilled_cap.get("notes") or []):
+                    if isinstance(dn, dict) and dn.get("id") not in seen_nids:
+                        seen_nids.add(dn.get("id"))
+                        merged_notes.append(dn)
+                auto_cap = {
+                    "captured": int(pre_auto_cap.get("captured") or 0) + int(distilled_cap.get("captured") or 0),
+                    "updated": int(pre_auto_cap.get("updated") or 0) + int(distilled_cap.get("updated") or 0),
+                    "notes": merged_notes,
+                }
                 failover_to = str((res.diagnostics or {}).get("failover_to") or "")
                 failover_from = str((res.diagnostics or {}).get("failover_from") or "")
                 if failover_to:
@@ -3510,7 +3574,7 @@ class StudioBackend:
                     chat["id"],
                     project=proj,
                     role="assistant",
-                    content=res.text,
+                    content=clean_reply,
                     mode="chat",
                     account_id=str((res.diagnostics or {}).get("failover_account_id") or acc.id),
                     account_label=failover_to or acc.label,
@@ -3712,14 +3776,19 @@ class StudioBackend:
             )
         else:
             brain_block, brain_stats = "", {"notes_used": 0, "notes": [], "branches": [], "bytes": 0, "bypassed": not use_brain}
-        # Capture user's own facts/preferences immediately (zero tokens) so a provider error never loses them
-        pre_auto_cap = self._maybe_auto_capture_brain(
-            content,
-            "",
-            project=proj,
-            model=model,
-            chat_id=chat["id"],
-            use_brain=use_brain,
+        # Live Agents use `brain_capture` / `brain_save` tools to persist clean, distilled insights
+        # instead of blindly dumping raw chat sentences before running.
+        pre_auto_cap = (
+            self._maybe_auto_capture_brain(
+                content,
+                "",
+                project=proj,
+                model=model,
+                chat_id=chat["id"],
+                use_brain=allow_brain_write,
+            )
+            if acc.kind is ProviderKind.MOCK
+            else {"captured": 0, "updated": 0, "notes": []}
         )
         ref_files = self.collect_reference_context(proj, include_files)
         raw_ag_mentions = body.get("mentioned_files") if isinstance(body.get("mentioned_files"), list) else None
@@ -3839,14 +3908,30 @@ class StudioBackend:
                     attachments=att_model_images,
                 )
                 is_paused = res.stopped_reason == "paused"
-                auto_cap = self._maybe_auto_capture_brain(
-                    content,
-                    res.text,
+                clean_ag_text, ag_learned_items = extract_brain_learn_blocks(res.text)
+                res.text = clean_ag_text
+                distilled_ag = self._apply_distilled_brain_learnings(
+                    ag_learned_items,
+                    user_prompt=content,
                     project=proj,
                     model=res.model or model,
                     chat_id=chat["id"],
-                    use_brain=use_brain,
+                    allow_write=allow_brain_write,
                 )
+                tool_saved_notes = [n for n in (res.brain_notes_saved or []) if isinstance(n, dict)]
+                if tool_saved_notes:
+                    self.sse.publish(
+                        "brain_updated",
+                        {
+                            "auto_learned": True,
+                            "captured": len(tool_saved_notes),
+                            "updated": 0,
+                            "notes": tool_saved_notes,
+                            "stats": self.brain.stats(project=proj or None),
+                        },
+                    )
+                combined_ag_notes = list(pre_auto_cap.get("notes") or []) + tool_saved_notes + list(distilled_ag.get("notes") or [])
+                auto_cap = {"notes": combined_ag_notes}
                 elapsed_ms = max(1, int(round((time.monotonic() - agent_started_mono) * 1000)))
                 steps_done = max(0, res.next_step - 1)
                 remaining_budget = max(0, max_steps - steps_done)
@@ -4217,14 +4302,29 @@ class StudioBackend:
                         attachments=att_model_images,
                     )
                     is_paused = res.stopped_reason == "paused"
-                    auto_cap = self._maybe_auto_capture_brain(
-                        follow_up or base_prompt,
-                        res.text,
+                    clean_res_text, res_learned_items = extract_brain_learn_blocks(res.text)
+                    res.text = clean_res_text
+                    distilled_res = self._apply_distilled_brain_learnings(
+                        res_learned_items,
+                        user_prompt=follow_up or base_prompt,
                         project=proj,
                         model=res.model or model,
                         chat_id=chat["id"],
-                        use_brain=allow_brain_write,
+                        allow_write=allow_brain_write,
                     )
+                    tool_saved_res = [n for n in (res.brain_notes_saved or []) if isinstance(n, dict)]
+                    if tool_saved_res:
+                        self.sse.publish(
+                            "brain_updated",
+                            {
+                                "auto_learned": True,
+                                "captured": len(tool_saved_res),
+                                "updated": 0,
+                                "notes": tool_saved_res,
+                                "stats": self.brain.stats(project=proj or None),
+                            },
+                        )
+                    auto_cap = {"notes": tool_saved_res + list(distilled_res.get("notes") or [])}
                     new_steps_done = max(steps_already_done, res.next_step - 1)
                     new_remaining = max(0, effective_total_budget - new_steps_done)
                     meta_obj = {
@@ -4439,6 +4539,44 @@ class StudioBackend:
             return res
         except Exception as exc:
             _LOG.warning("2. Beyin otomatik öğrenme hatası (project=%s): %s", project, exc)
+            return {"captured": 0, "updated": 0, "notes": [], "error": str(exc)[:200]}
+
+    def _apply_distilled_brain_learnings(
+        self,
+        items: list[dict],
+        *,
+        user_prompt: str = "",
+        project: str = "",
+        model: str = "",
+        chat_id: str = "",
+        allow_write: bool = True,
+    ) -> dict:
+        if not allow_write or not items:
+            return {"captured": 0, "updated": 0, "notes": []}
+        try:
+            res = self.brain.apply_distilled_learnings(
+                items,
+                user_prompt=user_prompt,
+                project=project,
+                model=model,
+                chat_id=chat_id,
+            )
+            if res.get("captured") or res.get("updated"):
+                fresh_stats = self.brain.stats(project=project or None)
+                self.sse.publish(
+                    "brain_updated",
+                    {
+                        "auto_learned": True,
+                        "distilled": True,
+                        "captured": res["captured"],
+                        "updated": res["updated"],
+                        "notes": res["notes"],
+                        "stats": fresh_stats,
+                    },
+                )
+            return res
+        except Exception as exc:
+            _LOG.warning("2. Beyin damıtılmış kayıt hatası (project=%s): %s", project, exc)
             return {"captured": 0, "updated": 0, "notes": [], "error": str(exc)[:200]}
 
     # ---- App-Wide Second Brain (2. Beyin) ----
@@ -4876,7 +5014,9 @@ class StudioBackend:
                 )
             else:
                 brain_block = ""
-            if use_brain:
+            # Team tasks should NOT dump raw task prompts verbatim into 2nd Brain;
+            # specialist Agents use `brain_capture`/`brain_save` for verified distilled findings.
+            if use_brain and team_allow_brain_write and all(b.account.kind is ProviderKind.MOCK for b in bindings.values()):
                 self._maybe_auto_capture_brain(
                     draft.goal,
                     "",

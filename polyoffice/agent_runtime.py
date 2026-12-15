@@ -170,6 +170,9 @@ def format_tool_focus(tool_name: str, tool_args: dict | None = None, *, is_en: b
     if name == "brain_read":
         slug = _short_q(args.get("slug") or args.get("id") or args.get("title"), 40)
         return f"Reading 2nd Brain note: {slug}" if is_en else f"2. Beyin notu okuyor: {slug}"
+    if name == "brain_capture":
+        sc = str(args.get("scope") or "project")
+        return f"Distilling into 2nd Brain ({sc})" if is_en else f"2. Beyin'e damıtıyor ({sc})"
     if name == "brain_save":
         title = _short_q(args.get("title"), 40)
         return f"Saving to 2nd Brain: {title}" if is_en else f"2. Beyin'e kaydediyor: {title}"
@@ -813,7 +816,8 @@ class AgentToolRegistry:
                 '21. `brain_search` — args: `{"query":"<query or empty for roadmap>"}` — Search active Second Brain notes (or pass `""` for Roadmap index).\n'
                 '22. `brain_read` — args: `{"slug":"<note-slug>"}` — Read full Second Brain note (treat preferences as direction, not rigid bans).\n'
                 + (
-                    '23. `brain_save` — args: `{"title":"<title>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<cue>","tags":["tag"]}` — Save note to Second Brain.\n\n'
+                    '23. `brain_capture` — args: `{"user_message":"<clean distilled 1-sentence preference/decision (<=300 bytes, never raw slang)>","scope":"global|project"}` — Proactively record a concise, distilled durable user preference or verified project decision.\n'
+                    '24. `brain_save` — args: `{"title":"<title>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<cue>","tags":["tag"]}` — Save a structured multi-point note to Second Brain (never store secrets or raw chat logs).\n\n'
                     if eff_brain_write
                     else "(Saving new Second Brain notes is DISABLED for this task — read-only memory access only; do not attempt to save.)\n\n"
                 )
@@ -908,7 +912,8 @@ class AgentToolRegistry:
             '21. `brain_search` — args: `{"query":"<sorgu veya yol haritası için boş>"}` — Aktif 2. Beyin notlarında ara (boş sorgu Yol Haritası indeksini döndürür).\n'
             '22. `brain_read` — args: `{"slug":"<not-slug>"}` — 2. Beyin notunun tam içeriğini oku.\n'
             + (
-                '23. `brain_save` — args: `{"title":"<başlık>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<ipucu>","tags":["etiket"]}` — 2. Beyin\'e kalıcı not ekle.\n\n'
+                '23. `brain_capture` — args: `{"user_message":"<ham sohbeti kopyalamadan 3. şahıs/kural diliyle damıtılmış tek kısa cümle (<=300 bayt)>","scope":"global|project"}` — Kalıcı kullanıcı tercihini veya doğrulanmış proje kararını temiz, damıtılmış şekilde 2. Beyin\'e kaydet.\n'
+                '24. `brain_save` — args: `{"title":"<başlık>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<ipucu>","tags":["etiket"]}` — Yapılandırılmış kalıcı 2. Beyin notu oluştur (şifre/token/ham sohbet yazma).\n\n'
                 if eff_brain_write
                 else "(Bu görevde kullanıcı 2. Beyin'e YAZMAYI kapattı — yalnızca okuma izni var; yeni hafıza kaydı oluşturma.)\n\n"
             )
@@ -1538,7 +1543,7 @@ class AgentToolRegistry:
                 )
                 return res["ok"], res, f"MCP ({res['server_name']}/{mcp_tool}): {'tamamlandı' if res['ok'] else 'hata'}"
 
-            if t in ("brain_search", "brain_read", "brain_save") and not use_brain:
+            if t in ("brain_search", "brain_read", "brain_capture", "brain_save") and not use_brain:
                 return (
                     False,
                     {"error": "2. Beyin bu görev için kapalı; hafıza araçları kullanılamaz."},
@@ -1570,6 +1575,25 @@ class AgentToolRegistry:
                 key = str(a.get("slug") or a.get("id") or "").strip()
                 note = self.brain.get_note(key, project=project, model_visible_only=True)
                 return True, {"note": note}, f"2. Beyin notu okundu: {note['title']}"
+
+            if t == "brain_capture":
+                if not eff_brain_write:
+                    return (
+                        False,
+                        {"error": "Kullanıcı bu görevde 2. Beyin'e kayıt yapılmasını yasakladı (salt-okunur hafıza)."},
+                        "Engellendi: 2. Beyin yazma izni bu görevde kapalı.",
+                    )
+                distilled_msg = str(a.get("user_message") or a.get("content") or "").strip()
+                sc = str(a.get("scope") or ("project" if project else "global")).strip().lower()
+                if sc not in ("global", "project"):
+                    sc = "project" if project else "global"
+                cap = self.brain.apply_distilled_learnings(
+                    [{"scope": sc, "kind": str(a.get("kind") or "preference"), "content": distilled_msg}],
+                    user_prompt=distilled_msg,
+                    project=project if sc == "project" else "",
+                    model=model,
+                )
+                return True, cap, f"2. Beyin'e damıtıldı ({sc}): +{cap.get('captured', 0) + cap.get('updated', 0)}"
 
             if t == "brain_save":
                 if not eff_brain_write:
@@ -2313,8 +2337,11 @@ class UniversalAgentRunner:
                             "diff": (tool_res.get("diff") or "")[:4000],
                         }
                     )
-                if ok and tool_name.lower() == "brain_save" and tool_res.get("id"):
-                    brain_saved.append(tool_res)
+                if ok and tool_name.lower() in ("brain_save", "brain_capture"):
+                    if tool_res.get("id"):
+                        brain_saved.append(tool_res)
+                    elif isinstance(tool_res.get("notes"), list):
+                        brain_saved.extend([n for n in tool_res["notes"] if isinstance(n, dict)])
 
                 emit({"kind": "tool_done", "max_steps": end_step, **step_record})
 

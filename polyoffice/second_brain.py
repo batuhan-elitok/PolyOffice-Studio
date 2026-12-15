@@ -1332,6 +1332,104 @@ def distill_candidate_from_text(text: str, *, fallback_title: str = "Sohbet Öze
     return {"title": title[:MAX_NOTE_TITLE_LEN], "content": summary.strip(), "tags": top_tags}
 
 
+BRAIN_LEARN_START = "<<<BRAIN_LEARN>>>"
+BRAIN_LEARN_END = "<<<END_BRAIN_LEARN>>>"
+_BRAIN_LEARN_BLOCK_RE = re.compile(
+    r"<<<BRAIN_LEARN>>>(.*?)(?:<<<END_BRAIN_LEARN>>>|\Z)", re.S
+)
+_BRAIN_LEARN_SECRET_RE = re.compile(
+    r"\b(?:password|passwd|parola|şifre|sifre|token|api[ _-]?key|secret)\b[\s'\"-]*[:=]\s*\S", re.I
+)
+
+
+def build_brain_learn_instruction(lang: str = "tr") -> str:
+    """Short, Codex/Antigravity-grade semantic Second Brain distillation prompt (0 extra API calls)."""
+    if str(lang or "").strip().lower().startswith("en"):
+        return (
+            " [Second Brain Auto-Learning (Optional)]: ONLY if the user clearly shared a durable preference, "
+            "profile fact, design/style feedback, or verified project decision (NOT temporary tasks/questions, "
+            "and NEVER if they asked not to save), append at the VERY END of your reply a hidden JSON block: "
+            f'{BRAIN_LEARN_START}[{{"scope":"global|project","kind":"preference|taste|decision|knowledge|note",'
+            '"title":"Short title (only for note)","content":"Clean distilled 1-sentence rule/fact in third person '
+            '(never copy raw chat slang; <=300 bytes)","para":"areas|projects|resources","tags":["tag"],'
+            f'"use_when":"when to apply"}}]{BRAIN_LEARN_END}. '
+            "If nothing is durably worth remembering, omit this block completely. NEVER store passwords, tokens, or API keys."
+        )
+    return (
+        " [Otomatik 2. Beyin (Opsiyonel)]: YALNIZCA kullanıcı bu mesajda kalıcı bir kişisel tercih, profil bilgisi, "
+        "tasarım/üslup geri bildirimi veya doğrulanmış proje kararı verdiyse (geçici soru/görev değilse ve 'kaydetme' demediyse), "
+        "yanıtının EN SONUNA kullanıcıya görünmeyen şu gizli JSON bloğunu ekle: "
+        f'{BRAIN_LEARN_START}[{{"scope":"global|project","kind":"preference|taste|decision|knowledge|note",'
+        '"title":"Kısa başlık (yalnızca note için)","content":"Ham sohbet cümlesini kopyalamadan 3. şahıs veya net kural diliyle '
+        'damıtılmış tek kısa cümle (<=300 bayt)","para":"areas|projects|resources","tags":["etiket"],'
+        f'"use_when":"ne zaman açılır"}}]{BRAIN_LEARN_END}. '
+        "Kaydedilecek kalıcı bir şey yoksa bu bloğu HİÇ ekleme. Şifre, API anahtarı veya token ASLA yazma."
+    )
+
+
+class BrainLearnStreamFilter:
+    """Streaming SSE filter that hides `<<<BRAIN_LEARN>>>...` blocks from live chat deltas."""
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._swallowing = False
+
+    def reset(self) -> None:
+        self._buf = ""
+        self._swallowing = False
+
+    def feed(self, chunk: str) -> str:
+        if not chunk or self._swallowing:
+            return ""
+        data = self._buf + chunk
+        self._buf = ""
+        idx = data.find(BRAIN_LEARN_START)
+        if idx != -1:
+            self._swallowing = True
+            return data[:idx].rstrip()
+        # Hold back any trailing partial prefix of BRAIN_LEARN_START (e.g. "<<<BRAIN")
+        max_keep = min(len(data), len(BRAIN_LEARN_START) - 1)
+        for k in range(max_keep, 0, -1):
+            if BRAIN_LEARN_START.startswith(data[-k:]):
+                self._buf = data[-k:]
+                return data[:-k]
+        return data
+
+    def flush(self) -> str:
+        if self._swallowing:
+            self._buf = ""
+            return ""
+        rem = self._buf
+        self._buf = ""
+        return rem
+
+
+def extract_brain_learn_blocks(raw_text: str) -> tuple[str, list[dict]]:
+    """Strip hidden `<<<BRAIN_LEARN>>>...<<<END_BRAIN_LEARN>>>` blocks and return `(clean_text, items)`."""
+    text = str(raw_text or "")
+    if BRAIN_LEARN_START not in text:
+        return text, []
+    items: list[dict] = []
+    for m in _BRAIN_LEARN_BLOCK_RE.finditer(text):
+        body = (m.group(1) or "").strip()
+        if not body:
+            continue
+        # Tolerate optional ```json ... ``` wrapper inside hidden block
+        body = re.sub(r"^```(?:json)?\s*|\s*```$", "", body, flags=re.I).strip()
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            parsed = [parsed]
+        if isinstance(parsed, list):
+            for entry in parsed:
+                if isinstance(entry, dict) and len(items) < 4:
+                    items.append(entry)
+    clean = _BRAIN_LEARN_BLOCK_RE.sub("", text).rstrip()
+    return clean, items
+
+
 class SecondBrain:
     """App-wide Obsidian-compatible Markdown Vault + SQLite FTS5 & Link Graph engine."""
 
@@ -2972,6 +3070,7 @@ class SecondBrain:
         harvest_mode: bool = False,
         message_id: str = "",
         codex_scope: str | None = None,
+        forced_kind: str | None = None,
     ) -> dict:
         """Automatically learn durable user preferences, taste, decisions, and boundaries from conversation
         with ZERO extra LLM tokens, wiring [[wikilink]] branches into the local Markdown vault.
@@ -3021,7 +3120,24 @@ class SecondBrain:
             except ValueError:
                 continue
             rule_hit = False
-            for kind, para, pref_scope, pat in _AUTO_CAPTURE_RULES:
+            if forced_kind in ("preference", "taste", "decision", "constraint", "knowledge", "profile"):
+                fk_para = {
+                    "preference": "areas",
+                    "taste": "areas",
+                    "profile": "areas",
+                    "constraint": "areas",
+                    "decision": "projects",
+                    "knowledge": "resources",
+                }[forced_kind]
+                eff_scope = codex_scope if codex_scope in ("global", "project") else ("project" if project else "global")
+                if eff_scope == "project" and not project:
+                    eff_scope = "global"
+                norm = fold_tr(re.sub(r"\s+", " ", ch_clean))[:120]
+                if norm not in seen_norm:
+                    seen_norm.add(norm)
+                    matched.append((forced_kind, fk_para, eff_scope, _truncate_utf8(ch_clean, 340)))
+                rule_hit = True
+            for kind, para, pref_scope, pat in (() if rule_hit else _AUTO_CAPTURE_RULES):
                 if pat.search(ch_clean):
                     clean_fact = ch_clean
                     if kind == "profile":
@@ -3719,3 +3835,109 @@ class SecondBrain:
             "bypassed": False,
             "abstained": False,
         }
+
+    def apply_distilled_learnings(
+        self,
+        items: list[dict],
+        *,
+        user_prompt: str = "",
+        project: str = "",
+        model: str = "",
+        chat_id: str = "",
+    ) -> dict:
+        """Persist AI-distilled Second Brain insights (Codex/Antigravity quality — never raw chat dumps)."""
+        if not items:
+            return {"captured": 0, "updated": 0, "notes": []}
+        if should_bypass_brain(user_prompt) or should_skip_brain_save(user_prompt):
+            return {"captured": 0, "updated": 0, "notes": [], "skipped_by_user_cue": True}
+
+        captured = 0
+        updated = 0
+        touched: list[dict] = []
+        proj_clean = str(project or "").strip()
+
+        for raw_item in items[:4]:
+            if not isinstance(raw_item, dict):
+                continue
+            content = re.sub(r"\s+", " ", str(raw_item.get("content") or "").strip())
+            title = str(raw_item.get("title") or "").strip()[:MAX_NOTE_TITLE_LEN]
+            use_when = str(raw_item.get("use_when") or "").strip()[:MAX_USE_WHEN_LEN]
+            kind = str(raw_item.get("kind") or "preference").strip().lower()
+            scope_raw = str(raw_item.get("scope") or "").strip().lower()
+            eff_scope = "global" if scope_raw == "global" else ("project" if (scope_raw == "project" and proj_clean) else ("project" if proj_clean else "global"))
+            eff_proj = proj_clean if eff_scope == "project" else ""
+            raw_tags = raw_item.get("tags") if isinstance(raw_item.get("tags"), list) else []
+            tags = [str(t).strip()[:MAX_TAG_LEN] for t in raw_tags if str(t).strip()][:MAX_TAGS_PER_NOTE]
+
+            if len(content) < 14:
+                continue
+            if should_skip_brain_save(content) or should_bypass_brain(content):
+                continue
+            try:
+                reject_credentials(content)
+                if title:
+                    reject_credentials(title)
+                if use_when:
+                    reject_credentials(use_when)
+            except ValueError:
+                continue
+            if _BRAIN_LEARN_SECRET_RE.search(content) or (title and _BRAIN_LEARN_SECRET_RE.search(title)):
+                continue
+
+            if kind == "note" and title:
+                para = str(raw_item.get("para") or ("projects" if eff_scope == "project" else "areas")).strip().lower()
+                if para not in ("inbox", "projects", "areas", "resources"):
+                    para = "projects" if eff_scope == "project" else "areas"
+                slug_cand = make_slug(title)
+                existing = None
+                try:
+                    existing = self.get_note(slug_cand, project=eff_proj or None, model_visible_only=True)
+                except Exception:
+                    existing = None
+                if existing and existing.get("scope") == eff_scope and (existing.get("project") or "") == eff_proj:
+                    if fold_tr(content) not in fold_tr(existing.get("content") or ""):
+                        merged_body = (existing.get("content") or "").rstrip() + f"\n- {content}"
+                        upd = self.update_note(
+                            existing["id"],
+                            content=merged_body,
+                            tags=list(dict.fromkeys([*(existing.get("tags") or []), *tags]))[:MAX_TAGS_PER_NOTE],
+                            use_when=use_when or existing.get("use_when") or "",
+                        )
+                        updated += 1
+                        touched.append({"id": upd["id"], "slug": upd["slug"], "title": upd["title"], "scope": upd["scope"]})
+                else:
+                    created = self.create_note(
+                        title=title,
+                        content=f"- {content}",
+                        para=para,
+                        scope=eff_scope,
+                        project=eff_proj,
+                        tags=tags or ["auto-learned"],
+                        use_when=use_when,
+                        source_model=model,
+                        source_chat_id=chat_id,
+                    )
+                    captured += 1
+                    touched.append({"id": created["id"], "slug": created["slug"], "title": created["title"], "scope": created["scope"]})
+                continue
+
+            # Compact single-line distilled insight -> route through battle-tested hub & supersede logic
+            if kind not in ("preference", "taste", "decision", "constraint", "knowledge", "profile"):
+                kind = "knowledge"
+            one_line = _truncate_utf8(content, 330)
+            res = self.auto_capture_from_turn(
+                one_line,
+                "",
+                project=eff_proj,
+                model=model,
+                chat_id=chat_id,
+                codex_scope=eff_scope,
+                forced_kind=kind,
+            )
+            captured += int(res.get("captured") or 0)
+            updated += int(res.get("updated") or 0)
+            for n in (res.get("notes") or []):
+                if isinstance(n, dict) and n.get("id") not in {x.get("id") for x in touched}:
+                    touched.append(n)
+
+        return {"captured": captured, "updated": updated, "notes": touched, "distilled": True}
