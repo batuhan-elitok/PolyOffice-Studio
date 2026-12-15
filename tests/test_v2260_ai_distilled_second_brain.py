@@ -257,6 +257,48 @@ class TestLiveProviderNoRawDumpingInStudio(unittest.TestCase):
             finally:
                 backend.close()
 
+    def test_all_projects_vault_browse_shows_external_codex_notes_while_ai_stays_isolated(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            backend = StudioBackend(base, enabled=False, vault_dir=base / "vault")
+            try:
+                backend.office_actor.call(lambda o: o.create_project("SUBU_ASIC", 2))
+                backend.brain.create_note(
+                    title="Global Pref",
+                    content="- Koyu tema.",
+                    scope="global",
+                    para="areas",
+                )
+                ext_note = backend.brain.create_note(
+                    title="DST — Bilgi Ağı",
+                    content="- Endless Dread Klei sanat tarzı.",
+                    scope="project",
+                    project="DST",
+                    para="resources",
+                    source_model="codex",
+                    source_chat_id="codex-mcp",
+                )
+                # 1. Default scoped list for SUBU_ASIC hides DST (AI isolation preserved!)
+                scoped = backend.brain_list(project="SUBU_ASIC", all_projects=False)
+                self.assertNotIn("DST — Bilgi Ağı", [n["title"] for n in scoped["notes"]])
+                ctx, _ = backend.brain.retrieve_context("Klei sanat", project="SUBU_ASIC")
+                self.assertNotIn("Endless Dread", ctx)
+
+                # 2. All-Vault UI view (`all_projects=True`) shows BOTH Global and external Codex/Antigravity projects!
+                full = backend.brain_list(project="SUBU_ASIC", all_projects=True)
+                self.assertIn("DST — Bilgi Ağı", [n["title"] for n in full["notes"]])
+                self.assertIn("Global Pref", [n["title"] for n in full["notes"]])
+                self.assertEqual(full["stats"]["active"], 2)
+
+                # 3. Editing an external Codex project note preserves project="DST" cleanly
+                upd = backend.brain_update(
+                    ext_note["id"],
+                    {"title": "DST — Bilgi Ağı", "content": "- Güncel Klei kuralı.", "scope": "project", "project": "DST"},
+                )
+                self.assertEqual(upd["note"]["project"], "DST")
+            finally:
+                backend.close()
+
 
 if __name__ == "__main__":
     unittest.main()

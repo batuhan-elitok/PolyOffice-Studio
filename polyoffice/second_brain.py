@@ -2299,9 +2299,10 @@ class SecondBrain:
         query: str = "",
         include_archives: bool = False,
         active_only: bool = False,
+        all_projects: bool = False,
         limit: int = 200,
     ) -> list[dict]:
-        """List notes visible for the active project (Global + this project only, zero leakage)."""
+        """List notes visible for the active project (or full vault when `all_projects=True` for human UI browsing)."""
         q = str(query or "").strip()
         p_filter = str(para or "").strip().lower()
         sc_filter = str(scope or "").strip().lower()
@@ -2317,8 +2318,12 @@ class SecondBrain:
                 if project:
                     clauses.append("(n.scope = 'project' AND n.project = ?)")
                     params.append(project)
+                elif all_projects:
+                    clauses.append("n.scope = 'project'")
                 else:
                     clauses.append("1 = 0")
+            elif all_projects:
+                clauses.append("1 = 1")
             else:
                 if project:
                     clauses.append("(n.scope = 'global' OR (n.scope = 'project' AND n.project = ?))")
@@ -2784,9 +2789,9 @@ class SecondBrain:
             "roadmap_file": str(self.vault_dir / "00_Yol_Haritasi.md"),
         }
 
-    def graph_data(self, *, project: str | None = None) -> dict:
+    def graph_data(self, *, project: str | None = None, all_projects: bool = False) -> dict:
         """Return visible nodes and resolved [[wikilink]] edges for the Knowledge Graph view."""
-        notes = self.list_notes(project=project, include_archives=False, limit=300)
+        notes = self.list_notes(project=project, include_archives=False, all_projects=all_projects, limit=300)
         by_slug = {n["slug"]: n["id"] for n in notes}
         edges = []
         for n in notes:

@@ -7188,6 +7188,7 @@
     if (state.project) params.set('project', state.project);
     if (state.brainPara) params.set('para', state.brainPara);
     if (state.brainScope) params.set('scope', state.brainScope);
+    else params.set('all_projects', '1');
     if (q) params.set('q', q);
     if (state.brainPara === 'archives') params.set('archives', '1');
     try {
@@ -7226,6 +7227,12 @@
         const scopeTag = n.scope === 'global'
           ? '<span class="pill pill-emerald">🌐 Global</span>'
           : `<span class="pill pill-violet">📁 ${esc(n.project)}</span>`;
+        const srcRaw = `${n.source_model || ''} ${n.source_chat_id || ''}`.toLowerCase();
+        const srcTag = srcRaw.includes('codex')
+          ? '<span class="pill pill-sky" title="Codex MCP üzerinden eklendi">Codex</span>'
+          : srcRaw.includes('antigravity')
+          ? '<span class="pill pill-sky" title="Antigravity MCP üzerinden eklendi">Antigravity</span>'
+          : '';
         const linkTotal = (n.outgoing_links?.length || 0) + (n.backlinks?.length || 0);
         const tagsHtml = (n.tags || []).slice(0, 3).map((t) => `<span class="brain-tag-chip">#${esc(t)}</span>`).join('');
         const stBadge = n.status === 'stale'
@@ -7249,6 +7256,7 @@
             <div class="brain-note-snippet">${esc(n.content.replace(/\s+/g, ' ').slice(0, 140))}</div>
             <div class="brain-note-foot">
               ${scopeTag}
+              ${srcTag}
               ${tagsHtml}
               ${linkTotal ? `<span style="margin-left:auto;">🔗 ${linkTotal}</span>` : ''}
             </div>
@@ -7466,7 +7474,10 @@
     if (!pane) return;
     let res;
     try {
-      res = await api(`/api/brain/graph?project=${encodeURIComponent(state.project || '')}`);
+      const gParams = new URLSearchParams();
+      if (state.project) gParams.set('project', state.project);
+      if (!state.brainScope) gParams.set('all_projects', '1');
+      res = await api(`/api/brain/graph?${gParams.toString()}`);
     } catch (err) {
       pane.innerHTML = `<div class="empty-inline">Bilgi grafiği yüklenemedi: ${esc(err.message)}</div>`;
       return;
@@ -7641,9 +7652,10 @@
       try {
         let res;
         if (isEdit && prefill.id) {
+          const keepProj = scope === 'project' ? (prefill.project || state.project) : '';
           res = await api(`/api/brain/notes/${encodeURIComponent(prefill.id)}/update`, {
             method: 'POST',
-            body: { title, content, scope, project: scope === 'project' ? state.project : '', para, tags, use_when, pinned },
+            body: { title, content, scope, project: keepProj, para, tags, use_when, pinned },
           });
         } else {
           res = await api('/api/brain/notes', {

@@ -4581,6 +4581,18 @@ class StudioBackend:
 
     # ---- App-Wide Second Brain (2. Beyin) ----
 
+    def _maybe_sync_brain_vault(self, *, min_interval_sec: float = 3.0) -> None:
+        """Lightweight throttled vault sync so live Codex / Antigravity / Obsidian writes show up immediately."""
+        now = time.monotonic()
+        last = float(getattr(self, "_last_brain_vault_sync", 0.0) or 0.0)
+        if (now - last) < min_interval_sec:
+            return
+        self._last_brain_vault_sync = now
+        try:
+            self.brain.sync_from_vault()
+        except Exception:
+            pass
+
     def brain_list(
         self,
         *,
@@ -4590,7 +4602,9 @@ class StudioBackend:
         tag: str = "",
         query: str = "",
         include_archives: bool = False,
+        all_projects: bool = False,
     ) -> dict:
+        self._maybe_sync_brain_vault()
         proj = self._ensure_project_exists(project) if project else None
         notes = self.brain.list_notes(
             project=proj,
@@ -4599,13 +4613,15 @@ class StudioBackend:
             tag=tag,
             query=query,
             include_archives=include_archives,
+            all_projects=all_projects,
         )
-        return {"notes": notes, "stats": self.brain.stats(project=proj)}
+        return {"notes": notes, "stats": self.brain.stats(project=None if all_projects else proj)}
 
-    def brain_graph(self, *, project: str = "") -> dict:
+    def brain_graph(self, *, project: str = "", all_projects: bool = False) -> dict:
+        self._maybe_sync_brain_vault()
         proj = self._ensure_project_exists(project) if project else None
-        g = self.brain.graph_data(project=proj)
-        g["stats"] = self.brain.stats(project=proj)
+        g = self.brain.graph_data(project=proj, all_projects=all_projects)
+        g["stats"] = self.brain.stats(project=None if all_projects else proj)
         return g
 
     def brain_create(self, body: dict) -> dict:
@@ -4640,12 +4656,23 @@ class StudioBackend:
         if "scope" in body:
             sc = str(body.get("scope") or "global").strip().lower()
             kwargs["scope"] = sc
-            kwargs["project"] = self._ensure_project_exists(body.get("project") or "") if sc == "project" else ""
+            if sc == "project":
+                req_proj = str(body.get("project") or "").strip()
+                try:
+                    existing_proj = str(self.brain.get_note(note_id, project=req_proj or None).get("project") or "").strip()
+                except LookupError:
+                    existing_proj = ""
+                # Preserve external Codex/Antigravity project names (e.g. DST, PolyRadar) without requiring a Studio project
+                kwargs["project"] = existing_proj if (req_proj and req_proj == existing_proj) else self._ensure_project_exists(req_proj)
+            else:
+                kwargs["project"] = ""
         elif "project" in body:
-            existing = self.brain.get_note(note_id)
+            req_proj = str(body.get("project") or "").strip()
+            existing = self.brain.get_note(note_id, project=req_proj or None)
             sc = existing.get("scope", "global")
             if sc == "project":
-                kwargs["project"] = self._ensure_project_exists(body.get("project") or "")
+                existing_proj = str(existing.get("project") or "").strip()
+                kwargs["project"] = existing_proj if (req_proj and req_proj == existing_proj) else self._ensure_project_exists(req_proj)
         note = self.brain.update_note(note_id, **kwargs)
         self.sse.publish("brain_updated", {"note_id": note["id"], "scope": note["scope"], "project": note["project"]})
         return {"note": note, "stats": self.brain.stats(project=note["project"] or None)}
@@ -7126,7 +7153,8 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                     return
                 if path == "/api/brain/notes":
                     proj = (query.get("project") or [""])[0]
-                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj):
+                    allowed_p = self._lan_allowed_projects()
+                    if allowed_p is not None and not self._lan_project_ok(proj):
                         self._send_error_json("Bu cihaz oturumu belirtilen projeye erişim yetkisine sahip değil.", 403)
                         return
                     para = (query.get("para") or [""])[0]
@@ -7134,6 +7162,7 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                     tag = (query.get("tag") or [""])[0]
                     q = (query.get("q") or [""])[0]
                     inc_arch = (query.get("archives") or ["0"])[0] in ("1", "true", "yes")
+                    all_proj = (query.get("all_projects") or ["0"])[0] in ("1", "true", "yes") and allowed_p is None
                     self._send_json(
                         backend.brain_list(
                             project=proj,
@@ -7142,15 +7171,18 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                             tag=tag,
                             query=q,
                             include_archives=inc_arch,
+                            all_projects=all_proj,
                         )
                     )
                     return
                 if path == "/api/brain/graph":
                     proj = (query.get("project") or [""])[0]
-                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj):
+                    allowed_p = self._lan_allowed_projects()
+                    if allowed_p is not None and not self._lan_project_ok(proj):
                         self._send_error_json("Bu cihaz oturumu belirtilen projeye erişim yetkisine sahip değil.", 403)
                         return
-                    self._send_json(backend.brain_graph(project=proj))
+                    all_proj = (query.get("all_projects") or ["0"])[0] in ("1", "true", "yes") and allowed_p is None
+                    self._send_json(backend.brain_graph(project=proj, all_projects=all_proj))
                     return
                 if path == "/api/brain/hygiene":
                     proj = (query.get("project") or [""])[0]
