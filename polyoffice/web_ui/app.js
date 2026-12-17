@@ -2702,11 +2702,11 @@
         const y1 = fr.top + fr.height / 2 - rect.top;
         const x2 = tr.right - rect.left;
         const y2 = tr.top + tr.height / 2 - rect.top;
-        const gutter = 30 + (rightLane % 5) * 18;
+        const gutter = 24 + (rightLane % 4) * 14;
         rightLane += 1;
         const cx = Math.max(x1, x2) + gutter;
         dStr = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${cx.toFixed(1)} ${y1.toFixed(1)}, ${cx.toFixed(1)} ${y2.toFixed(1)}, ${(x2 + 2).toFixed(1)} ${y2.toFixed(1)}`;
-        labelPos = { x: cx - 4, y: (y1 + y2) / 2 };
+        labelPos = { x: cx - 3, y: (y1 + y2) / 2 };
       } else {
         const x1 = fr.right - rect.left;
         const y1 = fr.top + fr.height / 2 - rect.top;
@@ -2824,23 +2824,23 @@
       mgrSec = Math.max(mgrSec, (Date.now() - state.activePlanning.startedAt) / 1000);
     }
 
-    const mgrAccessChips = [
-      `<span class="arch-acc-chip">📁 ${esc(state.project || 'Global')}${state.activeProjectFolder ? ' · PC' : ` (${filesCount})`}</span>`,
-      brainOn ? `<span class="arch-acc-chip is-violet">◈ 2. Beyin (${brainActive})</span>` : `<span class="arch-acc-chip is-off">◈ 2. Beyin Kapalı</span>`,
-      `<span class="arch-acc-chip ${accessMode === 'full' ? 'is-amber' : ''}">🛡 ${esc(accessText)}</span>`,
-      webOn ? `<span class="arch-acc-chip is-sky">🌐 Web</span>` : '',
-      cmdOn ? `<span class="arch-acc-chip is-emerald">⚙ Komut</span>` : '',
-    ].filter(Boolean).join('');
+    if ($('btnArchRunQuick')) {
+      $('btnArchRunQuick').classList.toggle('hidden', !d);
+      $('btnArchRunQuick').onclick = startPlan;
+    }
 
-    const mgrStatusHtml = mgrPlanning
-      ? `<span class="arch-live-badge is-running"><i class="arch-pulse-dot"></i> ${isEn ? 'Planning…' : 'Planlıyor…'}</span>`
+    const mgrStatusDot = mgrPlanning
+      ? `<span class="arch-mini-stat is-running" title="${isEn ? 'Planning…' : 'Planlıyor…'}"><i class="arch-pulse-dot"></i></span>`
       : mgrRunning
-        ? `<span class="arch-live-badge is-running"><i class="arch-pulse-dot"></i> ${isEn ? 'Running' : 'Çalışıyor'}</span>`
+        ? `<span class="arch-mini-stat is-running" title="${isEn ? 'Running' : 'Çalışıyor'}"><i class="arch-pulse-dot"></i></span>`
         : mgrDone
-          ? `<span class="arch-live-badge is-done">✓ ${isEn ? 'Completed' : 'Tamamlandı'}</span>`
-          : `<span class="arch-live-badge">● ${isEn ? 'Ready' : 'Hazır'}</span>`;
+          ? `<span class="arch-mini-stat is-done" title="${isEn ? 'Completed' : 'Tamamlandı'}">✓</span>`
+          : '';
+    const mgrJobSub = d?.goal
+      ? `${d.goal.slice(0, 44)}${d.goal.length > 44 ? '…' : ''}`
+      : (isEn ? 'Orchestrator · Manager' : 'Yönetici · Koordinatör');
 
-    // Build Center Sub-Teams (stacked top-to-bottom) + Edges
+    // Build Center Sub-Teams (ultra-compact 2-line nodes stacked vertically) + Edges
     const edges = [];
     let anyRunning = mgrRunning;
     const members = Array.isArray(d?.members) ? d.members : [];
@@ -2890,96 +2890,46 @@
               done: mDone,
             });
 
-            const mStatusBadge = mRunning
-              ? `<span class="arch-live-badge is-running"><i class="arch-pulse-dot"></i> ${isEn ? 'Working…' : 'Çalışıyor…'}</span>`
+            const mStatMini = mRunning
+              ? `<span class="arch-mini-stat is-running" title="${isEn ? 'Working…' : 'Çalışıyor…'}"><i class="arch-pulse-dot"></i></span>`
               : mFailed
-                ? `<span class="arch-live-badge is-err">✕ ${isEn ? 'Error' : 'Hata'}</span>`
+                ? `<span class="arch-mini-stat is-err" title="${isEn ? 'Error' : 'Hata'}">✕</span>`
                 : mDone
-                  ? `<span class="arch-live-badge is-done">✓ ${isEn ? 'Done' : 'Tamam'}</span>`
-                  : `<span class="arch-live-badge">● ${isEn ? 'Ready' : 'Hazır'}</span>`;
+                  ? `<span class="arch-mini-stat is-done" title="${isEn ? 'Done' : 'Tamamlandı'}">✓</span>`
+                  : '';
 
-            const skillsChips = (m.skills || []).length
-              ? m.skills.slice(0, 3).map((s) => `<span class="arch-acc-chip is-violet">✦ ${esc(s)}</span>`).join('')
-              : '';
-            const roleLow = String(m.role || '').toLowerCase();
-            const specAccess = [
-              `<span class="arch-acc-chip">📁 ${esc(state.project || 'Proje')}</span>`,
-              brainOn ? `<span class="arch-acc-chip">◈ 2. Beyin</span>` : '',
-              (roleLow.includes('dev') || roleLow.includes('qa') || roleLow.includes('sec')) && cmdOn
-                ? `<span class="arch-acc-chip is-emerald">⚙ Komut</span>`
-                : '',
-              (roleLow.includes('research') || webOn) ? `<span class="arch-acc-chip is-sky">🌐 Web</span>` : '',
-              skillsChips,
-            ].filter(Boolean).join('');
-
-            const tasksListHtml = mTasks.length
-              ? mTasks
-                  .map((tk) => {
-                    const jn = jobNodeById[tk.id];
-                    const tState = jn?.state || 'idle';
-                    const tIco = tState === 'running' ? '⚡' : tState === 'completed' ? '✓' : tState === 'failed' ? '✕' : '•';
-                    const tTok = nodeTokens(jn);
-                    const tSec = nodeElapsed(jn);
-                    const depsBadge = (tk.depends_on || []).length
-                      ? `<span class="arch-dep-pill">← ${esc(tk.depends_on.join(', '))}</span>`
-                      : '';
-                    const tMeta = tTok || tSec ? `<span class="arch-task-telem">${fmtCompactTokens(tTok)} · ${fmtCompactDuration(tSec)}</span>` : '';
-                    return `
-                      <div class="arch-subtask-row is-${esc(tState)}" data-arch-task-id="${esc(tk.id)}" data-edit-task="${esc(tk.id)}">
-                        <span class="arch-subtask-id mono">${tIco} ${esc(tk.id)}</span>
-                        <span class="arch-subtask-txt" title="${esc(tk.task)}">${esc(tk.task)}</span>
-                        ${depsBadge}
-                        ${tMeta}
-                        <span class="arch-subtask-acts">
-                          <button type="button" class="arch-micro-btn" data-edit-task-btn="${esc(tk.id)}" title="${isEn ? 'Edit task & links' : 'Görevi & bağlantıları düzenle'}">✎</button>
-                          <button type="button" class="arch-micro-btn is-del" data-del-task-btn="${esc(tk.id)}" title="${isEn ? 'Remove task' : 'Görevi kaldır'}">✕</button>
-                        </span>
-                      </div>`;
-                  })
-                  .join('')
-              : `<div class="arch-subtask-empty">${isEn ? 'No task assigned yet' : 'Henüz görev atanmadı'} — <button type="button" class="arch-inline-link" data-add-task-for="${esc(m.temp_id)}">+ ${isEn ? 'Assign task' : 'Görev ata'}</button></div>`;
+            const firstTask = mTasks[0];
+            const jobSummary = firstTask
+              ? `${firstTask.id} · ${firstTask.task}${mTasks.length > 1 ? ` (+${mTasks.length - 1})` : ''}`
+              : (m.name || roleTitle);
 
             return `
-              <div class="arch-node arch-spec-card ${mRunning ? 'is-running' : ''} ${mDone ? 'is-done' : ''} ${mFailed ? 'is-err' : ''}" data-arch-node="${esc(nid)}" data-arch-role="specialist" data-member-id="${esc(m.temp_id)}" style="--node-hex:${hex};">
+              <div class="arch-node arch-compact-card ${mRunning ? 'is-running' : ''} ${mDone ? 'is-done' : ''} ${mFailed ? 'is-err' : ''}" data-arch-node="${esc(nid)}" data-arch-role="specialist" data-member-id="${esc(m.temp_id)}" data-inspect-kind="specialist" data-inspect-id="${esc(m.temp_id)}" style="--node-hex:${hex};" title="${esc(`${m.name} (${roleTitle}) — ${isEn ? 'Click for details & config' : 'Detaylar ve ayarlar için tıkla'}`)}">
                 <span class="arch-port port-l"></span>
-                <div class="arch-card-head">
-                  <div class="arch-card-id">
-                    <span class="arch-dot" style="background:${hex};"></span>
-                    <strong>${esc(m.name)}</strong>
-                    <span class="arch-role-pill">${esc(roleTitle)}</span>
-                    ${m.locked ? '<span title="Kilitli">🔒</span>' : ''}
-                  </div>
-                  <div class="arch-card-tools">
-                    ${mStatusBadge}
-                    <button type="button" class="arch-micro-btn" data-arch-edit="${esc(m.temp_id)}" title="${isEn ? 'Configure model & skills' : 'Model, efor & skill ayarla'}">⚙</button>
-                    <button type="button" class="arch-micro-btn" data-add-task-for="${esc(m.temp_id)}" title="${isEn ? 'Add task to specialist' : 'Bu uzmana görev ekle'}">+</button>
-                    <button type="button" class="arch-micro-btn is-del" data-arch-del="${esc(m.temp_id)}" title="${isEn ? 'Remove specialist' : 'Uzmanı kaldır'}">✕</button>
-                  </div>
-                </div>
-                <div class="arch-model-strip" data-arch-edit="${esc(m.temp_id)}" title="${isEn ? 'Click to change model' : 'Modeli değiştirmek için tıkla'}">
-                  <span class="arch-model-name">${esc(shortModel)}</span>
+                <div class="arch-c-top">
+                  <span class="arch-dot" style="background:${hex};"></span>
+                  <strong class="arch-c-model">${esc(shortModel)}</strong>
                   <span class="arch-effort-pill">${esc(effortLabel(m.effort))}</span>
-                  <span class="arch-acc-lbl">${esc(acc?.label || m.account_label || m.account_id)}</span>
+                  <span class="arch-c-role">${esc(roleTitle)}</span>
+                  ${m.locked ? '<span class="arch-c-lock" title="Kilitli">🔒</span>' : ''}
+                  ${mStatMini}
+                  <button type="button" class="arch-micro-btn is-del arch-c-del" data-arch-del="${esc(m.temp_id)}" title="${isEn ? 'Remove specialist' : 'Uzmanı kaldır'}">✕</button>
                 </div>
-                <div class="arch-access-row">${specAccess}</div>
-                <div class="arch-subtasks-list">${tasksListHtml}</div>
-                <div class="arch-telem-foot">
-                  <span>🪙 <strong>${fmtCompactTokens(mTok)}</strong></span>
-                  <span>⏱ <strong>${fmtCompactDuration(mSec)}</strong></span>
-                  <span>${mTasks.length} ${isEn ? 'tasks' : 'görev'}</span>
+                <div class="arch-c-bot">
+                  <span class="arch-c-job">${esc(jobSummary)}</span>
+                  <span class="arch-c-telem">${fmtCompactTokens(mTok)} · ${fmtCompactDuration(mSec)}</span>
                 </div>
                 <span class="arch-port port-r"></span>
               </div>`;
           })
           .join('')
       : `
-        <div class="arch-node arch-spec-empty" data-arch-node="spec-empty" style="--node-hex:#60a5fa;">
+        <div class="arch-node arch-compact-empty" data-arch-node="spec-empty" style="--node-hex:#60a5fa;">
           <span class="arch-port port-l"></span>
-          <div class="arch-empty-title">${isEn ? 'No sub-team assigned to this chat yet' : 'Bu sohbete henüz alt ekip atanmadı'}</div>
-          <div class="arch-empty-desc">${isEn ? 'Add specialists manually or let Manager AI assemble a parallel team with task arrows.' : 'Alt modelleri manuel ekleyebilir ya da Yönetici AI’ya paralel ekip ve görev akışı kurdurabilirsin.'}</div>
-          <div class="arch-empty-btns">
-            <button type="button" class="btn btn-xs btn-primary" id="_archAddSpecEmpty">+ ${isEn ? 'Add Specialist' : 'Uzman Ekle'}</button>
-            <button type="button" class="btn btn-xs btn-secondary" id="_archQuickPlanBtn">⚡ ${isEn ? 'Quick Plan' : 'Hızlı Plan'}</button>
+          <span class="arch-c-empty-lbl">${isEn ? 'No sub-team yet' : 'Henüz alt ekip yok'}</span>
+          <div class="arch-c-empty-btns">
+            <button type="button" class="btn btn-xs btn-primary" id="_archAddSpecEmpty">+ ${isEn ? 'Add' : 'Uzman'}</button>
+            <button type="button" class="btn btn-xs btn-secondary" id="_archQuickPlanBtn">⚡ ${isEn ? 'Quick' : 'Hızlı Plan'}</button>
             <button type="button" class="btn btn-xs btn-ghost" id="_archAiPlanBtn">✦ ${isEn ? 'AI Plan' : 'AI Planla'}</button>
           </div>
         </div>`;
@@ -2987,7 +2937,6 @@
     if (!members.length) {
       edges.push({ from: 'mgr', to: 'spec-empty', side: 'lr', color: mgrHex, dashed: true, active: mgrPlanning });
     } else {
-      // Right-side inter-team dependency arrows (deduplicated per specialist pair)
       const depPairs = new Map();
       for (const tk of tasks) {
         const toMem = tk.member_id;
@@ -3047,43 +2996,29 @@
     stage.innerHTML = `
       <svg id="archWiresSvg" class="arch-wires-svg" aria-hidden="true"></svg>
       <div class="arch-layout-v2">
-        <!-- ZONE 1: LEFT MANAGER AI -->
+        <!-- ZONE 1: LEFT MANAGER AI (COMPACT) -->
         <div class="arch-zone arch-zone-mgr">
-          <div class="arch-col-label">${isEn ? 'MANAGER AI (ORCHESTRATOR)' : 'YÖNETİCİ AI'}</div>
-          <div class="arch-node arch-mgr-card ${mgrRunning ? 'is-running' : ''} ${mgrDone ? 'is-done' : ''}" data-arch-node="mgr" data-arch-role="manager" style="--node-hex:${mgrHex};">
-            <div class="arch-card-head">
-              <div class="arch-card-id">
-                <span class="arch-dot" style="background:${mgrHex};"></span>
-                <strong>👑 ${esc(mgrChoice.name || (isEn ? 'Manager AI' : 'Yönetici AI'))}</strong>
-              </div>
-              ${mgrStatusHtml}
-            </div>
-            <div class="arch-model-strip" id="_archMgrModelBtn" title="${isEn ? 'Click to change Manager model' : 'Yönetici modelini değiştirmek için tıkla'}">
-              <span class="arch-model-name">${esc(mgrShortModel)}</span>
+          <div class="arch-col-label">${isEn ? 'MANAGER' : 'YÖNETİCİ AI'}</div>
+          <div class="arch-node arch-compact-card is-mgr ${mgrRunning ? 'is-running' : ''} ${mgrDone ? 'is-done' : ''}" data-arch-node="mgr" data-arch-role="manager" data-inspect-kind="manager" style="--node-hex:${mgrHex};" title="${isEn ? 'Click for Manager details & model config' : 'Yönetici detayları, erişimler ve model ayarı için tıkla'}">
+            <div class="arch-c-top">
+              <span class="arch-dot" style="background:${mgrHex};"></span>
+              <strong class="arch-c-model">${esc(mgrShortModel)}</strong>
               <span class="arch-effort-pill">${esc(effortLabel(mgrChoice.effort))}</span>
-              <span class="arch-acc-lbl">${esc(mgrAcc?.label || mgrChoice.account_label || '')}</span>
+              ${mgrStatusDot}
             </div>
-            <div class="arch-access-label">${isEn ? 'ACTIVE ACCESS' : 'ERİŞİM KAPSAMI'}</div>
-            <div class="arch-access-row">${mgrAccessChips}</div>
-            ${d?.goal ? `<div class="arch-goal-box" title="${esc(d.goal)}">${esc(d.goal.slice(0, 120))}${d.goal.length > 120 ? '…' : ''}</div>` : ''}
-            <div class="arch-telem-foot">
-              <span>🪙 <strong>${fmtCompactTokens(mgrTokens)}</strong></span>
-              <span>⏱ <strong>${fmtCompactDuration(mgrSec)}</strong></span>
-              <span>QA ×${qaRounds}</span>
-            </div>
-            <div class="arch-mgr-actions">
-              <button type="button" class="btn btn-xs btn-secondary" id="_archMgrConfigBtn">⚙ ${isEn ? 'Model' : 'Model Ayarla'}</button>
-              ${d ? `<button type="button" class="btn btn-xs btn-primary" id="_archRunNowBtn">▶ ${isEn ? 'Run Team' : 'Ekibi Başlat'}</button>` : `<button type="button" class="btn btn-xs btn-primary" id="_archAiPlanBtnMgr">✦ ${isEn ? 'AI Plan' : 'AI Planla'}</button>`}
+            <div class="arch-c-bot">
+              <span class="arch-c-job">👑 ${esc(mgrJobSub)}</span>
+              <span class="arch-c-telem">${fmtCompactTokens(mgrTokens)} · ${fmtCompactDuration(mgrSec)}</span>
             </div>
             <span class="arch-port port-r"></span>
           </div>
         </div>
 
-        <!-- ZONE 2: CENTER SUB-TEAMS STACK (+ RIGHT-SIDE INTER-TEAM ARROWS GUTTER) -->
+        <!-- ZONE 2: CENTER SUB-TEAMS STACK (COMPACT + RIGHT HANDOFF ARROWS) -->
         <div class="arch-zone arch-zone-team">
           <div class="arch-col-label">
-            <span>${isEn ? 'SUB-TEAMS & TASKS' : 'ALT EKİPLER & GÖREVLER'}</span>
-            <span class="arch-col-sub">${members.length} ${isEn ? 'specialists' : 'alt ekip'} · ${tasks.length} ${isEn ? 'tasks' : 'görev'}</span>
+            <span>${isEn ? 'SUB-TEAMS' : 'ALT EKİPLER'}</span>
+            <span class="arch-col-sub">${members.length} ${isEn ? 'models' : 'model'} · ${tasks.length} ${isEn ? 'tasks' : 'görev'}</span>
           </div>
           <div class="arch-spec-stack">
             ${specialistCardsHtml}
@@ -3093,119 +3028,245 @@
         <!-- DETACHED SEPARATOR -->
         <div class="arch-advisor-divider" aria-hidden="true"></div>
 
-        <!-- ZONE 3: DETACHED FAR-RIGHT INDEPENDENT ADVISOR -->
+        <!-- ZONE 3: DETACHED FAR-RIGHT INDEPENDENT ADVISOR (COMPACT) -->
         <div class="arch-zone arch-zone-advisor">
           <div class="arch-col-label arch-adv-col-label">
-            <span>${isEn ? 'EXTERNAL ADVISOR' : 'BAĞIMSIZ DANIŞMAN'}</span>
-            <span class="arch-adv-pill">${isEn ? 'OUTSIDE PIPELINE' : 'SİSTEM DIŞI'}</span>
+            <span>${isEn ? 'ADVISOR' : 'DANIŞMAN'}</span>
+            <span class="arch-adv-pill">${isEn ? 'EXTERNAL' : 'SİSTEM DIŞI'}</span>
           </div>
-          <div class="arch-node arch-advisor-card ${obsRunning ? 'is-running' : ''}" data-arch-node="advisor" data-arch-role="advisor" style="--node-hex:${obsHex};">
-            <div class="arch-card-head">
-              <div class="arch-card-id">
-                <span class="arch-dot" style="background:${obsHex};"></span>
-                <strong>👁 ${isEn ? 'Advisor AI' : 'Danışman AI'}</strong>
-              </div>
-              ${obsRunning
-                ? `<span class="arch-live-badge is-running"><i class="arch-pulse-dot"></i> ${isEn ? 'Answering…' : 'Yanıtlıyor…'}</span>`
-                : `<span class="arch-live-badge">● ${isEn ? 'Standby' : 'Hazır'}</span>`}
-            </div>
-            <div class="arch-model-strip" id="_archAdvModelBtn" title="${isEn ? 'Click to change Advisor model' : 'Danışman modelini değiştirmek için tıkla'}">
-              <span class="arch-model-name">${esc(obsShortModel)}</span>
+          <div class="arch-node arch-compact-card is-advisor ${obsRunning ? 'is-running' : ''}" data-arch-node="advisor" data-arch-role="advisor" data-inspect-kind="advisor" style="--node-hex:${obsHex};" title="${isEn ? 'Click for Advisor details & model config' : 'Danışman detayları ve model ayarı için tıkla'}">
+            <div class="arch-c-top">
+              <span class="arch-dot" style="background:${obsHex};"></span>
+              <strong class="arch-c-model">${esc(obsShortModel)}</strong>
               <span class="arch-effort-pill">${esc(effortLabel(obsEff || 'medium'))}</span>
-              <span class="arch-acc-lbl">${esc(obsAcc?.label || obsAccId || '')}</span>
+              ${obsRunning ? `<span class="arch-mini-stat is-running"><i class="arch-pulse-dot"></i></span>` : ''}
             </div>
-            <div class="arch-access-row">
-              <span class="arch-acc-chip">👁 ${isEn ? 'Read-only Monitor' : 'Salt-Okunur İzleme'}</span>
-              <span class="arch-acc-chip is-violet">◈ 2. Beyin</span>
-            </div>
-            <div class="arch-adv-desc">${isEn ? 'Operates completely outside the main execution pipeline. Ask questions, audit decisions, or compare ideas without disturbing running agents.' : 'Ana görev akışının tamamen dışında çalışır. Çalışan ekibi bölmeden soru sorabilir, mimariyi ve kararları denetletebilirsin.'}</div>
-            <div class="arch-telem-foot">
-              <span>🪙 <strong>${fmtCompactTokens(obsTok)}</strong></span>
-              <span>⏱ <strong>${fmtCompactDuration(obsSec)}</strong></span>
-              <span>${(state.observerMessages || []).length} msg</span>
-            </div>
-            <div class="arch-mgr-actions">
-              <button type="button" class="btn btn-xs btn-secondary" id="_archAdvConfigBtn">⚙ ${isEn ? 'Model' : 'Model Ayarla'}</button>
-              <button type="button" class="btn btn-xs btn-ghost" id="_archOpenObsBtn">${isEn ? 'Open Advisor →' : 'Danışmanı Aç →'}</button>
+            <div class="arch-c-bot">
+              <span class="arch-c-job">👁 ${isEn ? 'Read-only Advisor' : 'Salt-Okunur Gözlemci'}</span>
+              <span class="arch-c-telem">${fmtCompactTokens(obsTok)} · ${fmtCompactDuration(obsSec)}</span>
             </div>
           </div>
         </div>
       </div>
       <div class="arch-legend">
-        <span><i style="background:#34d399;"></i>${isEn ? 'Active / Running' : 'Çalışan / Canlı Akış'}</span>
-        <span><i style="background:#38bdf8;"></i>${isEn ? 'Inter-Team Handoff (Right Arrows)' : 'Ekipler Arası Geçiş (Sağ Oklar)'}</span>
-        <span><i style="background:#a78bfa;"></i>${isEn ? '2nd Brain / Skills' : '2. Beyin / Skill'}</span>
+        <span><i style="background:#34d399;"></i>${isEn ? 'Running' : 'Çalışıyor'}</span>
+        <span><i style="background:#38bdf8;"></i>${isEn ? 'Right Arrows: Handoff' : 'Sağ Oklar: Görev Geçişi'}</span>
         <span class="arch-legend-sep">·</span>
-        <span>${isEn ? 'Right-click any card for quick actions' : 'Hızlı işlemler için herhangi bir karta sağ tıkla'}</span>
+        <span>${isEn ? 'Click any card to inspect details, access & tasks' : 'Detaylar, erişimler ve görev ayarı için herhangi bir karta tıkla'}</span>
       </div>`;
 
-    // Bind inline actions directly inside the unified canvas
-    if ($('_archRunNowBtn')) $('_archRunNowBtn').onclick = startPlan;
-    if ($('_archQuickPlanBtn')) $('_archQuickPlanBtn').onclick = () => $('btnPlanLocal')?.click();
-    if ($('_archAiPlanBtn')) $('_archAiPlanBtn').onclick = () => $('btnPlanAI')?.click();
-    if ($('_archAiPlanBtnMgr')) $('_archAiPlanBtnMgr').onclick = () => $('btnPlanAI')?.click();
-    if ($('_archAddSpecEmpty')) $('_archAddSpecEmpty').onclick = addDraftMember;
+    // Rich Click-to-Inspect Detail Drawer for Manager, Specialists, and Detached Advisor
+    const openArchNodeInspector = (kind, memberId = '') => {
+      if (kind === 'manager') {
+        const mgrAccessList = [
+          `📁 ${state.project || 'Global'}${state.activeProjectFolder ? ` (${state.activeProjectFolder})` : ` (${filesCount} dosya)`}`,
+          brainOn ? `◈ 2. Beyin (${brainActive} aktif not)` : '◈ 2. Beyin (Kapalı)',
+          `🛡 ${accessText}`,
+          webOn ? '🌐 Web Erişimi Açık' : '🌐 Web Kapalı',
+          cmdOn ? '⚙ Komut İzni Açık' : '⚙ Komut Kapalı',
+        ];
+        openDrawer(
+          `👑 ${mgrChoice.name || 'Yönetici AI'}`,
+          `${mgrShortModel} · ${effortLabel(mgrChoice.effort)} · ${mgrAcc?.label || mgrChoice.account_label || 'Yönetici'}`,
+          `
+            <div class="arch-insp-section">
+              <div class="arch-insp-label">${isEn ? 'MODEL & ACCOUNT' : 'MODEL & HESAP'}</div>
+              <div class="arch-insp-kv"><span>Model</span><strong>${esc(mgrShortModel)} (${esc(effortLabel(mgrChoice.effort))})</strong></div>
+              <div class="arch-insp-kv"><span>Hesap</span><strong>${esc(mgrAcc?.label || mgrChoice.account_label || '—')}</strong></div>
+              <div class="arch-insp-kv"><span>Tüketim</span><strong>${fmtCompactTokens(mgrTokens)} · ${fmtCompactDuration(mgrSec)}</strong></div>
+              <div class="arch-insp-kv"><span>QA Turu</span><strong>×${qaRounds}</strong></div>
+            </div>
+            <div class="arch-insp-section">
+              <div class="arch-insp-label">${isEn ? 'ACCESS SCOPE' : 'ERİŞİM KAPSAMI'}</div>
+              <div class="arch-access-row">${mgrAccessList.map((x) => `<span class="arch-acc-chip">${esc(x)}</span>`).join('')}</div>
+            </div>
+            ${d?.goal ? `<div class="arch-insp-section"><div class="arch-insp-label">${isEn ? 'MISSION GOAL' : 'GÖREV HEDEFİ'}</div><div class="arch-goal-box">${esc(d.goal)}</div></div>` : ''}
+            ${d?.rationale ? `<div class="arch-insp-section"><div class="arch-insp-label">${isEn ? 'PLAN RATIONALE' : 'PLAN MANTIĞI'}</div><div class="arch-goal-box">${esc(d.rationale)}</div></div>` : ''}
+          `,
+          `
+            <button type="button" class="btn btn-secondary" id="_inspMgrEdit">⚙ Model Ayarla</button>
+            ${d ? `<button type="button" class="btn btn-primary" id="_inspMgrRun">▶ Ekibi Başlat</button>` : `<button type="button" class="btn btn-primary" id="_inspMgrPlan">✦ AI Planla</button>`}
+          `
+        );
+        if ($('_inspMgrEdit')) {
+          $('_inspMgrEdit').onclick = (ev) => {
+            if (state.draft?.manager?.temp_id) {
+              openEditMemberDrawer(state.draft.manager.temp_id);
+            } else {
+              closeDrawer();
+              openModelPicker('manager', $('managerPickerBtn') || ev.currentTarget);
+            }
+          };
+        }
+        if ($('_inspMgrRun')) $('_inspMgrRun').onclick = () => { closeDrawer(); startPlan(); };
+        if ($('_inspMgrPlan')) $('_inspMgrPlan').onclick = () => { closeDrawer(); $('btnPlanAI')?.click(); };
+        return;
+      }
 
-    const openMgrConfig = (ev) => {
-      ev.stopPropagation();
-      if (state.draft?.manager?.temp_id) {
-        openEditMemberDrawer(state.draft.manager.temp_id);
-      } else {
-        openModelPicker('manager', ev.currentTarget);
+      if (kind === 'advisor') {
+        openDrawer(
+          `👁 ${isEn ? 'Independent Advisor AI' : 'Bağımsız Danışman AI'}`,
+          `${obsShortModel} · ${effortLabel(obsEff || 'medium')} · ${isEn ? 'Outside Pipeline' : 'Sistem Dışı'}`,
+          `
+            <div class="arch-insp-section">
+              <div class="arch-insp-label">${isEn ? 'MODEL & STATUS' : 'MODEL & DURUM'}</div>
+              <div class="arch-insp-kv"><span>Model</span><strong>${esc(obsShortModel)} (${esc(effortLabel(obsEff || 'medium'))})</strong></div>
+              <div class="arch-insp-kv"><span>Hesap</span><strong>${esc(obsAcc?.label || obsAccId || '—')}</strong></div>
+              <div class="arch-insp-kv"><span>Durum</span><strong>${obsRunning ? '⚡ Yanıtlıyor…' : '● Hazır (Sistem Dışı)'}</strong></div>
+              <div class="arch-insp-kv"><span>Tüketim</span><strong>${fmtCompactTokens(obsTok)} · ${fmtCompactDuration(obsSec)} · ${(state.observerMessages || []).length} mesaj</strong></div>
+            </div>
+            <div class="arch-insp-section">
+              <div class="arch-insp-label">${isEn ? 'ACCESS SCOPE' : 'ERİŞİM KAPSAMI'}</div>
+              <div class="arch-access-row">
+                <span class="arch-acc-chip">👁 Salt-Okunur İzleme</span>
+                <span class="arch-acc-chip is-violet">◈ 2. Beyin</span>
+                <span class="arch-acc-chip">📁 Proje &amp; Akış Özeti</span>
+              </div>
+              <div class="arch-goal-box" style="margin-top:8px;">Ana görev akışının tamamen dışında çalışır; çalışan alt ekipleri bölmeden soru sorabilir, mimariyi ve çıktıları denetletebilirsin.</div>
+            </div>
+          `,
+          `
+            <button type="button" class="btn btn-secondary" id="_inspAdvEdit">⚙ Model Değiştir</button>
+            <button type="button" class="btn btn-primary" id="_inspAdvOpen">Danışmanı Aç →</button>
+          `
+        );
+        if ($('_inspAdvEdit')) {
+          $('_inspAdvEdit').onclick = () => {
+            closeDrawer();
+            $('observerPane').classList.remove('hidden');
+            $('btnToggleObserver')?.classList.add('active');
+            state.userToggledObserver = true;
+            setTimeout(() => openModelPicker('observer', $('observerPickerBtn') || $('observerPane')), 40);
+          };
+        }
+        if ($('_inspAdvOpen')) {
+          $('_inspAdvOpen').onclick = () => {
+            closeDrawer();
+            $('observerPane').classList.remove('hidden');
+            $('btnToggleObserver')?.classList.add('active');
+            state.userToggledObserver = true;
+            $('observerInput')?.focus();
+          };
+        }
+        return;
+      }
+
+      if (kind === 'specialist') {
+        const mem = members.find((x) => x.temp_id === memberId);
+        if (!mem) return;
+        const mAcc = accountById(mem.account_id);
+        const mRole = state.bootstrap?.role_titles?.[mem.role] || mem.role;
+        const mMod = prettyModelName(stripTierSuffix(mem.model || '').base || mem.model || 'Model');
+        const mTasks = tasks.filter((tk) => tk.member_id === mem.temp_id);
+        let mTok = 0;
+        let mIn = 0;
+        let mOut = 0;
+        let mSec = 0;
+        for (const tk of mTasks) {
+          const jn = jobNodeById[tk.id];
+          if (!jn) continue;
+          mTok += nodeTokens(jn);
+          mIn += Number(jn.usage?.input_tokens || 0);
+          mOut += Number(jn.usage?.output_tokens || 0);
+          mSec += nodeElapsed(jn);
+        }
+        const roleLow = String(mem.role || '').toLowerCase();
+        const accessTags = [
+          `📁 ${state.project || 'Proje'}`,
+          brainOn ? '◈ 2. Beyin' : '',
+          (roleLow.includes('dev') || roleLow.includes('qa') || roleLow.includes('sec')) && cmdOn ? '⚙ Komut İzni' : '',
+          (roleLow.includes('research') || webOn) ? '🌐 Web Okuma' : '',
+        ].filter(Boolean);
+        const skillTags = (mem.skills || []).map((s) => `<span class="arch-acc-chip is-violet">✦ ${esc(s)}</span>`).join('') || '<span class="muted-sm">Özel skill atanmadı</span>';
+        const tasksHtml = mTasks.length
+          ? mTasks
+              .map((tk) => {
+                const jn = jobNodeById[tk.id];
+                const tState = jn?.state || 'idle';
+                const tTok = nodeTokens(jn);
+                const tSec = nodeElapsed(jn);
+                const deps = (tk.depends_on || []).length ? `<span class="arch-dep-pill">← ${esc(tk.depends_on.join(', '))}</span>` : '<span class="arch-acc-chip">Paralel</span>';
+                return `
+                  <div class="arch-insp-task-card">
+                    <div class="arch-insp-task-head">
+                      <span class="mono" style="font-weight:700;color:#7dd3fc;">${esc(tk.id)}</span>
+                      ${deps}
+                      <span class="arch-task-telem" style="margin-left:auto;">${fmtCompactTokens(tTok)} · ${fmtCompactDuration(tSec)}</span>
+                      <button type="button" class="arch-micro-btn" data-insp-edit-task="${esc(tk.id)}" title="Görevi Düzenle">✎</button>
+                      <button type="button" class="arch-micro-btn is-del" data-insp-del-task="${esc(tk.id)}" title="Görevi Kaldır">✕</button>
+                    </div>
+                    <div class="arch-insp-task-body">${esc(tk.task)}</div>
+                    ${jn?.answer ? `<div class="arch-insp-task-ans">${esc(jn.answer.slice(0, 260))}${jn.answer.length > 260 ? '…' : ''}</div>` : ''}
+                    <div class="muted-sm" style="font-size:10.5px;">Durum: ${esc(tState)}</div>
+                  </div>`;
+              })
+              .join('')
+          : '<div class="muted-sm">Bu uzmana atanmış görev yok.</div>';
+
+        openDrawer(
+          `${mem.name} · ${mRole}`,
+          `${mMod} · ${effortLabel(mem.effort)} · ${mAcc?.label || mem.account_label || mem.account_id}`,
+          `
+            <div class="arch-insp-section">
+              <div class="arch-insp-label">MODEL &amp; TÜKETİM</div>
+              <div class="arch-insp-kv"><span>Model</span><strong>${esc(mMod)} (${esc(effortLabel(mem.effort))})</strong></div>
+              <div class="arch-insp-kv"><span>Hesap</span><strong>${esc(mAcc?.label || mem.account_label || mem.account_id)}</strong></div>
+              <div class="arch-insp-kv"><span>Token</span><strong>${fmtCompactTokens(mTok)}${mIn || mOut ? ` (G:${fmtCompactTokens(mIn)} · Ç:${fmtCompactTokens(mOut)})` : ''}</strong></div>
+              <div class="arch-insp-kv"><span>Süre</span><strong>${fmtCompactDuration(mSec)}</strong></div>
+            </div>
+            <div class="arch-insp-section">
+              <div class="arch-insp-label">ERİŞİMLER &amp; SKILL'LER</div>
+              <div class="arch-access-row">${accessTags.map((x) => `<span class="arch-acc-chip">${esc(x)}</span>`).join('')}</div>
+              <div class="arch-access-row" style="margin-top:6px;">${skillTags}</div>
+            </div>
+            <div class="arch-insp-section">
+              <div class="arch-insp-label" style="display:flex;justify-content:space-between;align-items:center;">
+                <span>ATANAN GÖREVLER (${mTasks.length})</span>
+                <button type="button" class="btn btn-xs btn-secondary" id="_inspAddTask">+ Görev Ekle</button>
+              </div>
+              <div class="arch-insp-tasks">${tasksHtml}</div>
+            </div>
+          `,
+          `
+            <button type="button" class="btn btn-danger" id="_inspDelSpec" style="margin-right:auto;">Uzmanı Kaldır</button>
+            <button type="button" class="btn btn-primary" id="_inspEditSpec">⚙ Model &amp; Skill Düzenle</button>
+          `
+        );
+        if ($('_inspEditSpec')) $('_inspEditSpec').onclick = () => openEditMemberDrawer(mem.temp_id);
+        if ($('_inspAddTask')) $('_inspAddTask').onclick = () => addDraftTask(mem.temp_id);
+        if ($('_inspDelSpec')) {
+          $('_inspDelSpec').onclick = async () => {
+            closeDrawer();
+            await removeDraftMember(mem.temp_id);
+          };
+        }
+        document.querySelectorAll('[data-insp-edit-task]').forEach((b) => {
+          b.onclick = () => openEditTaskDrawer(b.dataset.inspEditTask);
+        });
+        document.querySelectorAll('[data-insp-del-task]').forEach((b) => {
+          b.onclick = async () => {
+            await removeDraftTask(b.dataset.inspDelTask);
+            openArchNodeInspector('specialist', mem.temp_id);
+          };
+        });
       }
     };
-    if ($('_archMgrModelBtn')) $('_archMgrModelBtn').onclick = openMgrConfig;
-    if ($('_archMgrConfigBtn')) $('_archMgrConfigBtn').onclick = openMgrConfig;
 
-    const openAdvConfig = (ev) => {
-      ev.stopPropagation();
-      openModelPicker('observer', ev.currentTarget);
-    };
-    if ($('_archAdvModelBtn')) $('_archAdvModelBtn').onclick = openAdvConfig;
-    if ($('_archAdvConfigBtn')) $('_archAdvConfigBtn').onclick = openAdvConfig;
-    if ($('_archOpenObsBtn')) {
-      $('_archOpenObsBtn').onclick = () => {
-        $('observerPane').classList.remove('hidden');
-        $('btnToggleObserver')?.classList.add('active');
-        state.userToggledObserver = true;
-        $('observerInput')?.focus();
-      };
-    }
+    // Bind inline actions & click-to-inspect inside compact canvas
+    if ($('_archQuickPlanBtn')) $('_archQuickPlanBtn').onclick = () => $('btnPlanLocal')?.click();
+    if ($('_archAiPlanBtn')) $('_archAiPlanBtn').onclick = () => $('btnPlanAI')?.click();
+    if ($('_archAddSpecEmpty')) $('_archAddSpecEmpty').onclick = addDraftMember;
 
-    stage.querySelectorAll('[data-arch-edit]').forEach((b) => {
-      b.onclick = (ev) => {
-        ev.stopPropagation();
-        openEditMemberDrawer(b.dataset.archEdit);
-      };
-    });
     stage.querySelectorAll('[data-arch-del]').forEach((b) => {
       b.onclick = (ev) => {
         ev.stopPropagation();
         removeDraftMember(b.dataset.archDel);
       };
     });
-    stage.querySelectorAll('[data-add-task-for]').forEach((b) => {
-      b.onclick = (ev) => {
-        ev.stopPropagation();
-        addDraftTask(b.dataset.addTaskFor);
-      };
-    });
-    stage.querySelectorAll('[data-edit-task-btn]').forEach((b) => {
-      b.onclick = (ev) => {
-        ev.stopPropagation();
-        openEditTaskDrawer(b.dataset.editTaskBtn);
-      };
-    });
-    stage.querySelectorAll('[data-del-task-btn]').forEach((b) => {
-      b.onclick = (ev) => {
-        ev.stopPropagation();
-        removeDraftTask(b.dataset.delTaskBtn);
-      };
-    });
-    stage.querySelectorAll('[data-edit-task]').forEach((el) => {
-      el.onclick = (ev) => {
+    stage.querySelectorAll('[data-inspect-kind]').forEach((card) => {
+      card.onclick = (ev) => {
         if (ev.target.closest('button')) return;
-        openEditTaskDrawer(el.dataset.editTask);
+        openArchNodeInspector(card.dataset.inspectKind, card.dataset.inspectId || '');
       };
     });
 
@@ -9726,6 +9787,7 @@
       const hidden = $('explorerPane').classList.toggle('hidden');
       $('btnToggleExplorer').classList.toggle('active', !hidden);
       syncTopbarMoreStates();
+      if (state.officeSubTab === 'team') requestAnimationFrame(() => drawArchFlowWires());
     };
     $('btnToggleObserver').onclick = () => {
       if (window.innerWidth <= 768) {
@@ -9743,6 +9805,7 @@
       const hidden = $('observerPane').classList.toggle('hidden');
       $('btnToggleObserver').classList.toggle('active', !hidden);
       syncTopbarMoreStates();
+      if (state.officeSubTab === 'team') requestAnimationFrame(() => drawArchFlowWires());
     };
 
     const applyResponsiveSidebars = () => {

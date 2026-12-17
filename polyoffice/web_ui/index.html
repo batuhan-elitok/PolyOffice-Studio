@@ -319,6 +319,7 @@
                       <span id="planComplexityBadge" class="pill pill-sky hidden"></span>
                     </div>
                     <div class="section-actions">
+                      <button id="btnArchRunQuick" type="button" class="btn btn-sm btn-primary hidden">▶ Başlat</button>
                       <button id="btnAddMember" class="btn btn-sm btn-secondary" data-i18n="team.add_member">+ Uzman Ekle</button>
                       <button id="btnAddTask" class="btn btn-sm btn-secondary" data-i18n="team.add_task">+ Görev Ekle</button>
                       <button id="btnOpenPolicyQuick" class="btn btn-sm btn-ghost" data-i18n="team.policy">⚙ Kurallar</button>
@@ -492,8 +493,18 @@
                   <div id="composerSuggestPopover" class="composer-suggest-pop hidden" role="listbox" aria-label="Dosya ve Komut Önerileri"></div>
                   <textarea id="goalInput" class="composer-textarea dock-textarea" rows="2" spellcheck="false" autocomplete="off" data-ms-editor="false" placeholder="Mesajını yaz… (@dosya · /komut · Ctrl+K · link yapıştır · görsel/PDF/Word/PPTX/ses/video sürükle veya Ctrl+V)"></textarea>
                   <div class="composer-actions dock-actions">
-                    <button type="button" id="btnAttachFile" class="btn-attach-icon" title="Herhangi bir dosya ekle: Görsel, PDF, Word, PowerPoint, Excel, MP3/Ses, MP4/Video, ZIP veya kod (sürükle-bırak / Ctrl+V)" aria-label="Dosya, belge veya medya ekle">📎</button>
-                    <button type="button" id="btnVoiceInput" class="btn-attach-icon btn-voice-icon" title="Sesli Komut / Dikte (Mikrofon → Metin · 0 API maliyeti)" aria-label="Sesli girdi">🎙</button>
+                    <button type="button" id="btnAttachFile" class="btn-attach-icon" title="Belge, görsel, PDF, Word, PPTX, ses, video veya kod ekle (sürükle-bırak / Ctrl+V)" aria-label="Dosya, belge veya medya ekle">
+                      <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                        <path d="M10 3.8v8.6M6.5 7.3L10 3.8l3.5 3.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                        <path d="M4 13.4v1.6A1.5 1.5 0 005.5 16.5h9a1.5 1.5 0 001.5-1.5v-1.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                      </svg>
+                    </button>
+                    <button type="button" id="btnVoiceInput" class="btn-attach-icon btn-voice-icon" title="Sesli Komut / Dikte (Mikrofon → Metin · 0 API maliyeti)" aria-label="Sesli girdi">
+                      <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                        <rect x="7" y="2.8" width="6" height="9.2" rx="3" stroke="currentColor" stroke-width="1.75"/>
+                        <path d="M4.5 9.8a5.5 5.5 0 0011 0M10 15.3v2.4M7.2 17.7h5.6" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+                      </svg>
+                    </button>
                     <button id="btnPlanLocal" class="btn btn-sm btn-ghost team-only-ctrl" data-i18n="composer.quick_plan">Hızlı Plan</button>
                     <button id="btnPlanAI" class="btn btn-sm btn-secondary team-only-ctrl">
                       <span class="spark-icon">✦</span> <span data-i18n="composer.ai_plan">AI Planla</span>

@@ -279,7 +279,7 @@ class DesktopWindowController:
             tbuf = ctypes.create_unicode_buffer(tlen + 1)
             user32.GetWindowTextW(hwnd, tbuf, tlen + 1)
             title = tbuf.value.strip()
-            if not title.lower().startswith(prefix):
+            if prefix not in title.lower():
                 return True
             cbuf = ctypes.create_unicode_buffer(128)
             user32.GetClassNameW(hwnd, cbuf, 128)
@@ -353,8 +353,12 @@ class DesktopWindowController:
     def _attach_loop(self, timeout_s: float) -> None:
         deadline = time.monotonic() + timeout_s
         while not self._stop.is_set() and time.monotonic() < deadline:
-            if self.proc is not None and self.proc.poll() is not None:
-                return
+            # Note: On Windows, Chrome/Edge --app launcher processes often hand off to a sibling
+            # browser process and exit with code 0 before the window appears — only abort on non-zero failure.
+            if self.proc is not None:
+                rc = self.proc.poll()
+                if rc is not None and rc != 0:
+                    return
             try:
                 hwnd = self._find_app_hwnd()
             except Exception:

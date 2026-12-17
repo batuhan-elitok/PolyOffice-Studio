@@ -117,6 +117,17 @@ class TestV2290Upgrades(unittest.TestCase):
         self.assertNotIn('id="archViewToggle"', html)
         self.assertNotIn('id="archCardsView"', html)
         self.assertIn('id="archFlowCanvas"', html)
+        self.assertIn('id="btnArchRunQuick"', html)
+
+        # Crisp SVG upload & microphone buttons (no blurry system emojis) + no textarea resize grip
+        attach_slice = html[html.index('id="btnAttachFile"'):html.index('id="btnAttachFile"') + 500]
+        voice_slice = html[html.index('id="btnVoiceInput"'):html.index('id="btnVoiceInput"') + 500]
+        self.assertIn("<svg", attach_slice)
+        self.assertNotIn("📎", attach_slice)
+        self.assertIn("<svg", voice_slice)
+        self.assertNotIn("🎙", voice_slice)
+        css = (ui_dir / "styles.css").read_text(encoding="utf-8")
+        self.assertIn("resize: none !important;", css)
 
 
 if __name__ == "__main__":
