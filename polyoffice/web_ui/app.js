@@ -2723,19 +2723,11 @@
       const marker = isFlow ? 'url(#archArrowActive)' : (e.side === 'right' ? 'url(#archArrowSky)' : 'url(#archArrowMuted)');
       const strokeCol = isFlow ? '#34d399' : (e.color || '#38bdf8');
       paths.push(
-        `<path class="${cls}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" d="${dStr}" stroke="${esc(strokeCol)}" marker-end="${marker}" ${isFlow ? 'filter="url(#archWireGlow)"' : ''} />`
+        `<path class="${cls}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" d="${dStr}" stroke="${esc(strokeCol)}" marker-end="${marker}" ${isFlow ? 'filter="url(#archWireGlow)"' : ''}>${e.label ? `<title>${esc(e.label)}</title>` : ''}</path>`
       );
       if (isFlow) {
         paths.push(
           `<path class="arch-wire-pulse" data-from="${esc(e.from)}" data-to="${esc(e.to)}" d="${dStr}" stroke="#a7f3d0" />`
-        );
-      }
-      if (labelPos && e.label) {
-        paths.push(
-          `<g class="arch-wire-tag-g" transform="translate(${labelPos.x.toFixed(1)}, ${labelPos.y.toFixed(1)})">
-             <rect x="-24" y="-9" width="48" height="18" rx="9" class="arch-wire-tag-bg ${isFlow ? 'is-flowing' : ''}" />
-             <text x="0" y="3.5" text-anchor="middle" class="arch-wire-tag-txt">${esc(e.label)}</text>
-           </g>`
         );
       }
     }
@@ -2900,7 +2892,7 @@
 
             const firstTask = mTasks[0];
             const jobSummary = firstTask
-              ? `${firstTask.id} · ${firstTask.task}${mTasks.length > 1 ? ` (+${mTasks.length - 1})` : ''}`
+              ? `${firstTask.task}${mTasks.length > 1 ? ` (+${mTasks.length - 1})` : ''}`
               : (m.name || roleTitle);
 
             return `
@@ -9811,9 +9803,10 @@
     const applyResponsiveSidebars = () => {
       const w = window.innerWidth;
       if (!state.userToggledObserver) {
-        // Keep right Advisor panel collapsed by default for clean ChatGPT / Antigravity focus
-        $('observerPane').classList.add('hidden');
-        $('btnToggleObserver').classList.remove('active');
+        // Keep right Advisor panel open by default on desktop (>= 1040px)
+        const hideObs = w < 1040;
+        $('observerPane').classList.toggle('hidden', hideObs);
+        $('btnToggleObserver').classList.toggle('active', !hideObs);
       }
       if (!state.userToggledExplorer) {
         const hideExp = w < 900;

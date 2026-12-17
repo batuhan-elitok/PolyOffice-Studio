@@ -65,10 +65,10 @@
               <span class="tmm-lbl">Sol Panel</span>
               <span class="tmm-state" id="tmmExplorerState">Açık</span>
             </button>
-            <button type="button" id="btnToggleObserver" class="tmm-item" role="menuitem" title="Sağ Danışman Panelini Aç/Kapat" data-i18n-title="topbar.toggle_obs" aria-label="Danışman Paneli">
+            <button type="button" id="btnToggleObserver" class="tmm-item active" role="menuitem" title="Sağ Danışman Panelini Aç/Kapat" data-i18n-title="topbar.toggle_obs" aria-label="Danışman Paneli">
               <span class="tmm-ico"><svg viewBox="0 0 18 18" fill="none"><rect x="2" y="3" width="14" height="12" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M11.5 3v12" stroke="currentColor" stroke-width="1.4"/></svg></span>
               <span class="tmm-lbl">Danışman Paneli</span>
-              <span class="tmm-state" id="tmmObserverState">Kapalı</span>
+              <span class="tmm-state" id="tmmObserverState">Açık</span>
             </button>
 
             <div class="tmm-divider"></div>
@@ -932,8 +932,8 @@
         <div id="toastHost" class="toast-host" aria-live="polite"></div>
       </main>
 
-      <!-- COLLAPSIBLE RIGHT OBSERVER (DANIŞMAN) PANEL (Hidden by default for clean ChatGPT/Antigravity layout) -->
-      <aside id="observerPane" class="sidebar-right hidden">
+      <!-- COLLAPSIBLE RIGHT OBSERVER (DANIŞMAN) PANEL (Open by default on desktop) -->
+      <aside id="observerPane" class="sidebar-right">
         <div class="pane-header">
           <div class="obs-title-wrap">
             <span class="obs-dot"></span>

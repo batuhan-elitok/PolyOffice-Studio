@@ -5222,7 +5222,12 @@ class StudioBackend:
                     use_brain=True,
                 )
             shortcut = command_context(draft.goal, self.brain if use_brain else None)
-            ref_pieces = [p for p in (shortcut, brain_block, mem_block, mention_block, effective_draft_ref) if p]
+            team_brain_learn_hint = (
+                build_brain_learn_instruction("tr")
+                if (team_allow_brain_write and team_tok["mode"] != "limit")
+                else ""
+            )
+            ref_pieces = [p for p in (shortcut, brain_block, mem_block, mention_block, effective_draft_ref, team_brain_learn_hint) if p]
             combined_ref = "\n\n".join(ref_pieces)
 
             ref_cap = (
@@ -5636,6 +5641,22 @@ class StudioBackend:
                 if linked_chat_id:
                     try:
                         reply_text, mod, eff, acc_id, acc_label, usage = self._extract_job_primary_reply(detail)
+                        clean_team_reply, team_learned_items = extract_brain_learn_blocks(reply_text)
+                        if team_learned_items:
+                            team_goal = str(detail.get("goal") or "")
+                            team_proj = str(detail.get("project") or "")
+                            cfg_use_brain = True if not isinstance(team_tool_cfg, dict) else bool(team_tool_cfg.get("use_brain", True))
+                            cfg_allow_write = cfg_use_brain and (True if not isinstance(team_tool_cfg, dict) else bool(team_tool_cfg.get("allow_brain_write", True)))
+                            if cfg_allow_write and not should_bypass_brain(team_goal) and not should_skip_brain_save(team_goal):
+                                self._apply_distilled_brain_learnings(
+                                    team_learned_items,
+                                    user_prompt=team_goal,
+                                    project=team_proj,
+                                    model=mod,
+                                    chat_id=linked_chat_id,
+                                    allow_write=True,
+                                )
+                        reply_text = clean_team_reply
                         self.memory.update_message_by_job(
                             job_id,
                             content=reply_text,

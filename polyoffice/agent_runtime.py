@@ -813,11 +813,11 @@ class AgentToolRegistry:
                     f"Enabled MCP Servers: {srv_summ}\n"
                 )
             brain_lines = (
-                '21. `brain_search` — args: `{"query":"<query or empty for roadmap>"}` — Search active Second Brain notes (or pass `""` for Roadmap index).\n'
-                '22. `brain_read` — args: `{"slug":"<note-slug>"}` — Read full Second Brain note (treat preferences as direction, not rigid bans).\n'
+                '21. `brain_search` — args: `{"query":"<query or empty for roadmap>"}` — Search active Second Brain notes, prior domain revision rules (`revision-rule`), and reusable asset blueprints (`reusable-asset`) BEFORE building from scratch so you can reuse existing items/modules and honor prior revisions.\n'
+                '22. `brain_read` — args: `{"slug":"<note-slug>"}` — Read full Second Brain note (treat preferences as direction, not rigid bans; reuse existing `source_path` files when helpful to save tokens).\n'
                 + (
-                    '23. `brain_capture` — args: `{"user_message":"<clean distilled 1-sentence preference/decision (<=300 bytes, never raw slang)>","scope":"global|project"}` — Proactively record a concise, distilled durable user preference or verified project decision.\n'
-                    '24. `brain_save` — args: `{"title":"<title>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<cue>","tags":["tag"]}` — Save a structured multi-point note to Second Brain (never store secrets or raw chat logs).\n\n'
+                    '23. `brain_capture` — args: `{"user_message":"<clean distilled 1-sentence preference/revision rule (<=300 bytes, never raw slang)>","scope":"global|project"}` — Record a durable user preference, recurring revision directive, or project decision.\n'
+                    '24. `brain_save` — args: `{"title":"<title>","content":"<markdown incl. source_path & reuse steps>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<cue>","tags":["reusable-asset","domain"]}` — Save a reusable item/prefab/script/module blueprint (`para:"resources"`, `scope:"global"`) or domain revision guide (`para:"areas"`, `scope:"global"`) so future projects reuse it with minimal tokens.\n\n'
                     if eff_brain_write
                     else "(Saving new Second Brain notes is DISABLED for this task — read-only memory access only; do not attempt to save.)\n\n"
                 )
@@ -909,11 +909,11 @@ class AgentToolRegistry:
                 f"Aktif MCP Sunucuları: {srv_summ_tr}\n"
             )
         brain_lines_tr = (
-            '21. `brain_search` — args: `{"query":"<sorgu veya yol haritası için boş>"}` — Aktif 2. Beyin notlarında ara (boş sorgu Yol Haritası indeksini döndürür).\n'
+            '21. `brain_search` — args: `{"query":"<sorgu veya yol haritası için boş>"}` — Yeni bir item/modül/script yazmadan ÖNCE 2. Beyin\'deki eski alan revize kurallarını (`revision-rule`) ve yeniden kullanılabilir varlıkları (`reusable-asset`) tara; varsa mevcut dosyayı (`source_path`) çekip uyarlayarak token tasarrufu sağla.\n'
             '22. `brain_read` — args: `{"slug":"<not-slug>"}` — 2. Beyin notunun tam içeriğini oku.\n'
             + (
-                '23. `brain_capture` — args: `{"user_message":"<ham sohbeti kopyalamadan 3. şahıs/kural diliyle damıtılmış tek kısa cümle (<=300 bayt)>","scope":"global|project"}` — Kalıcı kullanıcı tercihini veya doğrulanmış proje kararını temiz, damıtılmış şekilde 2. Beyin\'e kaydet.\n'
-                '24. `brain_save` — args: `{"title":"<başlık>","content":"<markdown>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<ipucu>","tags":["etiket"]}` — Yapılandırılmış kalıcı 2. Beyin notu oluştur (şifre/token/ham sohbet yazma).\n\n'
+                '23. `brain_capture` — args: `{"user_message":"<ham sohbeti kopyalamadan 3. şahıs/kural diliyle damıtılmış tek kısa cümle (<=300 bayt)>","scope":"global|project"}` — Kalıcı kullanıcı tercihini, tekrarlayan revize kuralını veya doğrulanmış proje kararını 2. Beyin\'e kaydet.\n'
+                '24. `brain_save` — args: `{"title":"<başlık>","content":"<markdown + kaynak dosya yolu ve yeniden kullanım özeti>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<ipucu>","tags":["reusable-asset","alan"]}` — Yeniden kullanılabilir bir item/prefab/script/modül oluşturduğunda (`para:"resources"`, `scope:"global"`) veya alan revize rehberi güncellediğinde (`para:"areas"`, `scope:"global"`) 2. Beyin\'e kaydet.\n\n'
                 if eff_brain_write
                 else "(Bu görevde kullanıcı 2. Beyin'e YAZMAYI kapattı — yalnızca okuma izni var; yeni hafıza kaydı oluşturma.)\n\n"
             )

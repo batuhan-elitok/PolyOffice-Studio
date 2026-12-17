@@ -1343,26 +1343,36 @@ _BRAIN_LEARN_SECRET_RE = re.compile(
 
 
 def build_brain_learn_instruction(lang: str = "tr") -> str:
-    """Short, Codex/Antigravity-grade semantic Second Brain distillation prompt (0 extra API calls)."""
+    """Short, Codex/Antigravity-grade semantic Second Brain distillation prompt (0 extra API calls).
+
+    Captures durable preferences, cross-project domain revision rules (e.g. DST/Unity/UI polish),
+    and reusable asset/item blueprints with exact source paths for zero-rework reuse.
+    """
     if str(lang or "").strip().lower().startswith("en"):
         return (
-            " [Second Brain Auto-Learning (Optional)]: ONLY if the user clearly shared a durable preference, "
-            "profile fact, design/style feedback, or verified project decision (NOT temporary tasks/questions, "
+            " [Second Brain Auto-Learning (Optional)]: ONLY if the user shared a durable preference, profile fact, "
+            "recurring revision/style directive (`revision_rule`, global by domain so future projects inherit it), "
+            "verified project decision, OR you created a reusable item/prefab/script/module (`reusable_asset` with "
+            "`source_path` and reuse summary so future chats reuse it without rebuilding — NOT temporary questions, "
             "and NEVER if they asked not to save), append at the VERY END of your reply a hidden JSON block: "
-            f'{BRAIN_LEARN_START}[{{"scope":"global|project","kind":"preference|taste|decision|knowledge|note",'
-            '"title":"Short title (only for note)","content":"Clean distilled 1-sentence rule/fact in third person '
-            '(never copy raw chat slang; <=300 bytes)","para":"areas|projects|resources","tags":["tag"],'
-            f'"use_when":"when to apply"}}]{BRAIN_LEARN_END}. '
+            f'{BRAIN_LEARN_START}[{{"scope":"global|project","kind":"preference|taste|decision|revision_rule|reusable_asset|knowledge|note",'
+            '"domain":"optional domain e.g. dst|unity|verilog|ui","title":"Short title (for note/reusable_asset/revision_rule)",'
+            '"source_path":"optional file path (for reusable_asset)","content":"Clean distilled 1-2 sentence rule/blueprint '
+            'in third person (never raw chat slang; <=380 bytes)","para":"areas|projects|resources","tags":["tag"],'
+            f'"use_when":"when to recall"}}]{BRAIN_LEARN_END}. '
             "If nothing is durably worth remembering, omit this block completely. NEVER store passwords, tokens, or API keys."
         )
     return (
-        " [Otomatik 2. Beyin (Opsiyonel)]: YALNIZCA kullanıcı bu mesajda kalıcı bir kişisel tercih, profil bilgisi, "
-        "tasarım/üslup geri bildirimi veya doğrulanmış proje kararı verdiyse (geçici soru/görev değilse ve 'kaydetme' demediyse), "
-        "yanıtının EN SONUNA kullanıcıya görünmeyen şu gizli JSON bloğunu ekle: "
-        f'{BRAIN_LEARN_START}[{{"scope":"global|project","kind":"preference|taste|decision|knowledge|note",'
-        '"title":"Kısa başlık (yalnızca note için)","content":"Ham sohbet cümlesini kopyalamadan 3. şahıs veya net kural diliyle '
-        'damıtılmış tek kısa cümle (<=300 bayt)","para":"areas|projects|resources","tags":["etiket"],'
-        f'"use_when":"ne zaman açılır"}}]{BRAIN_LEARN_END}. '
+        " [Otomatik 2. Beyin (Opsiyonel)]: YALNIZCA kullanıcı kalıcı bir tercih, profil bilgisi, doğrulanmış proje kararı, "
+        "tekrarlayan alan/tasarım revizesi (`revision_rule`, alan etiketli global kural — yarın yeni projede aynı revizeyi "
+        "baştan istememesi için) verdiyse VEYA başka projelerde tekrar kullanılabilecek bir item/prefab/script/modül "
+        "ürettiysen (`reusable_asset`, kaynak dosya yolu `source_path` ve yeniden kullanım özetiyle — token tasarrufu için; "
+        "geçici soru değilse ve 'kaydetme' demediyse), yanıtının EN SONUNA kullanıcıya görünmeyen şu gizli JSON bloğunu ekle: "
+        f'{BRAIN_LEARN_START}[{{"scope":"global|project","kind":"preference|taste|decision|revision_rule|reusable_asset|knowledge|note",'
+        '"domain":"opsiyonel alan ör. dst|unity|verilog|ui","title":"Kısa başlık (note/reusable_asset/revision_rule için)",'
+        '"source_path":"opsiyonel dosya yolu (reusable_asset için)","content":"Ham sohbeti kopyalamadan net 3. şahıs kural/varlık özeti '
+        '(<=380 bayt)","para":"areas|projects|resources","tags":["etiket"],'
+        f'"use_when":"ne zaman hatırlanır"}}]{BRAIN_LEARN_END}. '
         "Kaydedilecek kalıcı bir şey yoksa bu bloğu HİÇ ekleme. Şifre, API anahtarı veya token ASLA yazma."
     )
 
@@ -3841,6 +3851,97 @@ class SecondBrain:
             "abstained": False,
         }
 
+    def record_reusable_asset(
+        self,
+        *,
+        title: str,
+        summary: str,
+        source_path: str = "",
+        source_project: str = "",
+        domain: str = "",
+        tags: list[str] | None = None,
+        use_when: str = "",
+        snippet: str = "",
+        model: str = "",
+        chat_id: str = "",
+    ) -> tuple[dict, bool]:
+        """Catalog a reusable item/prefab/script/module globally in `resources` for cross-project reuse.
+
+        Returns `(note_dict, created_bool)`. Deduplicates cleanly by slug when an existing asset is refined.
+        """
+        clean_title = re.sub(r"\s+", " ", str(title or "").strip())[:MAX_NOTE_TITLE_LEN]
+        clean_summary = re.sub(r"\s+", " ", str(summary or "").strip())
+        clean_path = str(source_path or "").strip()[:260]
+        clean_proj = str(source_project or "").strip()[:80]
+        clean_domain = re.sub(r"[^a-zA-Z0-9ÇĞİÖŞÜçğıöşü_ -]", "", str(domain or "").strip())[:40]
+        clean_snippet = str(snippet or "").strip()[:1200]
+        if not clean_title or len(clean_summary) < 10:
+            raise ValueError("Yeniden kullanılabilir varlık için başlık ve özet gerekli.")
+        for field in (clean_title, clean_summary, clean_path, clean_snippet, use_when):
+            if field:
+                reject_credentials(field)
+                if _BRAIN_LEARN_SECRET_RE.search(field):
+                    raise ValueError("Hassas bilgi içeren içerik 2. Beyin'e kaydedilemez.")
+
+        tag_list = ["reusable-asset"]
+        if clean_domain:
+            tag_list.append(make_slug(clean_domain) or clean_domain.lower())
+        for t in (tags or []):
+            ts = str(t).strip()[:MAX_TAG_LEN]
+            if ts and ts not in tag_list:
+                tag_list.append(ts)
+        tag_list = tag_list[:MAX_TAGS_PER_NOTE]
+
+        eff_use_when = str(use_when or "").strip()[:MAX_USE_WHEN_LEN] or (
+            f"{clean_domain} veya benzer projelerde {clean_title} tekrar gerektiğinde"
+            if clean_domain
+            else f"Benzer projelerde {clean_title} yeniden kullanılırken"
+        )
+
+        lines = [f"- **Özet & Yeniden Kullanım:** {clean_summary}"]
+        if clean_domain:
+            lines.append(f"- **Alan / Domain:** {clean_domain}")
+        if clean_proj or clean_path:
+            loc = " · ".join(p for p in (clean_proj, f"`{clean_path}`" if clean_path else "") if p)
+            lines.append(f"- **Kaynak Dosya:** {loc}")
+        if clean_snippet:
+            lines.append(f"\n```\n{clean_snippet}\n```")
+        body = "\n".join(lines)
+
+        slug_cand = make_slug(clean_title)
+        existing = None
+        try:
+            existing = self.get_note(slug_cand, project=None, model_visible_only=True)
+        except Exception:
+            existing = None
+
+        if existing and existing.get("scope") == "global" and existing.get("para") == "resources":
+            cur_body = existing.get("content") or ""
+            if fold_tr(clean_summary) not in fold_tr(cur_body):
+                merged_body = cur_body.rstrip() + "\n" + body
+            else:
+                merged_body = cur_body
+            upd = self.update_note(
+                existing["id"],
+                content=merged_body,
+                tags=list(dict.fromkeys([*(existing.get("tags") or []), *tag_list]))[:MAX_TAGS_PER_NOTE],
+                use_when=eff_use_when or existing.get("use_when") or "",
+            )
+            return upd, False
+
+        created = self.create_note(
+            title=clean_title,
+            content=body,
+            para="resources",
+            scope="global",
+            project="",
+            tags=tag_list,
+            use_when=eff_use_when,
+            source_model=model,
+            source_chat_id=chat_id,
+        )
+        return created, True
+
     def apply_distilled_learnings(
         self,
         items: list[dict],
@@ -3861,14 +3962,19 @@ class SecondBrain:
         touched: list[dict] = []
         proj_clean = str(project or "").strip()
 
-        for raw_item in items[:4]:
+        for raw_item in items[:6]:
             if not isinstance(raw_item, dict):
                 continue
             content = re.sub(r"\s+", " ", str(raw_item.get("content") or "").strip())
             title = str(raw_item.get("title") or "").strip()[:MAX_NOTE_TITLE_LEN]
             use_when = str(raw_item.get("use_when") or "").strip()[:MAX_USE_WHEN_LEN]
+            domain = str(raw_item.get("domain") or "").strip()[:40]
+            source_path = str(raw_item.get("source_path") or "").strip()[:260]
+            snippet = str(raw_item.get("snippet") or "").strip()[:1200]
             kind = str(raw_item.get("kind") or "preference").strip().lower()
             scope_raw = str(raw_item.get("scope") or "").strip().lower()
+            if kind in ("reusable_asset", "revision_rule") and not scope_raw:
+                scope_raw = "global"
             eff_scope = "global" if scope_raw == "global" else ("project" if (scope_raw == "project" and proj_clean) else ("project" if proj_clean else "global"))
             eff_proj = proj_clean if eff_scope == "project" else ""
             raw_tags = raw_item.get("tags") if isinstance(raw_item.get("tags"), list) else []
@@ -3884,9 +3990,73 @@ class SecondBrain:
                     reject_credentials(title)
                 if use_when:
                     reject_credentials(use_when)
+                if source_path:
+                    reject_credentials(source_path)
             except ValueError:
                 continue
             if _BRAIN_LEARN_SECRET_RE.search(content) or (title and _BRAIN_LEARN_SECRET_RE.search(title)):
+                continue
+
+            if kind == "reusable_asset":
+                asset_title = title or (Path(source_path).name if source_path else content[:54])
+                try:
+                    note_obj, was_created = self.record_reusable_asset(
+                        title=asset_title,
+                        summary=content,
+                        source_path=source_path,
+                        source_project=proj_clean,
+                        domain=domain,
+                        tags=tags,
+                        use_when=use_when,
+                        snippet=snippet,
+                        model=model,
+                        chat_id=chat_id,
+                    )
+                    if was_created:
+                        captured += 1
+                    else:
+                        updated += 1
+                    touched.append({"id": note_obj["id"], "slug": note_obj["slug"], "title": note_obj["title"], "scope": note_obj["scope"], "kind": "reusable_asset"})
+                except ValueError:
+                    pass
+                continue
+
+            if kind == "revision_rule":
+                dom_clean = domain or (tags[0] if tags else "")
+                hub_title = title or (f"{dom_clean.upper() if len(dom_clean) <= 4 else dom_clean.title()} Revize & Kalite Kuralları" if dom_clean else "Genel Revize & Kalite Kuralları")
+                rev_tags = list(dict.fromkeys(["revision-rule", *([make_slug(dom_clean)] if dom_clean else []), *tags]))[:MAX_TAGS_PER_NOTE]
+                eff_use_when = use_when or (f"{dom_clean} alanında yeni iş veya revize yaparken" if dom_clean else "Yeni proje veya revize üretirken")
+                slug_cand = make_slug(hub_title)
+                existing = None
+                try:
+                    existing = self.get_note(slug_cand, project=eff_proj or None, model_visible_only=True)
+                except Exception:
+                    existing = None
+                if existing and existing.get("scope") == eff_scope and (existing.get("project") or "") == eff_proj:
+                    if fold_tr(content) not in fold_tr(existing.get("content") or ""):
+                        merged_body = (existing.get("content") or "").rstrip() + f"\n- {content}"
+                        upd = self.update_note(
+                            existing["id"],
+                            content=merged_body,
+                            tags=list(dict.fromkeys([*(existing.get("tags") or []), *rev_tags]))[:MAX_TAGS_PER_NOTE],
+                            use_when=eff_use_when or existing.get("use_when") or "",
+                        )
+                        updated += 1
+                        touched.append({"id": upd["id"], "slug": upd["slug"], "title": upd["title"], "scope": upd["scope"], "kind": "revision_rule"})
+                else:
+                    created = self.create_note(
+                        title=hub_title,
+                        content=f"- {content}",
+                        para="areas",
+                        scope=eff_scope,
+                        project=eff_proj,
+                        tags=rev_tags,
+                        use_when=eff_use_when,
+                        source_model=model,
+                        source_chat_id=chat_id,
+                    )
+                    captured += 1
+                    touched.append({"id": created["id"], "slug": created["slug"], "title": created["title"], "scope": created["scope"], "kind": "revision_rule"})
                 continue
 
             if kind == "note" and title:
