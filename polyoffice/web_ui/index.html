@@ -93,6 +93,10 @@
               <span class="remote-pill-dot"></span>
               <span class="tmm-lbl" id="remoteBtnText">📱 Telefon</span>
             </button>
+            <button type="button" id="btnCompareModels" class="tmm-item" role="menuitem" title="Aynı soruyu 2 farklı yapay zeka modelinde yan yana karşılaştır">
+              <span class="tmm-ico">⚖</span>
+              <span class="tmm-lbl">Modelleri Karşılaştır</span>
+            </button>
             <button type="button" id="quotaMiniBtn" class="tmm-item hidden" role="menuitem" title="Canlı Kota Detayları">
               <span class="quota-mini-dot"></span>
               <span class="tmm-lbl" id="quotaMiniText">Kota</span>
@@ -117,6 +121,19 @@
               <span class="tmm-lbl">Yardım &amp; Kısayollar</span>
             </button>
           </div>
+        </div>
+
+        <!-- Soft Frameless Window Controls (shown only when running in borderless desktop shell) -->
+        <div id="windowControls" class="win-controls hidden" aria-label="Pencere Kontrolleri">
+          <button type="button" id="btnWinMin" class="win-ctrl-btn" title="Küçült" aria-label="Küçült">
+            <svg viewBox="0 0 12 12" fill="none"><path d="M2 6h8" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+          </button>
+          <button type="button" id="btnWinMax" class="win-ctrl-btn" title="Ekranı Kapla / Geri Yükle" aria-label="Ekranı Kapla">
+            <svg viewBox="0 0 12 12" fill="none"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.2" stroke="currentColor" stroke-width="1.2"/></svg>
+          </button>
+          <button type="button" id="btnWinClose" class="win-ctrl-btn is-close" title="Kapat" aria-label="Kapat">
+            <svg viewBox="0 0 12 12" fill="none"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+          </button>
         </div>
       </div>
     </header>
@@ -233,28 +250,11 @@
                     <button type="button" class="seg-btn" data-osub="team"><span data-i18n="office.tab_team">🧩 Ekip &amp; Mimari</span> <span id="teamTabBadge" class="inline-count hidden">0</span></button>
                   </div>
                 </div>
-                <div class="chat-ws-head-right">
-                  <button type="button" id="btnCompareModels" class="btn-collapse-pill" title="Aynı soruyu 2 farklı yapay zeka modelinde yan yana karşılaştır">
-                    <span>⚖</span>
-                    <span class="collapse-lbl">Karşılaştır</span>
-                  </button>
-                  <button type="button" id="btnOpenBrainQuick" class="brain-pill-btn" title="Uygulama geneli 2. Beyin kasasını aç">
-                    <span>◈</span>
-                    <span id="brainPillLabel">2. Beyin (0)</span>
-                  </button>
-                  <button type="button" id="btnToggleHeaderMeta" class="btn-collapse-pill" aria-expanded="false" title="Sağlayıcı, Model, Skill ve Hafıza özetini aç/kapat">
-                    <span>ⓘ</span>
-                    <span class="collapse-lbl" data-i18n="ui.status_btn">Durum</span>
-                    <span class="collapse-caret">▾</span>
-                  </button>
-                </div>
               </div>
-              <div id="chatHeaderMetaTray" class="chat-header-meta-tray hidden">
-                <button type="button" id="btnOpenMemoryQuick" class="memory-pill-btn" title="Proje ortak hafızasını aç">
-                  <span>🧠</span>
-                  <span id="memoryPillLabel">Hafıza (0)</span>
-                </button>
-                <div class="hero-chips" id="plannerQuickStats"></div>
+              <div id="chatHeaderMetaTray" class="hidden" aria-hidden="true">
+                <span id="brainPillLabel"></span>
+                <span id="memoryPillLabel"></span>
+                <div id="plannerQuickStats"></div>
               </div>
             </div>
 
@@ -308,21 +308,17 @@
               </div>
             </div>
 
-            <!-- SUB-VIEW 2: MODERN NODE-AND-WIRE ARCHITECTURE CANVAS + EDITABLE TEAM/DAG -->
+            <!-- SUB-VIEW 2: UNIFIED LIVE INTERACTIVE TEAM & ARCHITECTURE CANVAS -->
             <div id="officeSub-team" class="chat-ws-scroll hidden">
               <div class="chat-ws-inner arch-wide-inner">
                 <div id="teamArchitectureWrap" class="arch-wrap">
                   <div class="arch-toolbar">
                     <div class="section-title-row">
-                      <h2 data-i18n="team.title">Ekip, Model &amp; Skill Mimarisi</h2>
-                      <span id="planSourceBadge" class="pill pill-muted">Plan bekleniyor</span>
+                      <h2 data-i18n="team.title">Ekip, Model &amp; Mimari</h2>
+                      <span id="planSourceBadge" class="pill pill-muted">Canlı Mimari</span>
                       <span id="planComplexityBadge" class="pill pill-sky hidden"></span>
                     </div>
                     <div class="section-actions">
-                      <div class="seg-toggle seg-sm" id="archViewToggle" role="tablist" aria-label="Mimari Görünüm">
-                        <button type="button" class="seg-btn active" data-archview="graph">✦ Akış Grafiği</button>
-                        <button type="button" class="seg-btn" data-archview="cards">⊞ Kart Editörü</button>
-                      </div>
                       <button id="btnAddMember" class="btn btn-sm btn-secondary" data-i18n="team.add_member">+ Uzman Ekle</button>
                       <button id="btnAddTask" class="btn btn-sm btn-secondary" data-i18n="team.add_task">+ Görev Ekle</button>
                       <button id="btnOpenPolicyQuick" class="btn btn-sm btn-ghost" data-i18n="team.policy">⚙ Kurallar</button>
@@ -333,37 +329,8 @@
 
                   <div id="planRationale" class="rationale-box hidden"></div>
 
-                  <!-- INTERACTIVE NODE-AND-WIRE FLOW ARCHITECTURE CANVAS -->
+                  <!-- UNIFIED INTERACTIVE MANAGER -> SUB-TEAMS (+ RIGHT DEPENDENCY ARROWS) | DETACHED ADVISOR CANVAS -->
                   <div id="archFlowCanvas" class="arch-stage"></div>
-
-                  <!-- CLASSIC DETAILED CARD & WAVE EDITOR (1-click toggle) -->
-                  <div id="archCardsView" class="arch-cards-view hidden">
-                    <div class="section-block">
-                      <div id="teamEmptyState" class="empty-blueprint">
-                        <div class="empty-icon">◈</div>
-                        <div class="empty-title">Bu sohbet için henüz ekip planı oluşturulmadı</div>
-                        <div class="empty-desc">Aşağıya görevini yazıp <strong>✦ AI Planla</strong> veya <strong>Hızlı Plan</strong> seç. Yönetici tüm kurulu modeller ve onaylı Skill'ler arasından bu sohbete özel paralel ekibi kurar; sonrasında her kartı tek tıkla manuel düzenleyebilirsin.</div>
-                      </div>
-
-                      <div id="teamBlueprint" class="team-blueprint hidden">
-                        <div id="managerCardSlot" class="manager-tier"></div>
-                        <div class="blueprint-connector" aria-hidden="true"><span></span></div>
-                        <div id="specialistGrid" class="specialist-grid"></div>
-                      </div>
-                    </div>
-
-                    <div class="section-block">
-                      <div class="section-head">
-                        <div class="section-title-row">
-                          <h2 data-i18n="team.dag_title">Paralel Görev Akışı (DAG)</h2>
-                          <span class="hint-text" data-i18n="team.dag_sub">Aynı dalgadaki görevler eşzamanlı yürür · Düzenlemek için karta tıkla</span>
-                        </div>
-                      </div>
-                      <div id="dagWaveBoard" class="dag-wave-board">
-                        <div class="empty-inline">Plan oluşturulduğunda paralel yürütme dalgaları burada görsel olarak listelenir.</div>
-                      </div>
-                    </div>
-                  </div>
                 </div>
               </div>
             </div>

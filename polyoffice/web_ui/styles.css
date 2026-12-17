@@ -7853,4 +7853,566 @@ html[data-theme="light"] .sb-chat-row.active {
   background: rgba(15, 23, 42, 0.09);
 }
 
+/* ===================================================================== */
+/* v2.29.0: UNIFIED LIVE ARCHITECTURE CANVAS, NESTED FOLDERS,            */
+/* CONTEXT-AWARE MENUS & FRAMELESS SOFT WINDOW CHROME                    */
+/* ===================================================================== */
+
+/* 1. Soft Frameless Desktop Window Controls */
+body.is-frameless-desktop .topbar {
+  cursor: default;
+}
+.win-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 6px;
+  padding-left: 8px;
+  border-left: 1px solid rgba(255, 255, 255, 0.08);
+}
+.win-ctrl-btn {
+  width: 30px;
+  height: 28px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+.win-ctrl-btn svg {
+  width: 11px;
+  height: 11px;
+}
+.win-ctrl-btn:hover {
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--text-primary);
+}
+.win-ctrl-btn.is-close:hover {
+  background: rgba(239, 68, 68, 0.85);
+  color: #ffffff;
+}
+
+/* 2. Nested Sub-Folders Polish */
+.sb-folder.is-subfolder {
+  margin-bottom: 2px;
+}
+.sb-folder.is-subfolder > .sb-folder-row {
+  height: 28px;
+  font-size: 12px;
+  font-weight: 550;
+}
+
+/* 3. Context-Aware Right-Click Menu Header & Danger */
+.ctx-header {
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  padding: 5px 10px 4px;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  margin-bottom: 3px;
+}
+.ctx-item.is-danger {
+  color: #fca5a5;
+}
+.ctx-item.is-danger:hover {
+  background: rgba(239, 68, 68, 0.16);
+  color: #fecaca;
+}
+
+/* 4. Unified Live Manager -> Sub-Teams (+ Right Dependency Arrows) | Detached Advisor Canvas */
+.arch-layout-v2 {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: minmax(255px, 295px) minmax(360px, 1fr) 1px minmax(235px, 275px);
+  align-items: start;
+  gap: 20px;
+  padding: 6px 4px 10px;
+}
+.arch-zone {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.arch-zone-mgr {
+  padding-right: 36px;
+}
+.arch-zone-team {
+  padding-right: 68px; /* Clean gutter for right-side inter-team dependency arrows */
+}
+.arch-zone-advisor {
+  padding-left: 6px;
+}
+.arch-advisor-divider {
+  width: 1px;
+  align-self: stretch;
+  min-height: 240px;
+  background: repeating-linear-gradient(
+    to bottom,
+    rgba(148, 163, 184, 0.22) 0px,
+    rgba(148, 163, 184, 0.22) 5px,
+    transparent 5px,
+    transparent 11px
+  );
+}
+.arch-col-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+  padding: 0 2px;
+}
+.arch-col-sub {
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.arch-adv-pill {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 2px 7px;
+  border-radius: 99px;
+  background: rgba(167, 139, 250, 0.14);
+  border: 1px solid rgba(167, 139, 250, 0.3);
+  color: #c4b5fd;
+}
+
+.arch-spec-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.arch-mgr-card,
+.arch-spec-card,
+.arch-advisor-card,
+.arch-spec-empty {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 13px 14px;
+  border-radius: 13px;
+  background: rgba(14, 19, 30, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  box-shadow: 0 6px 22px rgba(0, 0, 0, 0.28);
+  transition: border-color 160ms ease, box-shadow 200ms ease, transform 140ms ease;
+}
+.arch-mgr-card {
+  border-color: color-mix(in srgb, var(--node-hex, #34d399) 38%, rgba(255, 255, 255, 0.08));
+  background: linear-gradient(155deg, rgba(52, 211, 153, 0.08), rgba(13, 18, 29, 0.95) 55%);
+}
+.arch-advisor-card {
+  border: 1px dashed rgba(167, 139, 250, 0.34);
+  background: linear-gradient(155deg, rgba(167, 139, 250, 0.07), rgba(13, 17, 27, 0.94) 60%);
+}
+.arch-spec-card:hover,
+.arch-mgr-card:hover,
+.arch-advisor-card:hover {
+  border-color: color-mix(in srgb, var(--node-hex, #38bdf8) 58%, rgba(255, 255, 255, 0.15));
+}
+.arch-spec-empty {
+  border: 1px dashed rgba(148, 163, 184, 0.22);
+  background: rgba(255, 255, 255, 0.02);
+  padding: 20px 18px;
+  align-items: flex-start;
+}
+.arch-empty-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+.arch-empty-desc {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+.arch-empty-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 4px;
+}
+
+/* Active Running Glow & Pulse Animations */
+@keyframes archNodeGlow {
+  0%, 100% {
+    box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.45), 0 0 22px rgba(52, 211, 153, 0.28);
+  }
+  50% {
+    box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.78), 0 0 34px rgba(52, 211, 153, 0.48);
+  }
+}
+@keyframes archPulseDot {
+  0%, 100% { transform: scale(0.92); opacity: 0.75; }
+  50% { transform: scale(1.25); opacity: 1; }
+}
+@keyframes archWireFlow {
+  from { stroke-dashoffset: 36; }
+  to { stroke-dashoffset: 0; }
+}
+
+.arch-node.is-running {
+  border-color: rgba(52, 211, 153, 0.78) !important;
+  animation: archNodeGlow 1.9s ease-in-out infinite;
+}
+.arch-node.is-done {
+  border-color: rgba(52, 211, 153, 0.32);
+}
+.arch-node.is-err {
+  border-color: rgba(248, 113, 113, 0.55);
+}
+
+.arch-wire.is-flowing {
+  stroke-width: 2.6;
+  opacity: 0.98;
+}
+.arch-wire-pulse {
+  fill: none;
+  stroke-width: 2.8;
+  stroke-linecap: round;
+  stroke-dasharray: 10 26;
+  animation: archWireFlow 0.95s linear infinite;
+  pointer-events: none;
+}
+.arch-wire.is-done {
+  opacity: 0.78;
+}
+.arch-wire.is-dep-wire {
+  stroke-width: 1.9;
+}
+.arch-wire-tag-bg {
+  fill: rgba(12, 17, 28, 0.94);
+  stroke: rgba(56, 189, 248, 0.45);
+  stroke-width: 1;
+}
+.arch-wire-tag-bg.is-flowing {
+  stroke: #34d399;
+  fill: rgba(6, 36, 26, 0.95);
+}
+.arch-wire-tag-txt {
+  fill: #bae6fd;
+  font-size: 9.5px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+
+/* Card Internals */
+.arch-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.arch-card-id {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 13px;
+}
+.arch-card-id strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.arch-role-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.arch-card-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.arch-live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.arch-live-badge.is-running {
+  background: rgba(52, 211, 153, 0.16);
+  color: #6ee7b7;
+  border: 1px solid rgba(52, 211, 153, 0.4);
+}
+.arch-live-badge.is-done {
+  background: rgba(52, 211, 153, 0.11);
+  color: #6ee7b7;
+}
+.arch-live-badge.is-err {
+  background: rgba(248, 113, 113, 0.15);
+  color: #fca5a5;
+}
+.arch-pulse-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #34d399;
+  animation: archPulseDot 1.1s ease-in-out infinite;
+}
+
+.arch-model-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.065);
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.arch-model-strip:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.15);
+}
+.arch-model-name {
+  font-size: 12.2px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+.arch-effort-pill {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(96, 165, 250, 0.15);
+  color: #93c5fd;
+}
+.arch-acc-lbl {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 145px;
+}
+
+.arch-access-label {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  color: var(--text-muted);
+  margin-bottom: -4px;
+}
+.arch-access-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.arch-acc-chip {
+  font-size: 10.8px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  color: var(--text-secondary);
+}
+.arch-acc-chip.is-violet { color: #c4b5fd; border-color: rgba(167, 139, 250, 0.25); background: rgba(167, 139, 250, 0.09); }
+.arch-acc-chip.is-emerald { color: #6ee7b7; border-color: rgba(52, 211, 153, 0.25); background: rgba(52, 211, 153, 0.09); }
+.arch-acc-chip.is-sky { color: #7dd3fc; border-color: rgba(56, 189, 248, 0.25); background: rgba(56, 189, 248, 0.09); }
+.arch-acc-chip.is-amber { color: #fde68a; border-color: rgba(251, 191, 36, 0.3); background: rgba(251, 191, 36, 0.1); }
+.arch-acc-chip.is-off { opacity: 0.55; }
+
+.arch-goal-box,
+.arch-adv-desc {
+  font-size: 11.6px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.arch-subtasks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.arch-subtask-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  font-size: 11.8px;
+  cursor: pointer;
+  transition: background 110ms ease, border-color 110ms ease;
+}
+.arch-subtask-row:hover {
+  background: rgba(255, 255, 255, 0.065);
+  border-color: rgba(255, 255, 255, 0.13);
+}
+.arch-subtask-row.is-running {
+  border-color: rgba(52, 211, 153, 0.5);
+  background: rgba(52, 211, 153, 0.08);
+}
+.arch-subtask-row.is-completed {
+  border-color: rgba(52, 211, 153, 0.24);
+}
+.arch-subtask-id {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #7dd3fc;
+  flex-shrink: 0;
+}
+.arch-subtask-txt {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+.arch-dep-pill {
+  font-size: 10px;
+  font-family: var(--font-mono);
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  flex-shrink: 0;
+}
+.arch-task-telem {
+  font-size: 10px;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.arch-subtask-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.arch-micro-btn.is-del:hover {
+  background: rgba(248, 113, 113, 0.18);
+  color: #fca5a5;
+}
+.arch-subtask-empty {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 5px 8px;
+}
+.arch-inline-link {
+  border: none;
+  background: transparent;
+  color: #7dd3fc;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0;
+}
+.arch-inline-link:hover {
+  text-decoration: underline;
+}
+
+.arch-telem-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 7px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.arch-telem-foot strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.arch-mgr-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.arch-mgr-actions .btn {
+  flex: 1;
+}
+
+@media (max-width: 1080px) {
+  .arch-layout-v2 {
+    grid-template-columns: 1fr;
+  }
+  .arch-zone-mgr,
+  .arch-zone-team,
+  .arch-zone-advisor {
+    padding: 0;
+  }
+  .arch-advisor-divider {
+    width: 100%;
+    height: 1px;
+    min-height: 1px;
+  }
+}
+
+/* Light theme compatibility for v2.29.0 */
+html[data-theme="light"] .win-controls {
+  border-left-color: rgba(15, 23, 42, 0.12);
+}
+html[data-theme="light"] .win-ctrl-btn:hover {
+  background: rgba(15, 23, 42, 0.08);
+}
+html[data-theme="light"] .ctx-header {
+  border-bottom-color: rgba(15, 23, 42, 0.08);
+}
+html[data-theme="light"] .arch-mgr-card,
+html[data-theme="light"] .arch-spec-card,
+html[data-theme="light"] .arch-advisor-card,
+html[data-theme="light"] .arch-spec-empty {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.13);
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.06);
+}
+html[data-theme="light"] .arch-model-strip,
+html[data-theme="light"] .arch-subtask-row,
+html[data-theme="light"] .arch-goal-box,
+html[data-theme="light"] .arch-adv-desc {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.09);
+}
+html[data-theme="light"] .arch-wire-tag-bg {
+  fill: #ffffff;
+}
+html[data-theme="light"] .arch-wire-tag-txt {
+  fill: #0369a1;
+}
+
+
 

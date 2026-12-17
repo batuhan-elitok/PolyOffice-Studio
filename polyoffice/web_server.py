@@ -71,6 +71,7 @@ from .budget_guard import (
 from .data_guard import reject_credentials
 from .demo import DemoOffice, TITLES
 from .desktop_launcher import (
+    DesktopWindowController,
     _TOKEN_SCRUB_RE,
     _find_chromium_app_browser,
     _report_startup_error,
@@ -504,9 +505,83 @@ class StudioBackend:
         self._oauth_procs: dict[str, tuple[subprocess.Popen, ProcessTreeGuard]] = {}
         self._oauth_login_timeout: float = 300.0
         self.model_sync_interval_sec: float = 1800.0
+        self.window_controller: DesktopWindowController | None = None
+        self.folder_hierarchy_path = self.base_dir / "folder_hierarchy.json"
         self.closed = False
         self.office_actor.call(self._ensure_global_project)
         self._load_live_model_cache()
+
+    def load_folder_parents(self, known_projects: set[str] | None = None) -> dict[str, str]:
+        """Return `{child_folder: parent_folder}` mapping for nested Codex-style folders."""
+        if known_projects is None:
+            known_projects = {p["name"] for p in self.office_actor.call(lambda o: o.projects())}
+        if not self.folder_hierarchy_path.is_file():
+            return {}
+        try:
+            raw = json.loads(self.folder_hierarchy_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        cleaned: dict[str, str] = {}
+        for k, v in raw.items():
+            child = str(k or "").strip()
+            parent = str(v or "").strip()
+            if (
+                not child
+                or not parent
+                or child == parent
+                or child == GLOBAL_PROJECT_NAME
+                or child not in known_projects
+                or parent not in known_projects
+            ):
+                continue
+            cleaned[child] = parent
+        # Break any malformed cycles defensively
+        safe: dict[str, str] = {}
+        for child, parent in cleaned.items():
+            seen = {child}
+            cur = parent
+            cyclic = False
+            while cur:
+                if cur in seen:
+                    cyclic = True
+                    break
+                seen.add(cur)
+                cur = cleaned.get(cur, "")
+            if not cyclic:
+                safe[child] = parent
+        return safe
+
+    def set_folder_parent(self, child: str, parent: str | None) -> dict[str, str]:
+        """Nest `child` folder under `parent` (or move to root if `parent` is empty), preventing cycles."""
+        child_clean = str(child or "").strip()
+        parent_clean = str(parent or "").strip()
+        known = {p["name"] for p in self.office_actor.call(lambda o: o.projects())}
+        if not child_clean or child_clean not in known:
+            raise ValueError("Klasör bulunamadı.")
+        if child_clean == GLOBAL_PROJECT_NAME:
+            raise ValueError("Global klasörü başka bir klasörün altına taşınamaz.")
+        with self._lock:
+            cur_map = self.load_folder_parents(known)
+            if not parent_clean:
+                cur_map.pop(child_clean, None)
+            else:
+                if parent_clean not in known:
+                    raise ValueError("Üst klasör bulunamadı.")
+                if parent_clean == child_clean:
+                    raise ValueError("Bir klasör kendi içine taşınamaz.")
+                # Cycle check
+                walk = parent_clean
+                while walk:
+                    if walk == child_clean:
+                        raise ValueError("Döngüsel klasör ilişkisi oluşturulamaz.")
+                    walk = cur_map.get(walk, "")
+                cur_map[child_clean] = parent_clean
+            tmp_h = self.folder_hierarchy_path.with_suffix(".json.tmp")
+            tmp_h.write_text(json.dumps(cur_map, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_h, self.folder_hierarchy_path)
+            return dict(cur_map)
 
     @staticmethod
     def _ensure_global_project(office: DemoOffice) -> None:
@@ -676,6 +751,14 @@ class StudioBackend:
                 try:
                     reject_credentials(links_raw.decode("utf-8", errors="replace"))
                     _add_bytes(zf, "project_links.json", links_raw)
+                except ValueError:
+                    pass
+            hier_path = self.folder_hierarchy_path
+            if hier_path.is_file():
+                hier_raw = hier_path.read_bytes()
+                try:
+                    reject_credentials(hier_raw.decode("utf-8", errors="replace"))
+                    _add_bytes(zf, "folder_hierarchy.json", hier_raw)
                 except ValueError:
                     pass
 
@@ -1566,6 +1649,12 @@ class StudioBackend:
             "active_project": active,
             "global_project": GLOBAL_PROJECT_NAME,
             "project_chats": project_chats,
+            "project_parents": self.load_folder_parents({p["name"] for p in projects}),
+            "window": (
+                self.window_controller.status()
+                if self.window_controller is not None
+                else {"frameless": False, "maximized": False}
+            ),
             "project_links": self.workspace.list_links(),
             "active_project_folder": str(self.workspace.linked_path(active) or "") if active else "",
             "pending_restore_review": self.get_pending_restore_review(),
@@ -7056,12 +7145,18 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                         boot["active_project_folder"] = ""
                         boot["pending_restore_review"] = None
                         boot["pending_approvals"] = []
+                        boot["window"] = {"frameless": False, "maximized": False}
                         if allowed_projs is not None:
                             boot["projects"] = [p for p in (boot.get("projects") or []) if p.get("name") in allowed_projs]
                             boot["project_chats"] = {
                                 k: v
                                 for k, v in (boot.get("project_chats") or {}).items()
                                 if k in allowed_projs
+                            }
+                            boot["project_parents"] = {
+                                k: v
+                                for k, v in (boot.get("project_parents") or {}).items()
+                                if k in allowed_projs and v in allowed_projs
                             }
                             if boot.get("active_project") not in allowed_projs:
                                 boot["chats"] = []
@@ -7554,24 +7649,62 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                 if path == "/api/projects":
                     name = str(body.get("name") or "").strip()
                     autonomy = int(body.get("autonomy", 2))
+                    parent_raw = str(body.get("parent") or "").strip()
+                    if parent_raw:
+                        known_before = {p["name"] for p in backend.office_actor.call(lambda o: o.projects())}
+                        if parent_raw not in known_before:
+                            self._send_error_json("Üst klasör bulunamadı.", 400)
+                            return
                     created = backend.office_actor.call(
                         lambda o: (o.create_project(name, autonomy), o.seed_base(name))[0]
                     )
                     created_name = created["name"] if isinstance(created, dict) else str(created)
+                    if parent_raw:
+                        backend.set_folder_parent(created_name, parent_raw)
                     linked_raw = str(body.get("linked_path") or "").strip()
                     linked_info = None
                     if linked_raw and not lan_mode:
                         linked_info = backend.link_project_folder(created_name, linked_raw)
                     projects_now = backend.office_actor.call(lambda o: o.projects())
+                    parents_now = backend.load_folder_parents({p["name"] for p in projects_now})
                     self._send_json(
                         {
                             "project": created,
                             "projects": projects_now,
+                            "project_parents": parents_now,
                             "project_links": backend.workspace.list_links(),
                             "project_chats": backend.all_project_chats(projects_now, active_project=created_name),
                             "linked": linked_info,
                         }
                     )
+                    return
+
+                if path == "/api/projects/move":
+                    if lan_mode:
+                        self._send_error_json("Klasör hiyerarşisi değişikliği yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    child_p = str(body.get("project") or body.get("child") or "").strip()
+                    parent_p = str(body.get("parent") or "").strip()
+                    parents_now = backend.set_folder_parent(child_p, parent_p or None)
+                    self._send_json({"ok": True, "project_parents": parents_now})
+                    return
+
+                if path == "/api/window/action":
+                    if lan_mode:
+                        self._send_error_json("Pencere kontrolleri yalnızca bilgisayar ekranında kullanılabilir.", 403)
+                        return
+                    ctrl = backend.window_controller
+                    if ctrl is None:
+                        self._send_json({"ok": False, "frameless": False, "maximized": False})
+                        return
+                    res = ctrl.handle_action(
+                        str(body.get("action") or "status"),
+                        dx=int(body.get("dx") or 0),
+                        dy=int(body.get("dy") or 0),
+                        x=int(body["x"]) if body.get("x") is not None else None,
+                        y=int(body["y"]) if body.get("y") is not None else None,
+                    )
+                    self._send_json(res)
                     return
 
                 if path == "/api/projects/link-folder":
@@ -8477,9 +8610,17 @@ def main(argv: list[str] | None = None) -> int:
             proto_tag = f"HTTPS TLS 1.2+ · SHA-256: {rst.get('tls_fingerprint', '')}" if rst.get("tls_enabled") else "ŞİFRESİZ HTTP (açık seçim)"
             print(f"[Telefon / LAN Erişimi AÇIK · {proto_tag}] {rst['pairing_url']}", flush=True)
         proc = None
+        win_ctrl = None
         t0 = time.monotonic()
         if not args.no_browser:
             proc = launch_desktop_window(server.launch_url(), base, disable_gpu=bool(args.disable_gpu))
+            if proc is not None and os.name == "nt":
+                win_ctrl = DesktopWindowController(
+                    proc,
+                    on_attached=lambda st: server.backend.sse.publish("window_state", st),
+                )
+                server.backend.window_controller = win_ctrl
+                win_ctrl.attach_async(timeout_s=12.0)
         try:
             if proc is not None:
                 proc.wait()
@@ -8492,6 +8633,8 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             pass
         finally:
+            if win_ctrl is not None:
+                win_ctrl.stop()
             server.stop()
     except Exception as exc:
         _report_startup_error(base, "Başlatma Hatası", f"PolyOffice Studio başlatılamadı: {exc}")

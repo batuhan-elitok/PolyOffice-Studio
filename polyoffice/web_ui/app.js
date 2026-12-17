@@ -21,11 +21,15 @@
     project: '',
     globalProjectName: 'Global',
     projectLinks: {},
+    projectParents: {}, // { childFolder: parentFolder }
     activeProjectFolder: '',
     chats: [],
     projectChats: {}, // { projectName: ChatSummary[] }
     collapsedFolders: {}, // { projectName: boolean }
     topbarMoreOpen: false,
+    windowFrameless: false,
+    windowMaximized: false,
+    archLiveTickTimer: null,
     activeChatId: null,
     activeChat: null,
     directChatStreaming: {}, // { chatId: { askId, text, thinking, model, accountLabel } }
@@ -529,7 +533,13 @@
     state.project = data.active_project || '';
     state.globalProjectName = data.global_project || 'Global';
     state.projectLinks = data.project_links || {};
+    state.projectParents = data.project_parents && typeof data.project_parents === 'object' ? { ...data.project_parents } : {};
     state.activeProjectFolder = data.active_project_folder || state.projectLinks[state.project] || '';
+    if (data.window && typeof data.window === 'object') {
+      state.windowFrameless = Boolean(data.window.frameless);
+      state.windowMaximized = Boolean(data.window.maximized);
+      syncWindowControlsUI();
+    }
     syncProjectFolderAndAccessUI({ syncToggles: true });
     if (data.pending_restore_review && !data.pending_restore_review.reviewed && !state.remote?.client_is_remote && !state.restoreReviewShown) {
       state.restoreReviewShown = true;
@@ -889,6 +899,7 @@
           body: { project: state.project, model_choice: mc },
         }).catch(() => {});
       }
+      if (state.officeSubTab === 'team') renderArchFlowGraph();
       if (closeAfter) closeModelPicker();
     };
 
@@ -1414,6 +1425,7 @@
         state.currentJob = d.job;
         renderLiveJob();
         renderChatThread();
+        if (state.officeSubTab === 'team') renderArchFlowGraph();
       }
       updateRunningBadge(d.job_id, d.job?.is_active);
     });
@@ -1424,6 +1436,7 @@
       if (state.currentJobId === d.job_id && d.job) {
         state.currentJob = d.job;
         renderLiveJob();
+        if (state.officeSubTab === 'team') renderArchFlowGraph();
       }
       await loadJobs(state.currentJobId || d.job_id);
       if (state.activeChatId) await selectChat(state.activeChatId, { silent: true, keepDraft: true });
@@ -1718,17 +1731,29 @@
         if (d.ask_id) state.observerStreamingId = d.ask_id;
         state.observerStreamingText += d.text;
         renderObserverMessages();
+        if (state.officeSubTab === 'team') renderArchFlowGraph();
       }
     });
 
     es.addEventListener('observer_done', (e) => {
       const d = JSON.parse(e.data);
       applyObserverDone(d);
+      if (state.officeSubTab === 'team') renderArchFlowGraph();
     });
 
     es.addEventListener('observer_error', (e) => {
       const d = JSON.parse(e.data);
       applyObserverError(d);
+      if (state.officeSubTab === 'team') renderArchFlowGraph();
+    });
+
+    es.addEventListener('window_state', (e) => {
+      try {
+        const d = JSON.parse(e.data || '{}');
+        state.windowFrameless = Boolean(d.frameless);
+        state.windowMaximized = Boolean(d.maximized);
+        syncWindowControlsUI();
+      } catch {}
     });
   }
 
@@ -2565,19 +2590,22 @@
     }
   }
 
-  function setArchViewMode(mode) {
-    state.archViewMode = mode === 'cards' ? 'cards' : 'graph';
-    document.querySelectorAll('#archViewToggle .seg-btn').forEach((b) => {
-      b.classList.toggle('active', b.dataset.archview === state.archViewMode);
-    });
-    if ($('archFlowCanvas')) $('archFlowCanvas').classList.toggle('hidden', state.archViewMode !== 'graph');
-    if ($('archCardsView')) $('archCardsView').classList.toggle('hidden', state.archViewMode !== 'cards');
-    if ($('planRationale')) {
-      $('planRationale').classList.toggle('hidden', !state.draft || state.archViewMode === 'graph');
+  function syncWindowControlsUI() {
+    const wc = $('windowControls');
+    if (wc) wc.classList.toggle('hidden', !state.windowFrameless);
+    document.body.classList.toggle('is-frameless-desktop', Boolean(state.windowFrameless));
+    const maxBtn = $('btnWinMax');
+    if (maxBtn) {
+      maxBtn.innerHTML = state.windowMaximized
+        ? `<svg viewBox="0 0 12 12" fill="none"><rect x="3.4" y="1.6" width="6.8" height="6.8" rx="1" stroke="currentColor" stroke-width="1.15"/><path d="M1.8 4.2v5.2a1 1 0 001 1h5.2" stroke="currentColor" stroke-width="1.15" stroke-linecap="round"/></svg>`
+        : `<svg viewBox="0 0 12 12" fill="none"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.2" stroke="currentColor" stroke-width="1.2"/></svg>`;
     }
-    if (state.archViewMode === 'graph') {
-      requestAnimationFrame(() => drawArchFlowWires());
-    }
+  }
+
+  function setArchViewMode() {
+    state.archViewMode = 'graph';
+    if ($('archFlowCanvas')) $('archFlowCanvas').classList.remove('hidden');
+    requestAnimationFrame(() => drawArchFlowWires());
   }
 
   function archFamilyHex(fam, role = '') {
@@ -2593,6 +2621,41 @@
     return '#60a5fa';
   }
 
+  function fmtCompactTokens(n) {
+    const num = Number(n || 0);
+    if (!Number.isFinite(num) || num <= 0) return '0 tok';
+    if (num >= 1000000) return `${(num / 1000000).toFixed(2)}M tok`;
+    if (num >= 1000) return `${(num / 1000).toFixed(1)}K tok`;
+    return `${Math.round(num)} tok`;
+  }
+
+  function fmtCompactDuration(sec) {
+    const s = Number(sec || 0);
+    if (!Number.isFinite(s) || s <= 0) return '0.0s';
+    if (s < 60) return `${s.toFixed(1)}s`;
+    const m = Math.floor(s / 60);
+    const rem = Math.round(s % 60);
+    return `${m}dk ${rem}s`;
+  }
+
+  function ensureArchLiveTicker(shouldRun) {
+    if (shouldRun && state.officeSubTab === 'team') {
+      if (!state.archLiveTickTimer) {
+        state.archLiveTickTimer = setInterval(() => {
+          if (state.officeSubTab !== 'team') {
+            clearInterval(state.archLiveTickTimer);
+            state.archLiveTickTimer = null;
+            return;
+          }
+          renderArchFlowGraph();
+        }, 1000);
+      }
+    } else if (state.archLiveTickTimer) {
+      clearInterval(state.archLiveTickTimer);
+      state.archLiveTickTimer = null;
+    }
+  }
+
   function drawArchFlowWires() {
     const stage = $('archFlowCanvas');
     const svg = $('archWiresSvg');
@@ -2605,26 +2668,78 @@
     svg.setAttribute('viewBox', `0 0 ${Math.round(rect.width)} ${Math.round(rect.height)}`);
 
     const edges = Array.isArray(state.archWireEdges) ? state.archWireEdges : [];
+    const defs = `
+      <defs>
+        <filter id="archWireGlow" x="-30%" y="-30%" width="160%" height="160%">
+          <feGaussianBlur stdDeviation="2.6" result="blur"/>
+          <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+        </filter>
+        <marker id="archArrowMuted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="rgba(148,163,184,0.68)"/>
+        </marker>
+        <marker id="archArrowActive" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+          <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#34d399"/>
+        </marker>
+        <marker id="archArrowSky" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+          <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38bdf8"/>
+        </marker>
+      </defs>`;
+
     const paths = [];
+    let rightLane = 0;
     for (const e of edges) {
       const fromEl = stage.querySelector(`[data-arch-node="${CSS.escape(e.from)}"]`);
       const toEl = stage.querySelector(`[data-arch-node="${CSS.escape(e.to)}"]`);
       if (!fromEl || !toEl) continue;
       const fr = fromEl.getBoundingClientRect();
       const tr = toEl.getBoundingClientRect();
-      const x1 = fr.right - rect.left;
-      const y1 = fr.top + fr.height / 2 - rect.top;
-      const x2 = tr.left - rect.left;
-      const y2 = tr.top + tr.height / 2 - rect.top;
-      if (x2 < x1 - 40) continue; // stacked narrow layout: skip horizontal cross-wires
-      const dx = Math.max(36, Math.abs(x2 - x1) * 0.52);
-      const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
-      const cls = `arch-wire ${e.dashed ? 'is-dashed' : ''}`;
+
+      let dStr = '';
+      let labelPos = null;
+      if (e.side === 'right') {
+        // Right-side inter-team dependency loop connecting specialist A -> specialist B
+        const x1 = fr.right - rect.left;
+        const y1 = fr.top + fr.height / 2 - rect.top;
+        const x2 = tr.right - rect.left;
+        const y2 = tr.top + tr.height / 2 - rect.top;
+        const gutter = 30 + (rightLane % 5) * 18;
+        rightLane += 1;
+        const cx = Math.max(x1, x2) + gutter;
+        dStr = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${cx.toFixed(1)} ${y1.toFixed(1)}, ${cx.toFixed(1)} ${y2.toFixed(1)}, ${(x2 + 2).toFixed(1)} ${y2.toFixed(1)}`;
+        labelPos = { x: cx - 4, y: (y1 + y2) / 2 };
+      } else {
+        const x1 = fr.right - rect.left;
+        const y1 = fr.top + fr.height / 2 - rect.top;
+        const x2 = tr.left - rect.left;
+        const y2 = tr.top + tr.height / 2 - rect.top;
+        if (x2 < x1 - 30) continue;
+        const dx = Math.max(36, Math.abs(x2 - x1) * 0.52);
+        dStr = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${(x2 - 2).toFixed(1)} ${y2.toFixed(1)}`;
+      }
+
+      const isFlow = Boolean(e.active);
+      const isDone = Boolean(e.done);
+      const cls = `arch-wire ${e.dashed ? 'is-dashed' : ''} ${e.side === 'right' ? 'is-dep-wire' : ''} ${isFlow ? 'is-flowing' : ''} ${isDone ? 'is-done' : ''}`;
+      const marker = isFlow ? 'url(#archArrowActive)' : (e.side === 'right' ? 'url(#archArrowSky)' : 'url(#archArrowMuted)');
+      const strokeCol = isFlow ? '#34d399' : (e.color || '#38bdf8');
       paths.push(
-        `<path class="${cls}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" d="${d}" stroke="${esc(e.color || '#38bdf8')}" />`
+        `<path class="${cls}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" d="${dStr}" stroke="${esc(strokeCol)}" marker-end="${marker}" ${isFlow ? 'filter="url(#archWireGlow)"' : ''} />`
       );
+      if (isFlow) {
+        paths.push(
+          `<path class="arch-wire-pulse" data-from="${esc(e.from)}" data-to="${esc(e.to)}" d="${dStr}" stroke="#a7f3d0" />`
+        );
+      }
+      if (labelPos && e.label) {
+        paths.push(
+          `<g class="arch-wire-tag-g" transform="translate(${labelPos.x.toFixed(1)}, ${labelPos.y.toFixed(1)})">
+             <rect x="-24" y="-9" width="48" height="18" rx="9" class="arch-wire-tag-bg ${isFlow ? 'is-flowing' : ''}" />
+             <text x="0" y="3.5" text-anchor="middle" class="arch-wire-tag-txt">${esc(e.label)}</text>
+           </g>`
+        );
+      }
     }
-    svg.innerHTML = paths.join('');
+    svg.innerHTML = defs + paths.join('');
   }
 
   function renderArchFlowGraph() {
@@ -2632,313 +2747,430 @@
     if (!stage) return;
     const isEn = curLang() === 'en';
     const d = state.draft;
-    const filesCount = (state.files || []).length;
+    const nowSec = Date.now() / 1000;
+    const brainOn = isBrainEnabled();
     const brainActive = Number(state.brainStats?.active ?? state.brainStats?.total ?? 0);
-    const memCount = (state.memories || []).length;
-    const approvedSkills = state.bootstrap?.approved_skills || [];
-    const accounts = (state.bootstrap?.accounts || []).filter((a) => a.kind !== 'mock');
+    const filesCount = (state.files || []).length;
+    const accessMode = currentAccessMode();
+    const accessText = accessMode === 'full' ? 'Tam Yetki' : accessMode === 'project' ? 'Proje Yetkisi' : 'Korumalı';
+    const webOn = Boolean($('chkAllowWeb')?.checked);
+    const cmdOn = Boolean($('chkAllowCmd')?.checked);
     const qaRounds = Number($('revSelect')?.value || 1);
-    const accessLbl = $('accessModeSelect')?.selectedOptions?.[0]?.textContent || 'Korumalı';
 
-    const edges = [];
-
-    if (!d) {
-      // Live Office Topology Preview (even before creating a Team plan!)
-      const activeAccs = accounts.slice(0, 6);
-      const centerRows = activeAccs.length
-        ? activeAccs
-            .map((a, idx) => {
-              const fam = a.family || inferModelFamily(a.default_model || '', 'gemini');
-              const hex = archFamilyHex(fam);
-              const nid = `prov-${idx}`;
-              const mName = prettyModelName(stripTierSuffix(a.default_model || a.kind_short || 'Model').base || a.kind_short);
-              edges.push({ from: 'src-project', to: nid, color: '#34d399' });
-              edges.push({ from: 'src-brain', to: nid, color: '#a78bfa' });
-              if (idx === 0) edges.push({ from: 'src-skills', to: nid, color: '#38bdf8' });
-              edges.push({ from: nid, to: idx % 3 === 0 ? 'out-chat' : idx % 3 === 1 ? 'out-agent' : 'out-team', color: hex });
-              return `
-                <div class="arch-node arch-agent-row fam-${esc(fam)}" data-arch-node="${esc(nid)}" data-arch-action="providers" style="--node-hex:${hex};">
-                  <span class="arch-port port-l"></span>
-                  <span class="arch-dot" style="background:${hex};"></span>
-                  <div class="arch-row-main">
-                    <span class="arch-row-name">${esc(mName)}</span>
-                    <span class="arch-row-sub">${esc(a.label || a.kind_short)}</span>
-                  </div>
-                  <span class="arch-pill">${esc(a.kind_short || fam)}</span>
-                  <span class="arch-port port-r"></span>
-                </div>`;
-            })
-            .join('')
-        : `
-          <div class="arch-node arch-agent-row fam-gemini" data-arch-node="prov-0" data-arch-action="providers" style="--node-hex:#34d399;">
-            <span class="arch-port port-l"></span>
-            <span class="arch-dot" style="background:#34d399;"></span>
-            <div class="arch-row-main">
-              <span class="arch-row-name">${isEn ? 'Connect Your AI Accounts' : 'Yapay Zeka Hesaplarını Bağla'}</span>
-              <span class="arch-row-sub">Antigravity · Codex · Gemini · Ollama</span>
-            </div>
-            <span class="arch-pill">+</span>
-            <span class="arch-port port-r"></span>
-          </div>`;
-
-      if (!activeAccs.length) {
-        edges.push(
-          { from: 'src-project', to: 'prov-0', color: '#34d399' },
-          { from: 'src-brain', to: 'prov-0', color: '#a78bfa' },
-          { from: 'prov-0', to: 'out-chat', color: '#34d399' },
-          { from: 'prov-0', to: 'out-agent', color: '#38bdf8' },
-          { from: 'prov-0', to: 'out-team', color: '#a78bfa' }
-        );
-      }
-
-      state.archWireEdges = edges;
-      stage.innerHTML = `
-        <svg id="archWiresSvg" class="arch-wires-svg" aria-hidden="true"></svg>
-        <div class="arch-grid">
-          <div class="arch-col arch-col-left">
-            <div class="arch-col-label">${isEn ? 'CONTEXT & INPUTS' : 'BAĞLAM & KAYNAKLAR'}</div>
-            <div class="arch-node arch-src-card" data-arch-node="src-project" data-arch-action="files" style="--node-hex:#34d399;">
-              <div class="arch-node-head"><span class="arch-dot" style="background:#34d399;"></span><strong>${esc(state.project || 'Proje')}</strong></div>
-              <div class="arch-node-meta">${filesCount} ${isEn ? 'workspace files' : 'proje dosyası'}${state.activeProjectFolder ? ' · 🔗 PC' : ''}</div>
-              <span class="arch-port port-r"></span>
-            </div>
-            <div class="arch-node arch-src-card" data-arch-node="src-brain" data-arch-action="brain" style="--node-hex:#a78bfa;">
-              <div class="arch-node-head"><span class="arch-dot" style="background:#a78bfa;"></span><strong>${isEn ? '2nd Brain & Memory' : '2. Beyin & Hafıza'}</strong></div>
-              <div class="arch-node-meta">${brainActive} ${isEn ? 'active notes' : 'aktif not'} · ${memCount} ${isEn ? 'pinned' : 'sabitleme'}</div>
-              <span class="arch-port port-r"></span>
-            </div>
-            <div class="arch-node arch-src-card" data-arch-node="src-skills" data-arch-action="skills" style="--node-hex:#38bdf8;">
-              <div class="arch-node-head"><span class="arch-dot" style="background:#38bdf8;"></span><strong>${isEn ? 'Approved Skills' : 'Onaylı Skill Setleri'}</strong></div>
-              <div class="arch-node-meta">${approvedSkills.length} ${isEn ? 'modules ready' : 'modül hazır'}</div>
-              <span class="arch-port port-r"></span>
-            </div>
-          </div>
-
-          <div class="arch-col arch-col-center">
-            <div class="arch-hub">
-              <div class="arch-hub-head">
-                <div class="arch-hub-title">
-                  <span class="arch-hub-icon">◈</span>
-                  <strong>PolyOffice Studio</strong>
-                  <span class="arch-hub-sub">${accounts.length} ${isEn ? 'providers' : 'sağlayıcı'} · ${isEn ? 'Ready for Team Plan' : 'Ekip Planına Hazır'}</span>
-                </div>
-                <div class="arch-hub-cta">
-                  <button type="button" class="btn btn-xs btn-ghost" id="_archQuickPlanBtn">⚡ ${isEn ? 'Quick Plan' : 'Hızlı Plan'}</button>
-                  <button type="button" class="btn btn-xs btn-primary" id="_archAiPlanBtn">✦ ${isEn ? 'AI Plan' : 'AI Planla'}</button>
-                </div>
-              </div>
-              <div class="arch-agent-stack">${centerRows}</div>
-              <div class="arch-tile-grid">
-                <div class="arch-tile" data-arch-action="providers"><span class="arch-tile-k">🌐 ${isEn ? 'Providers' : 'Sağlayıcı'}</span><strong>${accounts.length}</strong></div>
-                <div class="arch-tile" data-arch-action="skills"><span class="arch-tile-k">✦ Skills</span><strong>${approvedSkills.length}</strong></div>
-                <div class="arch-tile" data-arch-action="brain"><span class="arch-tile-k">◈ ${isEn ? '2nd Brain' : '2. Beyin'}</span><strong>${brainActive}</strong></div>
-                <div class="arch-tile" data-arch-action="agent"><span class="arch-tile-k">🛡 ${isEn ? 'Access' : 'Yetki'}</span><strong>${esc(accessLbl.replace(/^[^\wÇĞİÖŞÜçğıöşü]+/, '').slice(0, 14))}</strong></div>
-              </div>
-            </div>
-          </div>
-
-          <div class="arch-col arch-col-right">
-            <div class="arch-col-label">${isEn ? 'EXECUTION PIPELINES' : 'ÇALIŞMA MODLARI'}</div>
-            <div class="arch-node arch-task-row" data-arch-node="out-chat" data-arch-mode="chat" style="--node-hex:#34d399;">
-              <span class="arch-port port-l"></span>
-              <div class="arch-node-head"><span class="arch-task-badge">💬</span><strong>${isEn ? 'Direct Chat' : 'Doğrudan Sohbet'}</strong></div>
-              <div class="arch-node-meta">${isEn ? 'Fast single-model chat with 2nd Brain recall' : 'Tek modelle hızlı ve düşük tokenlı sohbet'}</div>
-            </div>
-            <div class="arch-node arch-task-row" data-arch-node="out-agent" data-arch-mode="agent" style="--node-hex:#38bdf8;">
-              <span class="arch-port port-l"></span>
-              <div class="arch-node-head"><span class="arch-task-badge">🤖</span><strong>${isEn ? 'Universal Agent' : 'Evrensel Agent'}</strong></div>
-              <div class="arch-node-meta">${isEn ? 'Edits workspace/PC files + runs tests + 1-click Undo' : 'Dosya yazar/düzenler, test çalıştırır, 1-tık Geri Al'}</div>
-            </div>
-            <div class="arch-node arch-task-row" data-arch-node="out-team" data-arch-mode="team" style="--node-hex:#a78bfa;">
-              <span class="arch-port port-l"></span>
-              <div class="arch-node-head"><span class="arch-task-badge">⚡</span><strong>${isEn ? 'Parallel Multi-Agent DAG' : 'Paralel Çoklu Ajan & QA'}</strong></div>
-              <div class="arch-node-meta">${isEn ? 'Write a goal below & click AI Plan to build live graph' : 'Aşağıya görev yazıp AI Planla de — canlı akış burada oluşur'}</div>
-            </div>
-          </div>
-        </div>
-        <div class="arch-legend">
-          <span><i style="background:#34d399;"></i>Gemini</span>
-          <span><i style="background:#38bdf8;"></i>OpenAI / GPT</span>
-          <span><i style="background:#a78bfa;"></i>Claude</span>
-          <span><i style="background:#fbbf24;"></i>${isEn ? 'Local' : 'Yerel'}</span>
-          <span class="arch-legend-sep">·</span>
-          <span>${isEn ? 'Hover any node to trace connections · Click to configure' : 'Bağlantıları izlemek için düğümlerin üzerine gel · Düzenlemek için tıkla'}</span>
-        </div>`;
-    } else {
-      // Active Team & DAG Topology Graph!
-      const allMembers = [
-        { ...d.manager, _isManager: true },
-        ...(d.members || []).map((m) => ({ ...m, _isManager: false })),
-      ];
-      const tasks = d.tasks || [];
-      const wavesMap = new Map();
-      for (const tk of tasks) {
-        const w = Number.isInteger(tk.wave) ? tk.wave : 0;
-        if (!wavesMap.has(w)) wavesMap.set(w, []);
-        wavesMap.get(w).push(tk);
-      }
-      const sortedWaves = [...wavesMap.entries()].sort((a, b) => a[0] - b[0]);
-
-      const teamSkillsSet = new Set();
-      for (const m of allMembers) {
-        for (const s of (m.skills || [])) teamSkillsSet.add(s);
-      }
-
-      const taskCountByMember = {};
-      for (const tk of tasks) {
-        taskCountByMember[tk.member_id] = (taskCountByMember[tk.member_id] || 0) + 1;
-      }
-
-      const memberColorMap = {};
-      const centerRows = allMembers
-        .map((m) => {
-          const acc = accountById(m.account_id);
-          const fam = inferModelFamily(m.model, acc?.family || 'mock');
-          const hex = archFamilyHex(fam, m._isManager ? 'Manager' : m.role);
-          memberColorMap[m.temp_id] = hex;
-          const nid = `mem-${m.temp_id}`;
-          const roleTitle = state.bootstrap?.role_titles?.[m.role] || m.role;
-          const shortModel = prettyModelName(stripTierSuffix(m.model || '').base || m.model || 'Model');
-          const tCnt = taskCountByMember[m.temp_id] || 0;
-          const sCnt = (m.skills || []).length;
-
-          // Wire Left Inputs -> Center Agents
-          edges.push({ from: 'src-project', to: nid, color: '#34d399' });
-          edges.push({ from: 'src-brain', to: nid, color: '#a78bfa' });
-          if (sCnt > 0) {
-            edges.push({ from: 'src-skills', to: nid, color: '#38bdf8' });
-          } else if (m._isManager && teamSkillsSet.size === 0) {
-            edges.push({ from: 'src-skills', to: nid, color: '#38bdf8', dashed: true });
-          }
-          if (m._isManager) {
-            edges.push({ from: 'src-goal', to: nid, color: '#fbbf24' });
-            edges.push({ from: nid, to: 'task-qa-final', color: hex, dashed: true });
-          }
-
-          return `
-            <div class="arch-node arch-agent-row ${m._isManager ? 'is-mgr' : ''} fam-${esc(fam)}" data-arch-node="${esc(nid)}" data-edit-member="${esc(m.temp_id)}" style="--node-hex:${hex};">
-              <span class="arch-port port-l"></span>
-              <span class="arch-dot" style="background:${hex};"></span>
-              <div class="arch-row-main">
-                <span class="arch-row-name">${m._isManager ? '👑 ' : ''}${esc(m.name)} ${m.locked ? '🔒' : ''}</span>
-                <span class="arch-row-sub">${esc(roleTitle)} · ${esc(shortModel)} (${esc(effortLabel(m.effort))})</span>
-              </div>
-              <div class="arch-row-badges">
-                ${sCnt ? `<span class="arch-pill pill-s">✦ ${sCnt}</span>` : ''}
-                ${m._isManager ? `<span class="arch-pill pill-m">QA ×${qaRounds}</span>` : `<span class="arch-pill">${tCnt} ${isEn ? 'task' : 'iş'}</span>`}
-                <button type="button" class="arch-micro-btn" data-arch-edit="${esc(m.temp_id)}" title="${isEn ? 'Edit' : 'Düzenle'}">✎</button>
-                ${m._isManager ? '' : `<button type="button" class="arch-micro-btn" data-arch-del="${esc(m.temp_id)}" title="${isEn ? 'Remove' : 'Çıkar'}">✕</button>`}
-              </div>
-              <span class="arch-port port-r"></span>
-            </div>`;
-        })
-        .join('');
-
-      const rightWaveBlocks = sortedWaves
-        .map(([wIdx, wTasks]) => {
-          const wCards = wTasks
-            .map((tk) => {
-              const tNodeId = `task-${tk.id}`;
-              const memHex = memberColorMap[tk.member_id] || '#38bdf8';
-              if (tk.member_id) {
-                edges.push({ from: `mem-${tk.member_id}`, to: tNodeId, color: memHex });
-              }
-              const depTxt = (tk.depends_on || []).length ? `← ${tk.depends_on.join(', ')}` : (wTasks.length > 1 ? 'PARALEL' : 'ADIM');
-              return `
-                <div class="arch-node arch-task-row" data-arch-node="${esc(tNodeId)}" data-edit-task="${esc(tk.id)}" style="--node-hex:${memHex};">
-                  <span class="arch-port port-l"></span>
-                  <div class="arch-node-head">
-                    <span class="arch-task-badge mono">${esc(tk.id)}</span>
-                    <strong>${esc(tk.agent_name)}</strong>
-                    <span class="arch-dep-chip">${esc(depTxt)}</span>
-                  </div>
-                  <div class="arch-node-meta">${esc((tk.task || '').slice(0, 110))}${(tk.task || '').length > 110 ? '…' : ''}</div>
-                </div>`;
-            })
-            .join('');
-          return `
-            <div class="arch-wave-group">
-              <div class="arch-wave-tag">${isEn ? `WAVE ${wIdx + 1}` : `DALGA ${wIdx + 1}`} · ${wTasks.length > 1 ? (isEn ? `${wTasks.length} Parallel` : `${wTasks.length} Paralel`) : (isEn ? 'Single' : 'Tekil')}</div>
-              ${wCards}
-            </div>`;
-        })
-        .join('');
-
-      state.archWireEdges = edges;
-      stage.innerHTML = `
-        <svg id="archWiresSvg" class="arch-wires-svg" aria-hidden="true"></svg>
-        <div class="arch-grid">
-          <div class="arch-col arch-col-left">
-            <div class="arch-col-label">${isEn ? 'CONTEXT & INPUTS' : 'BAĞLAM & KAYNAKLAR'}</div>
-            <div class="arch-node arch-src-card" data-arch-node="src-goal" style="--node-hex:#fbbf24;">
-              <div class="arch-node-head"><span class="arch-dot" style="background:#fbbf24;"></span><strong>${isEn ? 'Mission Goal' : 'Görev Hedefi'}</strong></div>
-              <div class="arch-node-meta">${esc((d.goal || '').slice(0, 90))}${(d.goal || '').length > 90 ? '…' : ''}</div>
-              <span class="arch-port port-r"></span>
-            </div>
-            <div class="arch-node arch-src-card" data-arch-node="src-project" data-arch-action="files" style="--node-hex:#34d399;">
-              <div class="arch-node-head"><span class="arch-dot" style="background:#34d399;"></span><strong>${esc(state.project || 'Proje')}</strong></div>
-              <div class="arch-node-meta">${filesCount} ${isEn ? 'files' : 'dosya'}${state.activeProjectFolder ? ' · 🔗 PC' : ''}</div>
-              <span class="arch-port port-r"></span>
-            </div>
-            <div class="arch-node arch-src-card" data-arch-node="src-brain" data-arch-action="brain" style="--node-hex:#a78bfa;">
-              <div class="arch-node-head"><span class="arch-dot" style="background:#a78bfa;"></span><strong>${isEn ? '2nd Brain' : '2. Beyin & Hafıza'}</strong></div>
-              <div class="arch-node-meta">${brainActive} ${isEn ? 'notes' : 'aktif not'} · ${memCount} ${isEn ? 'pinned' : 'sabitleme'}</div>
-              <span class="arch-port port-r"></span>
-            </div>
-            <div class="arch-node arch-src-card" data-arch-node="src-skills" data-arch-action="skills" style="--node-hex:#38bdf8;">
-              <div class="arch-node-head"><span class="arch-dot" style="background:#38bdf8;"></span><strong>${isEn ? 'Active Skills' : 'Atanan Skill’ler'}</strong></div>
-              <div class="arch-node-meta">${teamSkillsSet.size ? esc([...teamSkillsSet].slice(0, 3).join(', ')) : (isEn ? 'Default standards' : 'Standart kurallar')}</div>
-              <span class="arch-port port-r"></span>
-            </div>
-          </div>
-
-          <div class="arch-col arch-col-center">
-            <div class="arch-hub">
-              <div class="arch-hub-head">
-                <div class="arch-hub-title">
-                  <span class="arch-hub-icon">◈</span>
-                  <strong>${isEn ? 'PolyOffice Agent Mesh' : 'PolyOffice Ekip Ağı'}</strong>
-                  <span class="arch-hub-sub">${allMembers.length} ${isEn ? 'agents' : 'ajan'} · ${tasks.length} ${isEn ? 'tasks' : 'görev'}</span>
-                </div>
-                <div class="arch-hub-cta">
-                  <button type="button" class="btn btn-xs btn-primary" id="_archRunNowBtn">▶ ${isEn ? 'Run Team' : 'Ekibi Çalıştır'}</button>
-                </div>
-              </div>
-              ${d.rationale ? `<div class="arch-hub-rationale">${esc(d.rationale)}</div>` : ''}
-              <div class="arch-agent-stack">${centerRows}</div>
-              <div class="arch-tile-grid">
-                <div class="arch-tile"><span class="arch-tile-k">⚡ ${isEn ? 'Waves' : 'Dalga'}</span><strong>${sortedWaves.length}</strong></div>
-                <div class="arch-tile"><span class="arch-tile-k">✦ Skills</span><strong>${teamSkillsSet.size}</strong></div>
-                <div class="arch-tile"><span class="arch-tile-k">◈ ${isEn ? '2nd Brain' : '2. Beyin'}</span><strong>${brainActive}</strong></div>
-                <div class="arch-tile"><span class="arch-tile-k">✓ QA</span><strong>${qaRounds} ${isEn ? 'round' : 'tur'}</strong></div>
-              </div>
-            </div>
-          </div>
-
-          <div class="arch-col arch-col-right">
-            <div class="arch-col-label">${isEn ? 'PARALLEL DAG & QA OUTPUT' : 'PARALEL DAG & ÇIKTI'}</div>
-            ${rightWaveBlocks}
-            <div class="arch-node arch-task-row is-final" data-arch-node="task-qa-final" style="--node-hex:#34d399;">
-              <span class="arch-port port-l"></span>
-              <div class="arch-node-head"><span class="arch-task-badge">✓</span><strong>${isEn ? 'Manager Synthesis & QA Gate' : 'Yönetici Sentez & QA Onayı'}</strong></div>
-              <div class="arch-node-meta">${isEn ? 'Cross-checks artifacts & produces verified diff' : 'Çıktıları çapraz denetler ve doğrulanmış diff sunar'}</div>
-            </div>
-          </div>
-        </div>
-        <div class="arch-legend">
-          <span><i style="background:#34d399;"></i>Gemini</span>
-          <span><i style="background:#38bdf8;"></i>OpenAI / GPT</span>
-          <span><i style="background:#a78bfa;"></i>Claude</span>
-          <span><i style="background:#fbbf24;"></i>${isEn ? 'Local / Goal' : 'Yerel / Hedef'}</span>
-          <span class="arch-legend-sep">·</span>
-          <span>${isEn ? 'Hover node to trace wires · Click any agent or task to edit' : 'Bağlantıları görmek için üzerine gel · Düzenlemek için ajan/göreve tıkla'}</span>
-        </div>`;
+    // Match live job telemetry for current project/chat if available
+    const activeJob =
+      state.currentJob && (!state.project || state.currentJob.project === state.project)
+        ? state.currentJob
+        : null;
+    const jobNodes = Array.isArray(activeJob?.nodes) ? activeJob.nodes : [];
+    const jobNodeById = {};
+    for (const jn of jobNodes) {
+      if (jn?.node_id) jobNodeById[jn.node_id] = jn;
     }
 
-    // Bind interactive actions inside the flow canvas
+    const nodeElapsed = (jn) => {
+      if (!jn) return 0;
+      const st = Number(jn.started_at || 0);
+      const fn = Number(jn.finished_at || 0);
+      if (st > 0 && fn >= st) return Math.max(0.1, fn - st);
+      if (st > 0 && jn.state === 'running') return Math.max(0.1, nowSec - st);
+      if (jn.usage?.duration_ms) return Number(jn.usage.duration_ms) / 1000;
+      return 0;
+    };
+    const nodeTokens = (jn) => {
+      if (!jn || !jn.usage) return 0;
+      const u = jn.usage;
+      if (Number(u.total_tokens) > 0) return Number(u.total_tokens);
+      return Number(u.input_tokens || 0) + Number(u.output_tokens || 0);
+    };
+
+    // Resolve Manager model & live telemetry
+    const mgrChoice = d?.manager || (() => {
+      const mc = selectedManagerChoice();
+      const acc = accountById(mc.account_id);
+      return {
+        temp_id: 'manager',
+        name: isEn ? 'Manager AI' : 'Yönetici AI',
+        role: 'Manager',
+        account_id: mc.account_id,
+        account_label: acc?.label || mc.account_id || 'Model',
+        model: mc.model || 'default',
+        effort: mc.effort || 'default',
+        skills: state.activeChat?.skills || [],
+      };
+    })();
+    const mgrAcc = accountById(mgrChoice.account_id);
+    const mgrFam = inferModelFamily(mgrChoice.model, mgrAcc?.family || 'mock');
+    const mgrHex = archFamilyHex(mgrFam, 'Manager');
+    const mgrShortModel = prettyModelName(stripTierSuffix(mgrChoice.model || '').base || mgrChoice.model || 'Model');
+
+    const finalJobNode = jobNodes.find((n) => n.kind === 'final' || n.node_id === 'final' || n.role === 'Manager');
+    const chatStreamObj = state.activeChatId ? (state.directChatStreaming[state.activeChatId] || state.agentStreaming[state.activeChatId]) : null;
+    const mgrPlanning = Boolean(state.activePlanning);
+    const mgrRunning = Boolean(mgrPlanning || chatStreamObj || (finalJobNode && finalJobNode.state === 'running'));
+    const mgrDone = Boolean(!mgrRunning && finalJobNode && finalJobNode.state === 'completed');
+
+    let mgrTokens = nodeTokens(finalJobNode);
+    let mgrSec = nodeElapsed(finalJobNode);
+    if (!mgrTokens && state.activeChat?.messages?.length) {
+      for (const msg of state.activeChat.messages) {
+        if (msg.role === 'assistant' && msg.usage) {
+          mgrTokens += Number(msg.usage.total_tokens || (Number(msg.usage.input_tokens || 0) + Number(msg.usage.output_tokens || 0)));
+          if (msg.usage.duration_ms) mgrSec += Number(msg.usage.duration_ms) / 1000;
+        }
+      }
+    }
+    if (mgrPlanning && state.activePlanning?.startedAt) {
+      mgrSec = Math.max(mgrSec, (Date.now() - state.activePlanning.startedAt) / 1000);
+    }
+
+    const mgrAccessChips = [
+      `<span class="arch-acc-chip">📁 ${esc(state.project || 'Global')}${state.activeProjectFolder ? ' · PC' : ` (${filesCount})`}</span>`,
+      brainOn ? `<span class="arch-acc-chip is-violet">◈ 2. Beyin (${brainActive})</span>` : `<span class="arch-acc-chip is-off">◈ 2. Beyin Kapalı</span>`,
+      `<span class="arch-acc-chip ${accessMode === 'full' ? 'is-amber' : ''}">🛡 ${esc(accessText)}</span>`,
+      webOn ? `<span class="arch-acc-chip is-sky">🌐 Web</span>` : '',
+      cmdOn ? `<span class="arch-acc-chip is-emerald">⚙ Komut</span>` : '',
+    ].filter(Boolean).join('');
+
+    const mgrStatusHtml = mgrPlanning
+      ? `<span class="arch-live-badge is-running"><i class="arch-pulse-dot"></i> ${isEn ? 'Planning…' : 'Planlıyor…'}</span>`
+      : mgrRunning
+        ? `<span class="arch-live-badge is-running"><i class="arch-pulse-dot"></i> ${isEn ? 'Running' : 'Çalışıyor'}</span>`
+        : mgrDone
+          ? `<span class="arch-live-badge is-done">✓ ${isEn ? 'Completed' : 'Tamamlandı'}</span>`
+          : `<span class="arch-live-badge">● ${isEn ? 'Ready' : 'Hazır'}</span>`;
+
+    // Build Center Sub-Teams (stacked top-to-bottom) + Edges
+    const edges = [];
+    let anyRunning = mgrRunning;
+    const members = Array.isArray(d?.members) ? d.members : [];
+    const tasks = Array.isArray(d?.tasks) ? d.tasks : [];
+
+    // Map taskId -> memberId for right-side inter-team dependency arrows
+    const taskOwnerMap = {};
+    for (const tk of tasks) {
+      if (tk.id && tk.member_id) taskOwnerMap[tk.id] = tk.member_id;
+    }
+
+    const specialistCardsHtml = members.length
+      ? members
+          .map((m) => {
+            const acc = accountById(m.account_id);
+            const fam = inferModelFamily(m.model, acc?.family || 'mock');
+            const hex = archFamilyHex(fam, m.role);
+            const roleTitle = state.bootstrap?.role_titles?.[m.role] || m.role;
+            const shortModel = prettyModelName(stripTierSuffix(m.model || '').base || m.model || 'Model');
+            const mTasks = tasks.filter((tk) => tk.member_id === m.temp_id);
+            const nid = `mem-${m.temp_id}`;
+
+            let mRunning = false;
+            let mFailed = false;
+            let mCompletedCount = 0;
+            let mTok = 0;
+            let mSec = 0;
+            for (const tk of mTasks) {
+              const jn = jobNodeById[tk.id];
+              if (!jn) continue;
+              if (jn.state === 'running') mRunning = true;
+              if (jn.state === 'failed') mFailed = true;
+              if (jn.state === 'completed') mCompletedCount += 1;
+              mTok += nodeTokens(jn);
+              mSec += nodeElapsed(jn);
+            }
+            const mDone = mTasks.length > 0 && mCompletedCount === mTasks.length && !mRunning && !mFailed;
+            if (mRunning) anyRunning = true;
+
+            // Arrow: Manager (left) -> Specialist (center)
+            edges.push({
+              from: 'mgr',
+              to: nid,
+              side: 'lr',
+              color: hex,
+              active: mRunning || (mgrRunning && mTasks.some((t) => !(t.depends_on || []).length)),
+              done: mDone,
+            });
+
+            const mStatusBadge = mRunning
+              ? `<span class="arch-live-badge is-running"><i class="arch-pulse-dot"></i> ${isEn ? 'Working…' : 'Çalışıyor…'}</span>`
+              : mFailed
+                ? `<span class="arch-live-badge is-err">✕ ${isEn ? 'Error' : 'Hata'}</span>`
+                : mDone
+                  ? `<span class="arch-live-badge is-done">✓ ${isEn ? 'Done' : 'Tamam'}</span>`
+                  : `<span class="arch-live-badge">● ${isEn ? 'Ready' : 'Hazır'}</span>`;
+
+            const skillsChips = (m.skills || []).length
+              ? m.skills.slice(0, 3).map((s) => `<span class="arch-acc-chip is-violet">✦ ${esc(s)}</span>`).join('')
+              : '';
+            const roleLow = String(m.role || '').toLowerCase();
+            const specAccess = [
+              `<span class="arch-acc-chip">📁 ${esc(state.project || 'Proje')}</span>`,
+              brainOn ? `<span class="arch-acc-chip">◈ 2. Beyin</span>` : '',
+              (roleLow.includes('dev') || roleLow.includes('qa') || roleLow.includes('sec')) && cmdOn
+                ? `<span class="arch-acc-chip is-emerald">⚙ Komut</span>`
+                : '',
+              (roleLow.includes('research') || webOn) ? `<span class="arch-acc-chip is-sky">🌐 Web</span>` : '',
+              skillsChips,
+            ].filter(Boolean).join('');
+
+            const tasksListHtml = mTasks.length
+              ? mTasks
+                  .map((tk) => {
+                    const jn = jobNodeById[tk.id];
+                    const tState = jn?.state || 'idle';
+                    const tIco = tState === 'running' ? '⚡' : tState === 'completed' ? '✓' : tState === 'failed' ? '✕' : '•';
+                    const tTok = nodeTokens(jn);
+                    const tSec = nodeElapsed(jn);
+                    const depsBadge = (tk.depends_on || []).length
+                      ? `<span class="arch-dep-pill">← ${esc(tk.depends_on.join(', '))}</span>`
+                      : '';
+                    const tMeta = tTok || tSec ? `<span class="arch-task-telem">${fmtCompactTokens(tTok)} · ${fmtCompactDuration(tSec)}</span>` : '';
+                    return `
+                      <div class="arch-subtask-row is-${esc(tState)}" data-arch-task-id="${esc(tk.id)}" data-edit-task="${esc(tk.id)}">
+                        <span class="arch-subtask-id mono">${tIco} ${esc(tk.id)}</span>
+                        <span class="arch-subtask-txt" title="${esc(tk.task)}">${esc(tk.task)}</span>
+                        ${depsBadge}
+                        ${tMeta}
+                        <span class="arch-subtask-acts">
+                          <button type="button" class="arch-micro-btn" data-edit-task-btn="${esc(tk.id)}" title="${isEn ? 'Edit task & links' : 'Görevi & bağlantıları düzenle'}">✎</button>
+                          <button type="button" class="arch-micro-btn is-del" data-del-task-btn="${esc(tk.id)}" title="${isEn ? 'Remove task' : 'Görevi kaldır'}">✕</button>
+                        </span>
+                      </div>`;
+                  })
+                  .join('')
+              : `<div class="arch-subtask-empty">${isEn ? 'No task assigned yet' : 'Henüz görev atanmadı'} — <button type="button" class="arch-inline-link" data-add-task-for="${esc(m.temp_id)}">+ ${isEn ? 'Assign task' : 'Görev ata'}</button></div>`;
+
+            return `
+              <div class="arch-node arch-spec-card ${mRunning ? 'is-running' : ''} ${mDone ? 'is-done' : ''} ${mFailed ? 'is-err' : ''}" data-arch-node="${esc(nid)}" data-arch-role="specialist" data-member-id="${esc(m.temp_id)}" style="--node-hex:${hex};">
+                <span class="arch-port port-l"></span>
+                <div class="arch-card-head">
+                  <div class="arch-card-id">
+                    <span class="arch-dot" style="background:${hex};"></span>
+                    <strong>${esc(m.name)}</strong>
+                    <span class="arch-role-pill">${esc(roleTitle)}</span>
+                    ${m.locked ? '<span title="Kilitli">🔒</span>' : ''}
+                  </div>
+                  <div class="arch-card-tools">
+                    ${mStatusBadge}
+                    <button type="button" class="arch-micro-btn" data-arch-edit="${esc(m.temp_id)}" title="${isEn ? 'Configure model & skills' : 'Model, efor & skill ayarla'}">⚙</button>
+                    <button type="button" class="arch-micro-btn" data-add-task-for="${esc(m.temp_id)}" title="${isEn ? 'Add task to specialist' : 'Bu uzmana görev ekle'}">+</button>
+                    <button type="button" class="arch-micro-btn is-del" data-arch-del="${esc(m.temp_id)}" title="${isEn ? 'Remove specialist' : 'Uzmanı kaldır'}">✕</button>
+                  </div>
+                </div>
+                <div class="arch-model-strip" data-arch-edit="${esc(m.temp_id)}" title="${isEn ? 'Click to change model' : 'Modeli değiştirmek için tıkla'}">
+                  <span class="arch-model-name">${esc(shortModel)}</span>
+                  <span class="arch-effort-pill">${esc(effortLabel(m.effort))}</span>
+                  <span class="arch-acc-lbl">${esc(acc?.label || m.account_label || m.account_id)}</span>
+                </div>
+                <div class="arch-access-row">${specAccess}</div>
+                <div class="arch-subtasks-list">${tasksListHtml}</div>
+                <div class="arch-telem-foot">
+                  <span>🪙 <strong>${fmtCompactTokens(mTok)}</strong></span>
+                  <span>⏱ <strong>${fmtCompactDuration(mSec)}</strong></span>
+                  <span>${mTasks.length} ${isEn ? 'tasks' : 'görev'}</span>
+                </div>
+                <span class="arch-port port-r"></span>
+              </div>`;
+          })
+          .join('')
+      : `
+        <div class="arch-node arch-spec-empty" data-arch-node="spec-empty" style="--node-hex:#60a5fa;">
+          <span class="arch-port port-l"></span>
+          <div class="arch-empty-title">${isEn ? 'No sub-team assigned to this chat yet' : 'Bu sohbete henüz alt ekip atanmadı'}</div>
+          <div class="arch-empty-desc">${isEn ? 'Add specialists manually or let Manager AI assemble a parallel team with task arrows.' : 'Alt modelleri manuel ekleyebilir ya da Yönetici AI’ya paralel ekip ve görev akışı kurdurabilirsin.'}</div>
+          <div class="arch-empty-btns">
+            <button type="button" class="btn btn-xs btn-primary" id="_archAddSpecEmpty">+ ${isEn ? 'Add Specialist' : 'Uzman Ekle'}</button>
+            <button type="button" class="btn btn-xs btn-secondary" id="_archQuickPlanBtn">⚡ ${isEn ? 'Quick Plan' : 'Hızlı Plan'}</button>
+            <button type="button" class="btn btn-xs btn-ghost" id="_archAiPlanBtn">✦ ${isEn ? 'AI Plan' : 'AI Planla'}</button>
+          </div>
+        </div>`;
+
+    if (!members.length) {
+      edges.push({ from: 'mgr', to: 'spec-empty', side: 'lr', color: mgrHex, dashed: true, active: mgrPlanning });
+    } else {
+      // Right-side inter-team dependency arrows (deduplicated per specialist pair)
+      const depPairs = new Map();
+      for (const tk of tasks) {
+        const toMem = tk.member_id;
+        if (!toMem) continue;
+        for (const depId of (tk.depends_on || [])) {
+          const fromMem = taskOwnerMap[depId];
+          if (!fromMem || fromMem === toMem) continue;
+          const key = `${fromMem}=>${toMem}`;
+          const prev = depPairs.get(key);
+          const fromJn = jobNodeById[depId];
+          const toJn = jobNodeById[tk.id];
+          const handoffActive = Boolean((fromJn?.state === 'running') || (fromJn?.state === 'completed' && toJn?.state === 'running'));
+          const handoffDone = Boolean(fromJn?.state === 'completed' && toJn?.state === 'completed');
+          if (!prev) {
+            depPairs.set(key, {
+              from: `mem-${fromMem}`,
+              to: `mem-${toMem}`,
+              side: 'right',
+              color: '#38bdf8',
+              label: `${depId}→${tk.id}`,
+              active: handoffActive,
+              done: handoffDone,
+            });
+          } else {
+            prev.active = prev.active || handoffActive;
+            prev.done = prev.done && handoffDone;
+          }
+        }
+      }
+      for (const depEdge of depPairs.values()) {
+        edges.push(depEdge);
+      }
+    }
+
+    // Detached Far-Right Advisor (Danışman AI) model & telemetry
+    const obsRaw = $('observerModelSelect')?.value || '';
+    const [obsAccId, obsModId, obsEff] = obsRaw.split('::');
+    const obsAcc = accountById(obsAccId);
+    const obsFam = inferModelFamily(obsModId || '', obsAcc?.family || 'mock');
+    const obsHex = archFamilyHex(obsFam, 'Observer');
+    const obsShortModel = prettyModelName(stripTierSuffix(obsModId || '').base || obsModId || (obsAcc?.default_model || 'Danışman'));
+    const obsRunning = Boolean(state.observerStreamingId);
+    if (obsRunning) anyRunning = true;
+    let obsTok = 0;
+    let obsSec = 0;
+    for (const om of (state.observerMessages || [])) {
+      if (om.role === 'assistant' && om.usage) {
+        obsTok += Number(om.usage.total_tokens || (Number(om.usage.input_tokens || 0) + Number(om.usage.output_tokens || 0)));
+        if (om.usage.duration_ms) obsSec += Number(om.usage.duration_ms) / 1000;
+      }
+    }
+    if (obsRunning && state.observerStartedAt) {
+      obsSec = Math.max(0.1, (Date.now() - state.observerStartedAt) / 1000);
+    }
+
+    state.archWireEdges = edges;
+    stage.innerHTML = `
+      <svg id="archWiresSvg" class="arch-wires-svg" aria-hidden="true"></svg>
+      <div class="arch-layout-v2">
+        <!-- ZONE 1: LEFT MANAGER AI -->
+        <div class="arch-zone arch-zone-mgr">
+          <div class="arch-col-label">${isEn ? 'MANAGER AI (ORCHESTRATOR)' : 'YÖNETİCİ AI'}</div>
+          <div class="arch-node arch-mgr-card ${mgrRunning ? 'is-running' : ''} ${mgrDone ? 'is-done' : ''}" data-arch-node="mgr" data-arch-role="manager" style="--node-hex:${mgrHex};">
+            <div class="arch-card-head">
+              <div class="arch-card-id">
+                <span class="arch-dot" style="background:${mgrHex};"></span>
+                <strong>👑 ${esc(mgrChoice.name || (isEn ? 'Manager AI' : 'Yönetici AI'))}</strong>
+              </div>
+              ${mgrStatusHtml}
+            </div>
+            <div class="arch-model-strip" id="_archMgrModelBtn" title="${isEn ? 'Click to change Manager model' : 'Yönetici modelini değiştirmek için tıkla'}">
+              <span class="arch-model-name">${esc(mgrShortModel)}</span>
+              <span class="arch-effort-pill">${esc(effortLabel(mgrChoice.effort))}</span>
+              <span class="arch-acc-lbl">${esc(mgrAcc?.label || mgrChoice.account_label || '')}</span>
+            </div>
+            <div class="arch-access-label">${isEn ? 'ACTIVE ACCESS' : 'ERİŞİM KAPSAMI'}</div>
+            <div class="arch-access-row">${mgrAccessChips}</div>
+            ${d?.goal ? `<div class="arch-goal-box" title="${esc(d.goal)}">${esc(d.goal.slice(0, 120))}${d.goal.length > 120 ? '…' : ''}</div>` : ''}
+            <div class="arch-telem-foot">
+              <span>🪙 <strong>${fmtCompactTokens(mgrTokens)}</strong></span>
+              <span>⏱ <strong>${fmtCompactDuration(mgrSec)}</strong></span>
+              <span>QA ×${qaRounds}</span>
+            </div>
+            <div class="arch-mgr-actions">
+              <button type="button" class="btn btn-xs btn-secondary" id="_archMgrConfigBtn">⚙ ${isEn ? 'Model' : 'Model Ayarla'}</button>
+              ${d ? `<button type="button" class="btn btn-xs btn-primary" id="_archRunNowBtn">▶ ${isEn ? 'Run Team' : 'Ekibi Başlat'}</button>` : `<button type="button" class="btn btn-xs btn-primary" id="_archAiPlanBtnMgr">✦ ${isEn ? 'AI Plan' : 'AI Planla'}</button>`}
+            </div>
+            <span class="arch-port port-r"></span>
+          </div>
+        </div>
+
+        <!-- ZONE 2: CENTER SUB-TEAMS STACK (+ RIGHT-SIDE INTER-TEAM ARROWS GUTTER) -->
+        <div class="arch-zone arch-zone-team">
+          <div class="arch-col-label">
+            <span>${isEn ? 'SUB-TEAMS & TASKS' : 'ALT EKİPLER & GÖREVLER'}</span>
+            <span class="arch-col-sub">${members.length} ${isEn ? 'specialists' : 'alt ekip'} · ${tasks.length} ${isEn ? 'tasks' : 'görev'}</span>
+          </div>
+          <div class="arch-spec-stack">
+            ${specialistCardsHtml}
+          </div>
+        </div>
+
+        <!-- DETACHED SEPARATOR -->
+        <div class="arch-advisor-divider" aria-hidden="true"></div>
+
+        <!-- ZONE 3: DETACHED FAR-RIGHT INDEPENDENT ADVISOR -->
+        <div class="arch-zone arch-zone-advisor">
+          <div class="arch-col-label arch-adv-col-label">
+            <span>${isEn ? 'EXTERNAL ADVISOR' : 'BAĞIMSIZ DANIŞMAN'}</span>
+            <span class="arch-adv-pill">${isEn ? 'OUTSIDE PIPELINE' : 'SİSTEM DIŞI'}</span>
+          </div>
+          <div class="arch-node arch-advisor-card ${obsRunning ? 'is-running' : ''}" data-arch-node="advisor" data-arch-role="advisor" style="--node-hex:${obsHex};">
+            <div class="arch-card-head">
+              <div class="arch-card-id">
+                <span class="arch-dot" style="background:${obsHex};"></span>
+                <strong>👁 ${isEn ? 'Advisor AI' : 'Danışman AI'}</strong>
+              </div>
+              ${obsRunning
+                ? `<span class="arch-live-badge is-running"><i class="arch-pulse-dot"></i> ${isEn ? 'Answering…' : 'Yanıtlıyor…'}</span>`
+                : `<span class="arch-live-badge">● ${isEn ? 'Standby' : 'Hazır'}</span>`}
+            </div>
+            <div class="arch-model-strip" id="_archAdvModelBtn" title="${isEn ? 'Click to change Advisor model' : 'Danışman modelini değiştirmek için tıkla'}">
+              <span class="arch-model-name">${esc(obsShortModel)}</span>
+              <span class="arch-effort-pill">${esc(effortLabel(obsEff || 'medium'))}</span>
+              <span class="arch-acc-lbl">${esc(obsAcc?.label || obsAccId || '')}</span>
+            </div>
+            <div class="arch-access-row">
+              <span class="arch-acc-chip">👁 ${isEn ? 'Read-only Monitor' : 'Salt-Okunur İzleme'}</span>
+              <span class="arch-acc-chip is-violet">◈ 2. Beyin</span>
+            </div>
+            <div class="arch-adv-desc">${isEn ? 'Operates completely outside the main execution pipeline. Ask questions, audit decisions, or compare ideas without disturbing running agents.' : 'Ana görev akışının tamamen dışında çalışır. Çalışan ekibi bölmeden soru sorabilir, mimariyi ve kararları denetletebilirsin.'}</div>
+            <div class="arch-telem-foot">
+              <span>🪙 <strong>${fmtCompactTokens(obsTok)}</strong></span>
+              <span>⏱ <strong>${fmtCompactDuration(obsSec)}</strong></span>
+              <span>${(state.observerMessages || []).length} msg</span>
+            </div>
+            <div class="arch-mgr-actions">
+              <button type="button" class="btn btn-xs btn-secondary" id="_archAdvConfigBtn">⚙ ${isEn ? 'Model' : 'Model Ayarla'}</button>
+              <button type="button" class="btn btn-xs btn-ghost" id="_archOpenObsBtn">${isEn ? 'Open Advisor →' : 'Danışmanı Aç →'}</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="arch-legend">
+        <span><i style="background:#34d399;"></i>${isEn ? 'Active / Running' : 'Çalışan / Canlı Akış'}</span>
+        <span><i style="background:#38bdf8;"></i>${isEn ? 'Inter-Team Handoff (Right Arrows)' : 'Ekipler Arası Geçiş (Sağ Oklar)'}</span>
+        <span><i style="background:#a78bfa;"></i>${isEn ? '2nd Brain / Skills' : '2. Beyin / Skill'}</span>
+        <span class="arch-legend-sep">·</span>
+        <span>${isEn ? 'Right-click any card for quick actions' : 'Hızlı işlemler için herhangi bir karta sağ tıkla'}</span>
+      </div>`;
+
+    // Bind inline actions directly inside the unified canvas
     if ($('_archRunNowBtn')) $('_archRunNowBtn').onclick = startPlan;
     if ($('_archQuickPlanBtn')) $('_archQuickPlanBtn').onclick = () => $('btnPlanLocal')?.click();
     if ($('_archAiPlanBtn')) $('_archAiPlanBtn').onclick = () => $('btnPlanAI')?.click();
+    if ($('_archAiPlanBtnMgr')) $('_archAiPlanBtnMgr').onclick = () => $('btnPlanAI')?.click();
+    if ($('_archAddSpecEmpty')) $('_archAddSpecEmpty').onclick = addDraftMember;
+
+    const openMgrConfig = (ev) => {
+      ev.stopPropagation();
+      if (state.draft?.manager?.temp_id) {
+        openEditMemberDrawer(state.draft.manager.temp_id);
+      } else {
+        openModelPicker('manager', ev.currentTarget);
+      }
+    };
+    if ($('_archMgrModelBtn')) $('_archMgrModelBtn').onclick = openMgrConfig;
+    if ($('_archMgrConfigBtn')) $('_archMgrConfigBtn').onclick = openMgrConfig;
+
+    const openAdvConfig = (ev) => {
+      ev.stopPropagation();
+      openModelPicker('observer', ev.currentTarget);
+    };
+    if ($('_archAdvModelBtn')) $('_archAdvModelBtn').onclick = openAdvConfig;
+    if ($('_archAdvConfigBtn')) $('_archAdvConfigBtn').onclick = openAdvConfig;
+    if ($('_archOpenObsBtn')) {
+      $('_archOpenObsBtn').onclick = () => {
+        $('observerPane').classList.remove('hidden');
+        $('btnToggleObserver')?.classList.add('active');
+        state.userToggledObserver = true;
+        $('observerInput')?.focus();
+      };
+    }
 
     stage.querySelectorAll('[data-arch-edit]').forEach((b) => {
       b.onclick = (ev) => {
@@ -2952,20 +3184,28 @@
         removeDraftMember(b.dataset.archDel);
       };
     });
-    stage.querySelectorAll('[data-edit-member]').forEach((el) => {
-      el.onclick = () => openEditMemberDrawer(el.dataset.editMember);
+    stage.querySelectorAll('[data-add-task-for]').forEach((b) => {
+      b.onclick = (ev) => {
+        ev.stopPropagation();
+        addDraftTask(b.dataset.addTaskFor);
+      };
+    });
+    stage.querySelectorAll('[data-edit-task-btn]').forEach((b) => {
+      b.onclick = (ev) => {
+        ev.stopPropagation();
+        openEditTaskDrawer(b.dataset.editTaskBtn);
+      };
+    });
+    stage.querySelectorAll('[data-del-task-btn]').forEach((b) => {
+      b.onclick = (ev) => {
+        ev.stopPropagation();
+        removeDraftTask(b.dataset.delTaskBtn);
+      };
     });
     stage.querySelectorAll('[data-edit-task]').forEach((el) => {
-      el.onclick = () => openEditTaskDrawer(el.dataset.editTask);
-    });
-    stage.querySelectorAll('[data-arch-action]').forEach((el) => {
-      el.onclick = () => setView(el.dataset.archAction);
-    });
-    stage.querySelectorAll('[data-arch-mode]').forEach((el) => {
-      el.onclick = () => {
-        setWorkMode(el.dataset.archMode);
-        setOfficeSubTab('chat');
-        $('goalInput')?.focus();
+      el.onclick = (ev) => {
+        if (ev.target.closest('button')) return;
+        openEditTaskDrawer(el.dataset.editTask);
       };
     });
 
@@ -2985,20 +3225,19 @@
       };
     });
 
-    setArchViewMode(state.archViewMode);
+    ensureArchLiveTicker(anyRunning);
     requestAnimationFrame(() => drawArchFlowWires());
   }
 
   function renderDraft() {
     const d = state.draft;
     if (!d) {
-      $('planSourceBadge').className = 'pill pill-muted';
-      $('planSourceBadge').textContent = curLang() === 'en' ? 'Live Topology' : 'Canlı Topoloji';
-      $('planComplexityBadge').classList.add('hidden');
-      $('planRationale').classList.add('hidden');
-      $('teamEmptyState').classList.remove('hidden');
-      $('teamBlueprint').classList.add('hidden');
-      $('dagWaveBoard').innerHTML = '<div class="empty-inline">Plan oluşturulduğunda paralel yürütme dalgaları burada görsel olarak listelenir.</div>';
+      if ($('planSourceBadge')) {
+        $('planSourceBadge').className = 'pill pill-muted';
+        $('planSourceBadge').textContent = curLang() === 'en' ? 'Live Architecture' : 'Canlı Mimari';
+      }
+      if ($('planComplexityBadge')) $('planComplexityBadge').classList.add('hidden');
+      if ($('planRationale')) $('planRationale').classList.add('hidden');
       renderArchFlowGraph();
       return;
     }
@@ -3009,145 +3248,49 @@
       deterministic: ['Yerel Akıllı Plan', 'pill-violet'],
     };
     const [srcText, srcCls] = srcMap[d.source] || ['Plan Hazır', 'pill-muted'];
-    $('planSourceBadge').className = `pill ${srcCls}`;
-    $('planSourceBadge').textContent = `${srcText} · ${d.members.length + 1} Ajan · ${d.tasks.length} Görev`;
-
-    if (d.complexity?.label) {
-      const cTone = d.complexity.level === 'critical' || d.complexity.level === 'complex'
-        ? 'pill-amber'
-        : d.complexity.level === 'trivial' || d.complexity.level === 'simple'
-        ? 'pill-emerald'
-        : 'pill-sky';
-      $('planComplexityBadge').className = `pill ${cTone}`;
-      $('planComplexityBadge').textContent = `Zorluk: ${d.complexity.label} (${d.complexity.target_effort || 'auto'})`;
-      $('planComplexityBadge').classList.remove('hidden');
-    } else {
-      $('planComplexityBadge').classList.add('hidden');
+    if ($('planSourceBadge')) {
+      $('planSourceBadge').className = `pill ${srcCls}`;
+      $('planSourceBadge').textContent = `${srcText} · ${d.members.length + 1} Model · ${d.tasks.length} Görev`;
     }
 
-    $('planRationale').innerHTML = `
-      <div class="rationale-text">${esc(d.rationale || 'Ekip planı hazır.')}</div>
-      <div class="rationale-cta">
-        <span class="rationale-hint">Plan aşamasında — cevap henüz üretilmedi</span>
-        <button type="button" id="btnRationaleRun" class="btn btn-sm btn-primary">▶ Çalıştır ve Cevabı Gör</button>
-      </div>
-    `;
-    $('planRationale').classList.remove('hidden');
-    $('btnRationaleRun').onclick = startPlan;
+    if ($('planComplexityBadge')) {
+      if (d.complexity?.label) {
+        const cTone = d.complexity.level === 'critical' || d.complexity.level === 'complex'
+          ? 'pill-amber'
+          : d.complexity.level === 'trivial' || d.complexity.level === 'simple'
+          ? 'pill-emerald'
+          : 'pill-sky';
+        $('planComplexityBadge').className = `pill ${cTone}`;
+        $('planComplexityBadge').textContent = `Zorluk: ${d.complexity.label} (${d.complexity.target_effort || 'auto'})`;
+        $('planComplexityBadge').classList.remove('hidden');
+      } else {
+        $('planComplexityBadge').classList.add('hidden');
+      }
+    }
 
-    $('teamEmptyState').classList.add('hidden');
-    $('teamBlueprint').classList.remove('hidden');
-
-    const renderAgentCard = (m, isManager) => {
-      const acc = accountById(m.account_id);
-      const family = inferModelFamily(m.model, acc?.family || 'mock');
-      const roleTitle = state.bootstrap?.role_titles?.[m.role] || m.role;
-      const skillsHtml = (m.skills || []).length
-        ? m.skills.map((s) => `<span class="skill-tag">${esc(s)}</span>`).join('')
-        : '<span class="muted-sm">Skill atanmadı</span>';
-      return `
-        <div class="agent-card ${famClass(family)} ${isManager ? 'is-manager' : ''}" data-member-id="${esc(m.temp_id)}">
-          <div class="agent-card-top">
-            <div>
-              <div class="agent-role-badge">${esc(roleTitle)} · ${esc(m.role)}</div>
-              <div class="agent-name">${esc(m.name)} ${m.locked ? '<span title="Kilitli">🔒</span>' : ''}</div>
-            </div>
-            <div class="agent-card-btns">
-              <button type="button" class="icon-btn-sm" data-act="lock" data-id="${esc(m.temp_id)}" title="${m.locked ? 'Kilidi Aç' : 'Kilitle'}">${m.locked ? '🔓' : '🔒'}</button>
-              <button type="button" class="icon-btn-sm" data-act="edit" data-id="${esc(m.temp_id)}" title="Model, Efor ve Skill Düzenle">✎</button>
-              ${isManager ? '' : `<button type="button" class="icon-btn-sm" data-act="del" data-id="${esc(m.temp_id)}" title="Uzmanı Çıkar">✕</button>`}
-            </div>
-          </div>
-          <div class="agent-model-row">
-            <span class="pill ${famPillClass(family)}">${esc(acc?.kind_short || m.account_label)}</span>
-            <span class="model-chip">${esc(m.model)}</span>
-            <span class="effort-chip">${esc(m.effort)}</span>
-          </div>
-          <div class="agent-skills-row">${skillsHtml}</div>
-          ${m.rationale ? `<div class="agent-rationale">${esc(m.rationale)}</div>` : ''}
-        </div>
-      `;
-    };
-
-    $('managerCardSlot').innerHTML = renderAgentCard(d.manager, true);
-    $('specialistGrid').innerHTML =
-      d.members.map((m) => renderAgentCard(m, false)).join('') +
-      `<button type="button" class="add-member-card" id="btnAddMemberCard">
-         <span style="font-size:20px;">+</span>
-         <span>Yeni Uzman Ekle</span>
-       </button>`;
-
-    $('btnAddMemberCard').onclick = addDraftMember;
-
-    // Bind card actions
-    document.querySelectorAll('.agent-card [data-act]').forEach((btn) => {
-      btn.onclick = (ev) => {
-        ev.stopPropagation();
-        const id = btn.dataset.id;
-        const act = btn.dataset.act;
-        if (act === 'edit') openEditMemberDrawer(id);
-        if (act === 'lock') toggleMemberLock(id);
-        if (act === 'del') removeDraftMember(id);
-      };
-    });
-
-    // Render DAG Wave Board + Modern SVG Flow Canvas
-    renderDagWaveBoard();
+    if ($('planRationale')) $('planRationale').classList.add('hidden');
     renderArchFlowGraph();
   }
 
   function renderDagWaveBoard() {
+    renderArchFlowGraph();
+  }
+
+  async function removeDraftTask(taskId) {
     const d = state.draft;
-    if (!d || !d.tasks.length) {
-      $('dagWaveBoard').innerHTML = '<div class="empty-inline">Henüz görev tanımlı değil. "+ Görev Ekle" ile adım ekleyebilirsin.</div>';
-      return;
-    }
-
-    // Group tasks by wave
-    const wavesMap = new Map();
+    if (!d || !taskId) return;
+    d.tasks = (d.tasks || []).filter((t) => t.id !== taskId);
     for (const t of d.tasks) {
-      const w = Number.isInteger(t.wave) ? t.wave : 0;
-      if (!wavesMap.has(w)) wavesMap.set(w, []);
-      wavesMap.get(w).push(t);
+      t.depends_on = (t.depends_on || []).filter((dep) => dep !== taskId);
     }
-    const sortedWaves = [...wavesMap.entries()].sort((a, b) => a[0] - b[0]);
-
-    $('dagWaveBoard').innerHTML = sortedWaves
-      .map(([wIdx, tasks]) => {
-        const isParallel = tasks.length > 1;
-        const cards = tasks
-          .map((t) => {
-            const mem = d.members.find((m) => m.temp_id === t.member_id);
-            const depPill = (t.depends_on || []).length
-              ? `<span class="pill pill-muted">← ${esc(t.depends_on.join(', '))}</span>`
-              : `<span class="pill pill-emerald">PARALEL</span>`;
-            return `
-              <div class="dag-task-card" data-task-id="${esc(t.id)}">
-                <div class="dag-task-top">
-                  <span class="dag-task-id">${esc(t.id)}</span>
-                  ${depPill}
-                </div>
-                <div class="dag-task-agent">${esc(t.agent_name)} <span class="muted-sm">· ${esc(mem?.model || t.role)}</span></div>
-                <div class="dag-task-desc">${esc(t.task)}</div>
-              </div>
-            `;
-          })
-          .join('');
-        return `
-          <div class="dag-wave-col">
-            <div class="dag-wave-head">
-              <span class="dag-wave-title">Dalga ${wIdx + 1}</span>
-              <span class="pill ${isParallel ? 'pill-emerald' : 'pill-sky'}">${isParallel ? `${tasks.length} Eşzamanlı` : 'Tekil Adım'}</span>
-            </div>
-            ${cards}
-          </div>
-        `;
-      })
-      .join('');
-
-    document.querySelectorAll('.dag-task-card').forEach((card) => {
-      card.onclick = () => openEditTaskDrawer(card.dataset.taskId);
-    });
+    d.source = 'manual';
+    if (d.tasks.length) {
+      await revalidateDraftWaves();
+    } else {
+      saveActiveChatDraft();
+    }
+    renderDraft();
+    toast(`Görev (${taskId}) kaldırıldı.`, 'ok', 2000);
   }
 
   async function ensureDraftExists() {
@@ -3332,11 +3475,11 @@
     };
   }
 
-  async function addDraftTask() {
+  async function addDraftTask(preferredMemberId = null) {
     try {
       const d = await ensureDraftExists();
       if (!d.members.length) return toast('Önce ekibe en az bir uzman ekleyin.', 'warn');
-      const m = d.members[0];
+      const m = (preferredMemberId && d.members.find((x) => x.temp_id === preferredMemberId)) || d.members[0];
       let tid = `t${d.tasks.length + 1}`;
       while (d.tasks.some((t) => t.id === tid)) tid += 'x';
       d.tasks.push({
@@ -3818,6 +3961,136 @@
     }
   }
 
+  function openCreateFolderModal(defaultParent = '') {
+    const isEn = curLang() === 'en';
+    const globalName = state.globalProjectName || 'Global';
+    const allProjs = (state.bootstrap?.projects || []).map((p) => p.name).filter((n) => n && n !== globalName);
+    const parentOpts = [
+      `<option value="">${isEn ? '(Top Level / Root)' : '(Ana Dizin / Kök)'}</option>`,
+      ...allProjs.map((p) => `<option value="${esc(p)}" ${p === defaultParent ? 'selected' : ''}>📁 ${esc(p)}</option>`),
+    ].join('');
+
+    openModal(
+      defaultParent
+        ? (isEn ? `Create Subfolder inside ${defaultParent}` : `${defaultParent} İçine Alt Klasör Oluştur`)
+        : (isEn ? 'Create New Folder' : 'Yeni Klasör Oluştur'),
+      `<div class="form-field">
+         <label>${isEn ? 'Folder / Project Name' : 'Klasör / Proje Adı'}</label>
+         <input id="npName" class="input-dark" placeholder="${defaultParent ? (isEn ? 'e.g. Frontend / RTL / Notes' : 'Örn: Donanım / Arayüz / Notlar') : (isEn ? 'e.g. PolyOffice Dev' : 'Örn: PolyOffice Geliştirme')}" />
+       </div>
+       <div class="form-field" style="margin-top:10px;">
+         <label>${isEn ? 'Parent Folder (Optional — Nested Folders)' : 'Üst Klasör (Opsiyonel — İç İçe Klasör)'}</label>
+         <select id="npParent" class="input-dark">${parentOpts}</select>
+       </div>
+       <div class="form-field" style="margin-top:10px;">
+         <label>${isEn ? 'Link Real PC Folder (Optional)' : 'Gerçek PC Klasörü Bağla (Opsiyonel)'}</label>
+         <div style="display:flex;gap:6px;">
+           <input id="npLinkedPath" class="input-dark" style="flex:1;" placeholder="${isEn ? 'e.g. C:\\Projects\\MyRepo' : 'Örn: C:\\Projeler\\PolyOffice_v1.0_dev'}" />
+           <button type="button" class="btn btn-ghost btn-sm" id="_npPickFolder">📂 ${isEn ? 'Browse' : 'Seç'}</button>
+         </div>
+         <div class="muted" style="font-size:11px;margin-top:4px;">${isEn ? 'When linked, Files, Agent, Team & Advisor work directly on your real codebase with automatic Undo backups.' : 'Bağlandığında Dosyalar, Agent, Ekip ve Danışman doğrudan gerçek kod klasöründe otomatik Geri Al yedeğiyle çalışır.'}</div>
+       </div>`,
+      `<button class="btn btn-ghost" id="_npCancel">${isEn ? 'Cancel' : 'Vazgeç'}</button><button class="btn btn-primary" id="_npSave">${isEn ? 'Create' : 'Oluştur'}</button>`
+    );
+    $('npName').focus();
+    $('_npCancel').onclick = closeModal;
+    if ($('_npPickFolder')) {
+      $('_npPickFolder').onclick = async () => {
+        try {
+          const p = await api('/api/agent/pick-folder', { method: 'POST', body: {} });
+          if (p.path && $('npLinkedPath')) {
+            $('npLinkedPath').value = p.path;
+            if ($('npName') && !$('npName').value.trim()) {
+              const segs = p.path.replace(/[/\\]+$/, '').split(/[/\\]/);
+              $('npName').value = segs[segs.length - 1] || '';
+            }
+          }
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      };
+    }
+    const submitNewProject = async () => {
+      const name = $('npName').value.trim();
+      if (!name) return;
+      const parent = ($('npParent')?.value || '').trim();
+      const linked_path = ($('npLinkedPath')?.value || '').trim();
+      try {
+        await api('/api/projects', { method: 'POST', body: { name, parent, linked_path } });
+        closeModal();
+        state.draft = null;
+        if (parent) state.collapsedFolders[parent] = false;
+        state.collapsedFolders[name] = false;
+        await loadBootstrap(name);
+        renderDraft();
+        toast(
+          parent
+            ? `${name} alt klasörü (${parent} altında) oluşturuldu.`
+            : linked_path
+              ? `${name} klasörü oluşturuldu ve PC klasörüne bağlandı.`
+              : `Klasör oluşturuldu: ${name}`,
+          'ok'
+        );
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    };
+    $('_npSave').onclick = submitNewProject;
+    $('npName').onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitNewProject();
+      }
+    };
+  }
+
+  function openMoveFolderModal(folderName) {
+    const isEn = curLang() === 'en';
+    const globalName = state.globalProjectName || 'Global';
+    if (!folderName || folderName === globalName) return;
+    const curParent = state.projectParents?.[folderName] || '';
+    // Exclude self and descendants to prevent cycles
+    const isDescendant = (candidate) => {
+      let cur = candidate;
+      const seen = new Set();
+      while (cur && !seen.has(cur)) {
+        if (cur === folderName) return true;
+        seen.add(cur);
+        cur = state.projectParents?.[cur] || '';
+      }
+      return false;
+    };
+    const candidates = (state.bootstrap?.projects || [])
+      .map((p) => p.name)
+      .filter((n) => n && n !== globalName && n !== folderName && !isDescendant(n));
+    const opts = [
+      `<option value="" ${!curParent ? 'selected' : ''}>${isEn ? '(Top Level / Root)' : '(Ana Dizin / Kök)'}</option>`,
+      ...candidates.map((c) => `<option value="${esc(c)}" ${c === curParent ? 'selected' : ''}>📁 ${esc(c)}</option>`),
+    ].join('');
+    openModal(
+      isEn ? `Move Folder — ${folderName}` : `Klasörü Taşı — ${folderName}`,
+      `<div class="form-field">
+         <label>${isEn ? 'Parent Folder' : 'Hedef Üst Klasör'}</label>
+         <select id="mvParentSel" class="input-dark">${opts}</select>
+       </div>`,
+      `<button class="btn btn-ghost" id="_mvCancel">${isEn ? 'Cancel' : 'Vazgeç'}</button><button class="btn btn-primary" id="_mvSave">${isEn ? 'Move' : 'Taşı'}</button>`
+    );
+    $('_mvCancel').onclick = closeModal;
+    $('_mvSave').onclick = async () => {
+      const targetParent = ($('mvParentSel')?.value || '').trim();
+      try {
+        const res = await api('/api/projects/move', { method: 'POST', body: { project: folderName, parent: targetParent } });
+        state.projectParents = res.project_parents || {};
+        if (targetParent) state.collapsedFolders[targetParent] = false;
+        closeModal();
+        renderChatList();
+        toast(targetParent ? `${folderName} → ${targetParent} altına taşındı.` : `${folderName} ana dizine taşındı.`, 'ok');
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    };
+  }
+
   function renderChatList() {
     const list = $('chatList');
     if (!list) return;
@@ -3830,75 +4103,104 @@
     Object.keys(state.projectChats || {}).forEach((k) => {
       if (k) folderSet.add(k);
     });
-    const folders = Array.from(folderSet).sort((a, b) => {
-      if (a === globalName) return -1;
-      if (b === globalName) return 1;
-      return a.localeCompare(b, 'tr');
-    });
 
-    if (!folders.length) {
+    if (!folderSet.size) {
       list.innerHTML = `<div class="muted-sm" style="padding:12px;">${esc(t('sb.no_chats'))}</div>`;
       return;
     }
+
+    // Build parent -> children map for nested folders
+    const parentsMap = state.projectParents && typeof state.projectParents === 'object' ? state.projectParents : {};
+    const childrenByParent = {};
+    const roots = [];
+    for (const fname of folderSet) {
+      const p = fname !== globalName ? parentsMap[fname] : '';
+      if (p && p !== fname && folderSet.has(p)) {
+        if (!childrenByParent[p]) childrenByParent[p] = [];
+        childrenByParent[p].push(fname);
+      } else {
+        roots.push(fname);
+      }
+    }
+    const sortNames = (arr) =>
+      arr.sort((a, b) => {
+        if (a === globalName) return -1;
+        if (b === globalName) return 1;
+        return a.localeCompare(b, 'tr');
+      });
+    sortNames(roots);
+    Object.values(childrenByParent).forEach(sortNames);
 
     const globeSvg = `<svg class="sb-f-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.3"/><path d="M2.4 8h11.2M8 2c1.7 1.7 2.5 3.7 2.5 6S9.7 12.3 8 14C6.3 12.3 5.5 10.3 5.5 8S6.3 3.7 8 2z" stroke="currentColor" stroke-width="1.2"/></svg>`;
     const folderSvg = `<svg class="sb-f-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 4.6A1.6 1.6 0 013.6 3h2.8l1.4 1.5h4.6A1.6 1.6 0 0114 6.1v5.3A1.6 1.6 0 0112.4 13H3.6A1.6 1.6 0 012 11.4V4.6z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>`;
     const chevSvg = `<svg class="sb-f-chev" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
-    list.innerHTML = folders
-      .map((fname) => {
-        const isGlobal = fname === globalName;
-        const isCurrentFolder = fname === state.project;
-        const folderChats = Array.isArray(state.projectChats?.[fname])
-          ? state.projectChats[fname]
-          : (isCurrentFolder ? state.chats : []);
-        const linkedPath = !isGlobal && state.projectLinks ? String(state.projectLinks[fname] || '').trim() : '';
-        const collapsed = Boolean(state.collapsedFolders[fname]);
-        const folderTitle = isGlobal
-          ? (isEn ? 'Global — Everyday & general chats' : 'Global — Gündelik ve genel sohbetler')
-          : linkedPath
-            ? `${fname} · ${linkedPath}`
-            : fname;
+    const renderFolderBranch = (fname, depth = 0, visited = new Set()) => {
+      if (visited.has(fname)) return '';
+      const nextVisited = new Set(visited);
+      nextVisited.add(fname);
+      const isGlobal = fname === globalName;
+      const isCurrentFolder = fname === state.project;
+      const folderChats = Array.isArray(state.projectChats?.[fname])
+        ? state.projectChats[fname]
+        : (isCurrentFolder ? state.chats : []);
+      const childFolders = childrenByParent[fname] || [];
+      const linkedPath = !isGlobal && state.projectLinks ? String(state.projectLinks[fname] || '').trim() : '';
+      const collapsed = Boolean(state.collapsedFolders[fname]);
+      const folderTitle = isGlobal
+        ? (isEn ? 'Global — Everyday & general chats' : 'Global — Gündelik ve genel sohbetler')
+        : linkedPath
+          ? `${fname} · ${linkedPath}`
+          : fname;
 
-        const chatsHtml = collapsed
-          ? ''
-          : folderChats.length
-            ? folderChats
-                .map((c) => {
-                  const isActive = isCurrentFolder && c.id === state.activeChatId;
-                  const dotCls = c.mode === 'chat' ? 'dot-chat' : c.mode === 'agent' ? 'dot-agent' : 'dot-team';
-                  const modeTxt = c.mode === 'chat' ? t('mode.chat') : c.mode === 'agent' ? t('mode.agent') : t('mode.team');
-                  const tip = `${c.title} · ${modeTxt} · ${t('sb.msgs_n', { n: c.message_count || 0 })}`;
-                  return `
-                    <div class="sb-chat-row ${isActive ? 'active' : ''}" data-cid="${esc(c.id)}" data-folder="${esc(fname)}" title="${esc(tip)}">
-                      <span class="sb-chat-dot ${dotCls}"></span>
-                      <span class="sb-chat-title">${c.pinned ? '📌 ' : ''}${esc(c.title)}</span>
-                      <span class="sb-chat-actions">
-                        <button type="button" class="sb-micro-btn" data-cact="rename" data-cid="${esc(c.id)}" data-folder="${esc(fname)}" title="${isEn ? 'Rename' : 'Yeniden Adlandır'}">✎</button>
-                        <button type="button" class="sb-micro-btn is-del" data-cact="delete" data-cid="${esc(c.id)}" data-folder="${esc(fname)}" title="${isEn ? 'Delete Chat' : 'Sohbeti Sil'}">✕</button>
-                      </span>
-                    </div>`;
-                })
-                .join('')
+      const subFoldersHtml = collapsed
+        ? ''
+        : childFolders.map((cf) => renderFolderBranch(cf, depth + 1, nextVisited)).join('');
+
+      const chatsHtml = collapsed
+        ? ''
+        : folderChats.length
+          ? folderChats
+              .map((c) => {
+                const isActive = isCurrentFolder && c.id === state.activeChatId;
+                const dotCls = c.mode === 'chat' ? 'dot-chat' : c.mode === 'agent' ? 'dot-agent' : 'dot-team';
+                const modeTxt = c.mode === 'chat' ? t('mode.chat') : c.mode === 'agent' ? t('mode.agent') : t('mode.team');
+                const tip = `${c.title} · ${modeTxt} · ${t('sb.msgs_n', { n: c.message_count || 0 })}`;
+                return `
+                  <div class="sb-chat-row ${isActive ? 'active' : ''}" data-cid="${esc(c.id)}" data-folder="${esc(fname)}" title="${esc(tip)}">
+                    <span class="sb-chat-dot ${dotCls}"></span>
+                    <span class="sb-chat-title">${c.pinned ? '📌 ' : ''}${esc(c.title)}</span>
+                    <span class="sb-chat-actions">
+                      <button type="button" class="sb-micro-btn" data-cact="rename" data-cid="${esc(c.id)}" data-folder="${esc(fname)}" title="${isEn ? 'Rename' : 'Yeniden Adlandır'}">✎</button>
+                      <button type="button" class="sb-micro-btn is-del" data-cact="delete" data-cid="${esc(c.id)}" data-folder="${esc(fname)}" title="${isEn ? 'Delete Chat' : 'Sohbeti Sil'}">✕</button>
+                    </span>
+                  </div>`;
+              })
+              .join('')
+          : childFolders.length
+            ? ''
             : `<button type="button" class="sb-empty-start" data-fact="new-chat" data-folder="${esc(fname)}">${isGlobal ? (isEn ? '+ Start everyday chat' : '+ Gündelik sohbet başlat') : (isEn ? '+ Start first chat' : '+ İlk sohbeti başlat')}</button>`;
 
-        return `
-          <div class="sb-folder ${isCurrentFolder ? 'is-active' : ''} ${isGlobal ? 'is-global' : ''} ${collapsed ? 'is-collapsed' : ''}" data-folder="${esc(fname)}">
-            <div class="sb-folder-row" data-ftoggle="${esc(fname)}" title="${esc(folderTitle)}">
-              ${chevSvg}
-              ${isGlobal ? globeSvg : folderSvg}
-              <span class="sb-folder-name">${esc(fname)}</span>
-              ${linkedPath ? `<span class="sb-folder-linked-dot" title="${esc(linkedPath)}"></span>` : ''}
-              <span class="sb-folder-count">${folderChats.length}</span>
-              <span class="sb-folder-actions">
-                ${!isGlobal && !isLan ? `<button type="button" class="sb-micro-btn" data-fact="link-folder" data-folder="${esc(fname)}" title="${isEn ? 'Link PC Folder' : 'PC Klasörü Bağla'}">🔗</button>` : ''}
-                <button type="button" class="sb-micro-btn" data-fact="new-chat" data-folder="${esc(fname)}" title="${isEn ? `New chat in ${fname}` : `${fname} içinde yeni sohbet`}">+</button>
-              </span>
-            </div>
-            <div class="sb-folder-chats">${chatsHtml}</div>
-          </div>`;
-      })
-      .join('');
+      const totalCount = folderChats.length + childFolders.length;
+      return `
+        <div class="sb-folder ${isCurrentFolder ? 'is-active' : ''} ${isGlobal ? 'is-global' : ''} ${depth > 0 ? 'is-subfolder' : ''} ${collapsed ? 'is-collapsed' : ''}" data-folder="${esc(fname)}" data-depth="${depth}">
+          <div class="sb-folder-row" data-ftoggle="${esc(fname)}" data-folder="${esc(fname)}" title="${esc(folderTitle)}">
+            ${chevSvg}
+            ${isGlobal ? globeSvg : folderSvg}
+            <span class="sb-folder-name">${esc(fname)}</span>
+            ${linkedPath ? `<span class="sb-folder-linked-dot" title="${esc(linkedPath)}"></span>` : ''}
+            <span class="sb-folder-count">${totalCount}</span>
+            <span class="sb-folder-actions">
+              ${!isGlobal && !isLan ? `<button type="button" class="sb-micro-btn" data-fact="new-subfolder" data-folder="${esc(fname)}" title="${isEn ? `New subfolder in ${fname}` : `${fname} içine alt klasör`}">📁</button>` : ''}
+              ${!isGlobal && !isLan ? `<button type="button" class="sb-micro-btn" data-fact="link-folder" data-folder="${esc(fname)}" title="${isEn ? 'Link PC Folder' : 'PC Klasörü Bağla'}">🔗</button>` : ''}
+              <button type="button" class="sb-micro-btn" data-fact="new-chat" data-folder="${esc(fname)}" title="${isEn ? `New chat in ${fname}` : `${fname} içinde yeni sohbet`}">+</button>
+            </span>
+          </div>
+          <div class="sb-folder-chats">${subFoldersHtml}${chatsHtml}</div>
+        </div>`;
+    };
+
+    list.innerHTML = roots.map((r) => renderFolderBranch(r, 0)).join('');
 
     list.querySelectorAll('[data-ftoggle]').forEach((row) => {
       row.onclick = () => {
@@ -3914,6 +4216,13 @@
         const fname = btn.dataset.folder;
         const defMode = fname === globalName ? 'chat' : null;
         await createNewChat(defMode, fname);
+      };
+    });
+
+    list.querySelectorAll('[data-fact="new-subfolder"]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        openCreateFolderModal(btn.dataset.folder || '');
       };
     });
 
@@ -9456,71 +9765,70 @@
     window.addEventListener('resize', applyResponsiveSidebars);
     applyResponsiveSidebars();
 
-    document.querySelectorAll('#archViewToggle .seg-btn').forEach((btn) => {
-      btn.onclick = () => setArchViewMode(btn.dataset.archview);
-    });
+    // Frameless desktop window controls & topbar drag
+    const callWindowAction = async (payload) => {
+      try {
+        const res = await api('/api/window/action', { method: 'POST', body: payload });
+        if (typeof res.frameless === 'boolean') state.windowFrameless = res.frameless;
+        if (typeof res.maximized === 'boolean') state.windowMaximized = res.maximized;
+        syncWindowControlsUI();
+      } catch {}
+    };
+    if ($('btnWinMin')) $('btnWinMin').onclick = () => callWindowAction({ action: 'minimize' });
+    if ($('btnWinMax')) $('btnWinMax').onclick = () => callWindowAction({ action: 'toggle_maximize' });
+    if ($('btnWinClose')) $('btnWinClose').onclick = () => callWindowAction({ action: 'close' });
+    const topbarEl = document.querySelector('.topbar');
+    if (topbarEl) {
+      topbarEl.addEventListener('dblclick', (e) => {
+        if (!state.windowFrameless) return;
+        if (e.target.closest('button, input, select, a, .topbar-more-menu')) return;
+        callWindowAction({ action: 'toggle_maximize' });
+      });
+      let dragActive = false;
+      let lastSX = 0;
+      let lastSY = 0;
+      let pendingDX = 0;
+      let pendingDY = 0;
+      let dragBusy = false;
+      const flushDrag = async () => {
+        if (dragBusy || (!pendingDX && !pendingDY)) return;
+        dragBusy = true;
+        const dx = pendingDX;
+        const dy = pendingDY;
+        pendingDX = 0;
+        pendingDY = 0;
+        await callWindowAction({ action: 'move_by', dx, dy });
+        dragBusy = false;
+        if (pendingDX || pendingDY) flushDrag();
+      };
+      topbarEl.addEventListener('mousedown', (e) => {
+        if (!state.windowFrameless || e.button !== 0) return;
+        if (e.target.closest('button, input, select, a, .topbar-more-menu')) return;
+        dragActive = true;
+        lastSX = e.screenX;
+        lastSY = e.screenY;
+      });
+      window.addEventListener('mousemove', (e) => {
+        if (!dragActive) return;
+        const dx = Math.round(e.screenX - lastSX);
+        const dy = Math.round(e.screenY - lastSY);
+        if (!dx && !dy) return;
+        lastSX = e.screenX;
+        lastSY = e.screenY;
+        pendingDX += dx;
+        pendingDY += dy;
+        flushDrag();
+      });
+      window.addEventListener('mouseup', () => {
+        dragActive = false;
+      });
+    }
 
     // Project picker & new folder/project
     $('projectSelect').onchange = async () => {
       await switchProjectFolder($('projectSelect').value);
     };
-    $('btnNewProject').onclick = () => {
-      const isEn = curLang() === 'en';
-      openModal(
-        isEn ? 'Create New Folder' : 'Yeni Klasör Oluştur',
-        `<div class="form-field"><label>${isEn ? 'Folder / Project Name' : 'Klasör / Proje Adı'}</label><input id="npName" class="input-dark" placeholder="${isEn ? 'e.g. PolyOffice Dev' : 'Örn: PolyOffice Geliştirme'}" /></div>
-         <div class="form-field" style="margin-top:10px;">
-           <label>${isEn ? 'Link Real PC Folder (Optional)' : 'Gerçek PC Klasörü Bağla (Opsiyonel)'}</label>
-           <div style="display:flex;gap:6px;">
-             <input id="npLinkedPath" class="input-dark" style="flex:1;" placeholder="${isEn ? 'e.g. C:\\Projects\\MyRepo' : 'Örn: C:\\Projeler\\PolyOffice_v1.0_dev'}" />
-             <button type="button" class="btn btn-ghost btn-sm" id="_npPickFolder">📂 ${isEn ? 'Browse' : 'Seç'}</button>
-           </div>
-           <div class="muted" style="font-size:11px;margin-top:4px;">${isEn ? 'When linked, Files, Agent, Team & Observer work directly on your real codebase with automatic Undo backups.' : 'Bağlandığında Dosyalar, Agent, Ekip ve Danışman doğrudan gerçek kod klasöründe otomatik Geri Al yedeğiyle çalışır.'}</div>
-         </div>`,
-        `<button class="btn btn-ghost" id="_npCancel">${isEn ? 'Cancel' : 'Vazgeç'}</button><button class="btn btn-primary" id="_npSave">${isEn ? 'Create' : 'Oluştur'}</button>`
-      );
-      $('npName').focus();
-      $('_npCancel').onclick = closeModal;
-      if ($('_npPickFolder')) {
-        $('_npPickFolder').onclick = async () => {
-          try {
-            const p = await api('/api/agent/pick-folder', { method: 'POST', body: {} });
-            if (p.path && $('npLinkedPath')) {
-              $('npLinkedPath').value = p.path;
-              if ($('npName') && !$('npName').value.trim()) {
-                const segs = p.path.replace(/[/\\]+$/, '').split(/[/\\]/);
-                $('npName').value = segs[segs.length - 1] || '';
-              }
-            }
-          } catch (err) {
-            toast(err.message, 'err');
-          }
-        };
-      }
-      const submitNewProject = async () => {
-        const name = $('npName').value.trim();
-        if (!name) return;
-        const linked_path = ($('npLinkedPath')?.value || '').trim();
-        try {
-          await api('/api/projects', { method: 'POST', body: { name, linked_path } });
-          closeModal();
-          state.draft = null;
-          state.collapsedFolders[name] = false;
-          await loadBootstrap(name);
-          renderDraft();
-          toast(linked_path ? `${name} klasörü oluşturuldu ve PC klasörüne bağlandı.` : `Klasör oluşturuldu: ${name}`, 'ok');
-        } catch (err) {
-          toast(err.message, 'err');
-        }
-      };
-      $('_npSave').onclick = submitNewProject;
-      $('npName').onkeydown = (e) => {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          submitNewProject();
-        }
-      };
-    };
+    $('btnNewProject').onclick = () => openCreateFolderModal('');
 
     if ($('btnLinkProjectFolder')) {
       $('btnLinkProjectFolder').onclick = () => {
@@ -9809,7 +10117,12 @@
         }
       };
     }
-    if ($('btnCompareModels')) $('btnCompareModels').onclick = () => openCompareModal($('goalInput')?.value || '');
+    if ($('btnCompareModels')) {
+      $('btnCompareModels').onclick = () => {
+        setTopbarMoreOpen(false);
+        openCompareModal($('goalInput')?.value || '');
+      };
+    }
     if ($('btnAddMemory')) $('btnAddMemory').onclick = () => openMemoryModal({}, false);
     if ($('btnOpenMemoryQuick')) {
       $('btnOpenMemoryQuick').onclick = () => {
@@ -11041,9 +11354,11 @@
     document.addEventListener('contextmenu', (e) => {
       e.preventDefault();
       const target = e.target;
+      const isEn = curLang() === 'en';
+      const isLan = Boolean(state.remote?.client_is_remote);
+      const globalName = state.globalProjectName || 'Global';
       const isEditable = Boolean(target && (target.tagName === 'TEXTAREA' || (target.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit'].includes(target.type))));
       const linkEl = target?.closest ? target.closest('a[href]') : null;
-      const answerEl = target?.closest ? target.closest('.chat-turn-assistant, .output-block') : null;
 
       let selectedText = '';
       if (isEditable) {
@@ -11055,13 +11370,29 @@
       }
 
       const items = [];
-      const addItem = (label, kbd, action, disabled = false) => items.push({ type: 'item', label, kbd, action, disabled });
+      const addHeader = (label) => items.push({ type: 'header', label });
+      const addItem = (label, kbd, action, disabled = false, danger = false) =>
+        items.push({ type: 'item', label, kbd, action, disabled, danger });
       const addSep = () => {
-        if (items.length && items[items.length - 1].type !== 'sep') items.push({ type: 'sep' });
+        if (items.length && items[items.length - 1].type !== 'sep' && items[items.length - 1].type !== 'header') {
+          items.push({ type: 'sep' });
+        }
       };
 
+      const sbChatRow = target?.closest ? target.closest('.sb-chat-row[data-cid]') : null;
+      const sbFolderRow = target?.closest ? target.closest('.sb-folder-row[data-folder]') : null;
+      const sbPane = target?.closest ? target.closest('#explorerPane') : null;
+      const archTaskRow = target?.closest ? target.closest('[data-arch-task-id]') : null;
+      const archMgrCard = target?.closest ? target.closest('[data-arch-role="manager"]') : null;
+      const archSpecCard = target?.closest ? target.closest('[data-arch-role="specialist"]') : null;
+      const archAdvCard = target?.closest ? target.closest('[data-arch-role="advisor"]') : null;
+      const archCanvasEl = target?.closest ? target.closest('#officeSub-team, #archFlowCanvas') : null;
+      const chatTurnEl = target?.closest ? target.closest('.chat-turn, .chat-turn-assistant, .chat-turn-user, .output-block') : null;
+      const chatStageEl = target?.closest ? target.closest('#officeSub-chat, .chat-ws-header') : null;
+      const topbarHit = target?.closest ? target.closest('.topbar') : null;
+
       if (isEditable) {
-        addItem('Kes', 'Ctrl+X', async () => {
+        addItem(isEn ? 'Cut' : 'Kes', 'Ctrl+X', async () => {
           if (!selectedText) return;
           await copyPlainText(selectedText);
           const s = target.selectionStart ?? 0;
@@ -11070,8 +11401,8 @@
           target.selectionStart = target.selectionEnd = s;
           target.dispatchEvent(new Event('input', { bubbles: true }));
         }, !selectedText);
-        addItem('Kopyala', 'Ctrl+C', () => copyPlainText(selectedText), !selectedText);
-        addItem('Yapıştır', 'Ctrl+V', async () => {
+        addItem(isEn ? 'Copy' : 'Kopyala', 'Ctrl+C', () => copyPlainText(selectedText), !selectedText);
+        addItem(isEn ? 'Paste' : 'Yapıştır', 'Ctrl+V', async () => {
           try {
             const clip = await navigator.clipboard.readText();
             const s = target.selectionStart ?? target.value.length;
@@ -11084,11 +11415,144 @@
             toast('Yapıştırmak için Ctrl+V kullanın.', 'info', 2200);
           }
         });
-        addItem('Tümünü Seç', 'Ctrl+A', () => { target.focus(); target.select(); });
-      } else {
+        addItem(isEn ? 'Select All' : 'Tümünü Seç', 'Ctrl+A', () => { target.focus(); target.select(); });
+        if (target.id === 'goalInput' && target.value.trim()) {
+          addSep();
+          addItem(isEn ? 'Clear Prompt' : 'Metni Temizle', '', () => {
+            target.value = '';
+            target.dispatchEvent(new Event('input', { bubbles: true }));
+          });
+        }
+      } else if (sbChatRow) {
+        // 1. Right-click on a Chat Item in Left Sidebar
+        const cid = sbChatRow.dataset.cid;
+        const fname = sbChatRow.dataset.folder || state.project;
+        const pool = state.projectChats?.[fname] || state.chats || [];
+        const ch = pool.find((x) => x.id === cid);
+        addHeader(`${(ch?.title || 'Sohbet').slice(0, 34)}`);
+        addItem(isEn ? '💬 Open Chat' : '💬 Sohbeti Aç', '', async () => {
+          if (fname !== state.project) await switchProjectFolder(fname, { preferredChatId: cid });
+          else await selectChat(cid);
+        });
+        addItem(isEn ? '✎ Rename Chat' : '✎ Yeniden Adlandır', '', () => {
+          if (ch) openRenameChatModal(ch, fname);
+        });
+        if (ch) {
+          addItem(ch.pinned ? (isEn ? '📌 Unpin Chat' : '📌 Sabitlemeyi Kaldır') : (isEn ? '📌 Pin to Top' : '📌 En Üste Sabitle'), '', async () => {
+            try {
+              await api(`/api/chats/${encodeURIComponent(ch.id)}/update`, {
+                method: 'POST',
+                body: { project: fname, pinned: !ch.pinned },
+              });
+              await loadChats(state.activeChatId);
+            } catch (err) {
+              toast(err.message, 'err');
+            }
+          });
+        }
+        addItem(isEn ? '⬇ Export Markdown (.md)' : '⬇ Markdown (.md) İndir', '', () => {
+          window.open(`/api/chats/${encodeURIComponent(cid)}/export?project=${encodeURIComponent(fname)}`, '_blank', 'noopener');
+        });
+        addSep();
+        addItem(isEn ? '✕ Delete Chat' : '✕ Sohbeti Sil', '', () => {
+          const delBtn = sbChatRow.querySelector('[data-cact="delete"]');
+          if (delBtn) delBtn.click();
+        }, false, true);
+      } else if (sbFolderRow) {
+        // 2. Right-click on a Folder in Left Sidebar
+        const fname = sbFolderRow.dataset.folder;
+        const isGlobal = fname === globalName;
+        const collapsed = Boolean(state.collapsedFolders[fname]);
+        addHeader(`📁 ${fname}`);
+        addItem(isEn ? '+ New Chat in Folder' : '+ Bu Klasörde Yeni Sohbet', '', () => {
+          createNewChat(isGlobal ? 'chat' : null, fname);
+        });
+        if (!isGlobal && !isLan) {
+          addItem(isEn ? '📁+ Create Subfolder Inside' : '📁+ İçine Alt Klasör Oluştur', '', () => {
+            openCreateFolderModal(fname);
+          });
+          addItem(isEn ? '🔗 Link / Change PC Folder' : '🔗 PC Klasörü Bağla / Değiştir', '', async () => {
+            if (fname !== state.project) {
+              const ok = await switchProjectFolder(fname);
+              if (!ok) return;
+            }
+            $('btnLinkProjectFolder')?.click();
+          });
+          addItem(isEn ? '↪ Move Folder…' : '↪ Üst Klasörü Değiştir…', '', () => {
+            openMoveFolderModal(fname);
+          });
+        }
+        addSep();
+        addItem(collapsed ? (isEn ? '▾ Expand Folder' : '▾ Klasörü Genişlet') : (isEn ? '▸ Collapse Folder' : '▸ Klasörü Daralt'), '', () => {
+          state.collapsedFolders[fname] = !collapsed;
+          renderChatList();
+        });
+      } else if (sbPane) {
+        // 3. Right-click on Empty Space in Left Sidebar
+        addHeader(isEn ? 'Folders & Chats' : 'Klasörler & Sohbetler');
+        addItem(isEn ? '+ New Chat' : '+ Yeni Sohbet', '', () => createNewChat());
+        if (!isLan) {
+          addItem(isEn ? '📁+ New Folder' : '📁+ Yeni Klasör Oluştur', '', () => openCreateFolderModal(''));
+        }
+        addSep();
+        addItem(isEn ? '▾ Expand All Folders' : '▾ Tüm Klasörleri Aç', '', () => {
+          Object.keys(state.collapsedFolders).forEach((k) => { state.collapsedFolders[k] = false; });
+          renderChatList();
+        });
+        addItem(isEn ? '▸ Collapse All Folders' : '▸ Tüm Klasörleri Kapat', '', () => {
+          (state.bootstrap?.projects || []).forEach((p) => { state.collapsedFolders[p.name] = true; });
+          renderChatList();
+        });
+      } else if (archTaskRow) {
+        // 4. Right-click on a Task inside the Architecture Canvas
+        const tid = archTaskRow.dataset.archTaskId;
+        addHeader(`${isEn ? 'Task' : 'Görev'} · ${tid}`);
+        addItem(isEn ? '✎ Edit Task & Arrows' : '✎ Görevi & Bağlantıları Düzenle', '', () => openEditTaskDrawer(tid));
+        addSep();
+        addItem(isEn ? '✕ Remove Task' : '✕ Görevi Kaldır', '', () => removeDraftTask(tid), false, true);
+      } else if (archMgrCard) {
+        // 5. Right-click on Manager AI node
+        addHeader(isEn ? 'Manager AI' : 'Yönetici AI');
+        addItem(isEn ? '⚙ Configure Manager Model' : '⚙ Yönetici Modelini Ayarla', '', () => {
+          if (state.draft?.manager?.temp_id) openEditMemberDrawer(state.draft.manager.temp_id);
+          else openModelPicker('manager', archMgrCard);
+        });
+        addItem(isEn ? '+ Add Sub-Team Specialist' : '+ Alt Ekip / Uzman Ekle', '', () => addDraftMember());
+        addSep();
+        addItem(isEn ? '⚡ Quick Plan' : '⚡ Hızlı Plan Oluştur', '', () => $('btnPlanLocal')?.click());
+        addItem(isEn ? '✦ AI Plan' : '✦ Yönetici AI ile Planla', '', () => $('btnPlanAI')?.click());
+      } else if (archSpecCard) {
+        // 6. Right-click on Specialist node
+        const mid = archSpecCard.dataset.memberId;
+        const mem = state.draft?.members?.find((x) => x.temp_id === mid);
+        addHeader(mem ? `${mem.name} (${mem.role})` : (isEn ? 'Specialist' : 'Alt Ekip'));
+        addItem(isEn ? '⚙ Configure Model & Skills' : '⚙ Model, Efor & Skill Ayarla', '', () => openEditMemberDrawer(mid));
+        addItem(isEn ? '+ Add Task to Specialist' : '+ Bu Uzmana Görev Ekle', '', () => addDraftTask(mid));
+        if (mem) {
+          addItem(mem.locked ? (isEn ? '🔓 Unlock' : '🔓 Kilidi Aç') : (isEn ? '🔒 Lock' : '🔒 Kilitle'), '', () => toggleMemberLock(mid));
+        }
+        addSep();
+        addItem(isEn ? '✕ Remove from Team' : '✕ Uzmanı Ekipten Kaldır', '', () => removeDraftMember(mid), false, true);
+      } else if (archAdvCard) {
+        // 7. Right-click on Detached Advisor node
+        addHeader(isEn ? 'Independent Advisor AI' : 'Bağımsız Danışman AI');
+        addItem(isEn ? '⚙ Change Advisor Model' : '⚙ Danışman Modelini Değiştir', '', () => openModelPicker('observer', archAdvCard));
+        addItem(isEn ? '👁 Toggle Advisor Panel' : '👁 Danışman Panelini Aç/Kapat', '', () => $('btnToggleObserver')?.click());
+      } else if (archCanvasEl) {
+        // 8. Right-click on Empty Space in Architecture Canvas
+        addHeader(isEn ? 'Team & Architecture Canvas' : 'Ekip & Mimari Tuvali');
+        addItem(isEn ? '+ Add Specialist' : '+ Alt Ekip / Uzman Ekle', '', () => addDraftMember());
+        addItem(isEn ? '+ Add Task' : '+ Görev Ekle', '', () => addDraftTask());
+        addSep();
+        addItem(isEn ? '⚡ Quick Plan' : '⚡ Hızlı Plan', '', () => $('btnPlanLocal')?.click());
+        addItem(isEn ? '✦ AI Plan' : '✦ AI Planla', '', () => $('btnPlanAI')?.click());
+        addItem(isEn ? '⚙ Model Rules' : '⚙ Model Kuralları', '', openPolicyDrawer);
+        addItem(isEn ? '← Back to Chat' : '← Sohbete Dön', '', () => setOfficeSubTab('chat'));
+      } else if (chatTurnEl) {
+        // 9. Right-click on a Message Bubble in Chat
         if (selectedText) {
-          addItem('Seçimi Kopyala', 'Ctrl+C', () => copyPlainText(selectedText));
-          addItem('◈ 2. Beyin\'e Kaydet', '', () => {
+          addItem(isEn ? 'Copy Selection' : 'Seçimi Kopyala', 'Ctrl+C', () => copyPlainText(selectedText));
+          addItem(isEn ? '◈ Save Selection to 2nd Brain' : '◈ Seçimi 2. Beyin\'e Kaydet', '', () => {
             openBrainNoteModal({
               title: (state.activeChat?.title || 'Bilgi Notu').slice(0, 80),
               content: selectedText.slice(0, 3000),
@@ -11096,51 +11560,89 @@
               scope: 'global',
             });
           });
-          addItem('🧠 Ortak Hafızaya Kaydet', '', () => {
-            openMemoryModal({
-              title: (state.activeChat?.title || 'Önemli Not').slice(0, 80),
-              content: selectedText.slice(0, 2000),
-              category: 'decision',
-            });
-          });
-          addItem('Danışman’a Sor', '', () => {
+          addItem(isEn ? '👁 Ask Advisor' : '👁 Danışman\'a Sor', '', () => {
             $('observerPane').classList.remove('hidden');
-            $('btnToggleObserver').classList.add('active');
-            $('observerInput').value = `Şu bölümü kısaca açıkla veya değerlendir:\n\n${selectedText.slice(0, 1500)}`;
+            $('btnToggleObserver')?.classList.add('active');
+            $('observerInput').value = `Şu bölümü kısaca değerlendir:\n\n${selectedText.slice(0, 1500)}`;
             $('observerInput').focus();
-          });
-          addItem('Görev Hedefine Aktar', '', () => {
-            setView('planner');
-            $('goalInput').value = selectedText.slice(0, 2000);
-            $('goalInput').focus();
           });
           addSep();
         }
         if (linkEl) {
           const href = linkEl.getAttribute('href') || '';
           if (/^https?:\/\//i.test(href)) {
-            addItem('Bağlantıyı Tarayıcıda Aç', '', () => window.open(href, '_blank', 'noopener,noreferrer'));
-            addItem('Bağlantı Adresini Kopyala', '', () => copyPlainText(href));
+            addItem(isEn ? 'Open Link' : 'Bağlantıyı Aç', '', () => window.open(href, '_blank', 'noopener,noreferrer'));
+            addItem(isEn ? 'Copy Link' : 'Bağlantıyı Kopyala', '', () => copyPlainText(href));
             addSep();
           }
         }
-        if (answerEl) {
-          const copyBtn = answerEl.querySelector('.copy-out-btn');
-          addItem('Tüm Yanıtı Kopyala', '', () => {
-            if (copyBtn) copyBtn.click();
-            else copyPlainText(extractPrimaryAnswer(state.currentJob).text);
-          });
+        const copyBtn = chatTurnEl.querySelector('.copy-out-btn, [data-mact="copy"]');
+        const distillBtn = chatTurnEl.querySelector('[data-mact="distill"]');
+        const pinBtn = chatTurnEl.querySelector('[data-mact="pin"]');
+        const retryBtn = chatTurnEl.querySelector('[data-mact="retry"]');
+        const forkBtn = chatTurnEl.querySelector('[data-mact="fork"]');
+        addItem(isEn ? '📋 Copy Message' : '📋 Mesajı Kopyala', '', () => {
+          if (copyBtn) copyBtn.click();
+          else copyPlainText(chatTurnEl.innerText || '');
+        });
+        if (distillBtn) addItem(isEn ? '◈ Distill to 2nd Brain' : '◈ 2. Beyin\'e Damıt', '', () => distillBtn.click());
+        if (pinBtn) addItem(isEn ? '📌 Pin to Memory' : '📌 Hafızaya Sabitle', '', () => pinBtn.click());
+        if (retryBtn || forkBtn) {
+          addSep();
+          if (retryBtn) addItem(isEn ? '↻ Regenerate Reply' : '↻ Yanıtı Tekrarla', '', () => retryBtn.click());
+          if (forkBtn) addItem(isEn ? '⑂ Fork Branch Here' : '⑂ Buradan Dal Aç', '', () => forkBtn.click());
+        }
+      } else if (chatStageEl) {
+        // 10. Right-click on Empty Chat Workspace Area
+        addHeader(isEn ? 'Chat Workspace' : 'Sohbet Alanı');
+        addItem(isEn ? '+ New Chat' : '+ Yeni Sohbet', '', () => createNewChat());
+        addItem(isEn ? '🧩 Open Team & Architecture' : '🧩 Ekip & Mimari Ekranını Aç', '', () => setOfficeSubTab('team'));
+        addItem(isEn ? '⚖ Compare Models' : '⚖ Modelleri Karşılaştır', '', () => openCompareModal($('goalInput')?.value || ''));
+        if (state.activeChatId) {
+          addItem(isEn ? '⬇ Export Chat (.md)' : '⬇ Sohbeti Dışa Aktar (.md)', '', () => $('btnExportActiveChat')?.click());
+        }
+        addSep();
+        addItem(isEn ? '👁 Toggle Advisor Panel' : '👁 Danışman Panelini Aç/Kapat', '', () => $('btnToggleObserver')?.click());
+        addItem(isEn ? '🔍 Search / Commands' : '🔍 Evrensel Arama', 'Ctrl+K', () => $('btnCmdPalette')?.click());
+      } else if (topbarHit) {
+        // 11. Right-click on Topbar
+        addHeader('PolyOffice');
+        addItem(isEn ? '🔍 Search / Commands' : '🔍 Evrensel Arama', 'Ctrl+K', () => $('btnCmdPalette')?.click());
+        addItem(isEn ? '🌗 Cycle Theme' : '🌗 Tema Değiştir', '', () => $('btnThemeCycle')?.click());
+        addItem(isEn ? '📱 Phone / Remote Access' : '📱 Telefon / Ev Dışı Erişim', '', () => openRemoteAccessModal());
+        if (state.windowFrameless) {
+          addSep();
+          addItem(isEn ? 'Minimize' : 'Küçült', '', () => $('btnWinMin')?.click());
+          addItem(state.windowMaximized ? (isEn ? 'Restore Window' : 'Pencereyi Küçült') : (isEn ? 'Maximize' : 'Ekranı Kapla'), '', () => $('btnWinMax')?.click());
+        }
+      } else {
+        // 12. View-specific contextual menu for Brain, Files, Skills, Providers, Live, Analytics
+        if (selectedText) {
+          addItem(isEn ? 'Copy Selection' : 'Seçimi Kopyala', 'Ctrl+C', () => copyPlainText(selectedText));
           addSep();
         }
+        if (state.view === 'brain') {
+          addHeader(isEn ? '2nd Brain Vault' : '2. Beyin Kasası');
+          addItem(isEn ? '+ New Note' : '+ Yeni Bilgi Notu', '', () => $('btnNewBrainNote')?.click());
+          addItem(isEn ? '↻ Refresh Vault' : '↻ Kasayı Yenile', '', () => loadBrain());
+        } else if (state.view === 'files') {
+          addHeader(isEn ? 'Project Files' : 'Proje Dosyaları');
+          addItem(isEn ? '+ New File' : '+ Yeni Dosya', '', () => $('btnNewFile')?.click());
+          addItem(isEn ? '↻ Refresh Files' : '↻ Dosyaları Yenile', '', () => loadFiles());
+        } else if (state.view === 'skills') {
+          addHeader(isEn ? 'Skill Center' : 'Skill Merkezi');
+          addItem(isEn ? '+ New Skill' : '+ Yeni Skill Oluştur', '', () => openNewSkillModal());
+        } else if (state.view === 'providers') {
+          addHeader(isEn ? 'Models & Accounts' : 'Modeller & Hesaplar');
+          addItem(isEn ? '⚙ Model & Effort Rules' : '⚙ Model & Efor Kuralları', '', openPolicyDrawer);
+          addItem(isEn ? '↻ Refresh Models' : '↻ Modelleri Yenile', '', () => $('btnRefreshModels')?.click());
+        } else {
+          addHeader('PolyOffice');
+          addItem(isEn ? '🔍 Search / Commands' : '🔍 Evrensel Arama', 'Ctrl+K', () => $('btnCmdPalette')?.click());
+          addItem(isEn ? '+ New Chat' : '+ Yeni Sohbet', '', () => createNewChat());
+          addItem(isEn ? '⚙ Model Rules' : '⚙ Model Kuralları', '', openPolicyDrawer);
+        }
       }
-
-      addSep();
-      addItem('Yeni Görev Yaz', '', () => {
-        setView('planner');
-        $('goalInput').focus();
-      });
-      addItem('Model & Efor Kuralları', '', openPolicyDrawer);
-      addItem('Canlı Akışa Git', '', () => setView('live'));
 
       // Remove trailing separator if any
       while (items.length && items[items.length - 1].type === 'sep') items.pop();
@@ -11149,10 +11651,12 @@
         .map((it, idx) =>
           it.type === 'sep'
             ? '<div class="ctx-sep"></div>'
-            : `<button type="button" class="ctx-item" data-ctx-idx="${idx}" ${it.disabled ? 'disabled' : ''}>
-                 <span class="ctx-item-label">${esc(it.label)}</span>
-                 ${it.kbd ? `<span class="ctx-kbd">${esc(it.kbd)}</span>` : ''}
-               </button>`
+            : it.type === 'header'
+              ? `<div class="ctx-header">${esc(it.label)}</div>`
+              : `<button type="button" class="ctx-item ${it.danger ? 'is-danger' : ''}" data-ctx-idx="${idx}" ${it.disabled ? 'disabled' : ''}>
+                   <span class="ctx-item-label">${esc(it.label)}</span>
+                   ${it.kbd ? `<span class="ctx-kbd">${esc(it.kbd)}</span>` : ''}
+                 </button>`
         )
         .join('');
 

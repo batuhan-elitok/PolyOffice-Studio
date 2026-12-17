@@ -12,7 +12,9 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
+from typing import Callable
 import webbrowser
 
 _TOKEN_SCRUB_RE = re.compile(r"(?i)([?&](?:token|pair|launch)=|token=|pair=|launch=)[^&\s\"']+")
@@ -131,3 +133,285 @@ def _report_startup_error(base: Path | None, title: str, message: str) -> None:
             ctypes.windll.user32.MessageBoxW(0, shown[:1200], f"PolyOffice Studio — {title}", 0x10)
         except Exception:
             pass
+
+
+# ---- Windows Frameless Soft Window Chrome Controller (Zero Extra Dependencies) ----
+
+_GWL_STYLE = -16
+_WS_CAPTION = 0x00C00000
+_WS_THICKFRAME = 0x00040000
+_SW_MINIMIZE = 6
+_SW_RESTORE = 9
+_SWP_NOSIZE = 0x0001
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
+_SWP_FRAMECHANGED = 0x0020
+_WM_CLOSE = 0x0010
+_MONITOR_DEFAULTTONEAREST = 2
+_DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+_DWMWA_WINDOW_CORNER_PREFERENCE = 33
+_DWMWA_CAPTION_COLOR = 35
+_DWMWCP_ROUND = 2
+
+
+class DesktopWindowController:
+    """Attach cleanly to the local Chromium `--app` window on Windows for frameless soft chrome.
+
+    - Removes the duplicate OS titlebar (`WS_CAPTION`) while preserving soft Windows 11 rounded
+      corners, edge resizing (when restored), and exact `rcWork` bounds (never covers taskbar).
+    - Exposes safe minimize / toggle_maximize / move_by / close actions for the custom in-app
+      window controls rendered in PolyOffice's own topbar.
+    - Gracefully stays inactive (`attached = False`) on non-Windows, normal browser tabs, or if
+      `POLYOFFICE_NATIVE_FRAME=1` is set.
+    """
+
+    def __init__(
+        self,
+        proc: subprocess.Popen | None = None,
+        *,
+        title_prefix: str = "PolyOffice Studio",
+        on_attached: Callable[[dict], None] | None = None,
+    ) -> None:
+        self.proc = proc
+        self.title_prefix = str(title_prefix or "PolyOffice Studio")
+        self.on_attached = on_attached
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self.hwnd: int = 0
+        self.attached: bool = False
+        self.maximized: bool = True
+        self._restored_rect: tuple[int, int, int, int] | None = None
+        self._thread: threading.Thread | None = None
+
+    def status(self) -> dict:
+        with self._lock:
+            alive = bool(self.attached and self.hwnd and self._is_window_alive(self.hwnd))
+            if not alive and self.attached:
+                self.attached = False
+                self.hwnd = 0
+            return {
+                "frameless": alive,
+                "maximized": bool(self.maximized) if alive else False,
+            }
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def attach_async(self, *, timeout_s: float = 12.0) -> bool:
+        if os.name != "nt":
+            return False
+        if str(os.environ.get("POLYOFFICE_NATIVE_FRAME", "")).strip().lower() in ("1", "true", "yes", "on"):
+            return False
+        if self.proc is None or not hasattr(self.proc, "pid"):
+            return False
+        self._thread = threading.Thread(
+            target=self._attach_loop,
+            args=(max(1.0, float(timeout_s)),),
+            name="po-frameless-attach",
+            daemon=True,
+        )
+        self._thread.start()
+        return True
+
+    @staticmethod
+    def _is_window_alive(hwnd: int) -> bool:
+        if os.name != "nt" or not hwnd:
+            return False
+        try:
+            import ctypes
+
+            return bool(ctypes.windll.user32.IsWindow(hwnd))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _get_work_area(hwnd: int) -> tuple[int, int, int, int]:
+        """Return `(left, top, width, height)` of the monitor work area (excludes Windows taskbar)."""
+        import ctypes
+        from ctypes import wintypes
+
+        class _MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+            ]
+
+        user32 = ctypes.windll.user32
+        hmon = user32.MonitorFromWindow(hwnd, _MONITOR_DEFAULTTONEAREST)
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        if hmon and user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            r = mi.rcWork
+            return (int(r.left), int(r.top), max(640, int(r.right - r.left)), max(480, int(r.bottom - r.top)))
+        w = max(800, int(user32.GetSystemMetrics(0)))
+        h = max(600, int(user32.GetSystemMetrics(1)) - 48)
+        return (0, 0, w, h)
+
+    @staticmethod
+    def _get_window_rect(hwnd: int) -> tuple[int, int, int, int]:
+        import ctypes
+        from ctypes import wintypes
+
+        rect = wintypes.RECT()
+        if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return (int(rect.left), int(rect.top), max(320, int(rect.right - rect.left)), max(240, int(rect.bottom - rect.top)))
+        return (80, 50, 1280, 820)
+
+    def _find_app_hwnd(self) -> int:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        target_pid = int(getattr(self.proc, "pid", 0) or 0)
+        prefix = self.title_prefix.lower()
+        exact_pid_hits: list[int] = []
+        title_hits: list[int] = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _enum_cb(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            tlen = user32.GetWindowTextLengthW(hwnd)
+            if tlen <= 0:
+                return True
+            tbuf = ctypes.create_unicode_buffer(tlen + 1)
+            user32.GetWindowTextW(hwnd, tbuf, tlen + 1)
+            title = tbuf.value.strip()
+            if not title.lower().startswith(prefix):
+                return True
+            cbuf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(hwnd, cbuf, 128)
+            if cbuf.value != "Chrome_WidgetWin_1":
+                return True
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if target_pid and int(pid.value) == target_pid:
+                exact_pid_hits.append(int(hwnd))
+            else:
+                title_hits.append(int(hwnd))
+            return True
+
+        user32.EnumWindows(_enum_cb, 0)
+        if exact_pid_hits:
+            return exact_pid_hits[0]
+        if title_hits:
+            return title_hits[0]
+        return 0
+
+    def _apply_frameless_style(self, hwnd: int, *, maximize: bool) -> None:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        dwmapi = getattr(ctypes.windll, "dwmapi", None)
+
+        # Apply Windows 11 dark titlebar color + rounded corners cleanly
+        if dwmapi is not None:
+            try:
+                val_dark = ctypes.c_int(1)
+                dwmapi.DwmSetWindowAttribute(hwnd, _DWMWA_USE_IMMERSIVE_DARK_MODE, ctypes.byref(val_dark), ctypes.sizeof(val_dark))
+                val_col = ctypes.c_int(0x000D0806)  # BGR for #06080d
+                dwmapi.DwmSetWindowAttribute(hwnd, _DWMWA_CAPTION_COLOR, ctypes.byref(val_col), ctypes.sizeof(val_col))
+                val_round = ctypes.c_int(_DWMWCP_ROUND)
+                dwmapi.DwmSetWindowAttribute(hwnd, _DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(val_round), ctypes.sizeof(val_round))
+            except Exception:
+                pass
+
+        get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+        set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+        get_long.restype = ctypes.c_ssize_t
+        style = int(get_long(hwnd, _GWL_STYLE))
+        # Strip OS titlebar (WS_CAPTION). When maximized to work area, strip WS_THICKFRAME to avoid 8px edge overhang.
+        new_style = style & ~_WS_CAPTION
+        if maximize:
+            new_style &= ~_WS_THICKFRAME
+        else:
+            new_style |= _WS_THICKFRAME
+        # Ensure window is not in OS SW_MAXIMIZE state so SetWindowPos respects rcWork cleanly
+        if user32.IsZoomed(hwnd):
+            user32.ShowWindow(hwnd, _SW_RESTORE)
+        set_long(hwnd, _GWL_STYLE, ctypes.c_ssize_t(new_style))
+        if maximize:
+            wx, wy, ww, wh = self._get_work_area(hwnd)
+            user32.SetWindowPos(hwnd, 0, wx, wy, ww, wh, _SWP_NOZORDER | _SWP_FRAMECHANGED)
+        else:
+            rx, ry, rw, rh = self._compute_restored_rect(hwnd)
+            user32.SetWindowPos(hwnd, 0, rx, ry, rw, rh, _SWP_NOZORDER | _SWP_FRAMECHANGED)
+
+    def _compute_restored_rect(self, hwnd: int) -> tuple[int, int, int, int]:
+        if self._restored_rect is not None:
+            return self._restored_rect
+        wx, wy, ww, wh = self._get_work_area(hwnd)
+        rw = max(960, int(ww * 0.86))
+        rh = max(640, int(wh * 0.86))
+        rx = wx + max(0, (ww - rw) // 2)
+        ry = wy + max(0, (wh - rh) // 2)
+        self._restored_rect = (rx, ry, rw, rh)
+        return self._restored_rect
+
+    def _attach_loop(self, timeout_s: float) -> None:
+        deadline = time.monotonic() + timeout_s
+        while not self._stop.is_set() and time.monotonic() < deadline:
+            if self.proc is not None and self.proc.poll() is not None:
+                return
+            try:
+                hwnd = self._find_app_hwnd()
+            except Exception:
+                hwnd = 0
+            if hwnd:
+                try:
+                    with self._lock:
+                        self.hwnd = hwnd
+                        self._apply_frameless_style(hwnd, maximize=True)
+                        self.attached = True
+                        self.maximized = True
+                        st = self.status()
+                    if self.on_attached:
+                        try:
+                            self.on_attached(st)
+                        except Exception:
+                            pass
+                    return
+                except Exception:
+                    return
+            time.sleep(0.18)
+
+    def handle_action(self, action: str, *, dx: int = 0, dy: int = 0, x: int | None = None, y: int | None = None) -> dict:
+        act = str(action or "").strip().lower()
+        if act == "status":
+            return self.status()
+        with self._lock:
+            if not (self.attached and self.hwnd and self._is_window_alive(self.hwnd)):
+                self.attached = False
+                self.hwnd = 0
+                return {"ok": False, "frameless": False, "maximized": False}
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            if act == "minimize":
+                user32.ShowWindow(self.hwnd, _SW_MINIMIZE)
+                return {"ok": True, **self.status()}
+            if act == "toggle_maximize":
+                if self.maximized:
+                    self.maximized = False
+                    self._apply_frameless_style(self.hwnd, maximize=False)
+                else:
+                    self._restored_rect = self._get_window_rect(self.hwnd)
+                    self.maximized = True
+                    self._apply_frameless_style(self.hwnd, maximize=True)
+                return {"ok": True, **self.status()}
+            if act in ("move_by", "move_to"):
+                if self.maximized:
+                    self.maximized = False
+                    self._apply_frameless_style(self.hwnd, maximize=False)
+                cx, cy, cw, ch = self._get_window_rect(self.hwnd)
+                nx = int(x) if (act == "move_to" and x is not None) else (cx + int(dx))
+                ny = int(y) if (act == "move_to" and y is not None) else (cy + int(dy))
+                user32.SetWindowPos(self.hwnd, 0, nx, ny, 0, 0, _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE)
+                self._restored_rect = (nx, ny, cw, ch)
+                return {"ok": True, **self.status()}
+            if act == "close":
+                user32.PostMessageW(self.hwnd, _WM_CLOSE, 0, 0)
+                return {"ok": True, "closing": True, "frameless": True, "maximized": self.maximized}
+            raise ValueError(f"Geçersiz pencere işlemi: {act}")

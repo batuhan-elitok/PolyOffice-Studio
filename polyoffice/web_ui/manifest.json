@@ -3,6 +3,7 @@
   "short_name": "PolyOffice",
   "description": "Çoklu AI Ofis — Gemini, Claude, GPT ve Yerel Modeller",
   "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone"],
   "theme_color": "#06080d",
   "background_color": "#06080d",
   "icons": [

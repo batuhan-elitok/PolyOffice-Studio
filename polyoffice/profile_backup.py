@@ -28,7 +28,14 @@ _STUDIO_PROFILE_MAX_TOTAL_BYTES = 256 * 1024 * 1024
 _STUDIO_PROFILE_MAX_MEMBER_BYTES = 128 * 1024 * 1024
 _STUDIO_PROFILE_MAX_MANIFEST_BYTES = 2 * 1024 * 1024
 _STUDIO_PROFILE_ALLOWED_ROOT_FILES = frozenset(
-    {"demo.sqlite", "studio-memory.sqlite", "multimodel-office.sqlite", "model_policy.json", "project_links.json"}
+    {
+        "demo.sqlite",
+        "studio-memory.sqlite",
+        "multimodel-office.sqlite",
+        "model_policy.json",
+        "project_links.json",
+        "folder_hierarchy.json",
+    }
 )
 _STUDIO_PROFILE_ALLOWED_DIRS = frozenset({"second_brain", "workspaces", "attachments"})
 
