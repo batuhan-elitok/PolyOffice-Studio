@@ -2814,7 +2814,6 @@
 
     const accounts = state.bootstrap?.accounts || [];
     const roles = state.bootstrap?.roles || ['Developer', 'Researcher', 'QA', 'Critic', 'UX', 'Prompt Architect'];
-    const efforts = state.bootstrap?.efforts || ['default', 'low', 'medium', 'high', 'xhigh'];
     const skills = state.bootstrap?.approved_skills || [];
 
     const accOpts = accounts
@@ -2822,9 +2821,6 @@
       .join('');
     const roleOpts = roles
       .map((r) => `<option value="${esc(r)}" ${r === m.role ? 'selected' : ''}>${esc(r)} (${esc(state.bootstrap?.role_titles?.[r] || r)})</option>`)
-      .join('');
-    const effOpts = efforts
-      .map((ef) => `<option value="${esc(ef)}" ${ef === m.effort ? 'selected' : ''}>${esc(ef)}</option>`)
       .join('');
     const skillsHtml = skills.length
       ? skills
@@ -2858,12 +2854,12 @@
           </div>
           <div class="form-field">
             <label>Düşünme / Efor</label>
-            <select id="edMemEffort" class="select-dark">${effOpts}</select>
+            <select id="edMemEffort" class="select-dark"></select>
           </div>
         </div>
         <div class="form-field">
           <label>Özel Model Kimliği (isteğe bağlı, boş bırakırsan yukarıdaki seçilir)</label>
-          <input id="edMemCustomModel" class="input-dark mono" placeholder="Örn: gemini-4-neon-xhigh" />
+          <input id="edMemCustomModel" class="input-dark mono" placeholder="Örn: gemini-4-neon veya özel model ID" />
         </div>
         <div class="form-field">
           <label>Atanacak Onaylı Skill'ler (Sınırsız)</label>
@@ -2876,29 +2872,114 @@
       `
     );
 
-    const populateModels = () => {
-      const aid = $('edMemAcc').value;
-      const pool = (state.bootstrap?.model_pool || []).filter((c) => c.account_id === aid);
-      const ids = [...new Set(pool.map((c) => c.model))];
-      const acc = accountById(aid);
-      if (acc?.default_model && !ids.includes(acc.default_model)) ids.unshift(acc.default_model);
-      if (m.account_id === aid && m.model && !ids.includes(m.model)) ids.unshift(m.model);
-      if (!ids.length) ids.push('default');
-      $('edMemModel').innerHTML = ids.map((id) => `<option value="${esc(id)}" ${id === m.model ? 'selected' : ''}>${esc(id)}</option>`).join('');
+    const allEntries = buildNormalizedPickerEntries();
+    const initParsed = stripTierSuffix(m.model || '');
+    const initBase = initParsed.base || m.model || '';
+    const initTier = initParsed.tier || String(m.effort || 'default').toLowerCase();
+    let currentEntries = [];
+
+    const populateEffortsForSelectedModel = (preferredEffort = '') => {
+      const selBase = $('edMemModel')?.value || '';
+      const entry = currentEntries.find((e) => e.base === selBase) || currentEntries[0];
+      const effList =
+        entry && Array.isArray(entry.efforts) && entry.efforts.length
+          ? entry.efforts
+          : ['default'];
+      const want = String(preferredEffort || $('edMemEffort')?.value || '').toLowerCase();
+      const chosen = effList.includes(want)
+        ? want
+        : (entry?.defaultEffort && effList.includes(entry.defaultEffort) ? entry.defaultEffort : effList[0]);
+      $('edMemEffort').innerHTML = effList
+        .map((ef) => {
+          const lbl = ef === 'default' ? 'Varsayılan' : `${effortLabel(ef)} (${ef})`;
+          return `<option value="${esc(ef)}" ${ef === chosen ? 'selected' : ''}>${esc(lbl)}</option>`;
+        })
+        .join('');
     };
-    $('edMemAcc').onchange = populateModels;
-    populateModels();
+
+    const populateModels = (isInitial = false) => {
+      const aid = $('edMemAcc').value;
+      const acc = accountById(aid);
+      const list = allEntries.filter((e) => e.account_id === aid).map((e) => ({ ...e }));
+
+      // Ensure account default_model or member's current model always appears as a clean base entry
+      const ensureBase = (rawModel) => {
+        if (!rawModel) return;
+        const { base, tier } = stripTierSuffix(rawModel);
+        if (!base) return;
+        let hit = list.find((e) => e.base === base);
+        if (!hit) {
+          const eff = tier || String(m.effort || 'default').toLowerCase() || 'default';
+          hit = {
+            account_id: aid,
+            base,
+            title: prettyModelName(base),
+            efforts: [eff],
+            defaultEffort: eff,
+            variants: { [eff]: { model: rawModel, effort: eff } },
+          };
+          list.unshift(hit);
+        } else if (tier && !hit.variants[tier]) {
+          hit.variants = { ...hit.variants, [tier]: { model: rawModel, effort: tier } };
+          hit.efforts = [...new Set([...hit.efforts, tier])].sort((a, b) => {
+            const ia = EFFORT_ORDER.indexOf(a);
+            const ib = EFFORT_ORDER.indexOf(b);
+            return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+          });
+        }
+      };
+
+      if (acc?.default_model) ensureBase(acc.default_model);
+      if (m.account_id === aid && m.model) ensureBase(m.model);
+      if (!list.length) {
+        list.push({
+          account_id: aid,
+          base: 'default',
+          title: prettyModelName('default'),
+          efforts: ['default'],
+          defaultEffort: 'default',
+          variants: { default: { model: 'default', effort: 'default' } },
+        });
+      }
+
+      currentEntries = list;
+      const selectedBase =
+        isInitial && m.account_id === aid && list.some((e) => e.base === initBase)
+          ? initBase
+          : list[0].base;
+
+      $('edMemModel').innerHTML = list
+        .map((en) => `<option value="${esc(en.base)}" ${en.base === selectedBase ? 'selected' : ''}>${esc(en.title)}</option>`)
+        .join('');
+      populateEffortsForSelectedModel(isInitial ? initTier : '');
+    };
+
+    $('edMemAcc').onchange = () => populateModels(false);
+    $('edMemModel').onchange = () => populateEffortsForSelectedModel('');
+    populateModels(true);
 
     $('btnCancelEdMem').onclick = closeDrawer;
     $('btnSaveEdMem').onclick = () => {
       const chosenSkills = [...document.querySelectorAll('.ed-skill-cb:checked')].map((cb) => cb.value);
       const acc = accountById($('edMemAcc').value);
+      const chosenBase = $('edMemModel').value || 'default';
+      const chosenEff = $('edMemEffort').value || 'default';
+      const customRaw = $('edMemCustomModel').value.trim();
+      const entry = currentEntries.find((e) => e.base === chosenBase);
+      const variant = entry?.variants?.[chosenEff];
+
       m.name = $('edMemName').value.trim() || m.name;
       if (!isMgr && $('edMemRole')) m.role = $('edMemRole').value;
       m.account_id = acc ? acc.id : $('edMemAcc').value;
       m.account_label = acc ? acc.label : m.account_id;
-      m.model = $('edMemCustomModel').value.trim() || $('edMemModel').value || 'default';
-      m.effort = $('edMemEffort').value || 'default';
+      if (customRaw) {
+        const parsedCustom = stripTierSuffix(customRaw);
+        m.model = customRaw;
+        m.effort = parsedCustom.tier || chosenEff || 'default';
+      } else {
+        m.model = variant?.model || chosenBase || 'default';
+        m.effort = variant?.effort || chosenEff || 'default';
+      }
       m.skills = chosenSkills;
       m.rationale = 'Kullanıcı tarafından manuel ayarlandı';
       for (const t of d.tasks) {
@@ -2910,7 +2991,8 @@
       d.source = 'manual';
       closeDrawer();
       renderDraft();
-      toast(`${m.name} güncellendi (${m.model}).`, 'ok');
+      saveActiveChatDraft();
+      toast(`${m.name} güncellendi (${prettyModelName(stripTierSuffix(m.model).base)} · ${effortLabel(m.effort)}).`, 'ok');
     };
   }
 
@@ -5385,738 +5467,79 @@
   }
 
   // =========================================================================
-  // SCREEN 3: WORKSPACE EXPLORER, CODE EDITOR & AI DIFF REVIEW
+  // SCREEN 3: WORKSPACE EXPLORER, CODE EDITOR & AI DIFF REVIEW (files_view.js)
   // =========================================================================
-  async function loadFiles() {
-    if (!state.project) return;
-    try {
-      const res = await api(`/api/files?project=${encodeURIComponent(state.project)}`);
-      state.files = res.entries || [];
-      renderExplorerTree();
-    } catch {
-      state.files = [];
-      renderExplorerTree();
-    }
-  }
-
-  function renderExplorerTree() {
-    const tree = $('explorerTree');
-    if (!state.files.length) {
-      tree.innerHTML = `<div class="muted-sm" style="padding:8px;">${esc(t('sb.folder_empty'))}</div>`;
-      return;
-    }
-    tree.innerHTML = state.files
-      .map((f) => {
-        const depth = f.path.split('/').length - 1;
-        const name = f.path.split('/').pop();
-        const isActive = state.openFile?.path === f.path;
-        return `
-          <div class="tree-item ${isActive ? 'active' : ''}" style="padding-left:${8 + depth * 12}px" data-path="${esc(f.path)}" data-dir="${f.is_dir ? '1' : '0'}">
-            <span class="tree-icon">${f.is_dir ? '▸' : '◇'}</span>
-            <span>${esc(name)}</span>
-          </div>
-        `;
-      })
-      .join('');
-
-    tree.querySelectorAll('.tree-item').forEach((el) => {
-      if (el.dataset.dir === '1') return;
-      el.onclick = () => openWorkspaceFile(el.dataset.path);
-    });
-  }
-
-  function renderExplorerArtifacts() {
-    const arts = state.currentJob?.artifacts || [];
-    const box = $('explorerArtifactsBox');
-    if (!arts.length) {
-      box.classList.add('hidden');
-      return;
-    }
-    box.classList.remove('hidden');
-    $('explorerArtifactsList').innerHTML = arts
-      .map(
-        (a) => `
-        <div class="tree-item" data-art-path="${esc(a.path)}">
-          <span class="tree-icon" style="color:var(--accent-emerald);">✦</span>
-          <span>${esc(a.path)}</span>
-        </div>`
-      )
-      .join('');
-    $('explorerArtifactsList').querySelectorAll('.tree-item').forEach((el) => {
-      el.onclick = () => {
-        state.artJobId = state.currentJob.id;
-        state.artSelectedPath = el.dataset.artPath;
-        setFilesMode('artifacts');
-        setView('files');
-      };
-    });
-  }
-
-  async function openWorkspaceFile(relPath) {
-    if (state.openFile?.dirty && state.openFile.path !== relPath) {
-      const ok = await confirmModal(
-        'Kaydedilmemiş Değişiklikler',
-        `<p><strong>${esc(state.openFile.path)}</strong> dosyasında kaydedilmemiş değişiklikler var. Kaydetmeden geçilsin mi?</p>`,
-        'Kaydetmeden Geç',
-        'btn-danger'
-      );
-      if (!ok) return;
-    }
-    try {
-      const data = await api(`/api/files/read?project=${encodeURIComponent(state.project)}&path=${encodeURIComponent(relPath)}`);
-      state.openFile = { path: data.path, content: data.content, sha256: data.sha256, dirty: false };
-      setFilesMode('workspace');
-      setView('files');
-      renderWorkspaceEditor();
-      renderExplorerTree();
-    } catch (err) {
-      toast(err.message, 'err');
-    }
-  }
-
-  function renderWorkspaceEditor() {
-    const f = state.openFile;
-    if (!f) {
-      $('editorBreadcrumb').textContent = 'Dosya seçilmedi';
-      $('editorDirtyDot').classList.add('hidden');
-      $('btnSaveFile').disabled = true;
-      $('btnDeleteFile').disabled = true;
-      $('editorEmpty').classList.remove('hidden');
-      $('codeEditorWrap').classList.add('hidden');
-      return;
-    }
-    $('editorBreadcrumb').textContent = `${state.project} / ${f.path}`;
-    $('editorDirtyDot').classList.toggle('hidden', !f.dirty);
-    $('btnSaveFile').disabled = !f.dirty;
-    $('btnDeleteFile').disabled = false;
-    $('editorEmpty').classList.add('hidden');
-    $('codeEditorWrap').classList.remove('hidden');
-    if ($('codeEditor').value !== f.content) {
-      $('codeEditor').value = f.content;
-    }
-    updateLineNumbers();
-  }
-
-  function updateLineNumbers() {
-    const lines = ($('codeEditor').value || '').split('\n').length;
-    $('lineNumbers').textContent = Array.from({ length: Math.max(1, lines) }, (_, i) => i + 1).join('\n');
-  }
-
-  async function saveWorkspaceFile() {
-    const f = state.openFile;
-    if (!f || !f.dirty) return;
-    try {
-      const res = await api('/api/files/save', {
-        method: 'POST',
-        body: { project: state.project, path: f.path, content: f.content, expected_sha: f.sha256 },
-      });
-      f.sha256 = res.sha256;
-      f.dirty = false;
-      renderWorkspaceEditor();
-      toast(`Kaydedildi: ${f.path}`, 'ok');
-    } catch (err) {
-      toast(err.message, 'err', 5000);
-    }
-  }
-
-  async function createWorkspaceEntry(isDir = false) {
-    const title = isDir ? 'Yeni Klasör Oluştur' : 'Yeni Dosya Oluştur';
-    openModal(
-      title,
-      `<div class="form-field">
-         <label>${isDir ? 'Klasör yolu (örn: src/utils)' : 'Dosya yolu (örn: todo.py veya docs/plan.md)'}</label>
-         <input id="newEntryPath" class="input-dark mono" placeholder="${isDir ? 'src' : 'app.py'}" />
-       </div>`,
-      `<button class="btn btn-ghost" id="_cCancel">Vazgeç</button>
-       <button class="btn btn-primary" id="_cOk">Oluştur</button>`
-    );
-    $('newEntryPath').focus();
-    $('_cCancel').onclick = closeModal;
-    const submitCreate = async () => {
-      const rel = $('newEntryPath').value.trim();
-      if (!rel) return;
-      try {
-        await api('/api/files/create', { method: 'POST', body: { project: state.project, path: rel, is_dir: isDir } });
-        closeModal();
-        await loadFiles();
-        if (!isDir) await openWorkspaceFile(rel);
-        toast(`Oluşturuldu: ${rel}`, 'ok');
-      } catch (err) {
-        toast(err.message, 'err');
-      }
-    };
-    $('_cOk').onclick = submitCreate;
-    $('newEntryPath').onkeydown = (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        submitCreate();
-      }
-    };
-  }
-
-  function setFilesMode(mode) {
-    state.filesMode = mode;
-    document.querySelectorAll('#filesModeToggle .seg-btn').forEach((b) => {
-      b.classList.toggle('active', b.dataset.fmode === mode);
-    });
-    $('workspaceModePane').classList.toggle('hidden', mode !== 'workspace');
-    $('wsEditorActions').classList.toggle('hidden', mode !== 'workspace');
-    $('artifactsModePane').classList.toggle('hidden', mode !== 'artifacts');
-    $('artDiffActions').classList.toggle('hidden', mode !== 'artifacts');
-    if (mode === 'artifacts') renderArtifactsWorkbench();
-  }
-
-  async function renderArtifactsWorkbench() {
-    const jobsWithArts = state.jobs.filter((j) => j.artifact_count > 0);
-    const sel = $('artJobSelect');
-    if (!jobsWithArts.length) {
-      sel.innerHTML = '<option value="">Dosya üreten görev yok</option>';
-      $('artFileList').innerHTML = '<div class="empty-inline">Henüz AI ajanlarının ürettiği aday dosya yok.</div>';
-      $('diffFilePath').textContent = 'Aday dosya yok';
-      $('diffViewer').innerHTML = '<div class="empty-inline" style="margin:20px;">Geliştirici/UX ajanları <code>&lt;&lt;&lt;FILE: yol&gt;&gt;&gt;</code> bloğu ürettiğinde burada satır satır Unified Diff ile inceleyebilirsin.</div>';
-      return;
-    }
-    const chosenJobId = state.artJobId && jobsWithArts.some((j) => j.id === state.artJobId)
-      ? state.artJobId
-      : jobsWithArts[0].id;
-    state.artJobId = chosenJobId;
-    sel.innerHTML = jobsWithArts
-      .map((j) => `<option value="${esc(j.id)}" ${j.id === chosenJobId ? 'selected' : ''}>${esc(j.id.slice(0, 8))} · ${j.artifact_count} dosya · ${esc(j.goal.slice(0, 34))}</option>`)
-      .join('');
-
-    const detail = await api(`/api/jobs/${encodeURIComponent(chosenJobId)}`);
-    const arts = detail.artifacts || [];
-    if (!state.artSelectedPath || !arts.some((a) => a.path === state.artSelectedPath)) {
-      state.artSelectedPath = arts[0]?.path || null;
-    }
-
-    $('artFileList').innerHTML = arts
-      .map(
-        (a) => `
-        <div class="art-item ${a.path === state.artSelectedPath ? 'active' : ''}" data-ap="${esc(a.path)}">
-          <div class="art-item-top">
-            <span class="mono art-item-path" title="${esc(a.path)}">${esc(a.path)}</span>
-            <span class="pill ${a.published ? 'pill-emerald' : 'pill-amber'}">${a.published ? 'Uygulandı' : 'Aday'}</span>
-          </div>
-          <div class="muted-sm">${esc(a.agent_name)} · ${(a.bytes / 1024).toFixed(1)} KB</div>
-        </div>`
-      )
-      .join('');
-
-    $('artFileList').querySelectorAll('.art-item').forEach((el) => {
-      el.onclick = () => {
-        state.artSelectedPath = el.dataset.ap;
-        renderArtifactsWorkbench();
-      };
-    });
-
-    if (state.artSelectedPath) {
-      await loadArtifactDiff(chosenJobId, state.artSelectedPath);
-    }
-  }
-
-  async function loadArtifactDiff(jobId, relPath) {
-    try {
-      const data = await api(`/api/jobs/${encodeURIComponent(jobId)}/artifacts/${encodeURIComponent(relPath)}/diff`);
-      state.artDiffData = data;
-      $('diffFilePath').textContent = `${data.path} (${(data.bytes / 1024).toFixed(1)} KB · ${data.workspace_exists ? 'Güncelleme' : 'Yeni Dosya'})`;
-      renderDiffContent();
-    } catch (err) {
-      toast(err.message, 'err');
-    }
-  }
-
-  function setDiffView(mode) {
-    state.diffView = mode;
-    document.querySelectorAll('#diffViewToggle .seg-btn').forEach((x) => x.classList.toggle('active', x.dataset.dview === mode));
-    renderDiffContent();
-  }
-
-  function renderDiffContent() {
-    const d = state.artDiffData;
-    if (!d) return;
-    const viewer = $('diffViewer');
-    if (state.diffView === 'preview') {
-      const isDoc = /\.(md|markdown|txt)$/i.test(d.path || '');
-      if (isDoc) {
-        viewer.classList.remove('mono');
-        viewer.innerHTML = `<div class="diff-preview-body">${formatRichText(d.content || '')}</div>`;
-        return;
-      }
-      viewer.classList.add('mono');
-      viewer.innerHTML = (d.content || '')
-        .split('\n')
-        .map((ln, idx) => `<div class="diff-line diff-ctx"><span class="muted-sm" style="display:inline-block;width:36px;">${idx + 1}</span>${esc(ln)}</div>`)
-        .join('');
-      return;
-    }
-    viewer.classList.add('mono');
-    if (state.diffView === 'raw') {
-      viewer.innerHTML = (d.content || '')
-        .split('\n')
-        .map((ln, idx) => `<div class="diff-line diff-ctx"><span class="muted-sm" style="display:inline-block;width:36px;">${idx + 1}</span>${esc(ln)}</div>`)
-        .join('');
-      return;
-    }
-    viewer.innerHTML = (d.diff || '(Değişiklik yok)')
-      .split('\n')
-      .map((ln) => {
-        let cls = 'diff-ctx';
-        if (ln.startsWith('@@')) cls = 'diff-hunk';
-        else if (ln.startsWith('+') && !ln.startsWith('+++')) cls = 'diff-add';
-        else if (ln.startsWith('-') && !ln.startsWith('---')) cls = 'diff-del';
-        return `<div class="diff-line ${cls}">${esc(ln)}</div>`;
-      })
-      .join('');
-  }
-
-  async function publishArtifacts(allFiles = false) {
-    if (!state.artJobId) return;
-    const detail = await api(`/api/jobs/${encodeURIComponent(state.artJobId)}`);
-    const paths = allFiles
-      ? (detail.artifacts || []).map((a) => a.path)
-      : state.artSelectedPath
-      ? [state.artSelectedPath]
-      : [];
-    if (!paths.length) return toast('Uygulanacak dosya seçin.', 'warn');
-
-    const ok = await confirmModal(
-      'Dosyaları Projeye Uygula',
-      `<p><strong>${paths.length}</strong> dosya <span class="mono">${esc(state.project)}</span> çalışma alanına atomik olarak yazılacak:</p>
-       <div class="confirm-team-list mono">${paths.map((p) => `<div>• ${esc(p)}</div>`).join('')}</div>`,
-      'Projeye Yaz',
-      'btn-emerald'
-    );
-    if (!ok) return;
-
-    try {
-      const res = await api(`/api/jobs/${encodeURIComponent(state.artJobId)}/artifacts/publish`, {
-        method: 'POST',
-        body: { project: state.project, paths, confirmed: true },
-      });
-      toast(`${res.written.length} dosya projeye uygulandı!`, 'ok');
-      await loadFiles();
-      await renderArtifactsWorkbench();
-    } catch (err) {
-      toast(err.message, 'err', 5000);
-    }
-  }
-
-  // =========================================================================
-  // SCREEN 4: SKILL CENTER
-  // =========================================================================
-  async function loadSkills() {
-    const res = await api('/api/skills');
-    state.skills = res.skills || [];
-    renderSkillsGrid();
-  }
-
-  function renderSkillsGrid() {
-    const q = ($('skillSearch').value || '').trim().toLowerCase();
-    const activeSet = new Set(state.activeChat?.skills || []);
-    const baseList = state.skills.filter((s) => {
-      if (state.skillFilter === 'approved' && (s.state !== 'approved' || s.archived)) return false;
-      if (state.skillFilter === 'lab' && s.state !== 'lab') return false;
-      if (state.skillFilter === 'archived' && !s.archived) return false;
-      if (state.skillFilter === 'all' && s.archived) return false;
-      if (q && !`${s.name} ${s.description} ${s.content}`.toLowerCase().includes(q)) return false;
-      return true;
-    });
-
-    // Render Category Filter Bar with live per-category counts
-    const catCounts = {};
-    for (const s of baseList) {
-      const c = SKILL_CAT_ORDER.includes(s.category) ? s.category : 'custom';
-      catCounts[c] = (catCounts[c] || 0) + 1;
-    }
-    const catBar = $('skillCategoryBar');
-    if (catBar) {
-      const pills = [
-        `<button type="button" class="skill-cat-pill ${state.skillCategory === 'all' ? 'active' : ''}" data-scat="all">${esc(t('skills.cat_all'))} <span class="skill-cat-count">${baseList.length}</span></button>`,
-        ...SKILL_CAT_ORDER.filter((cid) => catCounts[cid] > 0 || state.skillCategory === cid).map(
-          (cid) =>
-            `<button type="button" class="skill-cat-pill ${state.skillCategory === cid ? 'active' : ''}" data-scat="${esc(cid)}">${esc(skillCategoryLabel(cid))} <span class="skill-cat-count">${catCounts[cid] || 0}</span></button>`
-        ),
-      ];
-      catBar.innerHTML = pills.join('');
-      catBar.querySelectorAll('[data-scat]').forEach((btn) => {
-        btn.onclick = () => {
-          state.skillCategory = btn.dataset.scat;
-          renderSkillsGrid();
-        };
+  let _filesMod = null;
+  function filesMod() {
+    if (!_filesMod && window.POFilesView) {
+      _filesMod = window.POFilesView.create({
+        $,
+        esc,
+        t,
+        state,
+        api,
+        toast,
+        openModal,
+        closeModal,
+        confirmModal,
+        setView,
+        formatRichText,
       });
     }
-
-    const list =
-      state.skillCategory === 'all'
-        ? baseList
-        : baseList.filter((s) => (SKILL_CAT_ORDER.includes(s.category) ? s.category : 'custom') === state.skillCategory);
-
-    const grid = $('skillsGrid');
-    if (!list.length) {
-      grid.innerHTML = `
-        <div class="empty-blueprint">
-          <div class="empty-icon">✦</div>
-          <div class="empty-title">${curLang() === 'en' ? 'No Skills Found' : 'Gösterilecek Skill bulunamadı'}</div>
-          <div class="empty-desc">${curLang() === 'en' ? 'Click <strong>Load 29 Superpowers &amp; Sample Skills</strong> or <strong>+ New Skill</strong> to add categorized coding, research, management, QA, and UX skills.' : "<strong>29 Superpowers &amp; Örnek Skill'i Yükle</strong> veya <strong>+ Yeni Skill</strong> ile kodlama, araştırma, yönetim, QA ve UX Skill'lerini ekleyebilirsin."}</div>
-        </div>`;
-      return;
-    }
-
-    const renderSkillCard = (s) => {
-      const kb = ((s.utf8_bytes || 0) / 1024).toFixed(1);
-      const inChat = !s.archived && s.state === 'approved' && activeSet.has(s.name);
-      return `
-        <div class="skill-card ${s.archived ? 'is-archived' : ''}" data-sid="${esc(s.id)}">
-          <div class="skill-card-head">
-            <span class="skill-card-name">${esc(s.name)}</span>
-            <span style="display:inline-flex;gap:4px;flex-wrap:wrap;">
-              ${inChat ? '<span class="pill pill-violet">✦ Active</span>' : ''}
-              ${s.archived ? '<span class="pill pill-muted">Archived</span>' : `<span class="pill ${statePillClass(s.state)}">${esc(stateLabel(s.state))}</span>`}
-              ${s.oversized ? '<span class="pill pill-amber">&gt;5.5 KB</span>' : ''}
-            </span>
-          </div>
-          <div class="skill-card-desc">${esc(s.description || '—')}</div>
-          <div class="skill-card-foot">
-            <span>${esc(s.source)} · ${kb} KB</span>
-            <span style="color:var(--accent-violet);font-weight:600;">${curLang() === 'en' ? 'Inspect →' : 'İncele →'}</span>
-          </div>
-        </div>`;
-    };
-
-    const grouped = new Map();
-    for (const s of list) {
-      const c = SKILL_CAT_ORDER.includes(s.category) ? s.category : 'custom';
-      if (!grouped.has(c)) grouped.set(c, []);
-      grouped.get(c).push(s);
-    }
-
-    grid.innerHTML = SKILL_CAT_ORDER.filter((cid) => grouped.has(cid))
-      .map(
-        (cid) => `
-        <section class="skill-cat-section" data-cat-section="${esc(cid)}">
-          <div class="skill-cat-head">
-            <h3><span>${esc(skillCategoryLabel(cid))}</span> <span class="pill pill-muted">${grouped.get(cid).length}</span></h3>
-          </div>
-          <div class="skills-grid">
-            ${grouped.get(cid).map(renderSkillCard).join('')}
-          </div>
-        </section>`
-      )
-      .join('');
-
-    grid.querySelectorAll('.skill-card').forEach((c) => {
-      c.onclick = () => openSkillDrawer(c.dataset.sid);
-    });
+    return _filesMod;
   }
+  async function loadFiles() { const m = filesMod(); if (m) return m.loadFiles(); }
+  function renderExplorerTree() { const m = filesMod(); if (m) m.renderExplorerTree(); }
+  function renderExplorerArtifacts() { const m = filesMod(); if (m) m.renderExplorerArtifacts(); }
+  async function openWorkspaceFile(relPath) { const m = filesMod(); if (m) return m.openWorkspaceFile(relPath); }
+  function renderWorkspaceEditor() { const m = filesMod(); if (m) m.renderWorkspaceEditor(); }
+  function updateLineNumbers() { const m = filesMod(); if (m) m.updateLineNumbers(); }
+  async function saveWorkspaceFile() { const m = filesMod(); if (m) return m.saveWorkspaceFile(); }
+  async function createWorkspaceEntry(isDir = false) { const m = filesMod(); if (m) return m.createWorkspaceEntry(isDir); }
+  function setFilesMode(mode) { const m = filesMod(); if (m) m.setFilesMode(mode); }
+  async function renderArtifactsWorkbench() { const m = filesMod(); if (m) return m.renderArtifactsWorkbench(); }
+  async function loadArtifactDiff(jobId, relPath) { const m = filesMod(); if (m) return m.loadArtifactDiff(jobId, relPath); }
+  function setDiffView(mode) { const m = filesMod(); if (m) m.setDiffView(mode); }
+  function renderDiffContent() { const m = filesMod(); if (m) m.renderDiffContent(); }
+  async function publishArtifacts(allFiles = false) { const m = filesMod(); if (m) return m.publishArtifacts(allFiles); }
 
-  function openSkillDrawer(sid) {
-    const s = state.skills.find((x) => x.id === sid);
-    if (!s) return;
-    const rep = s.report || {};
-    const kb = ((s.utf8_bytes || (s.content || '').length) / 1024).toFixed(2);
-    const maxKb = ((s.max_skill_bytes || 5500) / 1024).toFixed(1);
-    const failedChecks = Object.entries(rep.checks || {}).filter(([, ok]) => !ok).map(([k]) => k);
-    const flags = rep.flags || [];
-    const warnings = rep.warnings || [];
-    const inChat = (state.activeChat?.skills || []).includes(s.name);
-
-    const reportHtml = `
-      <div class="skill-report-box">
-        <div class="skill-report-meta">
-          <span class="pill ${s.archived ? 'pill-muted' : statePillClass(s.state)}">${s.archived ? 'Arşivli' : esc(stateLabel(s.state))}</span>
-          <span class="pill ${s.oversized ? 'pill-amber' : 'pill-sky'}">Boyut: ${kb} / ${maxKb} KB</span>
-          ${s.digest ? `<span class="muted-sm mono">sha256:${esc(s.digest)}</span>` : ''}
-        </div>
-        ${failedChecks.length ? `<div class="skill-report-err">✕ Başarısız kontroller: <span class="mono">${esc(failedChecks.join(', '))}</span></div>` : ''}
-        ${flags.length ? `<div class="skill-report-err">🛡 Güvenlik uyarısı (${flags.length} riskli kalıp yakalandı — otomatik onay engellendi)</div>` : ''}
-        ${warnings.map((w) => `<div class="skill-report-warn">⚠ ${esc(w)}</div>`).join('')}
-      </div>
-    `;
-
-    let footer = '<button class="btn btn-ghost" id="btnCloseSk">Kapat</button>';
-    if (s.state === 'lab') {
-      footer = `
-        <button class="btn btn-danger" id="btnRejectSk">Reddet</button>
-        <button class="btn btn-emerald" id="btnApproveSk">Onayla ve Aktifleştir</button>`;
-    } else if (s.state === 'approved' && !s.archived) {
-      footer = `
-        <button class="btn btn-ghost" id="btnArchiveSk" style="margin-right:auto;">Arşivle</button>
-        <button class="btn btn-secondary" id="btnReviseSk">✎ Yeni Sürüm</button>
-        <button class="btn btn-primary" id="btnAttachSk">${inChat ? '✓ Sohbetten Çıkar' : '✦ Aktif Sohbete Ekle'}</button>`;
-    } else if (s.archived) {
-      footer = `
-        <button class="btn btn-ghost" id="btnCloseSk">Kapat</button>
-        <button class="btn btn-emerald" id="btnRestoreSk">Arşivden Çıkar</button>`;
+  // =========================================================================
+  // SCREEN 4: SKILL CENTER (skills_view.js)
+  // =========================================================================
+  let _skillsMod = null;
+  function skillsMod() {
+    if (!_skillsMod && window.POSkillsView) {
+      _skillsMod = window.POSkillsView.create({
+        $,
+        esc,
+        t,
+        curLang,
+        state,
+        api,
+        toast,
+        openDrawer,
+        closeDrawer,
+        openModal,
+        closeModal,
+        confirmModal,
+        loadBootstrap,
+        statePillClass,
+        stateLabel,
+        SKILL_CAT_ORDER,
+        skillCategoryLabel,
+        toggleActiveChatSkill,
+        setActiveChatSkills,
+      });
     }
-
-    openDrawer(
-      s.name,
-      `Durum: ${s.archived ? 'Arşivli' : stateLabel(s.state)} · Kaynak: ${s.source}`,
-      `${reportHtml}<pre class="mono" style="background:var(--bg-void);padding:12px;border-radius:8px;border:1px solid var(--border-subtle);white-space:pre-wrap;font-size:12px;margin:0;">${esc(s.content)}</pre>`,
-      footer
-    );
-    if ($('btnCloseSk')) $('btnCloseSk').onclick = closeDrawer;
-    if ($('btnAttachSk')) {
-      $('btnAttachSk').onclick = async () => {
-        await toggleActiveChatSkill(s.name);
-        closeDrawer();
-        renderSkillsGrid();
-      };
-    }
-    if ($('btnReviseSk')) {
-      $('btnReviseSk').onclick = () => {
-        closeDrawer();
-        openNewSkillModal({ reviseSkill: s });
-      };
-    }
-    if ($('btnArchiveSk')) {
-      $('btnArchiveSk').onclick = async () => {
-        const ok = await confirmModal(
-          'Skill Sürümünü Arşivle',
-          `<p><strong class="mono">${esc(s.name)}</strong> arşivlenecek ve yeni sohbet/plan seçimlerinde gizlenecek. İstediğin zaman "Arşivli" sekmesinden geri alabilirsin.</p>`,
-          'Arşivle',
-          'btn-danger'
-        );
-        if (!ok) return;
-        try {
-          const res = await api(`/api/skills/${encodeURIComponent(sid)}/archive`, {
-            method: 'POST',
-            body: { restore: false, confirmed: true },
-          });
-          state.skills = res.skills;
-          closeDrawer();
-          renderSkillsGrid();
-          await loadBootstrap(state.project);
-          toast(`Skill arşivlendi: ${s.name}`, 'ok');
-        } catch (err) {
-          toast(err.message, 'err', 6000);
-        }
-      };
-    }
-    if ($('btnRestoreSk')) {
-      $('btnRestoreSk').onclick = async () => {
-        try {
-          const res = await api(`/api/skills/${encodeURIComponent(sid)}/archive`, {
-            method: 'POST',
-            body: { restore: true, confirmed: true },
-          });
-          state.skills = res.skills;
-          closeDrawer();
-          renderSkillsGrid();
-          await loadBootstrap(state.project);
-          toast(`Skill arşivden çıkarıldı: ${s.name}`, 'ok');
-        } catch (err) {
-          toast(err.message, 'err', 6000);
-        }
-      };
-    }
-    if ($('btnApproveSk')) {
-      $('btnApproveSk').onclick = async () => {
-        try {
-          const res = await api(`/api/skills/${encodeURIComponent(sid)}/decide`, {
-            method: 'POST',
-            body: { approve: true, confirmed: true },
-          });
-          state.skills = res.skills;
-          closeDrawer();
-          renderSkillsGrid();
-          await loadBootstrap(state.project);
-          toast(`Skill onaylandı: ${s.name}`, 'ok');
-        } catch (err) {
-          toast(err.message, 'err', 6000);
-        }
-      };
-    }
-    if ($('btnRejectSk')) {
-      $('btnRejectSk').onclick = async () => {
-        const res = await api(`/api/skills/${encodeURIComponent(sid)}/decide`, {
-          method: 'POST',
-          body: { approve: false, confirmed: true },
-        });
-        state.skills = res.skills;
-        closeDrawer();
-        renderSkillsGrid();
-        toast(`Skill reddedildi: ${s.name}`, 'warn');
-      };
-    }
+    return _skillsMod;
   }
-
-  async function loadSampleSkills() {
-    try {
-      const res = await api('/api/skills/load-samples', { method: 'POST', body: { project: state.project } });
-      state.skills = res.skills;
-      renderSkillsGrid();
-      await loadBootstrap(state.project);
-      toast(`${res.added} yeni örnek Skill onaylandı (toplam ${res.approved_count} onaylı).`, 'ok');
-    } catch (err) {
-      toast(err.message, 'err');
-    }
-  }
-
-  function stripSkillFrontmatterBody(content) {
-    const lines = String(content || '').split(/\r?\n/);
-    if (lines[0]?.trim() === '---') {
-      const end = lines.slice(1).findIndex((l) => l.trim() === '---');
-      if (end >= 0) return lines.slice(end + 2).join('\n').trim();
-    }
-    return String(content || '').trim();
-  }
-
-  function previewSkillSlug(raw) {
-    const tr = { ç: 'c', ğ: 'g', ı: 'i', İ: 'i', ö: 'o', ş: 's', ü: 'u', Ç: 'c', Ğ: 'g', Ö: 'o', Ş: 's', Ü: 'u' };
-    return String(raw || '')
-      .replace(/[çğıİöşüÇĞÖŞÜ]/g, (c) => tr[c] || c)
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 64);
-  }
-
-  function openNewSkillModal(opts = {}) {
-    const attachToChat = Boolean(opts.attachToChat);
-    const reviseSkill = opts.reviseSkill || null;
-    let inputMode = 'form';
-
-    const title = reviseSkill
-      ? `Skill Yeni Sürüm · ${reviseSkill.name}`
-      : attachToChat
-      ? 'Yeni Skill Oluştur ve Sohbete Ekle'
-      : 'Yeni Özel Skill Oluştur';
-
-    const initBody = reviseSkill ? stripSkillFrontmatterBody(reviseSkill.content) : '';
-    const initDesc = reviseSkill ? reviseSkill.description || '' : '';
-    const initRaw = reviseSkill ? reviseSkill.content || '' : '';
-
-    openModal(
-      title,
-      `
-        <div class="seg-toggle seg-sm" id="skModeToggle" style="margin-bottom:10px;">
-          <button type="button" class="seg-btn active" data-skm="form">Form ile Oluştur</button>
-          <button type="button" class="seg-btn" data-skm="raw">SKILL.md Yapıştır</button>
-        </div>
-        <div id="skFormPane">
-          <div class="form-field">
-            <label>Skill Adı <span id="skSlugHint" class="muted-sm mono" style="margin-left:6px;">${reviseSkill ? esc(reviseSkill.name) : ''}</span></label>
-            <input id="skName" class="input-dark mono" value="${esc(reviseSkill?.name || '')}" ${reviseSkill ? 'disabled' : ''} placeholder="ör. unity-csharp-gameplay veya samimi-sohbet" />
-          </div>
-          <div class="form-row-2">
-            <div class="form-field">
-              <label>Kısa Açıklama</label>
-              <input id="skDesc" class="input-dark" value="${esc(initDesc)}" placeholder="Bu Skill ne zaman ve hangi kurallarla kullanılmalı?" />
-            </div>
-            <div class="form-field">
-              <label>${curLang() === 'en' ? 'Category' : 'Kategori'}</label>
-              <select id="skCategory" class="select-dark">
-                ${SKILL_CAT_ORDER.map((cid) => `<option value="${esc(cid)}" ${(reviseSkill?.category || 'coding') === cid ? 'selected' : ''}>${esc(skillCategoryLabel(cid))}</option>`).join('')}
-              </select>
-            </div>
-          </div>
-          <div class="form-field">
-            <label>Skill Yönergesi (Markdown · önerilen &lt; 5.5 KB)</label>
-            <textarea id="skBody" class="form-textarea mono" rows="7" placeholder="## Kurallar\n- Tüm fonksiyonlarda tip açıklaması kullan\n- Kenar durumları için unittest yaz">${esc(initBody)}</textarea>
-          </div>
-        </div>
-        <div id="skRawPane" class="hidden">
-          <div class="form-field">
-            <label>Tam SKILL.md İçeriği (YAML frontmatter: name + description zorunlu)</label>
-            <textarea id="skRawMd" class="form-textarea mono" rows="11" placeholder="---\nname: unity-csharp-gameplay\ndescription: Unity C# oyun mekaniği kuralları\n---\n\n## Kurallar\n- ...">${esc(initRaw)}</textarea>
-          </div>
-        </div>
-        <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
-          <label class="chip-toggle">
-            <input type="checkbox" id="skAutoApprove" checked />
-            <span>Statik güvenlik analizinden geçerse doğrudan onayla</span>
-          </label>
-          ${
-            !reviseSkill
-              ? `<label class="chip-toggle">
-                   <input type="checkbox" id="skAttachChat" ${attachToChat ? 'checked' : ''} />
-                   <span>Onaylanırsa aktif sohbete hemen ekle</span>
-                 </label>`
-              : ''
-          }
-        </div>
-      `,
-      `<button class="btn btn-ghost" id="_skCancel">Vazgeç</button>
-       <button class="btn btn-primary" id="_skSave">${reviseSkill ? 'Yeni Sürüm Kaydet' : 'Skill Oluştur'}</button>`
-    );
-
-    document.querySelectorAll('#skModeToggle .seg-btn').forEach((b) => {
-      b.onclick = () => {
-        inputMode = b.dataset.skm;
-        document.querySelectorAll('#skModeToggle .seg-btn').forEach((x) => x.classList.toggle('active', x === b));
-        $('skFormPane').classList.toggle('hidden', inputMode !== 'form');
-        $('skRawPane').classList.toggle('hidden', inputMode !== 'raw');
-      };
-    });
-    if ($('skName') && !reviseSkill) {
-      $('skName').oninput = () => {
-        const slug = previewSkillSlug($('skName').value);
-        if ($('skSlugHint')) $('skSlugHint').textContent = slug ? `→ ${slug}` : '';
-      };
-    }
-
-    $('_skCancel').onclick = closeModal;
-    $('_skSave').onclick = async () => {
-      try {
-        const payload =
-          inputMode === 'raw'
-            ? {
-                raw_markdown: $('skRawMd').value.trim(),
-                auto_approve: $('skAutoApprove').checked,
-                confirmed: true,
-                project: state.project,
-              }
-            : {
-                name: $('skName').value.trim(),
-                description: $('skDesc').value.trim(),
-                category: $('skCategory') ? $('skCategory').value : 'custom',
-                body: $('skBody').value.trim(),
-                auto_approve: $('skAutoApprove').checked,
-                confirmed: true,
-                project: state.project,
-              };
-        const endpoint = reviseSkill ? `/api/skills/${encodeURIComponent(reviseSkill.id)}/revise` : '/api/skills/create';
-        const res = await api(endpoint, { method: 'POST', body: payload });
-        state.skills = res.skills;
-        closeModal();
-        renderSkillsGrid();
-        await loadBootstrap(state.project);
-
-        const wantsAttach = !reviseSkill && Boolean($('skAttachChat')?.checked || attachToChat);
-        if (res.approved) {
-          if (wantsAttach && res.name) {
-            const next = [...new Set([...(state.activeChat?.skills || []), res.name])];
-            await setActiveChatSkills(next, { silent: true });
-            toast(`Skill onaylandı ve aktif sohbete eklendi: ${res.name}`, 'ok', 4200);
-          } else {
-            toast(
-              reviseSkill
-                ? `Yeni Skill sürümü onaylandı: ${res.name}`
-                : `Skill statik denetimden geçti ve onaylandı: ${res.name}`,
-              'ok',
-              4200
-            );
-          }
-          if ((res.warnings || []).length) {
-            toast(`Uyarı: ${res.warnings[0]}`, 'warn', 5500);
-          }
-        } else {
-          const reasons = [];
-          if ((res.failed_checks || []).length) reasons.push(`Kontrol: ${res.failed_checks.join(', ')}`);
-          if ((res.flags || []).length) reasons.push('Güvenlik kalıbı yakalandı');
-          toast(
-            `Skill Lab taslağı olarak kaydedildi ancak onaylanamadı${reasons.length ? ` (${reasons.join(' · ')})` : ''}. Skill Merkezi'nden inceleyin.`,
-            'warn',
-            7000
-          );
-        }
-      } catch (err) {
-        toast(err.message, 'err', 5500);
-      }
-    };
-  }
+  async function loadSkills() { const m = skillsMod(); if (m) return m.loadSkills(); }
+  function renderSkillsGrid() { const m = skillsMod(); if (m) m.renderSkillsGrid(); }
+  function openSkillDrawer(sid) { const m = skillsMod(); if (m) m.openSkillDrawer(sid); }
+  async function loadSampleSkills() { const m = skillsMod(); if (m) return m.loadSampleSkills(); }
+  function stripSkillFrontmatterBody(content) { return window.POSkillsView ? window.POSkillsView.stripSkillFrontmatterBody(content) : String(content || ''); }
+  function previewSkillSlug(raw) { return window.POSkillsView ? window.POSkillsView.previewSkillSlug(raw) : String(raw || ''); }
+  function openNewSkillModal(opts = {}) { const m = skillsMod(); if (m) m.openNewSkillModal(opts); }
 
   // =========================================================================
   // MODEL & EFFORT POLICY CENTER (Hepsini Kullan / Sadece Seçtiklerim / Seviye)
@@ -7220,515 +6643,33 @@
     }
   }
 
-  async function loadBrain(selectId = null) {
-    const q = ($('brainSearchInput')?.value || '').trim();
-    const params = new URLSearchParams();
-    if (state.project) params.set('project', state.project);
-    if (state.brainPara) params.set('para', state.brainPara);
-    if (state.brainScope) params.set('scope', state.brainScope);
-    else params.set('all_projects', '1');
-    if (q) params.set('q', q);
-    if (state.brainPara === 'archives') params.set('archives', '1');
-    try {
-      const res = await api(`/api/brain/notes?${params.toString()}`);
-      state.brainNotes = res.notes || [];
-      state.brainStats = res.stats || state.brainStats;
-      updateBrainCounters();
-      if (selectId && state.brainNotes.some((n) => n.id === selectId)) {
-        state.brainSelectedId = selectId;
-      } else if (!state.brainSelectedId || !state.brainNotes.some((n) => n.id === state.brainSelectedId)) {
-        state.brainSelectedId = state.brainNotes[0]?.id || null;
-      }
-      renderBrainNoteList();
-      if (state.brainGraphMode) await renderBrainGraph();
-      else renderBrainNoteDetail();
-    } catch (err) {
-      toast(err.message, 'err');
-    }
-  }
-
-  function renderBrainNoteList() {
-    const list = $('brainNoteList');
-    if (!list) return;
-    if (!state.brainNotes.length) {
-      list.innerHTML = `
-        <div class="empty-inline" style="text-align:center;padding:24px 14px;line-height:1.6;">
-          <div style="font-size:22px;margin-bottom:6px;opacity:0.65;">◈</div>
-          <strong>Henüz 2. Beyin notu yok</strong><br>
-          <span class="muted-sm">"+ Yeni Not" ile Global veya Proje bazlı bilgi kartı oluştur ya da sohbet yanıtlarından <strong>◈ 2. Beyin'e Damıt</strong> ile tek tıkla aktar.</span>
-        </div>`;
-      return;
-    }
-    list.innerHTML = state.brainNotes
-      .map((n) => {
-        const isSel = n.id === state.brainSelectedId;
-        const scopeTag = n.scope === 'global'
-          ? '<span class="pill pill-emerald">🌐 Global</span>'
-          : `<span class="pill pill-violet">📁 ${esc(n.project)}</span>`;
-        const srcRaw = `${n.source_model || ''} ${n.source_chat_id || ''}`.toLowerCase();
-        const srcTag = srcRaw.includes('codex')
-          ? '<span class="pill pill-sky" title="Codex MCP üzerinden eklendi">Codex</span>'
-          : srcRaw.includes('antigravity')
-          ? '<span class="pill pill-sky" title="Antigravity MCP üzerinden eklendi">Antigravity</span>'
-          : '';
-        const linkTotal = (n.outgoing_links?.length || 0) + (n.backlinks?.length || 0);
-        const tagsHtml = (n.tags || []).slice(0, 3).map((t) => `<span class="brain-tag-chip">#${esc(t)}</span>`).join('');
-        const stBadge = n.status === 'stale'
-          ? '<span class="pill pill-amber" title="Eskidi — otomatik enjeksiyondan hariç">⏳ Eskidi</span>'
-          : n.status === 'rejected'
-          ? '<span class="pill pill-rose" title="Reddedildi — otomatik enjeksiyondan hariç">✕ Reddedildi</span>'
-          : n.visibility === 'private'
-          ? '<span class="pill pill-amber" title="Gizli (private) — otomatik enjeksiyondan hariç">🔒 Özel</span>'
-          : '';
-        return `
-          <div class="brain-note-card ${isSel ? 'active' : ''}" data-bnid="${esc(n.id)}" style="${n.status && n.status !== 'active' ? 'opacity:0.72;' : ''}">
-            <div class="brain-note-card-top">
-              <span class="brain-note-title">${n.pinned ? '📌 ' : ''}${esc(n.title)}</span>
-              <span style="display:inline-flex;gap:4px;align-items:center;">
-                ${stBadge}
-                ${n.auto_learned ? `<span class="pill pill-emerald" title="Sohbetlerden otomatik öğrenildi">${esc(t('brain.auto_badge'))}${n.hits ? ` · ${n.hits}` : ''}</span>` : ''}
-                <span class="pill pill-muted">${esc(n.para_label)}</span>
-              </span>
-            </div>
-            ${n.use_when ? `<div class="muted-sm" style="font-size:11px;margin:2px 0 4px;color:var(--accent-sky,#38bdf8);">🧭 ${esc(n.use_when)}</div>` : ''}
-            <div class="brain-note-snippet">${esc(n.content.replace(/\s+/g, ' ').slice(0, 140))}</div>
-            <div class="brain-note-foot">
-              ${scopeTag}
-              ${srcTag}
-              ${tagsHtml}
-              ${linkTotal ? `<span style="margin-left:auto;">🔗 ${linkTotal}</span>` : ''}
-            </div>
-          </div>`;
-      })
-      .join('');
-
-    list.querySelectorAll('.brain-note-card').forEach((card) => {
-      card.onclick = () => {
-        state.brainSelectedId = card.dataset.bnid;
-        state.brainGraphMode = false;
-        if ($('brainGraphPane')) $('brainGraphPane').classList.add('hidden');
-        if ($('brainNoteDetail')) $('brainNoteDetail').classList.remove('hidden');
-        renderBrainNoteList();
-        renderBrainNoteDetail();
-      };
-    });
-  }
-
-  function renderBrainNoteDetail() {
-    const pane = $('brainNoteDetail');
-    if (!pane) return;
-    const note = state.brainNotes.find((n) => n.id === state.brainSelectedId);
-    if (!note) {
-      pane.innerHTML = `
-        <div class="empty-blueprint" style="margin-top:40px;">
-          <div class="empty-icon">◈</div>
-          <div class="empty-title">Uygulama Geneli 2. Beyin Hazır</div>
-          <div class="empty-desc">Buraya kaydettiğin notlar <strong>Obsidian uyumlu .md</strong> dosyaları olarak saklanır, SQLite FTS5 + <code>[[wikilink]]</code> grafiğiyle dizinlenir ve <strong>Ollama, LM Studio, Codex, Gemini, Claude</strong> dahil tüm modellerde yalnız ilgili 4–5 not seçilerek otomatik kullanılır.</div>
-          <button type="button" id="_bCreateFirst" class="btn btn-primary" style="margin-top:12px;">+ İlk 2. Beyin Notunu Oluştur</button>
-        </div>`;
-      if ($('_bCreateFirst')) $('_bCreateFirst').onclick = () => openBrainNoteModal();
-      return;
-    }
-
-    const scopePill = note.scope === 'global'
-      ? '<span class="pill pill-emerald">🌐 Global (Tüm Uygulama &amp; Modeller)</span>'
-      : `<span class="pill pill-violet">📁 Proje Özel: ${esc(note.project)}</span>`;
-    const tagsHtml = (note.tags || []).map((t) => `<span class="brain-tag-chip">#${esc(t)}</span>`).join('');
-    const outLinks = note.outgoing_links || [];
-    const backLinks = note.backlinks || [];
-
-    // Highlight clickable [[wikilinks]] inside rendered markdown
-    let bodyHtml = formatRichText(note.content);
-    bodyHtml = bodyHtml.replace(/~~([^~<]+?)~~/g, '<del class="brain-superseded">$1</del>');
-    bodyHtml = bodyHtml.replace(/\[\[([^\]<]+?)\]\]/g, (_, rawTarget) => {
-      const clean = rawTarget.split('|')[0].trim();
-      return `<button type="button" class="wikilink-btn" data-wlink="${esc(clean)}">[[${esc(rawTarget)}]]</button>`;
-    });
-
-    const statusPill = note.status === 'stale'
-      ? '<span class="pill pill-amber">⏳ Eskidi (Enjeksiyondan Hariç)</span>'
-      : note.status === 'rejected'
-      ? '<span class="pill pill-rose">✕ Reddedildi (Enjeksiyondan Hariç)</span>'
-      : note.visibility === 'private'
-      ? '<span class="pill pill-amber">🔒 Özel (Otomatik Enjeksiyondan Hariç)</span>'
-      : '<span class="pill pill-emerald">✓ Aktif Yön Notu</span>';
-
-    pane.innerHTML = `
-      <div class="brain-detail-header">
-        <div>
-          <h2 class="brain-detail-title">${note.pinned ? '📌 ' : ''}${esc(note.title)}</h2>
-          <div class="brain-detail-meta">
-            ${scopePill}
-            ${statusPill}
-            <span class="pill pill-sky">${esc(note.para_label)}</span>
-            <span class="mono">[[${esc(note.slug)}]]</span>
-            <span>·</span>
-            <span class="mono">${esc(note.file_rel)}</span>
-            ${note.source_model ? `<span>· Kaynak: ${esc(note.source_model)}</span>` : ''}
-            <span>· ${fmtTime(note.updated_at)}</span>
-          </div>
-          ${note.use_when ? `<div class="muted-sm" style="margin-top:6px;font-size:12px;"><strong>🧭 Ne zaman aç:</strong> ${esc(note.use_when)}</div>` : ''}
-          ${tagsHtml ? `<div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:8px;">${tagsHtml}</div>` : ''}
-        </div>
-        <div style="display:inline-flex;gap:6px;flex-wrap:wrap;">
-          <button type="button" id="btnBrainMoveScope" class="btn btn-sm btn-ghost" title="Notu Global ve aktif proje kapsamı arasında taşı">${note.scope === 'global' ? '📁 Bu Projeye Taşı' : "🌐 Global'e Taşı"}</button>
-          <button type="button" id="btnBrainPinNote" class="btn btn-sm btn-ghost">${note.pinned ? '★ Sabitli' : '☆ Sabitle'}</button>
-          <button type="button" id="btnBrainEditNote" class="btn btn-sm btn-secondary">✎ Düzenle</button>
-          <button type="button" id="btnBrainDelNote" class="btn btn-sm btn-danger">Sil</button>
-        </div>
-      </div>
-
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0 12px;padding:8px 10px;border-radius:10px;background:rgba(148,163,184,0.06);border:1px solid rgba(148,163,184,0.14);">
-        <span class="muted-sm" style="font-size:12px;">Geçerlilik &amp; Hijyen:</span>
-        ${
-          note.status === 'active'
-            ? `<button type="button" class="btn btn-xs btn-ghost" data-bfb="ok" title="Notun hâlâ güncel ve işe yarar olduğunu onayla">✓ Güncel${note.feedback_ok ? ` (${note.feedback_ok})` : ''}</button>
-               <button type="button" class="btn btn-xs btn-ghost" data-bfb="stale" title="Artık eskidi — silmeden otomatik enjeksiyondan çıkar">⏳ Eskidi</button>
-               <button type="button" class="btn btn-xs btn-ghost" data-bfb="wrong" title="Yanlış veya istenmeyen not — otomatik enjeksiyondan çıkar">✕ Reddet</button>`
-            : `<button type="button" class="btn btn-xs btn-emerald" data-bfb="ok">↺ Yeniden Aktifleştir</button>
-               <span class="muted-sm" style="font-size:11px;">Bu not artık modellere otomatik enjekte edilmiyor.</span>`
-        }
-      </div>
-
-      <div class="brain-detail-body output-block-body">${bodyHtml}</div>
-
-      <div class="brain-links-box">
-        <div class="brain-link-row">
-          <span class="muted-sm" style="font-weight:700;">Giden [[Bağlantılar]] (${outLinks.length}):</span>
-          ${
-            outLinks.length
-              ? outLinks.map((sl) => `<button type="button" class="wikilink-btn" data-wlink="${esc(sl)}">[[${esc(sl)}]]</button>`).join('')
-              : '<span class="muted-sm">Not içine [[not-adi]] yazarak bilgi grafiğinde bağlantı kurabilirsin.</span>'
-          }
-        </div>
-        <div class="brain-link-row">
-          <span class="muted-sm" style="font-weight:700;">Gelen Backlink'ler (${backLinks.length}):</span>
-          ${
-            backLinks.length
-              ? backLinks.map((bl) => `<button type="button" class="wikilink-btn" data-wlink-id="${esc(bl.id)}">← ${esc(bl.title)}</button>`).join('')
-              : '<span class="muted-sm">Bu nota henüz başka nottan bağlantı verilmedi.</span>'
-          }
-        </div>
-      </div>
-    `;
-
-    if ($('btnBrainMoveScope')) {
-      $('btnBrainMoveScope').onclick = async () => {
-        const targetScope = note.scope === 'global' ? 'project' : 'global';
-        if (targetScope === 'project' && !state.project) {
-          return toast('Önce aktif bir proje seçin.', 'warn');
-        }
-        try {
-          await api(`/api/brain/notes/${encodeURIComponent(note.id)}/update`, {
-            method: 'POST',
-            body: { scope: targetScope, project: targetScope === 'project' ? state.project : '' },
-          });
-          await loadBrain(note.id);
-          toast(
-            targetScope === 'global'
-              ? 'Not Global kapsama taşındı (tüm projelerde görünür).'
-              : `Not '${state.project}' projesine taşındı.`,
-            'ok'
-          );
-        } catch (err) {
-          toast(err.message, 'err', 5000);
-        }
-      };
-    }
-    $('btnBrainPinNote').onclick = async () => {
-      await api(`/api/brain/notes/${encodeURIComponent(note.id)}/update`, {
-        method: 'POST',
-        body: { pinned: !note.pinned },
-      });
-      await loadBrain(note.id);
-      toast(note.pinned ? 'Sabitleme kaldırıldı.' : 'Not sabitlendi — ilgili modellerde her zaman öncelikli çekilecek.', 'ok');
-    };
-    $('btnBrainEditNote').onclick = () => openBrainNoteModal(note, true);
-    $('btnBrainDelNote').onclick = async () => {
-      const ok = await confirmModal(
-        '2. Beyin Notunu Sil',
-        `<p><strong>${esc(note.title)}</strong> notu ve <span class="mono">${esc(note.file_rel)}</span> dosyası kalıcı olarak silinsin mi?</p>`,
-        'Sil',
-        'btn-danger'
-      );
-      if (!ok) return;
-      await api(`/api/brain/notes/${encodeURIComponent(note.id)}`, { method: 'DELETE' });
-      state.brainSelectedId = null;
-      await loadBrain();
-      toast('2. Beyin notu silindi.', 'ok');
-    };
-
-    const jumpToLink = async (key) => {
-      try {
-        const res = await api(`/api/brain/note/${encodeURIComponent(key)}?project=${encodeURIComponent(state.project || '')}`);
-        if (res.note) {
-          state.brainPara = '';
-          state.brainScope = '';
-          document.querySelectorAll('#brainScopeToggle .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.bscope === ''));
-          document.querySelectorAll('#brainParaToggle .sb-tab').forEach((b) => b.classList.toggle('active', b.dataset.bpara === ''));
-          await loadBrain(res.note.id);
-        }
-      } catch {
-        const ok = await confirmModal(
-          'Bağlı Not Henüz Yok',
-          `<p><span class="mono">[[${esc(key)}]]</span> adında bir not bulunamadı. Şimdi oluşturmak ister misin?</p>`,
-          'Oluştur',
-          'btn-primary'
-        );
-        if (ok) openBrainNoteModal({ title: key.replace(/-/g, ' '), slug: key, scope: note.scope, para: 'resources' });
-      }
-    };
-    pane.querySelectorAll('[data-bfb]').forEach((btn) => {
-      btn.onclick = async () => {
-        const verdict = btn.dataset.bfb;
-        try {
-          await api(`/api/brain/notes/${encodeURIComponent(note.id)}/feedback`, {
-            method: 'POST',
-            body: { verdict },
-          });
-          await loadBrain(note.id);
-          const msg =
-            verdict === 'ok'
-              ? 'Not aktif/güncel olarak işaretlendi.'
-              : verdict === 'stale'
-              ? 'Not eskidi olarak işaretlendi — artık modellere otomatik enjekte edilmeyecek.'
-              : 'Not reddedildi — artık modellere otomatik enjekte edilmeyecek.';
-          toast(msg, 'ok', 3400);
-        } catch (err) {
-          toast(err.message, 'err', 5000);
-        }
-      };
-    });
-    pane.querySelectorAll('[data-wlink]').forEach((b) => {
-      b.onclick = () => jumpToLink(b.dataset.wlink);
-    });
-    pane.querySelectorAll('[data-wlink-id]').forEach((b) => {
-      b.onclick = () => jumpToLink(b.dataset.wlinkId);
-    });
-  }
-
-  async function renderBrainGraph() {
-    const pane = $('brainGraphPane');
-    if (!pane) return;
-    let res;
-    try {
-      const gParams = new URLSearchParams();
-      if (state.project) gParams.set('project', state.project);
-      if (!state.brainScope) gParams.set('all_projects', '1');
-      res = await api(`/api/brain/graph?${gParams.toString()}`);
-    } catch (err) {
-      pane.innerHTML = `<div class="empty-inline">Bilgi grafiği yüklenemedi: ${esc(err.message)}</div>`;
-      return;
-    }
-    const nodes = res.nodes || [];
-    const edges = res.edges || [];
-    if (!nodes.length) {
-      pane.innerHTML = '<div class="empty-inline">Grafiği görmek için en az 1 not oluşturun.</div>';
-      return;
-    }
-
-    const W = 780;
-    const H = 460;
-    const cx = W / 2;
-    const cy = H / 2;
-    const radius = Math.min(W, H) * 0.36;
-    const pos = new Map();
-    nodes.forEach((n, idx) => {
-      const ang = (2 * Math.PI * idx) / Math.max(1, nodes.length) - Math.PI / 2;
-      const r = nodes.length === 1 ? 0 : radius * (idx % 2 === 0 ? 1 : 0.72);
-      pos.set(n.id, { x: cx + Math.cos(ang) * r, y: cy + Math.sin(ang) * r });
-    });
-
-    const colorOf = (n) => (n.scope === 'global' ? '#34d399' : '#a78bfa');
-    const edgesSvg = edges
-      .map((e) => {
-        const a = pos.get(e.source);
-        const b = pos.get(e.target);
-        if (!a || !b) return '';
-        return `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="rgba(167,139,250,0.45)" stroke-width="1.6" />`;
-      })
-      .join('');
-    const nodesSvg = nodes
-      .map((n) => {
-        const p = pos.get(n.id);
-        const col = colorOf(n);
-        const r = n.pinned ? 13 : 10;
-        const lbl = n.title.length > 26 ? n.title.slice(0, 24) + '…' : n.title;
-        return `
-          <g class="bg-node" data-gnode="${esc(n.id)}" style="cursor:pointer;">
-            <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r}" fill="${col}" fill-opacity="0.9" stroke="#0b0f19" stroke-width="2.2" />
-            <text x="${p.x.toFixed(1)}" y="${(p.y + r + 16).toFixed(1)}" text-anchor="middle" fill="#f1f5f9" font-size="13" font-weight="600" font-family="sans-serif">${esc(lbl)}</text>
-          </g>`;
-      })
-      .join('');
-
-    pane.innerHTML = `
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
-        <div class="muted-sm"><strong>Bilgi Grafiği:</strong> ${nodes.length} Not · ${edges.length} <code>[[wikilink]]</code> Bağlantısı (<span style="color:#34d399;">● Global</span> · <span style="color:#a78bfa;">● Proje</span>) — açmak için düğüme tıkla</div>
-        <button type="button" id="_bgBack" class="btn btn-sm btn-ghost">← Not Görünümüne Dön</button>
-      </div>
-      <svg class="brain-graph-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="2. Beyin Bilgi Grafiği">
-        ${edgesSvg}
-        ${nodesSvg}
-      </svg>`;
-
-    $('_bgBack').onclick = () => {
-      state.brainGraphMode = false;
-      pane.classList.add('hidden');
-      $('brainNoteDetail').classList.remove('hidden');
-      renderBrainNoteDetail();
-    };
-    pane.querySelectorAll('[data-gnode]').forEach((g) => {
-      g.onclick = () => {
-        state.brainSelectedId = g.dataset.gnode;
-        state.brainGraphMode = false;
-        pane.classList.add('hidden');
-        $('brainNoteDetail').classList.remove('hidden');
-        renderBrainNoteList();
-        renderBrainNoteDetail();
-      };
-    });
-  }
-
-  async function distillMessageToBrain(rawText, { fallbackTitle = 'Sohbet Özeti', source_chat_id = '', source_model = '' } = {}) {
-    try {
-      const res = await api('/api/brain/distill', {
-        method: 'POST',
-        body: { text: rawText, fallback_title: fallbackTitle },
-      });
-      const c = res.candidate || { title: fallbackTitle, content: rawText.slice(0, 1200), tags: [] };
-      openBrainNoteModal({
-        title: c.title,
-        content: c.content,
-        tags: c.tags,
-        para: 'areas',
-        scope: 'global',
-        project: state.project,
-        source_chat_id,
-        source_model,
-      });
-    } catch {
-      openBrainNoteModal({
-        title: fallbackTitle,
-        content: String(rawText || '').slice(0, 1200),
-        para: 'inbox',
-        scope: 'global',
-        project: state.project,
-        source_chat_id,
-        source_model,
+  let _brainMod = null;
+  function brainMod() {
+    if (!_brainMod && window.POBrainView) {
+      _brainMod = window.POBrainView.create({
+        $,
+        esc,
+        t,
+        curLang,
+        state,
+        api,
+        toast,
+        openModal,
+        closeModal,
+        confirmModal,
+        fmtTime,
+        formatRichText,
+        updateBrainCounters,
       });
     }
+    return _brainMod;
   }
-
-  function openBrainNoteModal(prefill = {}, isEdit = false) {
-    const buckets = state.bootstrap?.brain_para_buckets || [
-      { id: 'inbox', label: 'Gelen Kutusu' },
-      { id: 'projects', label: 'Projeler' },
-      { id: 'areas', label: 'Alanlar' },
-      { id: 'resources', label: 'Kaynaklar' },
-      { id: 'archives', label: 'Arşiv' },
-    ];
-    const curPara = prefill.para || 'inbox';
-    const curScope = prefill.scope || 'global';
-    const curTags = Array.isArray(prefill.tags) ? prefill.tags.join(', ') : String(prefill.tags || '');
-
-    openModal(
-      isEdit ? '2. Beyin Notunu Düzenle' : '2. Beyin\'e Kalıcı Bilgi Ekle',
-      `
-        <p class="muted-sm" style="margin:0;">Notun <strong>Obsidian uyumlu .md</strong> olarak kaydedilir; <strong>Global</strong> seçersen tüm projelerde ve tüm modellerde (Ollama, Codex, Gemini, Claude, DeepSeek) ilgili sorularda otomatik hatırlanır.</p>
-        <div class="form-field">
-          <label>Başlık</label>
-          <input id="bnTitle" class="input-dark" value="${esc(prefill.title || '')}" placeholder="Örn: Unity 6 URP & Input System Standartları" maxlength="140" />
-        </div>
-        <div class="form-row-2">
-          <div class="form-field">
-            <label>Kapsam</label>
-            <select id="bnScope" class="select-dark">
-              <option value="global" ${curScope === 'global' ? 'selected' : ''}>${curLang() === 'en' ? '🌐 Global (All Projects &amp; Models)' : '🌐 Global (Tüm Uygulama)'}</option>
-              <option value="project" ${curScope === 'project' ? 'selected' : ''}>${curLang() === 'en' ? `📁 This Project (${esc(state.project || 'Active')})` : `📁 Yalnız Bu Proje (${esc(state.project || 'Aktif')})`}</option>
-            </select>
-          </div>
-          <div class="form-field">
-            <label>PARA Klasörü</label>
-            <select id="bnPara" class="select-dark">
-              ${buckets.map((b) => `<option value="${esc(b.id)}" ${b.id === curPara ? 'selected' : ''}>${esc(b.label)}</option>`).join('')}
-            </select>
-          </div>
-        </div>
-        <div class="form-field">
-          <label>Ne zaman aç? (Yol Haritası yön ipucu — isteğe bağlı)</label>
-          <input id="bnUseWhen" class="input-dark" value="${esc(prefill.use_when || '')}" placeholder="Örn: Arayüz tasarımı veya ton kararı verirken yön pusulası olarak aç" maxlength="160" />
-        </div>
-        <div class="form-field">
-          <label>Etiketler (virgülle ayır — örn: unity, mimari, csharp)</label>
-          <input id="bnTags" class="input-dark mono" value="${esc(curTags)}" placeholder="unity, mimari, performans" />
-        </div>
-        <div class="form-field">
-          <label>İçerik (Markdown · başka notlara [[not-slug]] ile bağlanabilirsin)</label>
-          <textarea id="bnBody" class="form-textarea" rows="8" placeholder="Kalıcı kural, mimari karar, öğrenilen ders veya referans özeti…">${esc(prefill.content || '')}</textarea>
-        </div>
-        <label class="chip-toggle">
-          <input type="checkbox" id="bnPinned" ${prefill.pinned ? 'checked' : ''} />
-          <span>📌 Çekirdek Bilgi olarak sabitle (her soruda öncelikli enjekte edilir)</span>
-        </label>
-      `,
-      `<button class="btn btn-ghost" id="_bnCancel">Vazgeç</button>
-       <button class="btn btn-primary" id="_bnSave">${isEdit ? 'Güncelle' : '2. Beyin\'e Kaydet'}</button>`
-    );
-
-    $('bnTitle').focus();
-    $('_bnCancel').onclick = closeModal;
-    $('_bnSave').onclick = async () => {
-      const title = $('bnTitle').value.trim();
-      const content = $('bnBody').value.trim();
-      const scope = $('bnScope').value;
-      const para = $('bnPara').value;
-      const tags = $('bnTags').value.trim();
-      const use_when = ($('bnUseWhen')?.value || '').trim();
-      const pinned = $('bnPinned').checked;
-      if (!title || !content) return toast('Başlık ve içerik gerekli.', 'warn');
-      try {
-        let res;
-        if (isEdit && prefill.id) {
-          const keepProj = scope === 'project' ? (prefill.project || state.project) : '';
-          res = await api(`/api/brain/notes/${encodeURIComponent(prefill.id)}/update`, {
-            method: 'POST',
-            body: { title, content, scope, project: keepProj, para, tags, use_when, pinned },
-          });
-        } else {
-          res = await api('/api/brain/notes', {
-            method: 'POST',
-            body: {
-              title,
-              content,
-              scope,
-              project: scope === 'project' ? state.project : '',
-              para,
-              tags,
-              use_when,
-              pinned,
-              slug: prefill.slug || undefined,
-              source_chat_id: prefill.source_chat_id || state.activeChatId || '',
-              source_model: prefill.source_model || '',
-            },
-          });
-        }
-        state.brainStats = res.stats || state.brainStats;
-        updateBrainCounters();
-        closeModal();
-        if (state.view === 'brain') await loadBrain(res.note?.id);
-        toast(
-          scope === 'global'
-            ? `2. Beyin (Global) kaydedildi: ${res.note?.title || title}`
-            : `2. Beyin (${state.project}) kaydedildi: ${res.note?.title || title}`,
-          'ok',
-          3600
-        );
-      } catch (err) {
-        toast(err.message, 'err', 6000);
-      }
-    };
-  }
+  async function loadBrain(selectId = null) { const m = brainMod(); if (m) return m.loadBrain(selectId); }
+  function renderBrainNoteList() { const m = brainMod(); if (m) m.renderBrainNoteList(); }
+  function renderBrainNoteDetail() { const m = brainMod(); if (m) m.renderBrainNoteDetail(); }
+  async function renderBrainGraph() { const m = brainMod(); if (m) return m.renderBrainGraph(); }
+  async function distillMessageToBrain(rawText, opts = {}) { const m = brainMod(); if (m) return m.distillMessageToBrain(rawText, opts); }
+  function openBrainNoteModal(prefill = {}, isEdit = false) { const m = brainMod(); if (m) m.openBrainNoteModal(prefill, isEdit); }
 
   // =========================================================================
   // SCREEN 8: UNIVERSAL AGENT, PC ALLOWLISTED FOLDERS & 1-CLICK UNDO BACKUPS
@@ -9145,15 +8086,25 @@
 
     function openCompareModal(prefillPrompt = '') {
       const isEn = curLang() === 'en';
-      const pool = (state.bootstrap?.model_pool || []).filter((m) => m.policy_allowed !== false);
-      const opts = pool.length
-        ? pool
-        : [{ account_id: 'mock-local', account_label: 'Mock', model_id: 'mock-pro', label: 'Mock Pro' }];
+      const normalized = buildNormalizedPickerEntries();
+      const opts = normalized.length
+        ? normalized.map((en) => {
+            const eff = en.defaultEffort || en.efforts?.[0] || 'default';
+            const variant = en.variants?.[eff] || { model: en.base, effort: eff };
+            return {
+              account_id: en.account_id,
+              account_label: en.account_label || en.account_id,
+              model: variant.model || en.base,
+              effort: variant.effort || eff,
+              label: `${en.title}${eff && eff !== 'default' ? ` · ${effortLabel(eff)}` : ''}`,
+            };
+          })
+        : [{ account_id: 'mock-local', account_label: 'Mock', model: 'mock-pro', effort: 'medium', label: 'Mock Pro' }];
       const renderOpts = (selectedIdx) =>
         opts
           .map(
             (m, i) =>
-              `<option value="${esc(m.account_id)}::${esc(m.model_id)}" ${i === selectedIdx ? 'selected' : ''}>${esc(m.label || m.model_id)} (${esc(m.account_label || m.account_id)})</option>`
+              `<option value="${esc(m.account_id)}::${esc(m.model)}::${esc(m.effort)}" ${i === selectedIdx ? 'selected' : ''}>${esc(m.label)} (${esc(m.account_label)})</option>`
           )
           .join('');
       const rightIdx = opts.length > 1 ? 1 : 0;
@@ -9164,7 +8115,7 @@
              <label class="field-lbl"><span>${isEn ? 'Left Model (A)' : 'Sol Model (A)'}</span><select id="_cmpLeft" class="select-compact">${renderOpts(0)}</select></label>
              <label class="field-lbl"><span>${isEn ? 'Right Model (B)' : 'Sağ Model (B)'}</span><select id="_cmpRight" class="select-compact">${renderOpts(rightIdx)}</select></label>
            </div>
-           <textarea id="_cmpPrompt" class="input" rows="3" placeholder="${esc(isEn ? 'Enter the exact prompt to test on both models in parallel…' : 'İki modele aynı anda gönderilecek soruyu veya görevi yaz…')}">${esc(prefillPrompt)}</textarea>
+           <textarea id="_cmpPrompt" class="form-textarea" style="width:100%;margin-top:10px;" rows="3" placeholder="${esc(isEn ? 'Enter the exact prompt to test on both models in parallel…' : 'İki modele aynı anda gönderilecek soruyu veya görevi yaz…')}">${esc(prefillPrompt)}</textarea>
            <div id="_cmpResultHost"></div>
          </div>`,
         `<button class="btn btn-ghost" id="_cmpClose">${isEn ? 'Close' : 'Kapat'}</button>
@@ -9177,8 +8128,8 @@
           toast(isEn ? 'Enter a prompt first.' : 'Önce bir soru/görev yazın.', 'warn');
           return;
         }
-        const [la, lm] = String($('_cmpLeft').value || 'mock-local::mock-pro').split('::');
-        const [ra, rm] = String($('_cmpRight').value || 'mock-local::mock-coder').split('::');
+        const [la, lm, le] = String($('_cmpLeft').value || 'mock-local::mock-pro::medium').split('::');
+        const [ra, rm, re] = String($('_cmpRight').value || 'mock-local::mock-coder::medium').split('::');
         const btn = $('_cmpRun');
         btn.disabled = true;
         btn.textContent = isEn ? 'Running both models…' : 'İki model paralel çalışıyor…';
@@ -9189,8 +8140,8 @@
             body: {
               project: state.project,
               prompt,
-              left: { account_id: la, model: lm, effort: currentEffort() },
-              right: { account_id: ra, model: rm, effort: currentEffort() },
+              left: { account_id: la, model: lm, effort: le || currentEffort() },
+              right: { account_id: ra, model: rm, effort: re || currentEffort() },
               use_brain: isBrainEnabled(),
               token_mode: currentTokenMode(),
               allow_paid_api: Boolean($('chkAllowPaid')?.checked),

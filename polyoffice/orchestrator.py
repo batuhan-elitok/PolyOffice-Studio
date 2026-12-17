@@ -814,6 +814,11 @@ class MultiAgentOrchestrator:
                 "saved_pct": handoff_stats["saved_pct"],
                 "mode": handoff_stats["token_mode"],
             }
+            if live_tools_active and any("[Üretilen dosya:" in str(u.get("answer") or "") for u in upstream):
+                instruction += (
+                    "\nDEVİR VERİMLİLİĞİ: Önceki aşama çıktıları özetlendi; üretilen/değiştirilen dosyalar çalışma alanında zaten güncel. "
+                    "Yalnızca gerçekten düzenleyeceğin veya inceleyeceğin ilgili satır aralığını oku, tüm dosyayı gereksiz yere baştan okuma."
+                )
         if job["reference"]:
             ref_txt = str(job["reference"])
             if node["kind"] == "worker" and int(node["round"] or 0) > 0:
