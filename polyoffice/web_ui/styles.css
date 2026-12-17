@@ -6750,3 +6750,642 @@ html[data-theme="contrast"] {
   --accent-amber: #fde047;
   --accent-red: #fca5a5;
 }
+
+/* ============================================================================
+   v2.27.0 — CALM CHATGPT / ANTIGRAVITY WORKSPACE POLISH & NODE-WIRE ARCH CANVAS
+   ============================================================================ */
+
+/* 1. Calm neutral obsidian-zinc dark canvas (less visual noise, clearer hierarchy) */
+:root:not([data-theme="light"]):not([data-theme="contrast"]) {
+  --bg-void: #0a0b0f;
+  --bg-canvas: #0d0f15;
+  --bg-panel: #11131a;
+  --bg-surface: #161922;
+  --bg-elevated: #1c202c;
+  --bg-hover: #212635;
+  --bg-active: #272d3f;
+  --border-subtle: rgba(255, 255, 255, 0.055);
+  --border-default: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.14);
+}
+
+/* 2. Decluttered Topbar & Quiet Chrome */
+.topbar {
+  height: 46px;
+  min-height: 46px;
+  padding: 0 14px;
+  background: var(--bg-void);
+  border-bottom: 1px solid var(--border-subtle);
+  gap: 10px;
+}
+.brand-badge,
+.picker-label {
+  display: none;
+}
+.brand-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+.topbar-sep {
+  height: 16px;
+  opacity: 0.65;
+}
+.select-compact,
+.btn-link-folder,
+.access-mode-select,
+.cmd-palette-trigger,
+.status-pill,
+.btn-remote-pill {
+  height: 29px;
+  border-radius: 8px;
+}
+.btn-link-folder,
+.access-mode-select,
+.status-pill,
+.btn-remote-pill,
+.lang-toggle {
+  background: transparent;
+  border-color: var(--border-subtle);
+}
+.btn-link-folder:hover,
+.access-mode-select:hover,
+.status-pill:hover,
+.btn-remote-pill:hover {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: var(--border-default);
+}
+.cmd-palette-trigger {
+  min-width: 190px;
+  max-width: 260px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid var(--border-subtle);
+  justify-content: space-between;
+}
+.topbar-center {
+  gap: 8px;
+}
+
+/* 3. Slimmer Left Activity Rail & Calm Sidebar */
+.activity-bar {
+  width: 54px;
+  min-width: 54px;
+  padding: 8px 4px;
+  background: var(--bg-void);
+  border-right: 1px solid var(--border-subtle);
+}
+.act-btn {
+  border-radius: 8px;
+  gap: 3px;
+}
+.sidebar-left {
+  width: 244px;
+  min-width: 244px;
+  background: var(--bg-panel);
+  border-right: 1px solid var(--border-subtle);
+}
+.statusbar {
+  height: 24px;
+  min-height: 24px;
+  font-size: 11px;
+  opacity: 0.85;
+}
+
+/* 4. Airy ChatGPT / Antigravity Chat Stage & Centered 840px Measure */
+.chat-ws-header {
+  padding: 8px 20px;
+  background: transparent;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.chat-ws-title {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.brain-pill-btn,
+.btn-collapse-pill {
+  background: transparent;
+  border-color: var(--border-subtle);
+  border-radius: 8px;
+}
+.brain-pill-btn:hover,
+.btn-collapse-pill:hover {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: var(--border-default);
+}
+#officeSub-chat .chat-ws-inner {
+  max-width: 840px;
+}
+.chat-empty-welcome {
+  margin: 56px auto 24px;
+  max-width: 720px;
+  padding: 12px 10px 8px;
+  border: none;
+  background: transparent;
+}
+.chat-welcome-badge {
+  font-size: 10.5px;
+  letter-spacing: 0.09em;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border-default);
+  color: var(--text-secondary);
+}
+.chat-empty-welcome h2 {
+  font-size: 26px;
+  font-weight: 650;
+  letter-spacing: -0.03em;
+  margin: 4px 0 10px;
+}
+.chat-empty-welcome p {
+  font-size: 13.5px;
+  max-width: 540px;
+  margin: 0 auto;
+  color: var(--text-muted);
+}
+.welcome-mode-grid {
+  gap: 12px;
+  margin-top: 24px;
+}
+.welcome-mode-card {
+  padding: 15px 16px;
+  border-radius: 12px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+}
+.welcome-mode-card:hover {
+  background: var(--bg-surface);
+  border-color: var(--border-strong);
+}
+.starter-chip {
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 12px;
+  background: rgba(255, 255, 255, 0.03);
+  border-color: var(--border-subtle);
+}
+
+/* 5. Floating Calm Composer Dock */
+.chat-composer-dock {
+  padding: 8px 20px 16px;
+  background: transparent;
+  border-top: none;
+}
+.chat-composer-inner {
+  max-width: 840px;
+  border-radius: 16px;
+  padding: 10px 14px 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  box-shadow: 0 10px 36px rgba(0, 0, 0, 0.34);
+  transition: border-color var(--ease), box-shadow var(--ease);
+}
+.chat-composer-inner:focus-within {
+  border-color: rgba(96, 165, 250, 0.42);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(96, 165, 250, 0.14);
+}
+.chat-composer-dock .dock-textarea {
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+
+/* ============================================================================
+   6. MODERN INTERACTIVE NODE-AND-WIRE ARCHITECTURE CANVAS (Ekip & Mimari)
+   ============================================================================ */
+#officeSub-team.chat-ws-scroll {
+  padding: 10px 18px 20px;
+}
+.arch-wide-inner {
+  max-width: 1380px !important;
+}
+.arch-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.arch-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0 2px;
+}
+.arch-toolbar h2 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+.arch-stage {
+  position: relative;
+  border-radius: 15px;
+  padding: 14px 16px 12px;
+  background:
+    radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.08), transparent 54%),
+    radial-gradient(circle at 12% 88%, rgba(167, 139, 250, 0.06), transparent 45%),
+    radial-gradient(rgba(255, 255, 255, 0.035) 1px, transparent 1px),
+    #080a10;
+  background-size: 100% 100%, 100% 100%, 22px 22px, 100% 100%;
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 16px 44px rgba(0, 0, 0, 0.4);
+  overflow: hidden;
+}
+.arch-wires-svg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+}
+.arch-wire {
+  fill: none;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  opacity: 0.42;
+  transition: opacity 160ms ease, stroke-width 160ms ease, filter 160ms ease;
+}
+.arch-wire.is-dashed {
+  stroke-dasharray: 5 4;
+}
+.arch-stage.has-hover .arch-wire {
+  opacity: 0.10;
+}
+.arch-stage.has-hover .arch-wire.is-hi {
+  opacity: 0.96;
+  stroke-width: 2.6;
+  filter: drop-shadow(0 0 6px currentColor);
+}
+.arch-grid {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: minmax(195px, 235px) minmax(340px, 1.35fr) minmax(240px, 1fr);
+  gap: 54px;
+  align-items: start;
+}
+.arch-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.arch-col-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: var(--text-muted);
+  padding: 0 4px 2px;
+}
+
+/* Shared Node & Glowing Port Dots */
+.arch-node {
+  position: relative;
+  border-radius: 11px;
+  background: rgba(17, 20, 30, 0.92);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  cursor: pointer;
+  transition: border-color 150ms ease, transform 150ms ease, background 150ms ease, box-shadow 150ms ease;
+}
+.arch-node:hover {
+  border-color: var(--node-hex, #38bdf8);
+  background: rgba(23, 28, 42, 0.96);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--node-hex, #38bdf8) 35%, transparent), 0 8px 22px rgba(0, 0, 0, 0.35);
+  transform: translateY(-1px);
+}
+.arch-port {
+  position: absolute;
+  top: 50%;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--node-hex, #38bdf8);
+  box-shadow: 0 0 8px var(--node-hex, #38bdf8);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+.arch-port.port-l { left: -4px; }
+.arch-port.port-r { right: -4px; }
+.arch-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  box-shadow: 0 0 7px currentColor;
+}
+
+/* Left Source Cards */
+.arch-src-card {
+  padding: 11px 13px;
+}
+.arch-node-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+.arch-node-head strong {
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.arch-node-meta {
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+/* Center Framed Hub Container (Screenshot-Inspired Agent Mesh) */
+.arch-hub {
+  border-radius: 14px;
+  padding: 11px 13px;
+  background: linear-gradient(180deg, rgba(16, 22, 36, 0.94), rgba(11, 14, 23, 0.96));
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  box-shadow: 0 0 36px rgba(56, 189, 248, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.arch-hub-rationale {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  padding: 5px 9px;
+  border-radius: 7px;
+  background: rgba(52, 211, 153, 0.06);
+  border: 1px solid rgba(52, 211, 153, 0.18);
+}
+.arch-hub-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+.arch-hub-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.arch-hub-icon {
+  color: #38bdf8;
+  font-size: 15px;
+}
+.arch-hub-title strong {
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.arch-hub-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.arch-hub-cta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Stacked Horizontal Glowing Agent Rows */
+.arch-agent-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.arch-agent-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 11px;
+  border-radius: 9px;
+  background: rgba(13, 17, 27, 0.95);
+  border: 1px solid color-mix(in srgb, var(--node-hex, #38bdf8) 32%, rgba(255, 255, 255, 0.08));
+}
+.arch-agent-row.is-mgr {
+  background: linear-gradient(90deg, color-mix(in srgb, var(--node-hex, #34d399) 14%, rgba(13, 17, 27, 0.95)), rgba(13, 17, 27, 0.95));
+  border-color: color-mix(in srgb, var(--node-hex, #34d399) 55%, transparent);
+}
+.arch-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.arch-row-name {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.arch-row-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.arch-row-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.arch-pill {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: var(--text-secondary);
+}
+.arch-pill.pill-s {
+  color: #c4b5fd;
+  background: rgba(167, 139, 250, 0.13);
+  border-color: rgba(167, 139, 250, 0.28);
+}
+.arch-pill.pill-m {
+  color: #6ee7b7;
+  background: rgba(52, 211, 153, 0.13);
+  border-color: rgba(52, 211, 153, 0.28);
+}
+.arch-micro-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  padding: 2px 5px;
+  border-radius: 5px;
+  cursor: pointer;
+  opacity: 0.65;
+}
+.arch-micro-btn:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--text-primary);
+}
+
+/* Bottom 4 Telemetry Tiles inside Hub */
+.arch-tile-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 7px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+.arch-tile {
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.028);
+  border: 1px solid rgba(255, 255, 255, 0.065);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  cursor: pointer;
+  transition: background var(--ease), border-color var(--ease);
+}
+.arch-tile:hover {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+.arch-tile-k {
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.arch-tile strong {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+/* Right DAG Wave Nodes */
+.arch-wave-group {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.arch-wave-tag {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  color: #7dd3fc;
+  padding: 2px 4px 0;
+}
+.arch-task-row {
+  padding: 7px 11px;
+}
+.arch-task-row .arch-node-meta {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.arch-task-row.is-final {
+  border-color: rgba(52, 211, 153, 0.34);
+  background: linear-gradient(135deg, rgba(52, 211, 153, 0.09), rgba(15, 20, 32, 0.94));
+}
+.arch-task-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--node-hex, #38bdf8) 18%, transparent);
+  color: var(--text-primary);
+}
+.arch-dep-chip {
+  margin-left: auto;
+  font-size: 10px;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}
+
+/* Bottom Legend Bar */
+.arch-legend {
+  position: relative;
+  z-index: 2;
+  margin-top: 16px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.arch-legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.arch-legend i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.arch-legend-sep {
+  opacity: 0.4;
+}
+
+@media (max-width: 960px) {
+  .arch-grid {
+    grid-template-columns: 1fr;
+    gap: 16px;
+  }
+  .arch-wires-svg,
+  .arch-port {
+    display: none;
+  }
+  .arch-tile-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* Light theme compatibility for calm polish & Architecture Canvas */
+html[data-theme="light"] .arch-stage {
+  background:
+    radial-gradient(circle at 50% 0%, rgba(2, 132, 199, 0.07), transparent 55%),
+    radial-gradient(rgba(15, 23, 42, 0.06) 1px, transparent 1px),
+    #f8fafc;
+  background-size: 100% 100%, 22px 22px, 100% 100%;
+  border-color: var(--border-default);
+  box-shadow: 0 8px 28px rgba(15, 23, 42, 0.07);
+}
+html[data-theme="light"] .arch-hub {
+  background: #ffffff;
+  border-color: rgba(2, 132, 199, 0.28);
+  box-shadow: 0 6px 22px rgba(15, 23, 42, 0.06);
+}
+html[data-theme="light"] .arch-node,
+html[data-theme="light"] .arch-agent-row,
+html[data-theme="light"] .arch-tile {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.12);
+}
+html[data-theme="light"] .arch-agent-row.is-mgr,
+html[data-theme="light"] .arch-task-row.is-final {
+  background: #f0fdf4;
+}
+html[data-theme="light"] .arch-wave-tag {
+  color: #0369a1;
+}
+html[data-theme="light"] .arch-pill.pill-s { color: #5b21b6; }
+html[data-theme="light"] .arch-pill.pill-m { color: #065f46; }
+html[data-theme="light"] .chat-composer-inner {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: 0 8px 26px rgba(15, 23, 42, 0.08);
+}
+

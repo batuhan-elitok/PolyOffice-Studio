@@ -6,6 +6,8 @@
     view: 'planner',
     leftPanel: 'chats', // 'chats' | 'memory' | 'files'
     officeSubTab: 'chat', // 'chat' | 'team'
+    archViewMode: 'graph', // 'graph' | 'cards'
+    archWireEdges: [],
     workMode: 'chat', // 'chat' | 'team'
     filesMode: 'workspace',
     diffView: 'preview',
@@ -560,6 +562,7 @@
     renderPlannerQuickStats();
     renderChatList();
     renderMemoryList();
+    renderArchFlowGraph();
 
     if (state.view === 'providers') renderProvidersView();
     if (state.view === 'brain') loadBrain();
@@ -1180,8 +1183,14 @@
       setGlobalStatus(t('sb.dag_running', { n: activeJobs.length }), 'running');
     } else {
       $('badgeLive').classList.add('hidden');
-      const names = realAccs.map((a) => a.kind_short).slice(0, 3).join(' · ');
-      setGlobalStatus(realAccs.length ? t('sb.ready_with', { names }) : t('sb.ready_empty'), 'ready');
+      const fullNames = realAccs.map((a) => a.kind_short).join(' · ');
+      const shortLbl = realAccs.length
+        ? (curLang() === 'en' ? `${realAccs.length} Ready` : `${realAccs.length} Hazır`)
+        : t('sb.ready_empty');
+      setGlobalStatus(shortLbl, 'ready');
+      if ($('globalStatusPill') && fullNames) {
+        $('globalStatusPill').title = fullNames;
+      }
     }
   }
 
@@ -2541,16 +2550,441 @@
     }
   }
 
+  function setArchViewMode(mode) {
+    state.archViewMode = mode === 'cards' ? 'cards' : 'graph';
+    document.querySelectorAll('#archViewToggle .seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.archview === state.archViewMode);
+    });
+    if ($('archFlowCanvas')) $('archFlowCanvas').classList.toggle('hidden', state.archViewMode !== 'graph');
+    if ($('archCardsView')) $('archCardsView').classList.toggle('hidden', state.archViewMode !== 'cards');
+    if ($('planRationale')) {
+      $('planRationale').classList.toggle('hidden', !state.draft || state.archViewMode === 'graph');
+    }
+    if (state.archViewMode === 'graph') {
+      requestAnimationFrame(() => drawArchFlowWires());
+    }
+  }
+
+  function archFamilyHex(fam, role = '') {
+    if (fam === 'gemini') return '#34d399';
+    if (fam === 'openai') return '#38bdf8';
+    if (fam === 'anthropic') return '#a78bfa';
+    if (fam === 'ollama') return '#fbbf24';
+    const r = String(role || '').toLowerCase();
+    if (r.includes('manager') || r.includes('architect')) return '#34d399';
+    if (r.includes('prompt') || r.includes('research') || r.includes('critic')) return '#a78bfa';
+    if (r.includes('dev') || r.includes('coder') || r.includes('engineer')) return '#38bdf8';
+    if (r.includes('qa') || r.includes('test') || r.includes('security')) return '#fbbf24';
+    return '#60a5fa';
+  }
+
+  function drawArchFlowWires() {
+    const stage = $('archFlowCanvas');
+    const svg = $('archWiresSvg');
+    if (!stage || !svg || stage.classList.contains('hidden')) return;
+    const rect = stage.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+
+    svg.setAttribute('width', String(Math.round(rect.width)));
+    svg.setAttribute('height', String(Math.round(rect.height)));
+    svg.setAttribute('viewBox', `0 0 ${Math.round(rect.width)} ${Math.round(rect.height)}`);
+
+    const edges = Array.isArray(state.archWireEdges) ? state.archWireEdges : [];
+    const paths = [];
+    for (const e of edges) {
+      const fromEl = stage.querySelector(`[data-arch-node="${CSS.escape(e.from)}"]`);
+      const toEl = stage.querySelector(`[data-arch-node="${CSS.escape(e.to)}"]`);
+      if (!fromEl || !toEl) continue;
+      const fr = fromEl.getBoundingClientRect();
+      const tr = toEl.getBoundingClientRect();
+      const x1 = fr.right - rect.left;
+      const y1 = fr.top + fr.height / 2 - rect.top;
+      const x2 = tr.left - rect.left;
+      const y2 = tr.top + tr.height / 2 - rect.top;
+      if (x2 < x1 - 40) continue; // stacked narrow layout: skip horizontal cross-wires
+      const dx = Math.max(36, Math.abs(x2 - x1) * 0.52);
+      const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+      const cls = `arch-wire ${e.dashed ? 'is-dashed' : ''}`;
+      paths.push(
+        `<path class="${cls}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" d="${d}" stroke="${esc(e.color || '#38bdf8')}" />`
+      );
+    }
+    svg.innerHTML = paths.join('');
+  }
+
+  function renderArchFlowGraph() {
+    const stage = $('archFlowCanvas');
+    if (!stage) return;
+    const isEn = curLang() === 'en';
+    const d = state.draft;
+    const filesCount = (state.files || []).length;
+    const brainActive = Number(state.brainStats?.active ?? state.brainStats?.total ?? 0);
+    const memCount = (state.memories || []).length;
+    const approvedSkills = state.bootstrap?.approved_skills || [];
+    const accounts = (state.bootstrap?.accounts || []).filter((a) => a.kind !== 'mock');
+    const qaRounds = Number($('revSelect')?.value || 1);
+    const accessLbl = $('accessModeSelect')?.selectedOptions?.[0]?.textContent || 'Korumalı';
+
+    const edges = [];
+
+    if (!d) {
+      // Live Office Topology Preview (even before creating a Team plan!)
+      const activeAccs = accounts.slice(0, 6);
+      const centerRows = activeAccs.length
+        ? activeAccs
+            .map((a, idx) => {
+              const fam = a.family || inferModelFamily(a.default_model || '', 'gemini');
+              const hex = archFamilyHex(fam);
+              const nid = `prov-${idx}`;
+              const mName = prettyModelName(stripTierSuffix(a.default_model || a.kind_short || 'Model').base || a.kind_short);
+              edges.push({ from: 'src-project', to: nid, color: '#34d399' });
+              edges.push({ from: 'src-brain', to: nid, color: '#a78bfa' });
+              if (idx === 0) edges.push({ from: 'src-skills', to: nid, color: '#38bdf8' });
+              edges.push({ from: nid, to: idx % 3 === 0 ? 'out-chat' : idx % 3 === 1 ? 'out-agent' : 'out-team', color: hex });
+              return `
+                <div class="arch-node arch-agent-row fam-${esc(fam)}" data-arch-node="${esc(nid)}" data-arch-action="providers" style="--node-hex:${hex};">
+                  <span class="arch-port port-l"></span>
+                  <span class="arch-dot" style="background:${hex};"></span>
+                  <div class="arch-row-main">
+                    <span class="arch-row-name">${esc(mName)}</span>
+                    <span class="arch-row-sub">${esc(a.label || a.kind_short)}</span>
+                  </div>
+                  <span class="arch-pill">${esc(a.kind_short || fam)}</span>
+                  <span class="arch-port port-r"></span>
+                </div>`;
+            })
+            .join('')
+        : `
+          <div class="arch-node arch-agent-row fam-gemini" data-arch-node="prov-0" data-arch-action="providers" style="--node-hex:#34d399;">
+            <span class="arch-port port-l"></span>
+            <span class="arch-dot" style="background:#34d399;"></span>
+            <div class="arch-row-main">
+              <span class="arch-row-name">${isEn ? 'Connect Your AI Accounts' : 'Yapay Zeka Hesaplarını Bağla'}</span>
+              <span class="arch-row-sub">Antigravity · Codex · Gemini · Ollama</span>
+            </div>
+            <span class="arch-pill">+</span>
+            <span class="arch-port port-r"></span>
+          </div>`;
+
+      if (!activeAccs.length) {
+        edges.push(
+          { from: 'src-project', to: 'prov-0', color: '#34d399' },
+          { from: 'src-brain', to: 'prov-0', color: '#a78bfa' },
+          { from: 'prov-0', to: 'out-chat', color: '#34d399' },
+          { from: 'prov-0', to: 'out-agent', color: '#38bdf8' },
+          { from: 'prov-0', to: 'out-team', color: '#a78bfa' }
+        );
+      }
+
+      state.archWireEdges = edges;
+      stage.innerHTML = `
+        <svg id="archWiresSvg" class="arch-wires-svg" aria-hidden="true"></svg>
+        <div class="arch-grid">
+          <div class="arch-col arch-col-left">
+            <div class="arch-col-label">${isEn ? 'CONTEXT & INPUTS' : 'BAĞLAM & KAYNAKLAR'}</div>
+            <div class="arch-node arch-src-card" data-arch-node="src-project" data-arch-action="files" style="--node-hex:#34d399;">
+              <div class="arch-node-head"><span class="arch-dot" style="background:#34d399;"></span><strong>${esc(state.project || 'Proje')}</strong></div>
+              <div class="arch-node-meta">${filesCount} ${isEn ? 'workspace files' : 'proje dosyası'}${state.activeProjectFolder ? ' · 🔗 PC' : ''}</div>
+              <span class="arch-port port-r"></span>
+            </div>
+            <div class="arch-node arch-src-card" data-arch-node="src-brain" data-arch-action="brain" style="--node-hex:#a78bfa;">
+              <div class="arch-node-head"><span class="arch-dot" style="background:#a78bfa;"></span><strong>${isEn ? '2nd Brain & Memory' : '2. Beyin & Hafıza'}</strong></div>
+              <div class="arch-node-meta">${brainActive} ${isEn ? 'active notes' : 'aktif not'} · ${memCount} ${isEn ? 'pinned' : 'sabitleme'}</div>
+              <span class="arch-port port-r"></span>
+            </div>
+            <div class="arch-node arch-src-card" data-arch-node="src-skills" data-arch-action="skills" style="--node-hex:#38bdf8;">
+              <div class="arch-node-head"><span class="arch-dot" style="background:#38bdf8;"></span><strong>${isEn ? 'Approved Skills' : 'Onaylı Skill Setleri'}</strong></div>
+              <div class="arch-node-meta">${approvedSkills.length} ${isEn ? 'modules ready' : 'modül hazır'}</div>
+              <span class="arch-port port-r"></span>
+            </div>
+          </div>
+
+          <div class="arch-col arch-col-center">
+            <div class="arch-hub">
+              <div class="arch-hub-head">
+                <div class="arch-hub-title">
+                  <span class="arch-hub-icon">◈</span>
+                  <strong>PolyOffice Studio</strong>
+                  <span class="arch-hub-sub">${accounts.length} ${isEn ? 'providers' : 'sağlayıcı'} · ${isEn ? 'Ready for Team Plan' : 'Ekip Planına Hazır'}</span>
+                </div>
+                <div class="arch-hub-cta">
+                  <button type="button" class="btn btn-xs btn-ghost" id="_archQuickPlanBtn">⚡ ${isEn ? 'Quick Plan' : 'Hızlı Plan'}</button>
+                  <button type="button" class="btn btn-xs btn-primary" id="_archAiPlanBtn">✦ ${isEn ? 'AI Plan' : 'AI Planla'}</button>
+                </div>
+              </div>
+              <div class="arch-agent-stack">${centerRows}</div>
+              <div class="arch-tile-grid">
+                <div class="arch-tile" data-arch-action="providers"><span class="arch-tile-k">🌐 ${isEn ? 'Providers' : 'Sağlayıcı'}</span><strong>${accounts.length}</strong></div>
+                <div class="arch-tile" data-arch-action="skills"><span class="arch-tile-k">✦ Skills</span><strong>${approvedSkills.length}</strong></div>
+                <div class="arch-tile" data-arch-action="brain"><span class="arch-tile-k">◈ ${isEn ? '2nd Brain' : '2. Beyin'}</span><strong>${brainActive}</strong></div>
+                <div class="arch-tile" data-arch-action="agent"><span class="arch-tile-k">🛡 ${isEn ? 'Access' : 'Yetki'}</span><strong>${esc(accessLbl.replace(/^[^\wÇĞİÖŞÜçğıöşü]+/, '').slice(0, 14))}</strong></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="arch-col arch-col-right">
+            <div class="arch-col-label">${isEn ? 'EXECUTION PIPELINES' : 'ÇALIŞMA MODLARI'}</div>
+            <div class="arch-node arch-task-row" data-arch-node="out-chat" data-arch-mode="chat" style="--node-hex:#34d399;">
+              <span class="arch-port port-l"></span>
+              <div class="arch-node-head"><span class="arch-task-badge">💬</span><strong>${isEn ? 'Direct Chat' : 'Doğrudan Sohbet'}</strong></div>
+              <div class="arch-node-meta">${isEn ? 'Fast single-model chat with 2nd Brain recall' : 'Tek modelle hızlı ve düşük tokenlı sohbet'}</div>
+            </div>
+            <div class="arch-node arch-task-row" data-arch-node="out-agent" data-arch-mode="agent" style="--node-hex:#38bdf8;">
+              <span class="arch-port port-l"></span>
+              <div class="arch-node-head"><span class="arch-task-badge">🤖</span><strong>${isEn ? 'Universal Agent' : 'Evrensel Agent'}</strong></div>
+              <div class="arch-node-meta">${isEn ? 'Edits workspace/PC files + runs tests + 1-click Undo' : 'Dosya yazar/düzenler, test çalıştırır, 1-tık Geri Al'}</div>
+            </div>
+            <div class="arch-node arch-task-row" data-arch-node="out-team" data-arch-mode="team" style="--node-hex:#a78bfa;">
+              <span class="arch-port port-l"></span>
+              <div class="arch-node-head"><span class="arch-task-badge">⚡</span><strong>${isEn ? 'Parallel Multi-Agent DAG' : 'Paralel Çoklu Ajan & QA'}</strong></div>
+              <div class="arch-node-meta">${isEn ? 'Write a goal below & click AI Plan to build live graph' : 'Aşağıya görev yazıp AI Planla de — canlı akış burada oluşur'}</div>
+            </div>
+          </div>
+        </div>
+        <div class="arch-legend">
+          <span><i style="background:#34d399;"></i>Gemini</span>
+          <span><i style="background:#38bdf8;"></i>OpenAI / GPT</span>
+          <span><i style="background:#a78bfa;"></i>Claude</span>
+          <span><i style="background:#fbbf24;"></i>${isEn ? 'Local' : 'Yerel'}</span>
+          <span class="arch-legend-sep">·</span>
+          <span>${isEn ? 'Hover any node to trace connections · Click to configure' : 'Bağlantıları izlemek için düğümlerin üzerine gel · Düzenlemek için tıkla'}</span>
+        </div>`;
+    } else {
+      // Active Team & DAG Topology Graph!
+      const allMembers = [
+        { ...d.manager, _isManager: true },
+        ...(d.members || []).map((m) => ({ ...m, _isManager: false })),
+      ];
+      const tasks = d.tasks || [];
+      const wavesMap = new Map();
+      for (const tk of tasks) {
+        const w = Number.isInteger(tk.wave) ? tk.wave : 0;
+        if (!wavesMap.has(w)) wavesMap.set(w, []);
+        wavesMap.get(w).push(tk);
+      }
+      const sortedWaves = [...wavesMap.entries()].sort((a, b) => a[0] - b[0]);
+
+      const teamSkillsSet = new Set();
+      for (const m of allMembers) {
+        for (const s of (m.skills || [])) teamSkillsSet.add(s);
+      }
+
+      const taskCountByMember = {};
+      for (const tk of tasks) {
+        taskCountByMember[tk.member_id] = (taskCountByMember[tk.member_id] || 0) + 1;
+      }
+
+      const memberColorMap = {};
+      const centerRows = allMembers
+        .map((m) => {
+          const acc = accountById(m.account_id);
+          const fam = inferModelFamily(m.model, acc?.family || 'mock');
+          const hex = archFamilyHex(fam, m._isManager ? 'Manager' : m.role);
+          memberColorMap[m.temp_id] = hex;
+          const nid = `mem-${m.temp_id}`;
+          const roleTitle = state.bootstrap?.role_titles?.[m.role] || m.role;
+          const shortModel = prettyModelName(stripTierSuffix(m.model || '').base || m.model || 'Model');
+          const tCnt = taskCountByMember[m.temp_id] || 0;
+          const sCnt = (m.skills || []).length;
+
+          // Wire Left Inputs -> Center Agents
+          edges.push({ from: 'src-project', to: nid, color: '#34d399' });
+          edges.push({ from: 'src-brain', to: nid, color: '#a78bfa' });
+          if (sCnt > 0) {
+            edges.push({ from: 'src-skills', to: nid, color: '#38bdf8' });
+          } else if (m._isManager && teamSkillsSet.size === 0) {
+            edges.push({ from: 'src-skills', to: nid, color: '#38bdf8', dashed: true });
+          }
+          if (m._isManager) {
+            edges.push({ from: 'src-goal', to: nid, color: '#fbbf24' });
+            edges.push({ from: nid, to: 'task-qa-final', color: hex, dashed: true });
+          }
+
+          return `
+            <div class="arch-node arch-agent-row ${m._isManager ? 'is-mgr' : ''} fam-${esc(fam)}" data-arch-node="${esc(nid)}" data-edit-member="${esc(m.temp_id)}" style="--node-hex:${hex};">
+              <span class="arch-port port-l"></span>
+              <span class="arch-dot" style="background:${hex};"></span>
+              <div class="arch-row-main">
+                <span class="arch-row-name">${m._isManager ? '👑 ' : ''}${esc(m.name)} ${m.locked ? '🔒' : ''}</span>
+                <span class="arch-row-sub">${esc(roleTitle)} · ${esc(shortModel)} (${esc(effortLabel(m.effort))})</span>
+              </div>
+              <div class="arch-row-badges">
+                ${sCnt ? `<span class="arch-pill pill-s">✦ ${sCnt}</span>` : ''}
+                ${m._isManager ? `<span class="arch-pill pill-m">QA ×${qaRounds}</span>` : `<span class="arch-pill">${tCnt} ${isEn ? 'task' : 'iş'}</span>`}
+                <button type="button" class="arch-micro-btn" data-arch-edit="${esc(m.temp_id)}" title="${isEn ? 'Edit' : 'Düzenle'}">✎</button>
+                ${m._isManager ? '' : `<button type="button" class="arch-micro-btn" data-arch-del="${esc(m.temp_id)}" title="${isEn ? 'Remove' : 'Çıkar'}">✕</button>`}
+              </div>
+              <span class="arch-port port-r"></span>
+            </div>`;
+        })
+        .join('');
+
+      const rightWaveBlocks = sortedWaves
+        .map(([wIdx, wTasks]) => {
+          const wCards = wTasks
+            .map((tk) => {
+              const tNodeId = `task-${tk.id}`;
+              const memHex = memberColorMap[tk.member_id] || '#38bdf8';
+              if (tk.member_id) {
+                edges.push({ from: `mem-${tk.member_id}`, to: tNodeId, color: memHex });
+              }
+              const depTxt = (tk.depends_on || []).length ? `← ${tk.depends_on.join(', ')}` : (wTasks.length > 1 ? 'PARALEL' : 'ADIM');
+              return `
+                <div class="arch-node arch-task-row" data-arch-node="${esc(tNodeId)}" data-edit-task="${esc(tk.id)}" style="--node-hex:${memHex};">
+                  <span class="arch-port port-l"></span>
+                  <div class="arch-node-head">
+                    <span class="arch-task-badge mono">${esc(tk.id)}</span>
+                    <strong>${esc(tk.agent_name)}</strong>
+                    <span class="arch-dep-chip">${esc(depTxt)}</span>
+                  </div>
+                  <div class="arch-node-meta">${esc((tk.task || '').slice(0, 110))}${(tk.task || '').length > 110 ? '…' : ''}</div>
+                </div>`;
+            })
+            .join('');
+          return `
+            <div class="arch-wave-group">
+              <div class="arch-wave-tag">${isEn ? `WAVE ${wIdx + 1}` : `DALGA ${wIdx + 1}`} · ${wTasks.length > 1 ? (isEn ? `${wTasks.length} Parallel` : `${wTasks.length} Paralel`) : (isEn ? 'Single' : 'Tekil')}</div>
+              ${wCards}
+            </div>`;
+        })
+        .join('');
+
+      state.archWireEdges = edges;
+      stage.innerHTML = `
+        <svg id="archWiresSvg" class="arch-wires-svg" aria-hidden="true"></svg>
+        <div class="arch-grid">
+          <div class="arch-col arch-col-left">
+            <div class="arch-col-label">${isEn ? 'CONTEXT & INPUTS' : 'BAĞLAM & KAYNAKLAR'}</div>
+            <div class="arch-node arch-src-card" data-arch-node="src-goal" style="--node-hex:#fbbf24;">
+              <div class="arch-node-head"><span class="arch-dot" style="background:#fbbf24;"></span><strong>${isEn ? 'Mission Goal' : 'Görev Hedefi'}</strong></div>
+              <div class="arch-node-meta">${esc((d.goal || '').slice(0, 90))}${(d.goal || '').length > 90 ? '…' : ''}</div>
+              <span class="arch-port port-r"></span>
+            </div>
+            <div class="arch-node arch-src-card" data-arch-node="src-project" data-arch-action="files" style="--node-hex:#34d399;">
+              <div class="arch-node-head"><span class="arch-dot" style="background:#34d399;"></span><strong>${esc(state.project || 'Proje')}</strong></div>
+              <div class="arch-node-meta">${filesCount} ${isEn ? 'files' : 'dosya'}${state.activeProjectFolder ? ' · 🔗 PC' : ''}</div>
+              <span class="arch-port port-r"></span>
+            </div>
+            <div class="arch-node arch-src-card" data-arch-node="src-brain" data-arch-action="brain" style="--node-hex:#a78bfa;">
+              <div class="arch-node-head"><span class="arch-dot" style="background:#a78bfa;"></span><strong>${isEn ? '2nd Brain' : '2. Beyin & Hafıza'}</strong></div>
+              <div class="arch-node-meta">${brainActive} ${isEn ? 'notes' : 'aktif not'} · ${memCount} ${isEn ? 'pinned' : 'sabitleme'}</div>
+              <span class="arch-port port-r"></span>
+            </div>
+            <div class="arch-node arch-src-card" data-arch-node="src-skills" data-arch-action="skills" style="--node-hex:#38bdf8;">
+              <div class="arch-node-head"><span class="arch-dot" style="background:#38bdf8;"></span><strong>${isEn ? 'Active Skills' : 'Atanan Skill’ler'}</strong></div>
+              <div class="arch-node-meta">${teamSkillsSet.size ? esc([...teamSkillsSet].slice(0, 3).join(', ')) : (isEn ? 'Default standards' : 'Standart kurallar')}</div>
+              <span class="arch-port port-r"></span>
+            </div>
+          </div>
+
+          <div class="arch-col arch-col-center">
+            <div class="arch-hub">
+              <div class="arch-hub-head">
+                <div class="arch-hub-title">
+                  <span class="arch-hub-icon">◈</span>
+                  <strong>${isEn ? 'PolyOffice Agent Mesh' : 'PolyOffice Ekip Ağı'}</strong>
+                  <span class="arch-hub-sub">${allMembers.length} ${isEn ? 'agents' : 'ajan'} · ${tasks.length} ${isEn ? 'tasks' : 'görev'}</span>
+                </div>
+                <div class="arch-hub-cta">
+                  <button type="button" class="btn btn-xs btn-primary" id="_archRunNowBtn">▶ ${isEn ? 'Run Team' : 'Ekibi Çalıştır'}</button>
+                </div>
+              </div>
+              ${d.rationale ? `<div class="arch-hub-rationale">${esc(d.rationale)}</div>` : ''}
+              <div class="arch-agent-stack">${centerRows}</div>
+              <div class="arch-tile-grid">
+                <div class="arch-tile"><span class="arch-tile-k">⚡ ${isEn ? 'Waves' : 'Dalga'}</span><strong>${sortedWaves.length}</strong></div>
+                <div class="arch-tile"><span class="arch-tile-k">✦ Skills</span><strong>${teamSkillsSet.size}</strong></div>
+                <div class="arch-tile"><span class="arch-tile-k">◈ ${isEn ? '2nd Brain' : '2. Beyin'}</span><strong>${brainActive}</strong></div>
+                <div class="arch-tile"><span class="arch-tile-k">✓ QA</span><strong>${qaRounds} ${isEn ? 'round' : 'tur'}</strong></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="arch-col arch-col-right">
+            <div class="arch-col-label">${isEn ? 'PARALLEL DAG & QA OUTPUT' : 'PARALEL DAG & ÇIKTI'}</div>
+            ${rightWaveBlocks}
+            <div class="arch-node arch-task-row is-final" data-arch-node="task-qa-final" style="--node-hex:#34d399;">
+              <span class="arch-port port-l"></span>
+              <div class="arch-node-head"><span class="arch-task-badge">✓</span><strong>${isEn ? 'Manager Synthesis & QA Gate' : 'Yönetici Sentez & QA Onayı'}</strong></div>
+              <div class="arch-node-meta">${isEn ? 'Cross-checks artifacts & produces verified diff' : 'Çıktıları çapraz denetler ve doğrulanmış diff sunar'}</div>
+            </div>
+          </div>
+        </div>
+        <div class="arch-legend">
+          <span><i style="background:#34d399;"></i>Gemini</span>
+          <span><i style="background:#38bdf8;"></i>OpenAI / GPT</span>
+          <span><i style="background:#a78bfa;"></i>Claude</span>
+          <span><i style="background:#fbbf24;"></i>${isEn ? 'Local / Goal' : 'Yerel / Hedef'}</span>
+          <span class="arch-legend-sep">·</span>
+          <span>${isEn ? 'Hover node to trace wires · Click any agent or task to edit' : 'Bağlantıları görmek için üzerine gel · Düzenlemek için ajan/göreve tıkla'}</span>
+        </div>`;
+    }
+
+    // Bind interactive actions inside the flow canvas
+    if ($('_archRunNowBtn')) $('_archRunNowBtn').onclick = startPlan;
+    if ($('_archQuickPlanBtn')) $('_archQuickPlanBtn').onclick = () => $('btnPlanLocal')?.click();
+    if ($('_archAiPlanBtn')) $('_archAiPlanBtn').onclick = () => $('btnPlanAI')?.click();
+
+    stage.querySelectorAll('[data-arch-edit]').forEach((b) => {
+      b.onclick = (ev) => {
+        ev.stopPropagation();
+        openEditMemberDrawer(b.dataset.archEdit);
+      };
+    });
+    stage.querySelectorAll('[data-arch-del]').forEach((b) => {
+      b.onclick = (ev) => {
+        ev.stopPropagation();
+        removeDraftMember(b.dataset.archDel);
+      };
+    });
+    stage.querySelectorAll('[data-edit-member]').forEach((el) => {
+      el.onclick = () => openEditMemberDrawer(el.dataset.editMember);
+    });
+    stage.querySelectorAll('[data-edit-task]').forEach((el) => {
+      el.onclick = () => openEditTaskDrawer(el.dataset.editTask);
+    });
+    stage.querySelectorAll('[data-arch-action]').forEach((el) => {
+      el.onclick = () => setView(el.dataset.archAction);
+    });
+    stage.querySelectorAll('[data-arch-mode]').forEach((el) => {
+      el.onclick = () => {
+        setWorkMode(el.dataset.archMode);
+        setOfficeSubTab('chat');
+        $('goalInput')?.focus();
+      };
+    });
+
+    // Interactive hover path highlighting
+    stage.querySelectorAll('.arch-node[data-arch-node]').forEach((nodeEl) => {
+      nodeEl.onmouseenter = () => {
+        const id = nodeEl.dataset.archNode;
+        stage.classList.add('has-hover');
+        stage.querySelectorAll('.arch-wire').forEach((w) => {
+          const hit = w.dataset.from === id || w.dataset.to === id;
+          w.classList.toggle('is-hi', hit);
+        });
+      };
+      nodeEl.onmouseleave = () => {
+        stage.classList.remove('has-hover');
+        stage.querySelectorAll('.arch-wire.is-hi').forEach((w) => w.classList.remove('is-hi'));
+      };
+    });
+
+    setArchViewMode(state.archViewMode);
+    requestAnimationFrame(() => drawArchFlowWires());
+  }
+
   function renderDraft() {
     const d = state.draft;
     if (!d) {
       $('planSourceBadge').className = 'pill pill-muted';
-      $('planSourceBadge').textContent = 'Plan bekleniyor';
+      $('planSourceBadge').textContent = curLang() === 'en' ? 'Live Topology' : 'Canlı Topoloji';
       $('planComplexityBadge').classList.add('hidden');
       $('planRationale').classList.add('hidden');
       $('teamEmptyState').classList.remove('hidden');
       $('teamBlueprint').classList.add('hidden');
       $('dagWaveBoard').innerHTML = '<div class="empty-inline">Plan oluşturulduğunda paralel yürütme dalgaları burada görsel olarak listelenir.</div>';
+      renderArchFlowGraph();
       return;
     }
 
@@ -2642,8 +3076,9 @@
       };
     });
 
-    // Render DAG Wave Board
+    // Render DAG Wave Board + Modern SVG Flow Canvas
     renderDagWaveBoard();
+    renderArchFlowGraph();
   }
 
   function renderDagWaveBoard() {
@@ -3132,6 +3567,10 @@
     if ($('officeSub-chat')) $('officeSub-chat').classList.toggle('hidden', state.officeSubTab !== 'chat');
     if ($('officeSub-team')) $('officeSub-team').classList.toggle('hidden', state.officeSubTab !== 'team');
     if (state.officeSubTab === 'chat') scrollChatToBottom(true);
+    if (state.officeSubTab === 'team') {
+      renderArchFlowGraph();
+      requestAnimationFrame(() => drawArchFlowWires());
+    }
   }
 
   function isChatNearBottom(threshold = 180) {
@@ -8777,18 +9216,25 @@
     const applyResponsiveSidebars = () => {
       const w = window.innerWidth;
       if (!state.userToggledObserver) {
-        const hideObs = w < 1140;
-        $('observerPane').classList.toggle('hidden', hideObs);
-        $('btnToggleObserver').classList.toggle('active', !hideObs);
+        // Keep right Advisor panel collapsed by default for clean ChatGPT / Antigravity focus
+        $('observerPane').classList.add('hidden');
+        $('btnToggleObserver').classList.remove('active');
       }
       if (!state.userToggledExplorer) {
         const hideExp = w < 900;
         $('explorerPane').classList.toggle('hidden', hideExp);
         $('btnToggleExplorer').classList.toggle('active', !hideExp);
       }
+      if (state.officeSubTab === 'team' && state.archViewMode === 'graph') {
+        requestAnimationFrame(() => drawArchFlowWires());
+      }
     };
     window.addEventListener('resize', applyResponsiveSidebars);
     applyResponsiveSidebars();
+
+    document.querySelectorAll('#archViewToggle .seg-btn').forEach((btn) => {
+      btn.onclick = () => setArchViewMode(btn.dataset.archview);
+    });
 
     // Project picker & new project
     $('projectSelect').onchange = async () => {
@@ -9428,7 +9874,23 @@
     // =========================================================================
     // ANTIGRAVITY / CODEX @FILE MENTIONS & /SLASH COMMAND PALETTE (v2.7.0)
     // =========================================================================
+    const SHARED_COMMANDS = [
+      { cmd: '/konsey', icon: '◈', desc_tr: 'Konuyu farklı uzman bakışlarıyla değerlendir', desc_en: 'Compare expert perspectives' },
+      { cmd: '/fikir', icon: '◈', desc_tr: 'Özgün fikirler üret ve ilk deneyi seç', desc_en: 'Generate ideas and select a first experiment' },
+      { cmd: '/juri', icon: '◈', desc_tr: 'Projeyi jüri gibi puanla ve eksikleri sırala', desc_en: 'Score a project against a rubric' },
+      { cmd: '/prompt', icon: '◈', desc_tr: 'İsteği kopyalanabilir bir prompta dönüştür', desc_en: 'Draft a ready-to-use prompt' },
+      { cmd: '/tara', icon: '◈', desc_tr: 'Proje yapısını salt okunur incele', desc_en: 'Map the project without editing it' },
+      { cmd: '/bug', icon: '◈', desc_tr: 'Hatanın nedenini bul, düzelt ve doğrula', desc_en: 'Diagnose, fix and verify a bug' },
+      { cmd: '/temizle', icon: '◈', desc_tr: 'Gereksiz kod ve bağımlılıkları raporla', desc_en: 'Audit unused code and dependencies' },
+      { cmd: '/git', icon: '◈', desc_tr: 'Private GitHub reposuyla eşitle · /git durum ile önizle', desc_en: 'Sync to private GitHub · preview with /git durum' },
+      { cmd: '/otonom', icon: '◈', desc_tr: 'Görevi mevcut yetkilerle tamamla ve test et', desc_en: 'Complete and verify the authorized task' },
+      { cmd: '/kisa', icon: '◈', desc_tr: 'Cevabı kısa ve doğrudan maddelerle ver', desc_en: 'Keep the answer short and direct' },
+      { cmd: '/benolsam', icon: '◈', desc_tr: 'Hedeflerime göre gerekçeli bir seçim öner', desc_en: 'Recommend a choice based on my goals' },
+      { cmd: '/komut', icon: '◈', desc_tr: 'Komutları listele veya kullanım örneği göster', desc_en: 'List commands or show usage examples' },
+    ];
+    const sharedNames = new Set(SHARED_COMMANDS.map((c) => c.cmd));
     const SLASH_COMMANDS = [
+      ...SHARED_COMMANDS,
       { cmd: '/agent', icon: '🤖', desc_tr: 'Agent moduna geç (veya hemen çalıştır)', desc_en: 'Switch to Agent mode (or run immediately)' },
       { cmd: '/team', icon: '⚡', desc_tr: 'Çoklu Ajan Ekibi moduna geç', desc_en: 'Switch to Multi-AI Team mode' },
       { cmd: '/chat', icon: '💬', desc_tr: 'Doğrudan Sohbet moduna geç', desc_en: 'Switch to Direct Chat mode' },
@@ -9444,7 +9906,6 @@
       { cmd: '/karsilastir', icon: '⚖', desc_tr: 'Yan-yana 2 model karşılaştırma penceresini aç', desc_en: 'Open Side-by-Side Model Compare Arena' },
       { cmd: '/incele', icon: '🔍', desc_tr: 'Kod inceleme şablonu ekle (bug, güvenlik, performans)', desc_en: 'Insert code review prompt template' },
       { cmd: '/test', icon: '🧪', desc_tr: 'Birim/regresyon testi yazma şablonu ekle', desc_en: 'Insert unit & regression test prompt template' },
-      { cmd: '/bug', icon: '🐞', desc_tr: 'Kök neden analizi ve düzeltme şablonu ekle', desc_en: 'Insert root-cause debugging prompt template' },
       { cmd: '/ozetle', icon: '📝', desc_tr: 'Kısa maddeli yönetici özeti şablonu ekle', desc_en: 'Insert concise bullet-summary template' },
       { cmd: '/dokumante', icon: '📚', desc_tr: 'Net dokümantasyon / README şablonu ekle', desc_en: 'Insert clean documentation template' },
     ];
@@ -9485,6 +9946,7 @@
           )
           .join('');
       pop.classList.remove('hidden');
+      pop.querySelector('.suggest-item.is-active')?.scrollIntoView({ block: 'nearest' });
       pop.querySelectorAll('[data-sug-idx]').forEach((btn) => {
         btn.onmousedown = (ev) => {
           ev.preventDefault();
@@ -9502,14 +9964,20 @@
       const isEn = curLang() === 'en';
 
       // 1) Slash command palette when prompt starts with `/`
-      const slashMatch = before.match(/^(\/[a-zA-Z0-9_\- ]*)$/);
+      const chain = before.match(/^(.*\s)(\/[a-z0-9_-]*)$/is);
+      const prefix = chain?.[1] || '';
+      const tokens = prefix.trim().toLowerCase().split(/\s+/);
+      const inChain = Boolean(chain && sharedNames.has(tokens[0]) &&
+        tokens.every(t => sharedNames.has(t) || /^[0-9–—-]+$/.test(t)));
+      const slashMatch = inChain ? [before, chain[2]] : before.match(/^(\/(?:mode [a-z]*|[a-z0-9_-]*))$/i);
       if (slashMatch) {
         const q = slashMatch[1].toLowerCase().trim();
-        suggestItems = SLASH_COMMANDS.filter((c) => c.cmd.includes(q) || (isEn ? c.desc_en : c.desc_tr).toLowerCase().includes(q.slice(1)))
-          .slice(0, 10)
+        const choices = inChain ? SHARED_COMMANDS.filter(c => !tokens.includes(c.cmd)) : SLASH_COMMANDS;
+        suggestItems = choices.filter((c) => c.cmd.includes(q) || (isEn ? c.desc_en : c.desc_tr).toLowerCase().includes(q.slice(1)))
+          .sort((a, b) => Number(b.cmd.startsWith(q)) - Number(a.cmd.startsWith(q)))
           .map((c) => ({ icon: c.icon, label: c.cmd, value: c.cmd, desc: isEn ? c.desc_en : c.desc_tr }));
         suggestKind = 'slash';
-        suggestStart = 0;
+        suggestStart = inChain ? prefix.length : 0;
         suggestIdx = 0;
         renderComposerSuggest();
         return;
@@ -9555,6 +10023,16 @@
       const val = inp.value || '';
       const pos = typeof inp.selectionStart === 'number' ? inp.selectionStart : val.length;
       if (suggestKind === 'slash') {
+        if (sharedNames.has(it.value)) {
+          const tail = val.slice(pos).trimStart();
+          const head = val.slice(0, suggestStart) + it.value + ' ';
+          inp.value = head + tail;
+          inp.setSelectionRange(head.length, head.length);
+          closeComposerSuggest();
+          autoSizeGoalInput();
+          inp.focus();
+          return;
+        }
         const needsArg = ['/agent', '/team', '/chat'].includes(it.value);
         inp.value = needsArg ? `${it.value} ` : it.value;
         closeComposerSuggest();
@@ -9650,9 +10128,6 @@
         '/test': isEn
           ? 'Write comprehensive unit and regression tests covering happy paths and edge cases for: '
           : 'Aşağıdaki yapı için normal akışları ve kritik uç durumları kapsayan birim/regresyon testleri yaz: ',
-        '/bug': isEn
-          ? 'Perform root-cause analysis and propose the smallest safe fix for this issue: '
-          : 'Bu sorunun kök neden analizini yap ve en küçük güvenli düzeltmeyi öner: ',
         '/ozetle': isEn
           ? 'Summarize concisely in structured bullet points with actionable takeaways: '
           : 'Aşağıdakini kısa, net ve aksiyon odaklı maddeler halinde özetle: ',
@@ -9875,7 +10350,11 @@
           renderComposerSuggest();
           return;
         }
-        if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+        const exactShared = suggestKind === 'slash' && suggestIdx === 0 &&
+          sharedNames.has($('goalInput').value.slice(suggestStart).trim().toLowerCase());
+        const exactPrefix = suggestItems[suggestIdx]?.value.startsWith($('goalInput').value.slice(suggestStart).toLowerCase());
+        if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !exactShared &&
+            (suggestKind !== 'slash' || exactPrefix || suggestIdx !== 0))) {
           e.preventDefault();
           applyComposerSuggest(suggestIdx);
           return;
@@ -9886,9 +10365,15 @@
           return;
         }
       }
-      if (e.key === 'Enter' && !e.shiftKey && ($('goalInput').value || '').trim().startsWith('/')) {
+      const rawCmd = $('goalInput').value.trim();
+      const commandName = rawCmd.split(/\s+/, 1)[0].toLowerCase();
+      if (e.key === 'Enter' && !e.shiftKey && rawCmd.startsWith('/') && !sharedNames.has(commandName)) {
         e.preventDefault();
-        const rawCmd = $('goalInput').value.trim();
+        if (commandName !== '/compare' && !SLASH_COMMANDS.some(c => c.cmd.split(' ')[0] === commandName)) {
+          closeComposerSuggest();
+          toast(curLang() === 'en' ? 'Unknown command. Try /komut.' : 'Bilinmeyen komut. /komut ile listeyi aç.', 'warn');
+          return;
+        }
         $('goalInput').value = '';
         autoSizeGoalInput();
         syncComposerLinkChips();
@@ -9898,6 +10383,7 @@
       }
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
+        closeComposerSuggest();
         if (state.workMode === 'agent') sendAgentTurn();
         else if (state.workMode === 'chat') sendDirectChat();
         else if (($('goalInput').value || '').trim()) runAIPlan();

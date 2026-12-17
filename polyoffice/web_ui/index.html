@@ -91,7 +91,7 @@
         <button id="btnToggleExplorer" class="icon-btn active" title="Sol Paneli Aç/Kapat" data-i18n-title="topbar.toggle_left" aria-label="Proje Gezgini">
           <svg viewBox="0 0 18 18" fill="none"><rect x="2" y="3" width="14" height="12" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M6.5 3v12" stroke="currentColor" stroke-width="1.4"/></svg>
         </button>
-        <button id="btnToggleObserver" class="icon-btn active" title="Sağ Danışman Panelini Aç/Kapat" data-i18n-title="topbar.toggle_obs" aria-label="Danışman Paneli">
+        <button id="btnToggleObserver" class="icon-btn" title="Sağ Danışman Panelini Aç/Kapat" data-i18n-title="topbar.toggle_obs" aria-label="Danışman Paneli">
           <svg viewBox="0 0 18 18" fill="none"><rect x="2" y="3" width="14" height="12" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M11.5 3v12" stroke="currentColor" stroke-width="1.4"/></svg>
         </button>
       </div>
@@ -285,53 +285,60 @@
               </div>
             </div>
 
-            <!-- SUB-VIEW 2: DEDICATED PER-CHAT TEAM & DAG ARCHITECTURE EDITOR -->
+            <!-- SUB-VIEW 2: MODERN NODE-AND-WIRE ARCHITECTURE CANVAS + EDITABLE TEAM/DAG -->
             <div id="officeSub-team" class="chat-ws-scroll hidden">
-              <div class="chat-ws-inner">
-                <div id="teamArchitectureWrap">
-                  <div class="section-block">
-                    <div class="section-head">
-                      <div class="section-title-row">
-                        <h2 data-i18n="team.title">Ekip, Model &amp; Skill Mimarisi</h2>
-                        <span id="planSourceBadge" class="pill pill-muted">Plan bekleniyor</span>
-                        <span id="planComplexityBadge" class="pill pill-sky hidden"></span>
-                      </div>
-                      <div class="section-actions">
-                        <button id="btnBackToChatFromTeam" type="button" class="btn btn-sm btn-ghost" data-i18n="team.back_chat">← Sohbete Dön</button>
-                        <button id="btnOpenPolicyQuick" class="btn btn-sm btn-ghost" data-i18n="team.policy">⚙ Model Kuralları</button>
-                        <button id="btnLoadSamplesQuick" class="btn btn-sm btn-ghost" data-i18n="team.load_samples">Örnek Skill'leri Yükle</button>
-                        <button id="btnAddMember" class="btn btn-sm btn-secondary" data-i18n="team.add_member">+ Uzman Ekle</button>
-                      </div>
+              <div class="chat-ws-inner arch-wide-inner">
+                <div id="teamArchitectureWrap" class="arch-wrap">
+                  <div class="arch-toolbar">
+                    <div class="section-title-row">
+                      <h2 data-i18n="team.title">Ekip, Model &amp; Skill Mimarisi</h2>
+                      <span id="planSourceBadge" class="pill pill-muted">Plan bekleniyor</span>
+                      <span id="planComplexityBadge" class="pill pill-sky hidden"></span>
                     </div>
-
-                    <div id="planRationale" class="rationale-box hidden"></div>
-
-                    <div id="teamEmptyState" class="empty-blueprint">
-                      <div class="empty-icon">◈</div>
-                      <div class="empty-title">Bu sohbet için henüz ekip planı oluşturulmadı</div>
-                      <div class="empty-desc">Aşağıya görevini yazıp <strong>✦ AI Planla</strong> veya <strong>Hızlı Plan</strong> seç. Yönetici tüm kurulu modeller ve onaylı Skill'ler arasından bu sohbete özel paralel ekibi kurar; sonrasında her kartı tek tıkla manuel düzenleyebilirsin.</div>
-                    </div>
-
-                    <div id="teamBlueprint" class="team-blueprint hidden">
-                      <div id="managerCardSlot" class="manager-tier"></div>
-                      <div class="blueprint-connector" aria-hidden="true"><span></span></div>
-                      <div id="specialistGrid" class="specialist-grid"></div>
+                    <div class="section-actions">
+                      <div class="seg-toggle seg-sm" id="archViewToggle" role="tablist" aria-label="Mimari Görünüm">
+                        <button type="button" class="seg-btn active" data-archview="graph">✦ Akış Grafiği</button>
+                        <button type="button" class="seg-btn" data-archview="cards">⊞ Kart Editörü</button>
+                      </div>
+                      <button id="btnAddMember" class="btn btn-sm btn-secondary" data-i18n="team.add_member">+ Uzman Ekle</button>
+                      <button id="btnAddTask" class="btn btn-sm btn-secondary" data-i18n="team.add_task">+ Görev Ekle</button>
+                      <button id="btnOpenPolicyQuick" class="btn btn-sm btn-ghost" data-i18n="team.policy">⚙ Kurallar</button>
+                      <button id="btnLoadSamplesQuick" class="btn btn-sm btn-ghost hidden" data-i18n="team.load_samples">Örnek Skill'ler</button>
+                      <button id="btnBackToChatFromTeam" type="button" class="btn btn-sm btn-ghost" data-i18n="team.back_chat">← Sohbet</button>
                     </div>
                   </div>
 
-                  <!-- PARALLEL DAG WAVE BOARD -->
-                  <div class="section-block">
-                    <div class="section-head">
-                      <div class="section-title-row">
-                        <h2 data-i18n="team.dag_title">Paralel Görev Akışı (DAG)</h2>
-                        <span class="hint-text" data-i18n="team.dag_sub">Aynı dalgadaki görevler eşzamanlı yürür · Düzenlemek için karta tıkla</span>
+                  <div id="planRationale" class="rationale-box hidden"></div>
+
+                  <!-- INTERACTIVE NODE-AND-WIRE FLOW ARCHITECTURE CANVAS -->
+                  <div id="archFlowCanvas" class="arch-stage"></div>
+
+                  <!-- CLASSIC DETAILED CARD & WAVE EDITOR (1-click toggle) -->
+                  <div id="archCardsView" class="arch-cards-view hidden">
+                    <div class="section-block">
+                      <div id="teamEmptyState" class="empty-blueprint">
+                        <div class="empty-icon">◈</div>
+                        <div class="empty-title">Bu sohbet için henüz ekip planı oluşturulmadı</div>
+                        <div class="empty-desc">Aşağıya görevini yazıp <strong>✦ AI Planla</strong> veya <strong>Hızlı Plan</strong> seç. Yönetici tüm kurulu modeller ve onaylı Skill'ler arasından bu sohbete özel paralel ekibi kurar; sonrasında her kartı tek tıkla manuel düzenleyebilirsin.</div>
                       </div>
-                      <div class="section-actions">
-                        <button id="btnAddTask" class="btn btn-sm btn-secondary" data-i18n="team.add_task">+ Görev Ekle</button>
+
+                      <div id="teamBlueprint" class="team-blueprint hidden">
+                        <div id="managerCardSlot" class="manager-tier"></div>
+                        <div class="blueprint-connector" aria-hidden="true"><span></span></div>
+                        <div id="specialistGrid" class="specialist-grid"></div>
                       </div>
                     </div>
-                    <div id="dagWaveBoard" class="dag-wave-board">
-                      <div class="empty-inline">Plan oluşturulduğunda paralel yürütme dalgaları burada görsel olarak listelenir.</div>
+
+                    <div class="section-block">
+                      <div class="section-head">
+                        <div class="section-title-row">
+                          <h2 data-i18n="team.dag_title">Paralel Görev Akışı (DAG)</h2>
+                          <span class="hint-text" data-i18n="team.dag_sub">Aynı dalgadaki görevler eşzamanlı yürür · Düzenlemek için karta tıkla</span>
+                        </div>
+                      </div>
+                      <div id="dagWaveBoard" class="dag-wave-board">
+                        <div class="empty-inline">Plan oluşturulduğunda paralel yürütme dalgaları burada görsel olarak listelenir.</div>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -924,8 +931,8 @@
         <div id="toastHost" class="toast-host" aria-live="polite"></div>
       </main>
 
-      <!-- COLLAPSIBLE RIGHT OBSERVER (DANIŞMAN) PANEL -->
-      <aside id="observerPane" class="sidebar-right">
+      <!-- COLLAPSIBLE RIGHT OBSERVER (DANIŞMAN) PANEL (Hidden by default for clean ChatGPT/Antigravity layout) -->
+      <aside id="observerPane" class="sidebar-right hidden">
         <div class="pane-header">
           <div class="obs-title-wrap">
             <span class="obs-dot"></span>
