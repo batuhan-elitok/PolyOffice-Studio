@@ -123,6 +123,33 @@ class Workspace:
             self._save_links()
         return removed
 
+    def rename_project_storage(self, old_name: str, new_name: str) -> None:
+        """Move linked-folder entry and managed workspace directory when a project is renamed."""
+        if not old_name or not new_name or old_name == new_name:
+            return
+        if old_name in self._links:
+            self._links[new_name] = self._links.pop(old_name)
+            self._save_links()
+        old_dir = self.base / hashlib.sha256(old_name.encode('utf-8')).hexdigest()
+        new_dir = self.base / hashlib.sha256(new_name.encode('utf-8')).hexdigest()
+        if old_dir.is_dir() and not new_dir.exists():
+            try:
+                os.replace(old_dir, new_dir)
+            except OSError:
+                pass
+
+    def delete_project_storage(self, project: str) -> None:
+        """Unlink any external PC folder (NEVER deletes user's external files) and remove managed sandbox dir."""
+        self.unlink_project(project)
+        managed_dir = self.base / hashlib.sha256(project.encode('utf-8')).hexdigest()
+        if managed_dir.is_dir():
+            import shutil
+
+            try:
+                shutil.rmtree(managed_dir, ignore_errors=True)
+            except OSError:
+                pass
+
     def linked_path(self, project: str) -> Path | None:
         raw = self._links.get(project)
         if not raw:

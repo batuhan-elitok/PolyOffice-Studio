@@ -2602,6 +2602,39 @@
     }
   }
 
+  let _archMod = null;
+  function archMod() {
+    if (!_archMod && window.POArchCanvas) {
+      _archMod = window.POArchCanvas.create({
+        $,
+        esc,
+        state,
+        curLang,
+        toast,
+        accountById,
+        inferModelFamily,
+        prettyModelName,
+        stripTierSuffix,
+        effortLabel,
+        selectedManagerChoice,
+        isBrainEnabled,
+        currentAccessMode,
+        openDrawer,
+        closeDrawer,
+        openModelPicker,
+        openEditMemberDrawer,
+        openEditTaskDrawer,
+        addDraftMember,
+        addDraftTask,
+        removeDraftMember,
+        removeDraftTask,
+        startPlan,
+        persistDraftSilently: saveActiveChatDraft,
+      });
+    }
+    return _archMod;
+  }
+
   function setArchViewMode() {
     state.archViewMode = 'graph';
     if ($('archFlowCanvas')) $('archFlowCanvas').classList.remove('hidden');
@@ -2609,677 +2642,30 @@
   }
 
   function archFamilyHex(fam, role = '') {
-    if (fam === 'gemini') return '#34d399';
-    if (fam === 'openai') return '#38bdf8';
-    if (fam === 'anthropic') return '#a78bfa';
-    if (fam === 'ollama') return '#fbbf24';
-    const r = String(role || '').toLowerCase();
-    if (r.includes('manager') || r.includes('architect')) return '#34d399';
-    if (r.includes('prompt') || r.includes('research') || r.includes('critic')) return '#a78bfa';
-    if (r.includes('dev') || r.includes('coder') || r.includes('engineer')) return '#38bdf8';
-    if (r.includes('qa') || r.includes('test') || r.includes('security')) return '#fbbf24';
-    return '#60a5fa';
+    return window.POArchCanvas ? window.POArchCanvas.archFamilyHex(fam, role) : '#60a5fa';
   }
 
   function fmtCompactTokens(n) {
-    const num = Number(n || 0);
-    if (!Number.isFinite(num) || num <= 0) return '0 tok';
-    if (num >= 1000000) return `${(num / 1000000).toFixed(2)}M tok`;
-    if (num >= 1000) return `${(num / 1000).toFixed(1)}K tok`;
-    return `${Math.round(num)} tok`;
+    return window.POArchCanvas ? window.POArchCanvas.fmtCompactTokens(n) : `${Math.round(Number(n || 0))} tok`;
   }
 
   function fmtCompactDuration(sec) {
-    const s = Number(sec || 0);
-    if (!Number.isFinite(s) || s <= 0) return '0.0s';
-    if (s < 60) return `${s.toFixed(1)}s`;
-    const m = Math.floor(s / 60);
-    const rem = Math.round(s % 60);
-    return `${m}dk ${rem}s`;
+    return window.POArchCanvas ? window.POArchCanvas.fmtCompactDuration(sec) : `${Number(sec || 0).toFixed(1)}s`;
   }
 
   function ensureArchLiveTicker(shouldRun) {
-    if (shouldRun && state.officeSubTab === 'team') {
-      if (!state.archLiveTickTimer) {
-        state.archLiveTickTimer = setInterval(() => {
-          if (state.officeSubTab !== 'team') {
-            clearInterval(state.archLiveTickTimer);
-            state.archLiveTickTimer = null;
-            return;
-          }
-          renderArchFlowGraph();
-        }, 1000);
-      }
-    } else if (state.archLiveTickTimer) {
-      clearInterval(state.archLiveTickTimer);
-      state.archLiveTickTimer = null;
-    }
+    const m = archMod();
+    if (m) m.ensureArchLiveTicker(shouldRun);
   }
 
   function drawArchFlowWires() {
-    const stage = $('archFlowCanvas');
-    const svg = $('archWiresSvg');
-    if (!stage || !svg || stage.classList.contains('hidden')) return;
-    const rect = stage.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-
-    svg.setAttribute('width', String(Math.round(rect.width)));
-    svg.setAttribute('height', String(Math.round(rect.height)));
-    svg.setAttribute('viewBox', `0 0 ${Math.round(rect.width)} ${Math.round(rect.height)}`);
-
-    const edges = Array.isArray(state.archWireEdges) ? state.archWireEdges : [];
-    const defs = `
-      <defs>
-        <filter id="archWireGlow" x="-30%" y="-30%" width="160%" height="160%">
-          <feGaussianBlur stdDeviation="2.6" result="blur"/>
-          <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
-        </filter>
-        <marker id="archArrowMuted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-          <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="rgba(148,163,184,0.68)"/>
-        </marker>
-        <marker id="archArrowActive" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-          <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#34d399"/>
-        </marker>
-        <marker id="archArrowSky" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-          <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38bdf8"/>
-        </marker>
-      </defs>`;
-
-    const paths = [];
-    let rightLane = 0;
-    for (const e of edges) {
-      const fromEl = stage.querySelector(`[data-arch-node="${CSS.escape(e.from)}"]`);
-      const toEl = stage.querySelector(`[data-arch-node="${CSS.escape(e.to)}"]`);
-      if (!fromEl || !toEl) continue;
-      const fr = fromEl.getBoundingClientRect();
-      const tr = toEl.getBoundingClientRect();
-
-      let dStr = '';
-      let labelPos = null;
-      if (e.side === 'right') {
-        // Right-side inter-team dependency loop connecting specialist A -> specialist B
-        const x1 = fr.right - rect.left;
-        const y1 = fr.top + fr.height / 2 - rect.top;
-        const x2 = tr.right - rect.left;
-        const y2 = tr.top + tr.height / 2 - rect.top;
-        const gutter = 24 + (rightLane % 4) * 14;
-        rightLane += 1;
-        const cx = Math.max(x1, x2) + gutter;
-        dStr = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${cx.toFixed(1)} ${y1.toFixed(1)}, ${cx.toFixed(1)} ${y2.toFixed(1)}, ${(x2 + 2).toFixed(1)} ${y2.toFixed(1)}`;
-        labelPos = { x: cx - 3, y: (y1 + y2) / 2 };
-      } else {
-        const x1 = fr.right - rect.left;
-        const y1 = fr.top + fr.height / 2 - rect.top;
-        const x2 = tr.left - rect.left;
-        const y2 = tr.top + tr.height / 2 - rect.top;
-        if (x2 < x1 - 30) continue;
-        const dx = Math.max(36, Math.abs(x2 - x1) * 0.52);
-        dStr = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${(x2 - 2).toFixed(1)} ${y2.toFixed(1)}`;
-      }
-
-      const isFlow = Boolean(e.active);
-      const isDone = Boolean(e.done);
-      const cls = `arch-wire ${e.dashed ? 'is-dashed' : ''} ${e.side === 'right' ? 'is-dep-wire' : ''} ${isFlow ? 'is-flowing' : ''} ${isDone ? 'is-done' : ''}`;
-      const marker = isFlow ? 'url(#archArrowActive)' : (e.side === 'right' ? 'url(#archArrowSky)' : 'url(#archArrowMuted)');
-      const strokeCol = isFlow ? '#34d399' : (e.color || '#38bdf8');
-      paths.push(
-        `<path class="${cls}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" d="${dStr}" stroke="${esc(strokeCol)}" marker-end="${marker}" ${isFlow ? 'filter="url(#archWireGlow)"' : ''}>${e.label ? `<title>${esc(e.label)}</title>` : ''}</path>`
-      );
-      if (isFlow) {
-        paths.push(
-          `<path class="arch-wire-pulse" data-from="${esc(e.from)}" data-to="${esc(e.to)}" d="${dStr}" stroke="#a7f3d0" />`
-        );
-      }
-    }
-    svg.innerHTML = defs + paths.join('');
+    const m = archMod();
+    if (m) m.drawArchFlowWires();
   }
 
   function renderArchFlowGraph() {
-    const stage = $('archFlowCanvas');
-    if (!stage) return;
-    const isEn = curLang() === 'en';
-    const d = state.draft;
-    const nowSec = Date.now() / 1000;
-    const brainOn = isBrainEnabled();
-    const brainActive = Number(state.brainStats?.active ?? state.brainStats?.total ?? 0);
-    const filesCount = (state.files || []).length;
-    const accessMode = currentAccessMode();
-    const accessText = accessMode === 'full' ? 'Tam Yetki' : accessMode === 'project' ? 'Proje Yetkisi' : 'Korumalı';
-    const webOn = Boolean($('chkAllowWeb')?.checked);
-    const cmdOn = Boolean($('chkAllowCmd')?.checked);
-    const qaRounds = Number($('revSelect')?.value || 1);
-
-    // Match live job telemetry for current project/chat if available
-    const activeJob =
-      state.currentJob && (!state.project || state.currentJob.project === state.project)
-        ? state.currentJob
-        : null;
-    const jobNodes = Array.isArray(activeJob?.nodes) ? activeJob.nodes : [];
-    const jobNodeById = {};
-    for (const jn of jobNodes) {
-      if (jn?.node_id) jobNodeById[jn.node_id] = jn;
-    }
-
-    const nodeElapsed = (jn) => {
-      if (!jn) return 0;
-      const st = Number(jn.started_at || 0);
-      const fn = Number(jn.finished_at || 0);
-      if (st > 0 && fn >= st) return Math.max(0.1, fn - st);
-      if (st > 0 && jn.state === 'running') return Math.max(0.1, nowSec - st);
-      if (jn.usage?.duration_ms) return Number(jn.usage.duration_ms) / 1000;
-      return 0;
-    };
-    const nodeTokens = (jn) => {
-      if (!jn || !jn.usage) return 0;
-      const u = jn.usage;
-      if (Number(u.total_tokens) > 0) return Number(u.total_tokens);
-      return Number(u.input_tokens || 0) + Number(u.output_tokens || 0);
-    };
-
-    // Resolve Manager model & live telemetry
-    const mgrChoice = d?.manager || (() => {
-      const mc = selectedManagerChoice();
-      const acc = accountById(mc.account_id);
-      return {
-        temp_id: 'manager',
-        name: isEn ? 'Manager AI' : 'Yönetici AI',
-        role: 'Manager',
-        account_id: mc.account_id,
-        account_label: acc?.label || mc.account_id || 'Model',
-        model: mc.model || 'default',
-        effort: mc.effort || 'default',
-        skills: state.activeChat?.skills || [],
-      };
-    })();
-    const mgrAcc = accountById(mgrChoice.account_id);
-    const mgrFam = inferModelFamily(mgrChoice.model, mgrAcc?.family || 'mock');
-    const mgrHex = archFamilyHex(mgrFam, 'Manager');
-    const mgrShortModel = prettyModelName(stripTierSuffix(mgrChoice.model || '').base || mgrChoice.model || 'Model');
-
-    const finalJobNode = jobNodes.find((n) => n.kind === 'final' || n.node_id === 'final' || n.role === 'Manager');
-    const chatStreamObj = state.activeChatId ? (state.directChatStreaming[state.activeChatId] || state.agentStreaming[state.activeChatId]) : null;
-    const mgrPlanning = Boolean(state.activePlanning);
-    const mgrRunning = Boolean(mgrPlanning || chatStreamObj || (finalJobNode && finalJobNode.state === 'running'));
-    const mgrDone = Boolean(!mgrRunning && finalJobNode && finalJobNode.state === 'completed');
-
-    let mgrTokens = nodeTokens(finalJobNode);
-    let mgrSec = nodeElapsed(finalJobNode);
-    if (!mgrTokens && state.activeChat?.messages?.length) {
-      for (const msg of state.activeChat.messages) {
-        if (msg.role === 'assistant' && msg.usage) {
-          mgrTokens += Number(msg.usage.total_tokens || (Number(msg.usage.input_tokens || 0) + Number(msg.usage.output_tokens || 0)));
-          if (msg.usage.duration_ms) mgrSec += Number(msg.usage.duration_ms) / 1000;
-        }
-      }
-    }
-    if (mgrPlanning && state.activePlanning?.startedAt) {
-      mgrSec = Math.max(mgrSec, (Date.now() - state.activePlanning.startedAt) / 1000);
-    }
-
-    if ($('btnArchRunQuick')) {
-      $('btnArchRunQuick').classList.toggle('hidden', !d);
-      $('btnArchRunQuick').onclick = startPlan;
-    }
-
-    const mgrStatusDot = mgrPlanning
-      ? `<span class="arch-mini-stat is-running" title="${isEn ? 'Planning…' : 'Planlıyor…'}"><i class="arch-pulse-dot"></i></span>`
-      : mgrRunning
-        ? `<span class="arch-mini-stat is-running" title="${isEn ? 'Running' : 'Çalışıyor'}"><i class="arch-pulse-dot"></i></span>`
-        : mgrDone
-          ? `<span class="arch-mini-stat is-done" title="${isEn ? 'Completed' : 'Tamamlandı'}">✓</span>`
-          : '';
-    const mgrJobSub = d?.goal
-      ? `${d.goal.slice(0, 44)}${d.goal.length > 44 ? '…' : ''}`
-      : (isEn ? 'Orchestrator · Manager' : 'Yönetici · Koordinatör');
-
-    // Build Center Sub-Teams (ultra-compact 2-line nodes stacked vertically) + Edges
-    const edges = [];
-    let anyRunning = mgrRunning;
-    const members = Array.isArray(d?.members) ? d.members : [];
-    const tasks = Array.isArray(d?.tasks) ? d.tasks : [];
-
-    // Map taskId -> memberId for right-side inter-team dependency arrows
-    const taskOwnerMap = {};
-    for (const tk of tasks) {
-      if (tk.id && tk.member_id) taskOwnerMap[tk.id] = tk.member_id;
-    }
-
-    const specialistCardsHtml = members.length
-      ? members
-          .map((m) => {
-            const acc = accountById(m.account_id);
-            const fam = inferModelFamily(m.model, acc?.family || 'mock');
-            const hex = archFamilyHex(fam, m.role);
-            const roleTitle = state.bootstrap?.role_titles?.[m.role] || m.role;
-            const shortModel = prettyModelName(stripTierSuffix(m.model || '').base || m.model || 'Model');
-            const mTasks = tasks.filter((tk) => tk.member_id === m.temp_id);
-            const nid = `mem-${m.temp_id}`;
-
-            let mRunning = false;
-            let mFailed = false;
-            let mCompletedCount = 0;
-            let mTok = 0;
-            let mSec = 0;
-            for (const tk of mTasks) {
-              const jn = jobNodeById[tk.id];
-              if (!jn) continue;
-              if (jn.state === 'running') mRunning = true;
-              if (jn.state === 'failed') mFailed = true;
-              if (jn.state === 'completed') mCompletedCount += 1;
-              mTok += nodeTokens(jn);
-              mSec += nodeElapsed(jn);
-            }
-            const mDone = mTasks.length > 0 && mCompletedCount === mTasks.length && !mRunning && !mFailed;
-            if (mRunning) anyRunning = true;
-
-            // Arrow: Manager (left) -> Specialist (center)
-            edges.push({
-              from: 'mgr',
-              to: nid,
-              side: 'lr',
-              color: hex,
-              active: mRunning || (mgrRunning && mTasks.some((t) => !(t.depends_on || []).length)),
-              done: mDone,
-            });
-
-            const mStatMini = mRunning
-              ? `<span class="arch-mini-stat is-running" title="${isEn ? 'Working…' : 'Çalışıyor…'}"><i class="arch-pulse-dot"></i></span>`
-              : mFailed
-                ? `<span class="arch-mini-stat is-err" title="${isEn ? 'Error' : 'Hata'}">✕</span>`
-                : mDone
-                  ? `<span class="arch-mini-stat is-done" title="${isEn ? 'Done' : 'Tamamlandı'}">✓</span>`
-                  : '';
-
-            const firstTask = mTasks[0];
-            const jobSummary = firstTask
-              ? `${firstTask.task}${mTasks.length > 1 ? ` (+${mTasks.length - 1})` : ''}`
-              : (m.name || roleTitle);
-
-            return `
-              <div class="arch-node arch-compact-card ${mRunning ? 'is-running' : ''} ${mDone ? 'is-done' : ''} ${mFailed ? 'is-err' : ''}" data-arch-node="${esc(nid)}" data-arch-role="specialist" data-member-id="${esc(m.temp_id)}" data-inspect-kind="specialist" data-inspect-id="${esc(m.temp_id)}" style="--node-hex:${hex};" title="${esc(`${m.name} (${roleTitle}) — ${isEn ? 'Click for details & config' : 'Detaylar ve ayarlar için tıkla'}`)}">
-                <span class="arch-port port-l"></span>
-                <div class="arch-c-top">
-                  <span class="arch-dot" style="background:${hex};"></span>
-                  <strong class="arch-c-model">${esc(shortModel)}</strong>
-                  <span class="arch-effort-pill">${esc(effortLabel(m.effort))}</span>
-                  <span class="arch-c-role">${esc(roleTitle)}</span>
-                  ${m.locked ? '<span class="arch-c-lock" title="Kilitli">🔒</span>' : ''}
-                  ${mStatMini}
-                  <button type="button" class="arch-micro-btn is-del arch-c-del" data-arch-del="${esc(m.temp_id)}" title="${isEn ? 'Remove specialist' : 'Uzmanı kaldır'}">✕</button>
-                </div>
-                <div class="arch-c-bot">
-                  <span class="arch-c-job">${esc(jobSummary)}</span>
-                  <span class="arch-c-telem">${fmtCompactTokens(mTok)} · ${fmtCompactDuration(mSec)}</span>
-                </div>
-                <span class="arch-port port-r"></span>
-              </div>`;
-          })
-          .join('')
-      : `
-        <div class="arch-node arch-compact-empty" data-arch-node="spec-empty" style="--node-hex:#60a5fa;">
-          <span class="arch-port port-l"></span>
-          <span class="arch-c-empty-lbl">${isEn ? 'No sub-team yet' : 'Henüz alt ekip yok'}</span>
-          <div class="arch-c-empty-btns">
-            <button type="button" class="btn btn-xs btn-primary" id="_archAddSpecEmpty">+ ${isEn ? 'Add' : 'Uzman'}</button>
-            <button type="button" class="btn btn-xs btn-secondary" id="_archQuickPlanBtn">⚡ ${isEn ? 'Quick' : 'Hızlı Plan'}</button>
-            <button type="button" class="btn btn-xs btn-ghost" id="_archAiPlanBtn">✦ ${isEn ? 'AI Plan' : 'AI Planla'}</button>
-          </div>
-        </div>`;
-
-    if (!members.length) {
-      edges.push({ from: 'mgr', to: 'spec-empty', side: 'lr', color: mgrHex, dashed: true, active: mgrPlanning });
-    } else {
-      const depPairs = new Map();
-      for (const tk of tasks) {
-        const toMem = tk.member_id;
-        if (!toMem) continue;
-        for (const depId of (tk.depends_on || [])) {
-          const fromMem = taskOwnerMap[depId];
-          if (!fromMem || fromMem === toMem) continue;
-          const key = `${fromMem}=>${toMem}`;
-          const prev = depPairs.get(key);
-          const fromJn = jobNodeById[depId];
-          const toJn = jobNodeById[tk.id];
-          const handoffActive = Boolean((fromJn?.state === 'running') || (fromJn?.state === 'completed' && toJn?.state === 'running'));
-          const handoffDone = Boolean(fromJn?.state === 'completed' && toJn?.state === 'completed');
-          if (!prev) {
-            depPairs.set(key, {
-              from: `mem-${fromMem}`,
-              to: `mem-${toMem}`,
-              side: 'right',
-              color: '#38bdf8',
-              label: `${depId}→${tk.id}`,
-              active: handoffActive,
-              done: handoffDone,
-            });
-          } else {
-            prev.active = prev.active || handoffActive;
-            prev.done = prev.done && handoffDone;
-          }
-        }
-      }
-      for (const depEdge of depPairs.values()) {
-        edges.push(depEdge);
-      }
-    }
-
-    // Detached Far-Right Advisor (Danışman AI) model & telemetry
-    const obsRaw = $('observerModelSelect')?.value || '';
-    const [obsAccId, obsModId, obsEff] = obsRaw.split('::');
-    const obsAcc = accountById(obsAccId);
-    const obsFam = inferModelFamily(obsModId || '', obsAcc?.family || 'mock');
-    const obsHex = archFamilyHex(obsFam, 'Observer');
-    const obsShortModel = prettyModelName(stripTierSuffix(obsModId || '').base || obsModId || (obsAcc?.default_model || 'Danışman'));
-    const obsRunning = Boolean(state.observerStreamingId);
-    if (obsRunning) anyRunning = true;
-    let obsTok = 0;
-    let obsSec = 0;
-    for (const om of (state.observerMessages || [])) {
-      if (om.role === 'assistant' && om.usage) {
-        obsTok += Number(om.usage.total_tokens || (Number(om.usage.input_tokens || 0) + Number(om.usage.output_tokens || 0)));
-        if (om.usage.duration_ms) obsSec += Number(om.usage.duration_ms) / 1000;
-      }
-    }
-    if (obsRunning && state.observerStartedAt) {
-      obsSec = Math.max(0.1, (Date.now() - state.observerStartedAt) / 1000);
-    }
-
-    state.archWireEdges = edges;
-    stage.innerHTML = `
-      <svg id="archWiresSvg" class="arch-wires-svg" aria-hidden="true"></svg>
-      <div class="arch-layout-v2">
-        <!-- ZONE 1: LEFT MANAGER AI (COMPACT) -->
-        <div class="arch-zone arch-zone-mgr">
-          <div class="arch-col-label">${isEn ? 'MANAGER' : 'YÖNETİCİ AI'}</div>
-          <div class="arch-node arch-compact-card is-mgr ${mgrRunning ? 'is-running' : ''} ${mgrDone ? 'is-done' : ''}" data-arch-node="mgr" data-arch-role="manager" data-inspect-kind="manager" style="--node-hex:${mgrHex};" title="${isEn ? 'Click for Manager details & model config' : 'Yönetici detayları, erişimler ve model ayarı için tıkla'}">
-            <div class="arch-c-top">
-              <span class="arch-dot" style="background:${mgrHex};"></span>
-              <strong class="arch-c-model">${esc(mgrShortModel)}</strong>
-              <span class="arch-effort-pill">${esc(effortLabel(mgrChoice.effort))}</span>
-              ${mgrStatusDot}
-            </div>
-            <div class="arch-c-bot">
-              <span class="arch-c-job">👑 ${esc(mgrJobSub)}</span>
-              <span class="arch-c-telem">${fmtCompactTokens(mgrTokens)} · ${fmtCompactDuration(mgrSec)}</span>
-            </div>
-            <span class="arch-port port-r"></span>
-          </div>
-        </div>
-
-        <!-- ZONE 2: CENTER SUB-TEAMS STACK (COMPACT + RIGHT HANDOFF ARROWS) -->
-        <div class="arch-zone arch-zone-team">
-          <div class="arch-col-label">
-            <span>${isEn ? 'SUB-TEAMS' : 'ALT EKİPLER'}</span>
-            <span class="arch-col-sub">${members.length} ${isEn ? 'models' : 'model'} · ${tasks.length} ${isEn ? 'tasks' : 'görev'}</span>
-          </div>
-          <div class="arch-spec-stack">
-            ${specialistCardsHtml}
-          </div>
-        </div>
-
-        <!-- DETACHED SEPARATOR -->
-        <div class="arch-advisor-divider" aria-hidden="true"></div>
-
-        <!-- ZONE 3: DETACHED FAR-RIGHT INDEPENDENT ADVISOR (COMPACT) -->
-        <div class="arch-zone arch-zone-advisor">
-          <div class="arch-col-label arch-adv-col-label">
-            <span>${isEn ? 'ADVISOR' : 'DANIŞMAN'}</span>
-            <span class="arch-adv-pill">${isEn ? 'EXTERNAL' : 'SİSTEM DIŞI'}</span>
-          </div>
-          <div class="arch-node arch-compact-card is-advisor ${obsRunning ? 'is-running' : ''}" data-arch-node="advisor" data-arch-role="advisor" data-inspect-kind="advisor" style="--node-hex:${obsHex};" title="${isEn ? 'Click for Advisor details & model config' : 'Danışman detayları ve model ayarı için tıkla'}">
-            <div class="arch-c-top">
-              <span class="arch-dot" style="background:${obsHex};"></span>
-              <strong class="arch-c-model">${esc(obsShortModel)}</strong>
-              <span class="arch-effort-pill">${esc(effortLabel(obsEff || 'medium'))}</span>
-              ${obsRunning ? `<span class="arch-mini-stat is-running"><i class="arch-pulse-dot"></i></span>` : ''}
-            </div>
-            <div class="arch-c-bot">
-              <span class="arch-c-job">👁 ${isEn ? 'Read-only Advisor' : 'Salt-Okunur Gözlemci'}</span>
-              <span class="arch-c-telem">${fmtCompactTokens(obsTok)} · ${fmtCompactDuration(obsSec)}</span>
-            </div>
-          </div>
-        </div>
-      </div>
-      <div class="arch-legend">
-        <span><i style="background:#34d399;"></i>${isEn ? 'Running' : 'Çalışıyor'}</span>
-        <span><i style="background:#38bdf8;"></i>${isEn ? 'Right Arrows: Handoff' : 'Sağ Oklar: Görev Geçişi'}</span>
-        <span class="arch-legend-sep">·</span>
-        <span>${isEn ? 'Click any card to inspect details, access & tasks' : 'Detaylar, erişimler ve görev ayarı için herhangi bir karta tıkla'}</span>
-      </div>`;
-
-    // Rich Click-to-Inspect Detail Drawer for Manager, Specialists, and Detached Advisor
-    const openArchNodeInspector = (kind, memberId = '') => {
-      if (kind === 'manager') {
-        const mgrAccessList = [
-          `📁 ${state.project || 'Global'}${state.activeProjectFolder ? ` (${state.activeProjectFolder})` : ` (${filesCount} dosya)`}`,
-          brainOn ? `◈ 2. Beyin (${brainActive} aktif not)` : '◈ 2. Beyin (Kapalı)',
-          `🛡 ${accessText}`,
-          webOn ? '🌐 Web Erişimi Açık' : '🌐 Web Kapalı',
-          cmdOn ? '⚙ Komut İzni Açık' : '⚙ Komut Kapalı',
-        ];
-        openDrawer(
-          `👑 ${mgrChoice.name || 'Yönetici AI'}`,
-          `${mgrShortModel} · ${effortLabel(mgrChoice.effort)} · ${mgrAcc?.label || mgrChoice.account_label || 'Yönetici'}`,
-          `
-            <div class="arch-insp-section">
-              <div class="arch-insp-label">${isEn ? 'MODEL & ACCOUNT' : 'MODEL & HESAP'}</div>
-              <div class="arch-insp-kv"><span>Model</span><strong>${esc(mgrShortModel)} (${esc(effortLabel(mgrChoice.effort))})</strong></div>
-              <div class="arch-insp-kv"><span>Hesap</span><strong>${esc(mgrAcc?.label || mgrChoice.account_label || '—')}</strong></div>
-              <div class="arch-insp-kv"><span>Tüketim</span><strong>${fmtCompactTokens(mgrTokens)} · ${fmtCompactDuration(mgrSec)}</strong></div>
-              <div class="arch-insp-kv"><span>QA Turu</span><strong>×${qaRounds}</strong></div>
-            </div>
-            <div class="arch-insp-section">
-              <div class="arch-insp-label">${isEn ? 'ACCESS SCOPE' : 'ERİŞİM KAPSAMI'}</div>
-              <div class="arch-access-row">${mgrAccessList.map((x) => `<span class="arch-acc-chip">${esc(x)}</span>`).join('')}</div>
-            </div>
-            ${d?.goal ? `<div class="arch-insp-section"><div class="arch-insp-label">${isEn ? 'MISSION GOAL' : 'GÖREV HEDEFİ'}</div><div class="arch-goal-box">${esc(d.goal)}</div></div>` : ''}
-            ${d?.rationale ? `<div class="arch-insp-section"><div class="arch-insp-label">${isEn ? 'PLAN RATIONALE' : 'PLAN MANTIĞI'}</div><div class="arch-goal-box">${esc(d.rationale)}</div></div>` : ''}
-          `,
-          `
-            <button type="button" class="btn btn-secondary" id="_inspMgrEdit">⚙ Model Ayarla</button>
-            ${d ? `<button type="button" class="btn btn-primary" id="_inspMgrRun">▶ Ekibi Başlat</button>` : `<button type="button" class="btn btn-primary" id="_inspMgrPlan">✦ AI Planla</button>`}
-          `
-        );
-        if ($('_inspMgrEdit')) {
-          $('_inspMgrEdit').onclick = (ev) => {
-            if (state.draft?.manager?.temp_id) {
-              openEditMemberDrawer(state.draft.manager.temp_id);
-            } else {
-              closeDrawer();
-              openModelPicker('manager', $('managerPickerBtn') || ev.currentTarget);
-            }
-          };
-        }
-        if ($('_inspMgrRun')) $('_inspMgrRun').onclick = () => { closeDrawer(); startPlan(); };
-        if ($('_inspMgrPlan')) $('_inspMgrPlan').onclick = () => { closeDrawer(); $('btnPlanAI')?.click(); };
-        return;
-      }
-
-      if (kind === 'advisor') {
-        openDrawer(
-          `👁 ${isEn ? 'Independent Advisor AI' : 'Bağımsız Danışman AI'}`,
-          `${obsShortModel} · ${effortLabel(obsEff || 'medium')} · ${isEn ? 'Outside Pipeline' : 'Sistem Dışı'}`,
-          `
-            <div class="arch-insp-section">
-              <div class="arch-insp-label">${isEn ? 'MODEL & STATUS' : 'MODEL & DURUM'}</div>
-              <div class="arch-insp-kv"><span>Model</span><strong>${esc(obsShortModel)} (${esc(effortLabel(obsEff || 'medium'))})</strong></div>
-              <div class="arch-insp-kv"><span>Hesap</span><strong>${esc(obsAcc?.label || obsAccId || '—')}</strong></div>
-              <div class="arch-insp-kv"><span>Durum</span><strong>${obsRunning ? '⚡ Yanıtlıyor…' : '● Hazır (Sistem Dışı)'}</strong></div>
-              <div class="arch-insp-kv"><span>Tüketim</span><strong>${fmtCompactTokens(obsTok)} · ${fmtCompactDuration(obsSec)} · ${(state.observerMessages || []).length} mesaj</strong></div>
-            </div>
-            <div class="arch-insp-section">
-              <div class="arch-insp-label">${isEn ? 'ACCESS SCOPE' : 'ERİŞİM KAPSAMI'}</div>
-              <div class="arch-access-row">
-                <span class="arch-acc-chip">👁 Salt-Okunur İzleme</span>
-                <span class="arch-acc-chip is-violet">◈ 2. Beyin</span>
-                <span class="arch-acc-chip">📁 Proje &amp; Akış Özeti</span>
-              </div>
-              <div class="arch-goal-box" style="margin-top:8px;">Ana görev akışının tamamen dışında çalışır; çalışan alt ekipleri bölmeden soru sorabilir, mimariyi ve çıktıları denetletebilirsin.</div>
-            </div>
-          `,
-          `
-            <button type="button" class="btn btn-secondary" id="_inspAdvEdit">⚙ Model Değiştir</button>
-            <button type="button" class="btn btn-primary" id="_inspAdvOpen">Danışmanı Aç →</button>
-          `
-        );
-        if ($('_inspAdvEdit')) {
-          $('_inspAdvEdit').onclick = () => {
-            closeDrawer();
-            $('observerPane').classList.remove('hidden');
-            $('btnToggleObserver')?.classList.add('active');
-            state.userToggledObserver = true;
-            setTimeout(() => openModelPicker('observer', $('observerPickerBtn') || $('observerPane')), 40);
-          };
-        }
-        if ($('_inspAdvOpen')) {
-          $('_inspAdvOpen').onclick = () => {
-            closeDrawer();
-            $('observerPane').classList.remove('hidden');
-            $('btnToggleObserver')?.classList.add('active');
-            state.userToggledObserver = true;
-            $('observerInput')?.focus();
-          };
-        }
-        return;
-      }
-
-      if (kind === 'specialist') {
-        const mem = members.find((x) => x.temp_id === memberId);
-        if (!mem) return;
-        const mAcc = accountById(mem.account_id);
-        const mRole = state.bootstrap?.role_titles?.[mem.role] || mem.role;
-        const mMod = prettyModelName(stripTierSuffix(mem.model || '').base || mem.model || 'Model');
-        const mTasks = tasks.filter((tk) => tk.member_id === mem.temp_id);
-        let mTok = 0;
-        let mIn = 0;
-        let mOut = 0;
-        let mSec = 0;
-        for (const tk of mTasks) {
-          const jn = jobNodeById[tk.id];
-          if (!jn) continue;
-          mTok += nodeTokens(jn);
-          mIn += Number(jn.usage?.input_tokens || 0);
-          mOut += Number(jn.usage?.output_tokens || 0);
-          mSec += nodeElapsed(jn);
-        }
-        const roleLow = String(mem.role || '').toLowerCase();
-        const accessTags = [
-          `📁 ${state.project || 'Proje'}`,
-          brainOn ? '◈ 2. Beyin' : '',
-          (roleLow.includes('dev') || roleLow.includes('qa') || roleLow.includes('sec')) && cmdOn ? '⚙ Komut İzni' : '',
-          (roleLow.includes('research') || webOn) ? '🌐 Web Okuma' : '',
-        ].filter(Boolean);
-        const skillTags = (mem.skills || []).map((s) => `<span class="arch-acc-chip is-violet">✦ ${esc(s)}</span>`).join('') || '<span class="muted-sm">Özel skill atanmadı</span>';
-        const tasksHtml = mTasks.length
-          ? mTasks
-              .map((tk) => {
-                const jn = jobNodeById[tk.id];
-                const tState = jn?.state || 'idle';
-                const tTok = nodeTokens(jn);
-                const tSec = nodeElapsed(jn);
-                const deps = (tk.depends_on || []).length ? `<span class="arch-dep-pill">← ${esc(tk.depends_on.join(', '))}</span>` : '<span class="arch-acc-chip">Paralel</span>';
-                return `
-                  <div class="arch-insp-task-card">
-                    <div class="arch-insp-task-head">
-                      <span class="mono" style="font-weight:700;color:#7dd3fc;">${esc(tk.id)}</span>
-                      ${deps}
-                      <span class="arch-task-telem" style="margin-left:auto;">${fmtCompactTokens(tTok)} · ${fmtCompactDuration(tSec)}</span>
-                      <button type="button" class="arch-micro-btn" data-insp-edit-task="${esc(tk.id)}" title="Görevi Düzenle">✎</button>
-                      <button type="button" class="arch-micro-btn is-del" data-insp-del-task="${esc(tk.id)}" title="Görevi Kaldır">✕</button>
-                    </div>
-                    <div class="arch-insp-task-body">${esc(tk.task)}</div>
-                    ${jn?.answer ? `<div class="arch-insp-task-ans">${esc(jn.answer.slice(0, 260))}${jn.answer.length > 260 ? '…' : ''}</div>` : ''}
-                    <div class="muted-sm" style="font-size:10.5px;">Durum: ${esc(tState)}</div>
-                  </div>`;
-              })
-              .join('')
-          : '<div class="muted-sm">Bu uzmana atanmış görev yok.</div>';
-
-        openDrawer(
-          `${mem.name} · ${mRole}`,
-          `${mMod} · ${effortLabel(mem.effort)} · ${mAcc?.label || mem.account_label || mem.account_id}`,
-          `
-            <div class="arch-insp-section">
-              <div class="arch-insp-label">MODEL &amp; TÜKETİM</div>
-              <div class="arch-insp-kv"><span>Model</span><strong>${esc(mMod)} (${esc(effortLabel(mem.effort))})</strong></div>
-              <div class="arch-insp-kv"><span>Hesap</span><strong>${esc(mAcc?.label || mem.account_label || mem.account_id)}</strong></div>
-              <div class="arch-insp-kv"><span>Token</span><strong>${fmtCompactTokens(mTok)}${mIn || mOut ? ` (G:${fmtCompactTokens(mIn)} · Ç:${fmtCompactTokens(mOut)})` : ''}</strong></div>
-              <div class="arch-insp-kv"><span>Süre</span><strong>${fmtCompactDuration(mSec)}</strong></div>
-            </div>
-            <div class="arch-insp-section">
-              <div class="arch-insp-label">ERİŞİMLER &amp; SKILL'LER</div>
-              <div class="arch-access-row">${accessTags.map((x) => `<span class="arch-acc-chip">${esc(x)}</span>`).join('')}</div>
-              <div class="arch-access-row" style="margin-top:6px;">${skillTags}</div>
-            </div>
-            <div class="arch-insp-section">
-              <div class="arch-insp-label" style="display:flex;justify-content:space-between;align-items:center;">
-                <span>ATANAN GÖREVLER (${mTasks.length})</span>
-                <button type="button" class="btn btn-xs btn-secondary" id="_inspAddTask">+ Görev Ekle</button>
-              </div>
-              <div class="arch-insp-tasks">${tasksHtml}</div>
-            </div>
-          `,
-          `
-            <button type="button" class="btn btn-danger" id="_inspDelSpec" style="margin-right:auto;">Uzmanı Kaldır</button>
-            <button type="button" class="btn btn-primary" id="_inspEditSpec">⚙ Model &amp; Skill Düzenle</button>
-          `
-        );
-        if ($('_inspEditSpec')) $('_inspEditSpec').onclick = () => openEditMemberDrawer(mem.temp_id);
-        if ($('_inspAddTask')) $('_inspAddTask').onclick = () => addDraftTask(mem.temp_id);
-        if ($('_inspDelSpec')) {
-          $('_inspDelSpec').onclick = async () => {
-            closeDrawer();
-            await removeDraftMember(mem.temp_id);
-          };
-        }
-        document.querySelectorAll('[data-insp-edit-task]').forEach((b) => {
-          b.onclick = () => openEditTaskDrawer(b.dataset.inspEditTask);
-        });
-        document.querySelectorAll('[data-insp-del-task]').forEach((b) => {
-          b.onclick = async () => {
-            await removeDraftTask(b.dataset.inspDelTask);
-            openArchNodeInspector('specialist', mem.temp_id);
-          };
-        });
-      }
-    };
-
-    // Bind inline actions & click-to-inspect inside compact canvas
-    if ($('_archQuickPlanBtn')) $('_archQuickPlanBtn').onclick = () => $('btnPlanLocal')?.click();
-    if ($('_archAiPlanBtn')) $('_archAiPlanBtn').onclick = () => $('btnPlanAI')?.click();
-    if ($('_archAddSpecEmpty')) $('_archAddSpecEmpty').onclick = addDraftMember;
-
-    stage.querySelectorAll('[data-arch-del]').forEach((b) => {
-      b.onclick = (ev) => {
-        ev.stopPropagation();
-        removeDraftMember(b.dataset.archDel);
-      };
-    });
-    stage.querySelectorAll('[data-inspect-kind]').forEach((card) => {
-      card.onclick = (ev) => {
-        if (ev.target.closest('button')) return;
-        openArchNodeInspector(card.dataset.inspectKind, card.dataset.inspectId || '');
-      };
-    });
-
-    // Interactive hover path highlighting
-    stage.querySelectorAll('.arch-node[data-arch-node]').forEach((nodeEl) => {
-      nodeEl.onmouseenter = () => {
-        const id = nodeEl.dataset.archNode;
-        stage.classList.add('has-hover');
-        stage.querySelectorAll('.arch-wire').forEach((w) => {
-          const hit = w.dataset.from === id || w.dataset.to === id;
-          w.classList.toggle('is-hi', hit);
-        });
-      };
-      nodeEl.onmouseleave = () => {
-        stage.classList.remove('has-hover');
-        stage.querySelectorAll('.arch-wire.is-hi').forEach((w) => w.classList.remove('is-hi'));
-      };
-    });
-
-    ensureArchLiveTicker(anyRunning);
-    requestAnimationFrame(() => drawArchFlowWires());
+    const m = archMod();
+    if (m) m.renderArchFlowGraph();
   }
 
   function renderDraft() {
@@ -3957,394 +3343,67 @@
     }).catch(() => {});
   }
 
-  async function switchProjectFolder(targetProj, { preferredChatId = null, createChat = false, initialMode = null } = {}) {
-    if (!targetProj) return false;
-    if (targetProj !== state.project && state.openFile?.dirty) {
-      const ok = await confirmModal(
-        'Kaydedilmemiş Değişiklikler',
-        `<p><strong>${esc(state.openFile.path)}</strong> dosyasında kaydedilmemiş değişiklikler var. Klasör değiştirilsin mi?</p>`,
-        'Kaydetmeden Değiştir',
-        'btn-danger'
-      );
-      if (!ok) {
-        if ($('projectSelect')) $('projectSelect').value = state.project;
-        return false;
-      }
+  let _sidebarMod = null;
+  function sidebarMod() {
+    if (!_sidebarMod && window.POSidebarTree) {
+      _sidebarMod = window.POSidebarTree.create({
+        $,
+        esc,
+        t,
+        curLang,
+        state,
+        api,
+        toast,
+        openModal,
+        closeModal,
+        confirmModal,
+        loadBootstrap,
+        renderDraft,
+        renderWorkspaceEditor,
+        renderPendingAttachments,
+        selectChat,
+        createNewChat,
+        openRenameChatModal,
+        closeMobileDrawers,
+        setView,
+      });
     }
-    state.draft = null;
-    state.openFile = null;
-    state.currentJobId = null;
-    state.activeChatId = preferredChatId || null;
-    state.activeChat = null;
-    state.pendingAttachments = [];
-    state.collapsedFolders[targetProj] = false;
-    renderPendingAttachments();
-    await loadBootstrap(targetProj);
-    renderDraft();
-    renderWorkspaceEditor();
-    if (createChat) {
-      await createNewChat(initialMode, targetProj);
-    } else if (preferredChatId && state.activeChatId !== preferredChatId) {
-      await selectChat(preferredChatId, { silent: false });
-    }
-    return true;
+    return _sidebarMod;
+  }
+
+  async function switchProjectFolder(targetProj, opts = {}) {
+    const m = sidebarMod();
+    return m ? m.switchProjectFolder(targetProj, opts) : false;
   }
 
   async function loadChats(preferredId = null) {
-    if (!state.project) return;
-    try {
-      const res = await api(`/api/chats?all=1&project=${encodeURIComponent(state.project)}`);
-      if (res.project_chats && typeof res.project_chats === 'object') {
-        state.projectChats = res.project_chats;
-        state.chats = res.project_chats[state.project] || [];
-      } else {
-        state.chats = res.chats || [];
-        state.projectChats[state.project] = state.chats;
-      }
-    } catch {
-      const res = await api(`/api/chats?project=${encodeURIComponent(state.project)}`);
-      state.chats = res.chats || [];
-      state.projectChats[state.project] = state.chats;
-    }
-    renderChatList();
-    if (preferredId && state.chats.some((c) => c.id === preferredId)) {
-      state.activeChatId = preferredId;
-    } else if (!state.activeChatId || !state.chats.some((c) => c.id === state.activeChatId)) {
-      if (state.chats[0]) await selectChat(state.chats[0].id, { silent: true });
-    }
+    const m = sidebarMod();
+    if (m) return m.loadChats(preferredId);
   }
 
   function openCreateFolderModal(defaultParent = '') {
-    const isEn = curLang() === 'en';
-    const globalName = state.globalProjectName || 'Global';
-    const allProjs = (state.bootstrap?.projects || []).map((p) => p.name).filter((n) => n && n !== globalName);
-    const parentOpts = [
-      `<option value="">${isEn ? '(Top Level / Root)' : '(Ana Dizin / Kök)'}</option>`,
-      ...allProjs.map((p) => `<option value="${esc(p)}" ${p === defaultParent ? 'selected' : ''}>📁 ${esc(p)}</option>`),
-    ].join('');
-
-    openModal(
-      defaultParent
-        ? (isEn ? `Create Subfolder inside ${defaultParent}` : `${defaultParent} İçine Alt Klasör Oluştur`)
-        : (isEn ? 'Create New Folder' : 'Yeni Klasör Oluştur'),
-      `<div class="form-field">
-         <label>${isEn ? 'Folder / Project Name' : 'Klasör / Proje Adı'}</label>
-         <input id="npName" class="input-dark" placeholder="${defaultParent ? (isEn ? 'e.g. Frontend / RTL / Notes' : 'Örn: Donanım / Arayüz / Notlar') : (isEn ? 'e.g. PolyOffice Dev' : 'Örn: PolyOffice Geliştirme')}" />
-       </div>
-       <div class="form-field" style="margin-top:10px;">
-         <label>${isEn ? 'Parent Folder (Optional — Nested Folders)' : 'Üst Klasör (Opsiyonel — İç İçe Klasör)'}</label>
-         <select id="npParent" class="input-dark">${parentOpts}</select>
-       </div>
-       <div class="form-field" style="margin-top:10px;">
-         <label>${isEn ? 'Link Real PC Folder (Optional)' : 'Gerçek PC Klasörü Bağla (Opsiyonel)'}</label>
-         <div style="display:flex;gap:6px;">
-           <input id="npLinkedPath" class="input-dark" style="flex:1;" placeholder="${isEn ? 'e.g. C:\\Projects\\MyRepo' : 'Örn: C:\\Projeler\\PolyOffice_v1.0_dev'}" />
-           <button type="button" class="btn btn-ghost btn-sm" id="_npPickFolder">📂 ${isEn ? 'Browse' : 'Seç'}</button>
-         </div>
-         <div class="muted" style="font-size:11px;margin-top:4px;">${isEn ? 'When linked, Files, Agent, Team & Advisor work directly on your real codebase with automatic Undo backups.' : 'Bağlandığında Dosyalar, Agent, Ekip ve Danışman doğrudan gerçek kod klasöründe otomatik Geri Al yedeğiyle çalışır.'}</div>
-       </div>`,
-      `<button class="btn btn-ghost" id="_npCancel">${isEn ? 'Cancel' : 'Vazgeç'}</button><button class="btn btn-primary" id="_npSave">${isEn ? 'Create' : 'Oluştur'}</button>`
-    );
-    $('npName').focus();
-    $('_npCancel').onclick = closeModal;
-    if ($('_npPickFolder')) {
-      $('_npPickFolder').onclick = async () => {
-        try {
-          const p = await api('/api/agent/pick-folder', { method: 'POST', body: {} });
-          if (p.path && $('npLinkedPath')) {
-            $('npLinkedPath').value = p.path;
-            if ($('npName') && !$('npName').value.trim()) {
-              const segs = p.path.replace(/[/\\]+$/, '').split(/[/\\]/);
-              $('npName').value = segs[segs.length - 1] || '';
-            }
-          }
-        } catch (err) {
-          toast(err.message, 'err');
-        }
-      };
-    }
-    const submitNewProject = async () => {
-      const name = $('npName').value.trim();
-      if (!name) return;
-      const parent = ($('npParent')?.value || '').trim();
-      const linked_path = ($('npLinkedPath')?.value || '').trim();
-      try {
-        await api('/api/projects', { method: 'POST', body: { name, parent, linked_path } });
-        closeModal();
-        state.draft = null;
-        if (parent) state.collapsedFolders[parent] = false;
-        state.collapsedFolders[name] = false;
-        await loadBootstrap(name);
-        renderDraft();
-        toast(
-          parent
-            ? `${name} alt klasörü (${parent} altında) oluşturuldu.`
-            : linked_path
-              ? `${name} klasörü oluşturuldu ve PC klasörüne bağlandı.`
-              : `Klasör oluşturuldu: ${name}`,
-          'ok'
-        );
-      } catch (err) {
-        toast(err.message, 'err');
-      }
-    };
-    $('_npSave').onclick = submitNewProject;
-    $('npName').onkeydown = (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        submitNewProject();
-      }
-    };
+    const m = sidebarMod();
+    if (m) m.openCreateFolderModal(defaultParent);
   }
 
   function openMoveFolderModal(folderName) {
-    const isEn = curLang() === 'en';
-    const globalName = state.globalProjectName || 'Global';
-    if (!folderName || folderName === globalName) return;
-    const curParent = state.projectParents?.[folderName] || '';
-    // Exclude self and descendants to prevent cycles
-    const isDescendant = (candidate) => {
-      let cur = candidate;
-      const seen = new Set();
-      while (cur && !seen.has(cur)) {
-        if (cur === folderName) return true;
-        seen.add(cur);
-        cur = state.projectParents?.[cur] || '';
-      }
-      return false;
-    };
-    const candidates = (state.bootstrap?.projects || [])
-      .map((p) => p.name)
-      .filter((n) => n && n !== globalName && n !== folderName && !isDescendant(n));
-    const opts = [
-      `<option value="" ${!curParent ? 'selected' : ''}>${isEn ? '(Top Level / Root)' : '(Ana Dizin / Kök)'}</option>`,
-      ...candidates.map((c) => `<option value="${esc(c)}" ${c === curParent ? 'selected' : ''}>📁 ${esc(c)}</option>`),
-    ].join('');
-    openModal(
-      isEn ? `Move Folder — ${folderName}` : `Klasörü Taşı — ${folderName}`,
-      `<div class="form-field">
-         <label>${isEn ? 'Parent Folder' : 'Hedef Üst Klasör'}</label>
-         <select id="mvParentSel" class="input-dark">${opts}</select>
-       </div>`,
-      `<button class="btn btn-ghost" id="_mvCancel">${isEn ? 'Cancel' : 'Vazgeç'}</button><button class="btn btn-primary" id="_mvSave">${isEn ? 'Move' : 'Taşı'}</button>`
-    );
-    $('_mvCancel').onclick = closeModal;
-    $('_mvSave').onclick = async () => {
-      const targetParent = ($('mvParentSel')?.value || '').trim();
-      try {
-        const res = await api('/api/projects/move', { method: 'POST', body: { project: folderName, parent: targetParent } });
-        state.projectParents = res.project_parents || {};
-        if (targetParent) state.collapsedFolders[targetParent] = false;
-        closeModal();
-        renderChatList();
-        toast(targetParent ? `${folderName} → ${targetParent} altına taşındı.` : `${folderName} ana dizine taşındı.`, 'ok');
-      } catch (err) {
-        toast(err.message, 'err');
-      }
-    };
+    const m = sidebarMod();
+    if (m) m.openMoveFolderModal(folderName);
+  }
+
+  function openRenameFolderModal(folderName) {
+    const m = sidebarMod();
+    if (m) m.openRenameFolderModal(folderName);
+  }
+
+  function openDeleteFolderModal(folderName) {
+    const m = sidebarMod();
+    if (m) return m.openDeleteFolderModal(folderName);
   }
 
   function renderChatList() {
-    const list = $('chatList');
-    if (!list) return;
-    const isEn = curLang() === 'en';
-    const isLan = Boolean(state.remote?.client_is_remote);
-    const globalName = state.globalProjectName || 'Global';
-    const rawProjs = Array.isArray(state.bootstrap?.projects) ? state.bootstrap.projects.map((p) => p.name).filter(Boolean) : [];
-    const folderSet = new Set(rawProjs);
-    if (state.project) folderSet.add(state.project);
-    Object.keys(state.projectChats || {}).forEach((k) => {
-      if (k) folderSet.add(k);
-    });
-
-    if (!folderSet.size) {
-      list.innerHTML = `<div class="muted-sm" style="padding:12px;">${esc(t('sb.no_chats'))}</div>`;
-      return;
-    }
-
-    // Build parent -> children map for nested folders
-    const parentsMap = state.projectParents && typeof state.projectParents === 'object' ? state.projectParents : {};
-    const childrenByParent = {};
-    const roots = [];
-    for (const fname of folderSet) {
-      const p = fname !== globalName ? parentsMap[fname] : '';
-      if (p && p !== fname && folderSet.has(p)) {
-        if (!childrenByParent[p]) childrenByParent[p] = [];
-        childrenByParent[p].push(fname);
-      } else {
-        roots.push(fname);
-      }
-    }
-    const sortNames = (arr) =>
-      arr.sort((a, b) => {
-        if (a === globalName) return -1;
-        if (b === globalName) return 1;
-        return a.localeCompare(b, 'tr');
-      });
-    sortNames(roots);
-    Object.values(childrenByParent).forEach(sortNames);
-
-    const globeSvg = `<svg class="sb-f-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.3"/><path d="M2.4 8h11.2M8 2c1.7 1.7 2.5 3.7 2.5 6S9.7 12.3 8 14C6.3 12.3 5.5 10.3 5.5 8S6.3 3.7 8 2z" stroke="currentColor" stroke-width="1.2"/></svg>`;
-    const folderSvg = `<svg class="sb-f-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 4.6A1.6 1.6 0 013.6 3h2.8l1.4 1.5h4.6A1.6 1.6 0 0114 6.1v5.3A1.6 1.6 0 0112.4 13H3.6A1.6 1.6 0 012 11.4V4.6z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>`;
-    const chevSvg = `<svg class="sb-f-chev" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
-
-    const renderFolderBranch = (fname, depth = 0, visited = new Set()) => {
-      if (visited.has(fname)) return '';
-      const nextVisited = new Set(visited);
-      nextVisited.add(fname);
-      const isGlobal = fname === globalName;
-      const isCurrentFolder = fname === state.project;
-      const folderChats = Array.isArray(state.projectChats?.[fname])
-        ? state.projectChats[fname]
-        : (isCurrentFolder ? state.chats : []);
-      const childFolders = childrenByParent[fname] || [];
-      const linkedPath = !isGlobal && state.projectLinks ? String(state.projectLinks[fname] || '').trim() : '';
-      const collapsed = Boolean(state.collapsedFolders[fname]);
-      const folderTitle = isGlobal
-        ? (isEn ? 'Global — Everyday & general chats' : 'Global — Gündelik ve genel sohbetler')
-        : linkedPath
-          ? `${fname} · ${linkedPath}`
-          : fname;
-
-      const subFoldersHtml = collapsed
-        ? ''
-        : childFolders.map((cf) => renderFolderBranch(cf, depth + 1, nextVisited)).join('');
-
-      const chatsHtml = collapsed
-        ? ''
-        : folderChats.length
-          ? folderChats
-              .map((c) => {
-                const isActive = isCurrentFolder && c.id === state.activeChatId;
-                const dotCls = c.mode === 'chat' ? 'dot-chat' : c.mode === 'agent' ? 'dot-agent' : 'dot-team';
-                const modeTxt = c.mode === 'chat' ? t('mode.chat') : c.mode === 'agent' ? t('mode.agent') : t('mode.team');
-                const tip = `${c.title} · ${modeTxt} · ${t('sb.msgs_n', { n: c.message_count || 0 })}`;
-                return `
-                  <div class="sb-chat-row ${isActive ? 'active' : ''}" data-cid="${esc(c.id)}" data-folder="${esc(fname)}" title="${esc(tip)}">
-                    <span class="sb-chat-dot ${dotCls}"></span>
-                    <span class="sb-chat-title">${c.pinned ? '📌 ' : ''}${esc(c.title)}</span>
-                    <span class="sb-chat-actions">
-                      <button type="button" class="sb-micro-btn" data-cact="rename" data-cid="${esc(c.id)}" data-folder="${esc(fname)}" title="${isEn ? 'Rename' : 'Yeniden Adlandır'}">✎</button>
-                      <button type="button" class="sb-micro-btn is-del" data-cact="delete" data-cid="${esc(c.id)}" data-folder="${esc(fname)}" title="${isEn ? 'Delete Chat' : 'Sohbeti Sil'}">✕</button>
-                    </span>
-                  </div>`;
-              })
-              .join('')
-          : childFolders.length
-            ? ''
-            : `<button type="button" class="sb-empty-start" data-fact="new-chat" data-folder="${esc(fname)}">${isGlobal ? (isEn ? '+ Start everyday chat' : '+ Gündelik sohbet başlat') : (isEn ? '+ Start first chat' : '+ İlk sohbeti başlat')}</button>`;
-
-      const totalCount = folderChats.length + childFolders.length;
-      return `
-        <div class="sb-folder ${isCurrentFolder ? 'is-active' : ''} ${isGlobal ? 'is-global' : ''} ${depth > 0 ? 'is-subfolder' : ''} ${collapsed ? 'is-collapsed' : ''}" data-folder="${esc(fname)}" data-depth="${depth}">
-          <div class="sb-folder-row" data-ftoggle="${esc(fname)}" data-folder="${esc(fname)}" title="${esc(folderTitle)}">
-            ${chevSvg}
-            ${isGlobal ? globeSvg : folderSvg}
-            <span class="sb-folder-name">${esc(fname)}</span>
-            ${linkedPath ? `<span class="sb-folder-linked-dot" title="${esc(linkedPath)}"></span>` : ''}
-            <span class="sb-folder-count">${totalCount}</span>
-            <span class="sb-folder-actions">
-              ${!isGlobal && !isLan ? `<button type="button" class="sb-micro-btn" data-fact="new-subfolder" data-folder="${esc(fname)}" title="${isEn ? `New subfolder in ${fname}` : `${fname} içine alt klasör`}">📁</button>` : ''}
-              ${!isGlobal && !isLan ? `<button type="button" class="sb-micro-btn" data-fact="link-folder" data-folder="${esc(fname)}" title="${isEn ? 'Link PC Folder' : 'PC Klasörü Bağla'}">🔗</button>` : ''}
-              <button type="button" class="sb-micro-btn" data-fact="new-chat" data-folder="${esc(fname)}" title="${isEn ? `New chat in ${fname}` : `${fname} içinde yeni sohbet`}">+</button>
-            </span>
-          </div>
-          <div class="sb-folder-chats">${subFoldersHtml}${chatsHtml}</div>
-        </div>`;
-    };
-
-    list.innerHTML = roots.map((r) => renderFolderBranch(r, 0)).join('');
-
-    list.querySelectorAll('[data-ftoggle]').forEach((row) => {
-      row.onclick = () => {
-        const fname = row.dataset.ftoggle;
-        state.collapsedFolders[fname] = !state.collapsedFolders[fname];
-        renderChatList();
-      };
-    });
-
-    list.querySelectorAll('[data-fact="new-chat"]').forEach((btn) => {
-      btn.onclick = async (e) => {
-        e.stopPropagation();
-        const fname = btn.dataset.folder;
-        const defMode = fname === globalName ? 'chat' : null;
-        await createNewChat(defMode, fname);
-      };
-    });
-
-    list.querySelectorAll('[data-fact="new-subfolder"]').forEach((btn) => {
-      btn.onclick = (e) => {
-        e.stopPropagation();
-        openCreateFolderModal(btn.dataset.folder || '');
-      };
-    });
-
-    list.querySelectorAll('[data-fact="link-folder"]').forEach((btn) => {
-      btn.onclick = async (e) => {
-        e.stopPropagation();
-        const fname = btn.dataset.folder;
-        if (fname && fname !== state.project) {
-          const ok = await switchProjectFolder(fname);
-          if (!ok) return;
-        }
-        $('btnLinkProjectFolder')?.click();
-      };
-    });
-
-    list.querySelectorAll('.sb-chat-row').forEach((el) => {
-      el.onclick = async () => {
-        const cid = el.dataset.cid;
-        const fname = el.dataset.folder;
-        if (fname && fname !== state.project) {
-          await switchProjectFolder(fname, { preferredChatId: cid });
-          closeMobileDrawers();
-          setView('planner');
-          return;
-        }
-        await selectChat(cid);
-      };
-    });
-
-    list.querySelectorAll('[data-cact="rename"]').forEach((btn) => {
-      btn.onclick = (e) => {
-        e.stopPropagation();
-        const fname = btn.dataset.folder || state.project;
-        const pool = state.projectChats?.[fname] || state.chats;
-        const ch = pool.find((x) => x.id === btn.dataset.cid);
-        if (ch) openRenameChatModal(ch, fname);
-      };
-    });
-
-    list.querySelectorAll('[data-cact="delete"]').forEach((btn) => {
-      btn.onclick = async (e) => {
-        e.stopPropagation();
-        const fname = btn.dataset.folder || state.project;
-        const pool = state.projectChats?.[fname] || state.chats;
-        const ch = pool.find((x) => x.id === btn.dataset.cid);
-        if (!ch) return;
-        const ok = await confirmModal(
-          'Sohbeti Sil',
-          `<p><strong>${esc(ch.title)}</strong> sohbeti ve mesajları silinsin mi?</p><p class="muted-sm">Not: <strong>2. Beyin ve Ortak Hafıza</strong> kayıtları silinmez ve korunur.</p>`,
-          'Sil',
-          'btn-danger'
-        );
-        if (!ok) return;
-        try {
-          const res = await api(`/api/chats/${encodeURIComponent(ch.id)}?project=${encodeURIComponent(fname)}`, { method: 'DELETE' });
-          state.projectChats[fname] = res.chats || [];
-          if (fname === state.project) {
-            state.chats = res.chats || [];
-            if (state.activeChatId === ch.id && state.chats[0]) {
-              await selectChat(state.chats[0].id, { silent: true });
-            }
-          }
-          renderChatList();
-          toast('Sohbet silindi (ortak hafıza korundu).', 'ok');
-        } catch (err) {
-          toast(err.message, 'err');
-        }
-      };
-    });
+    const m = sidebarMod();
+    if (m) m.renderChatList();
   }
 
   async function createNewChat(initialMode = null, targetProject = null) {
@@ -4504,18 +3563,25 @@
     };
   }
 
-  function autoSizeGoalInput() {
-    const el = $('goalInput');
+  function autoSizeTextarea(el, minPx = 44, maxPx = 172) {
     if (!el) return;
     if (!el.value) {
       el.style.height = '';
       el.style.overflowY = 'hidden';
       return;
     }
-    el.style.height = '44px';
-    const next = Math.max(44, Math.min(150, el.scrollHeight));
+    el.style.height = `${minPx}px`;
+    const next = Math.max(minPx, Math.min(maxPx, el.scrollHeight));
     el.style.height = `${next}px`;
-    el.style.overflowY = el.scrollHeight > 150 ? 'auto' : 'hidden';
+    el.style.overflowY = el.scrollHeight > maxPx ? 'auto' : 'hidden';
+  }
+
+  function autoSizeGoalInput() {
+    autoSizeTextarea($('goalInput'), 44, 172);
+  }
+
+  function autoSizeObserverInput() {
+    autoSizeTextarea($('observerInput'), 38, 132);
   }
 
   function formatBytesShort(n) {
@@ -9618,6 +8684,7 @@
     }
 
     $('observerInput').value = '';
+    autoSizeObserverInput();
     const obsOp = ops.begin({ kind: 'observer', project: state.project });
     const tmpId = `tmp-${Date.now()}`;
     state.observerMessages.push({ id: tmpId, role: 'user', text: prompt });
@@ -9821,15 +8888,30 @@
     window.addEventListener('resize', applyResponsiveSidebars);
     applyResponsiveSidebars();
 
-    // Frameless desktop window controls & topbar drag
+    // Frameless desktop window controls & topbar drag (Native WebView2 pywebview bridge + Chromium fallback)
     const callWindowAction = async (payload) => {
       try {
-        const res = await api('/api/window/action', { method: 'POST', body: payload });
-        if (typeof res.frameless === 'boolean') state.windowFrameless = res.frameless;
-        if (typeof res.maximized === 'boolean') state.windowMaximized = res.maximized;
+        const wvApi = window.pywebview && window.pywebview.api;
+        let res = null;
+        if (wvApi && typeof wvApi[payload.action] === 'function') {
+          if (payload.action === 'move_by') {
+            res = await wvApi.move_by(Number(payload.dx || 0), Number(payload.dy || 0));
+          } else {
+            res = await wvApi[payload.action]();
+          }
+        } else {
+          res = await api('/api/window/action', { method: 'POST', body: payload });
+        }
+        if (res && typeof res.frameless === 'boolean') state.windowFrameless = res.frameless;
+        if (res && typeof res.maximized === 'boolean') state.windowMaximized = res.maximized;
         syncWindowControlsUI();
       } catch {}
     };
+    window.addEventListener('pywebviewready', () => {
+      state.windowFrameless = true;
+      state.windowMaximized = true;
+      syncWindowControlsUI();
+    });
     if ($('btnWinMin')) $('btnWinMin').onclick = () => callWindowAction({ action: 'minimize' });
     if ($('btnWinMax')) $('btnWinMax').onclick = () => callWindowAction({ action: 'toggle_maximize' });
     if ($('btnWinClose')) $('btnWinClose').onclick = () => callWindowAction({ action: 'close' });
@@ -11366,6 +10448,7 @@
 
     // Observer sidebar
     $('btnObserverSend').onclick = sendObserverPrompt;
+    $('observerInput').addEventListener('input', autoSizeObserverInput);
     $('observerInput').addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
@@ -11390,348 +10473,58 @@
   }
 
   // =========================================================================
-  // NATIVE STUDIO RIGHT-CLICK CONTEXT MENU (Replaces Edge browser menu)
+  // NATIVE STUDIO RIGHT-CLICK CONTEXT MENU (Delegated to context_menu.js)
   // =========================================================================
+  let _ctxMenuMod = null;
+  function ctxMenuMod() {
+    if (!_ctxMenuMod && window.POContextMenu) {
+      _ctxMenuMod = window.POContextMenu.create({
+        $,
+        esc,
+        curLang,
+        state,
+        api,
+        toast,
+        copyPlainText,
+        switchProjectFolder,
+        selectChat,
+        createNewChat,
+        loadChats,
+        renderChatList,
+        openRenameChatModal,
+        openCreateFolderModal,
+        openMoveFolderModal,
+        openRenameFolderModal,
+        openDeleteFolderModal,
+        openEditTaskDrawer,
+        removeDraftTask,
+        openEditMemberDrawer,
+        openModelPicker,
+        addDraftMember,
+        addDraftTask,
+        toggleMemberLock,
+        removeDraftMember,
+        openPolicyDrawer,
+        setOfficeSubTab,
+        openBrainNoteModal,
+        openCompareModal: () => $('btnCompareModels')?.click(),
+        openRemoteAccessModal,
+        loadBrain,
+        loadFiles,
+        openNewSkillModal,
+      });
+    }
+    return _ctxMenuMod;
+  }
+
   function closeContextMenu() {
-    const menu = $('studioContextMenu');
-    if (menu) menu.classList.add('hidden');
+    const m = ctxMenuMod();
+    if (m) m.closeContextMenu();
   }
 
   function setupContextMenu() {
-    const menu = $('studioContextMenu');
-    if (!menu) return;
-
-    const closeAll = () => closeContextMenu();
-    document.addEventListener('click', closeAll);
-    window.addEventListener('blur', closeAll);
-    window.addEventListener('resize', closeAll);
-    document.addEventListener('scroll', closeAll, true);
-
-    document.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      const target = e.target;
-      const isEn = curLang() === 'en';
-      const isLan = Boolean(state.remote?.client_is_remote);
-      const globalName = state.globalProjectName || 'Global';
-      const isEditable = Boolean(target && (target.tagName === 'TEXTAREA' || (target.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit'].includes(target.type))));
-      const linkEl = target?.closest ? target.closest('a[href]') : null;
-
-      let selectedText = '';
-      if (isEditable) {
-        const start = target.selectionStart ?? 0;
-        const end = target.selectionEnd ?? 0;
-        selectedText = (target.value || '').slice(start, end);
-      } else {
-        selectedText = String(window.getSelection?.() || '').trim();
-      }
-
-      const items = [];
-      const addHeader = (label) => items.push({ type: 'header', label });
-      const addItem = (label, kbd, action, disabled = false, danger = false) =>
-        items.push({ type: 'item', label, kbd, action, disabled, danger });
-      const addSep = () => {
-        if (items.length && items[items.length - 1].type !== 'sep' && items[items.length - 1].type !== 'header') {
-          items.push({ type: 'sep' });
-        }
-      };
-
-      const sbChatRow = target?.closest ? target.closest('.sb-chat-row[data-cid]') : null;
-      const sbFolderRow = target?.closest ? target.closest('.sb-folder-row[data-folder]') : null;
-      const sbPane = target?.closest ? target.closest('#explorerPane') : null;
-      const archTaskRow = target?.closest ? target.closest('[data-arch-task-id]') : null;
-      const archMgrCard = target?.closest ? target.closest('[data-arch-role="manager"]') : null;
-      const archSpecCard = target?.closest ? target.closest('[data-arch-role="specialist"]') : null;
-      const archAdvCard = target?.closest ? target.closest('[data-arch-role="advisor"]') : null;
-      const archCanvasEl = target?.closest ? target.closest('#officeSub-team, #archFlowCanvas') : null;
-      const chatTurnEl = target?.closest ? target.closest('.chat-turn, .chat-turn-assistant, .chat-turn-user, .output-block') : null;
-      const chatStageEl = target?.closest ? target.closest('#officeSub-chat, .chat-ws-header') : null;
-      const topbarHit = target?.closest ? target.closest('.topbar') : null;
-
-      if (isEditable) {
-        addItem(isEn ? 'Cut' : 'Kes', 'Ctrl+X', async () => {
-          if (!selectedText) return;
-          await copyPlainText(selectedText);
-          const s = target.selectionStart ?? 0;
-          const en = target.selectionEnd ?? 0;
-          target.value = target.value.slice(0, s) + target.value.slice(en);
-          target.selectionStart = target.selectionEnd = s;
-          target.dispatchEvent(new Event('input', { bubbles: true }));
-        }, !selectedText);
-        addItem(isEn ? 'Copy' : 'Kopyala', 'Ctrl+C', () => copyPlainText(selectedText), !selectedText);
-        addItem(isEn ? 'Paste' : 'Yapıştır', 'Ctrl+V', async () => {
-          try {
-            const clip = await navigator.clipboard.readText();
-            const s = target.selectionStart ?? target.value.length;
-            const en = target.selectionEnd ?? target.value.length;
-            target.value = target.value.slice(0, s) + clip + target.value.slice(en);
-            target.selectionStart = target.selectionEnd = s + clip.length;
-            target.dispatchEvent(new Event('input', { bubbles: true }));
-            target.focus();
-          } catch {
-            toast('Yapıştırmak için Ctrl+V kullanın.', 'info', 2200);
-          }
-        });
-        addItem(isEn ? 'Select All' : 'Tümünü Seç', 'Ctrl+A', () => { target.focus(); target.select(); });
-        if (target.id === 'goalInput' && target.value.trim()) {
-          addSep();
-          addItem(isEn ? 'Clear Prompt' : 'Metni Temizle', '', () => {
-            target.value = '';
-            target.dispatchEvent(new Event('input', { bubbles: true }));
-          });
-        }
-      } else if (sbChatRow) {
-        // 1. Right-click on a Chat Item in Left Sidebar
-        const cid = sbChatRow.dataset.cid;
-        const fname = sbChatRow.dataset.folder || state.project;
-        const pool = state.projectChats?.[fname] || state.chats || [];
-        const ch = pool.find((x) => x.id === cid);
-        addHeader(`${(ch?.title || 'Sohbet').slice(0, 34)}`);
-        addItem(isEn ? '💬 Open Chat' : '💬 Sohbeti Aç', '', async () => {
-          if (fname !== state.project) await switchProjectFolder(fname, { preferredChatId: cid });
-          else await selectChat(cid);
-        });
-        addItem(isEn ? '✎ Rename Chat' : '✎ Yeniden Adlandır', '', () => {
-          if (ch) openRenameChatModal(ch, fname);
-        });
-        if (ch) {
-          addItem(ch.pinned ? (isEn ? '📌 Unpin Chat' : '📌 Sabitlemeyi Kaldır') : (isEn ? '📌 Pin to Top' : '📌 En Üste Sabitle'), '', async () => {
-            try {
-              await api(`/api/chats/${encodeURIComponent(ch.id)}/update`, {
-                method: 'POST',
-                body: { project: fname, pinned: !ch.pinned },
-              });
-              await loadChats(state.activeChatId);
-            } catch (err) {
-              toast(err.message, 'err');
-            }
-          });
-        }
-        addItem(isEn ? '⬇ Export Markdown (.md)' : '⬇ Markdown (.md) İndir', '', () => {
-          window.open(`/api/chats/${encodeURIComponent(cid)}/export?project=${encodeURIComponent(fname)}`, '_blank', 'noopener');
-        });
-        addSep();
-        addItem(isEn ? '✕ Delete Chat' : '✕ Sohbeti Sil', '', () => {
-          const delBtn = sbChatRow.querySelector('[data-cact="delete"]');
-          if (delBtn) delBtn.click();
-        }, false, true);
-      } else if (sbFolderRow) {
-        // 2. Right-click on a Folder in Left Sidebar
-        const fname = sbFolderRow.dataset.folder;
-        const isGlobal = fname === globalName;
-        const collapsed = Boolean(state.collapsedFolders[fname]);
-        addHeader(`📁 ${fname}`);
-        addItem(isEn ? '+ New Chat in Folder' : '+ Bu Klasörde Yeni Sohbet', '', () => {
-          createNewChat(isGlobal ? 'chat' : null, fname);
-        });
-        if (!isGlobal && !isLan) {
-          addItem(isEn ? '📁+ Create Subfolder Inside' : '📁+ İçine Alt Klasör Oluştur', '', () => {
-            openCreateFolderModal(fname);
-          });
-          addItem(isEn ? '🔗 Link / Change PC Folder' : '🔗 PC Klasörü Bağla / Değiştir', '', async () => {
-            if (fname !== state.project) {
-              const ok = await switchProjectFolder(fname);
-              if (!ok) return;
-            }
-            $('btnLinkProjectFolder')?.click();
-          });
-          addItem(isEn ? '↪ Move Folder…' : '↪ Üst Klasörü Değiştir…', '', () => {
-            openMoveFolderModal(fname);
-          });
-        }
-        addSep();
-        addItem(collapsed ? (isEn ? '▾ Expand Folder' : '▾ Klasörü Genişlet') : (isEn ? '▸ Collapse Folder' : '▸ Klasörü Daralt'), '', () => {
-          state.collapsedFolders[fname] = !collapsed;
-          renderChatList();
-        });
-      } else if (sbPane) {
-        // 3. Right-click on Empty Space in Left Sidebar
-        addHeader(isEn ? 'Folders & Chats' : 'Klasörler & Sohbetler');
-        addItem(isEn ? '+ New Chat' : '+ Yeni Sohbet', '', () => createNewChat());
-        if (!isLan) {
-          addItem(isEn ? '📁+ New Folder' : '📁+ Yeni Klasör Oluştur', '', () => openCreateFolderModal(''));
-        }
-        addSep();
-        addItem(isEn ? '▾ Expand All Folders' : '▾ Tüm Klasörleri Aç', '', () => {
-          Object.keys(state.collapsedFolders).forEach((k) => { state.collapsedFolders[k] = false; });
-          renderChatList();
-        });
-        addItem(isEn ? '▸ Collapse All Folders' : '▸ Tüm Klasörleri Kapat', '', () => {
-          (state.bootstrap?.projects || []).forEach((p) => { state.collapsedFolders[p.name] = true; });
-          renderChatList();
-        });
-      } else if (archTaskRow) {
-        // 4. Right-click on a Task inside the Architecture Canvas
-        const tid = archTaskRow.dataset.archTaskId;
-        addHeader(`${isEn ? 'Task' : 'Görev'} · ${tid}`);
-        addItem(isEn ? '✎ Edit Task & Arrows' : '✎ Görevi & Bağlantıları Düzenle', '', () => openEditTaskDrawer(tid));
-        addSep();
-        addItem(isEn ? '✕ Remove Task' : '✕ Görevi Kaldır', '', () => removeDraftTask(tid), false, true);
-      } else if (archMgrCard) {
-        // 5. Right-click on Manager AI node
-        addHeader(isEn ? 'Manager AI' : 'Yönetici AI');
-        addItem(isEn ? '⚙ Configure Manager Model' : '⚙ Yönetici Modelini Ayarla', '', () => {
-          if (state.draft?.manager?.temp_id) openEditMemberDrawer(state.draft.manager.temp_id);
-          else openModelPicker('manager', archMgrCard);
-        });
-        addItem(isEn ? '+ Add Sub-Team Specialist' : '+ Alt Ekip / Uzman Ekle', '', () => addDraftMember());
-        addSep();
-        addItem(isEn ? '⚡ Quick Plan' : '⚡ Hızlı Plan Oluştur', '', () => $('btnPlanLocal')?.click());
-        addItem(isEn ? '✦ AI Plan' : '✦ Yönetici AI ile Planla', '', () => $('btnPlanAI')?.click());
-      } else if (archSpecCard) {
-        // 6. Right-click on Specialist node
-        const mid = archSpecCard.dataset.memberId;
-        const mem = state.draft?.members?.find((x) => x.temp_id === mid);
-        addHeader(mem ? `${mem.name} (${mem.role})` : (isEn ? 'Specialist' : 'Alt Ekip'));
-        addItem(isEn ? '⚙ Configure Model & Skills' : '⚙ Model, Efor & Skill Ayarla', '', () => openEditMemberDrawer(mid));
-        addItem(isEn ? '+ Add Task to Specialist' : '+ Bu Uzmana Görev Ekle', '', () => addDraftTask(mid));
-        if (mem) {
-          addItem(mem.locked ? (isEn ? '🔓 Unlock' : '🔓 Kilidi Aç') : (isEn ? '🔒 Lock' : '🔒 Kilitle'), '', () => toggleMemberLock(mid));
-        }
-        addSep();
-        addItem(isEn ? '✕ Remove from Team' : '✕ Uzmanı Ekipten Kaldır', '', () => removeDraftMember(mid), false, true);
-      } else if (archAdvCard) {
-        // 7. Right-click on Detached Advisor node
-        addHeader(isEn ? 'Independent Advisor AI' : 'Bağımsız Danışman AI');
-        addItem(isEn ? '⚙ Change Advisor Model' : '⚙ Danışman Modelini Değiştir', '', () => openModelPicker('observer', archAdvCard));
-        addItem(isEn ? '👁 Toggle Advisor Panel' : '👁 Danışman Panelini Aç/Kapat', '', () => $('btnToggleObserver')?.click());
-      } else if (archCanvasEl) {
-        // 8. Right-click on Empty Space in Architecture Canvas
-        addHeader(isEn ? 'Team & Architecture Canvas' : 'Ekip & Mimari Tuvali');
-        addItem(isEn ? '+ Add Specialist' : '+ Alt Ekip / Uzman Ekle', '', () => addDraftMember());
-        addItem(isEn ? '+ Add Task' : '+ Görev Ekle', '', () => addDraftTask());
-        addSep();
-        addItem(isEn ? '⚡ Quick Plan' : '⚡ Hızlı Plan', '', () => $('btnPlanLocal')?.click());
-        addItem(isEn ? '✦ AI Plan' : '✦ AI Planla', '', () => $('btnPlanAI')?.click());
-        addItem(isEn ? '⚙ Model Rules' : '⚙ Model Kuralları', '', openPolicyDrawer);
-        addItem(isEn ? '← Back to Chat' : '← Sohbete Dön', '', () => setOfficeSubTab('chat'));
-      } else if (chatTurnEl) {
-        // 9. Right-click on a Message Bubble in Chat
-        if (selectedText) {
-          addItem(isEn ? 'Copy Selection' : 'Seçimi Kopyala', 'Ctrl+C', () => copyPlainText(selectedText));
-          addItem(isEn ? '◈ Save Selection to 2nd Brain' : '◈ Seçimi 2. Beyin\'e Kaydet', '', () => {
-            openBrainNoteModal({
-              title: (state.activeChat?.title || 'Bilgi Notu').slice(0, 80),
-              content: selectedText.slice(0, 3000),
-              para: 'areas',
-              scope: 'global',
-            });
-          });
-          addItem(isEn ? '👁 Ask Advisor' : '👁 Danışman\'a Sor', '', () => {
-            $('observerPane').classList.remove('hidden');
-            $('btnToggleObserver')?.classList.add('active');
-            $('observerInput').value = `Şu bölümü kısaca değerlendir:\n\n${selectedText.slice(0, 1500)}`;
-            $('observerInput').focus();
-          });
-          addSep();
-        }
-        if (linkEl) {
-          const href = linkEl.getAttribute('href') || '';
-          if (/^https?:\/\//i.test(href)) {
-            addItem(isEn ? 'Open Link' : 'Bağlantıyı Aç', '', () => window.open(href, '_blank', 'noopener,noreferrer'));
-            addItem(isEn ? 'Copy Link' : 'Bağlantıyı Kopyala', '', () => copyPlainText(href));
-            addSep();
-          }
-        }
-        const copyBtn = chatTurnEl.querySelector('.copy-out-btn, [data-mact="copy"]');
-        const distillBtn = chatTurnEl.querySelector('[data-mact="distill"]');
-        const pinBtn = chatTurnEl.querySelector('[data-mact="pin"]');
-        const retryBtn = chatTurnEl.querySelector('[data-mact="retry"]');
-        const forkBtn = chatTurnEl.querySelector('[data-mact="fork"]');
-        addItem(isEn ? '📋 Copy Message' : '📋 Mesajı Kopyala', '', () => {
-          if (copyBtn) copyBtn.click();
-          else copyPlainText(chatTurnEl.innerText || '');
-        });
-        if (distillBtn) addItem(isEn ? '◈ Distill to 2nd Brain' : '◈ 2. Beyin\'e Damıt', '', () => distillBtn.click());
-        if (pinBtn) addItem(isEn ? '📌 Pin to Memory' : '📌 Hafızaya Sabitle', '', () => pinBtn.click());
-        if (retryBtn || forkBtn) {
-          addSep();
-          if (retryBtn) addItem(isEn ? '↻ Regenerate Reply' : '↻ Yanıtı Tekrarla', '', () => retryBtn.click());
-          if (forkBtn) addItem(isEn ? '⑂ Fork Branch Here' : '⑂ Buradan Dal Aç', '', () => forkBtn.click());
-        }
-      } else if (chatStageEl) {
-        // 10. Right-click on Empty Chat Workspace Area
-        addHeader(isEn ? 'Chat Workspace' : 'Sohbet Alanı');
-        addItem(isEn ? '+ New Chat' : '+ Yeni Sohbet', '', () => createNewChat());
-        addItem(isEn ? '🧩 Open Team & Architecture' : '🧩 Ekip & Mimari Ekranını Aç', '', () => setOfficeSubTab('team'));
-        addItem(isEn ? '⚖ Compare Models' : '⚖ Modelleri Karşılaştır', '', () => openCompareModal($('goalInput')?.value || ''));
-        if (state.activeChatId) {
-          addItem(isEn ? '⬇ Export Chat (.md)' : '⬇ Sohbeti Dışa Aktar (.md)', '', () => $('btnExportActiveChat')?.click());
-        }
-        addSep();
-        addItem(isEn ? '👁 Toggle Advisor Panel' : '👁 Danışman Panelini Aç/Kapat', '', () => $('btnToggleObserver')?.click());
-        addItem(isEn ? '🔍 Search / Commands' : '🔍 Evrensel Arama', 'Ctrl+K', () => $('btnCmdPalette')?.click());
-      } else if (topbarHit) {
-        // 11. Right-click on Topbar
-        addHeader('PolyOffice');
-        addItem(isEn ? '🔍 Search / Commands' : '🔍 Evrensel Arama', 'Ctrl+K', () => $('btnCmdPalette')?.click());
-        addItem(isEn ? '🌗 Cycle Theme' : '🌗 Tema Değiştir', '', () => $('btnThemeCycle')?.click());
-        addItem(isEn ? '📱 Phone / Remote Access' : '📱 Telefon / Ev Dışı Erişim', '', () => openRemoteAccessModal());
-        if (state.windowFrameless) {
-          addSep();
-          addItem(isEn ? 'Minimize' : 'Küçült', '', () => $('btnWinMin')?.click());
-          addItem(state.windowMaximized ? (isEn ? 'Restore Window' : 'Pencereyi Küçült') : (isEn ? 'Maximize' : 'Ekranı Kapla'), '', () => $('btnWinMax')?.click());
-        }
-      } else {
-        // 12. View-specific contextual menu for Brain, Files, Skills, Providers, Live, Analytics
-        if (selectedText) {
-          addItem(isEn ? 'Copy Selection' : 'Seçimi Kopyala', 'Ctrl+C', () => copyPlainText(selectedText));
-          addSep();
-        }
-        if (state.view === 'brain') {
-          addHeader(isEn ? '2nd Brain Vault' : '2. Beyin Kasası');
-          addItem(isEn ? '+ New Note' : '+ Yeni Bilgi Notu', '', () => $('btnNewBrainNote')?.click());
-          addItem(isEn ? '↻ Refresh Vault' : '↻ Kasayı Yenile', '', () => loadBrain());
-        } else if (state.view === 'files') {
-          addHeader(isEn ? 'Project Files' : 'Proje Dosyaları');
-          addItem(isEn ? '+ New File' : '+ Yeni Dosya', '', () => $('btnNewFile')?.click());
-          addItem(isEn ? '↻ Refresh Files' : '↻ Dosyaları Yenile', '', () => loadFiles());
-        } else if (state.view === 'skills') {
-          addHeader(isEn ? 'Skill Center' : 'Skill Merkezi');
-          addItem(isEn ? '+ New Skill' : '+ Yeni Skill Oluştur', '', () => openNewSkillModal());
-        } else if (state.view === 'providers') {
-          addHeader(isEn ? 'Models & Accounts' : 'Modeller & Hesaplar');
-          addItem(isEn ? '⚙ Model & Effort Rules' : '⚙ Model & Efor Kuralları', '', openPolicyDrawer);
-          addItem(isEn ? '↻ Refresh Models' : '↻ Modelleri Yenile', '', () => $('btnRefreshModels')?.click());
-        } else {
-          addHeader('PolyOffice');
-          addItem(isEn ? '🔍 Search / Commands' : '🔍 Evrensel Arama', 'Ctrl+K', () => $('btnCmdPalette')?.click());
-          addItem(isEn ? '+ New Chat' : '+ Yeni Sohbet', '', () => createNewChat());
-          addItem(isEn ? '⚙ Model Rules' : '⚙ Model Kuralları', '', openPolicyDrawer);
-        }
-      }
-
-      // Remove trailing separator if any
-      while (items.length && items[items.length - 1].type === 'sep') items.pop();
-
-      menu.innerHTML = items
-        .map((it, idx) =>
-          it.type === 'sep'
-            ? '<div class="ctx-sep"></div>'
-            : it.type === 'header'
-              ? `<div class="ctx-header">${esc(it.label)}</div>`
-              : `<button type="button" class="ctx-item ${it.danger ? 'is-danger' : ''}" data-ctx-idx="${idx}" ${it.disabled ? 'disabled' : ''}>
-                   <span class="ctx-item-label">${esc(it.label)}</span>
-                   ${it.kbd ? `<span class="ctx-kbd">${esc(it.kbd)}</span>` : ''}
-                 </button>`
-        )
-        .join('');
-
-      menu.querySelectorAll('.ctx-item').forEach((btn) => {
-        btn.onclick = (ev) => {
-          ev.stopPropagation();
-          const item = items[Number(btn.dataset.ctxIdx)];
-          closeContextMenu();
-          if (item && !item.disabled && item.action) item.action();
-        };
-      });
-
-      menu.classList.remove('hidden');
-      const rect = menu.getBoundingClientRect();
-      const x = Math.min(e.clientX, window.innerWidth - rect.width - 10);
-      const y = Math.min(e.clientY, window.innerHeight - rect.height - 10);
-      menu.style.left = `${Math.max(8, x)}px`;
-      menu.style.top = `${Math.max(8, y)}px`;
-    });
+    const m = ctxMenuMod();
+    if (m) m.setupContextMenu();
   }
 
   function syncRemoteAccessPill() {

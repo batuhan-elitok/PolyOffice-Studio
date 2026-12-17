@@ -548,6 +548,47 @@ class MemoryStore:
             )
             return cur.rowcount > 0
 
+    def move_chat(self, chat_id: str, to_project: str, *, from_project: str | None = None) -> dict:
+        """Atomically move a chat thread and all of its messages into another project folder."""
+        dst = _clean_project(to_project)
+        existing = self.get_chat(chat_id, project=from_project)
+        cid = existing["id"]
+        src = existing["project"]
+        if src == dst:
+            return existing
+        now = int(time.time())
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE chat_thread SET project=?, updated_at=? WHERE id=? AND project=?",
+                (dst, now, cid, src),
+            )
+            conn.execute(
+                "UPDATE chat_message SET project=? WHERE chat_id=?",
+                (dst, cid),
+            )
+        return self.get_chat(cid, project=dst)
+
+    def rename_project(self, old_name: str, new_name: str) -> dict:
+        """Update all chats, messages, and project memories when a folder is renamed."""
+        src = _clean_project(old_name)
+        dst = _clean_project(new_name)
+        if src == dst:
+            return {"chats": 0, "messages": 0, "memories": 0}
+        with self._tx() as conn:
+            c1 = conn.execute("UPDATE chat_thread SET project=? WHERE project=?", (dst, src)).rowcount
+            c2 = conn.execute("UPDATE chat_message SET project=? WHERE project=?", (dst, src)).rowcount
+            c3 = conn.execute("UPDATE project_memory SET project=? WHERE project=?", (dst, src)).rowcount
+        return {"chats": int(c1), "messages": int(c2), "memories": int(c3)}
+
+    def delete_project(self, project: str) -> dict:
+        """Delete all chat threads, messages, and project memories belonging to a removed folder."""
+        proj = _clean_project(project)
+        with self._tx() as conn:
+            c1 = conn.execute("DELETE FROM chat_message WHERE project=?", (proj,)).rowcount
+            c2 = conn.execute("DELETE FROM chat_thread WHERE project=?", (proj,)).rowcount
+            c3 = conn.execute("DELETE FROM project_memory WHERE project=?", (proj,)).rowcount
+        return {"messages": int(c1), "chats": int(c2), "memories": int(c3)}
+
     def fork_chat(
         self,
         chat_id: str,

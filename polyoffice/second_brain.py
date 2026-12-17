@@ -2299,6 +2299,28 @@ class SecondBrain:
         self._refresh_roadmap_file_quiet()
         return True
 
+    def rename_project(self, old_name: str, new_name: str) -> int:
+        """Migrate all project-scoped 2nd Brain notes (both SQLite and Obsidian MD frontmatter)."""
+        src = str(old_name or "").strip()
+        dst = str(new_name or "").strip()
+        if not src or not dst or src == dst:
+            return 0
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT id FROM brain_note WHERE project = ?",
+                (src,),
+            ).fetchall()
+        moved = 0
+        for r in rows:
+            try:
+                self.update_note(str(r["id"]), project=dst)
+                moved += 1
+            except Exception:
+                continue
+        if moved:
+            self._refresh_roadmap_file_quiet()
+        return moved
+
     def list_notes(
         self,
         *,

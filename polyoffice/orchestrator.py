@@ -40,6 +40,7 @@ from .providers.base import (
     TurnResult,
 )
 from .providers.registry import ProviderRegistry
+from .team_handoff import build_compact_upstream_handoffs
 
 MAX_TEAM_AGENTS = 12
 MAX_DAG_TASKS = 16
@@ -382,6 +383,15 @@ class MultiAgentOrchestrator:
     def close(self):
         with self._db_lock:
             self.db.close()
+
+    def rename_project(self, old_name: str, new_name: str) -> int:
+        old_clean = str(old_name or "").strip()
+        new_clean = str(new_name or "").strip()
+        if not old_clean or not new_clean or old_clean == new_clean:
+            return 0
+        with self.tx():
+            cur = self.db.execute("UPDATE dag_job SET project=? WHERE project=?", (new_clean, old_clean))
+            return int(cur.rowcount)
 
     @contextmanager
     def tx(self):
@@ -761,7 +771,15 @@ class MultiAgentOrchestrator:
             prev_round = int(node["round"]) - 1
             own_prev_id = base_id if prev_round == 0 else f"{base_id}__r{prev_round}"
 
-        upstream = []
+        try:
+            job_tcfg = json.loads(job.get("tool_config") or "{}")
+            if not isinstance(job_tcfg, dict):
+                job_tcfg = {}
+        except Exception:
+            job_tcfg = {}
+        handoff_token_mode = str(job_tcfg.get("token_mode") or "default").strip().lower()
+
+        raw_upstream_nodes = []
         for n in all_nodes:
             if n["state"] != "completed" or n["kind"] == "plan":
                 continue
@@ -771,23 +789,14 @@ class MultiAgentOrchestrator:
                 include = int(n["round"] or 0) == latest_round_by_base.get(base_id, -1)
             elif n["node_id"] in deps or (own_prev_id and n["node_id"] == own_prev_id):
                 include = True
-            if not include:
-                continue
+            if include:
+                raw_upstream_nodes.append(n)
 
-            ans = n["answer"] or ""
-            enc = ans.encode("utf-8")
-            cap = MAX_QA_HANDOFF_BYTES if n["kind"] == "qa" else (3_200 if n["node_id"] == own_prev_id else MAX_HANDOFF_BYTES)
-            upstream.append(
-                {
-                    "node_id": n["node_id"],
-                    "round": n["round"],
-                    "agent_id": n["agent_id"],
-                    "kind": n["kind"],
-                    "verdict": n["verdict"],
-                    "answer": enc[:cap].decode("utf-8", "ignore"),
-                    "truncated": len(enc) > cap,
-                }
-            )
+        upstream, handoff_stats = build_compact_upstream_handoffs(
+            raw_upstream_nodes,
+            token_mode=handoff_token_mode,
+            own_prev_id=own_prev_id,
+        )
 
         # Required Skills are NEVER silently omitted (preserves v0.9.9.19.1 guarantee).
         packet: dict = {
@@ -799,6 +808,12 @@ class MultiAgentOrchestrator:
             "upstream": upstream,
             "upstream_omitted": 0,
         }
+        if handoff_stats.get("saved_chars", 0) > 0:
+            packet["handoff_compression"] = {
+                "saved_chars": handoff_stats["saved_chars"],
+                "saved_pct": handoff_stats["saved_pct"],
+                "mode": handoff_stats["token_mode"],
+            }
         if job["reference"]:
             ref_txt = str(job["reference"])
             if node["kind"] == "worker" and int(node["round"] or 0) > 0:

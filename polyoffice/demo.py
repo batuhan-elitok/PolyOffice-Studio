@@ -210,6 +210,59 @@ class DemoOffice:
             self.audit('project.create', name)
         return name
 
+    def rename_project(self, old_name, new_name):
+        old_clean = label(old_name)
+        new_clean = label(new_name)
+        if old_clean == new_clean:
+            return new_clean
+        with self.office.transaction():
+            row = self.db.execute('SELECT autonomy FROM demo_project WHERE name=?', (old_clean,)).fetchone()
+            if not row:
+                raise LookupError('Proje bulunamadı.')
+            if self.db.execute('SELECT 1 FROM demo_project WHERE name=?', (new_clean,)).fetchone():
+                raise ValueError('Bu isimde bir klasör zaten mevcut.')
+            self.db.execute('INSERT INTO demo_project VALUES(?,?)', (new_clean, int(row['autonomy'])))
+            self.db.execute('UPDATE demo_department SET project=? WHERE project=?', (new_clean, old_clean))
+            self.db.execute('UPDATE demo_project_skill SET project=? WHERE project=?', (new_clean, old_clean))
+            self.db.execute('UPDATE demo_manager_applied SET project=? WHERE project=?', (new_clean, old_clean))
+            self.db.execute('UPDATE agent_profile SET project=? WHERE project=?', (new_clean, old_clean))
+            self.db.execute('UPDATE chat_session SET project=? WHERE project=?', (new_clean, old_clean))
+            self.db.execute('DELETE FROM demo_project WHERE name=?', (old_clean,))
+            self.audit('project.rename', f'{old_clean} -> {new_clean}')
+        return new_clean
+
+    def delete_project(self, name):
+        clean = label(name)
+        with self.office.transaction():
+            if not self.db.execute('SELECT 1 FROM demo_project WHERE name=?', (clean,)).fetchone():
+                raise LookupError('Proje bulunamadı.')
+            sess_ids = [r[0] for r in self.db.execute('SELECT id FROM chat_session WHERE project=?', (clean,)).fetchall()]
+            agent_ids = [r[0] for r in self.db.execute('SELECT id FROM agent_profile WHERE project=?', (clean,)).fetchall()]
+            for sid in sess_ids:
+                turn_ids = [r[0] for r in self.db.execute('SELECT id FROM chat_turn WHERE session=?', (sid,)).fetchall()]
+                for tid in turn_ids:
+                    self.db.execute('DELETE FROM demo_dependency WHERE turn=? OR prerequisite=?', (tid, tid))
+                    self.db.execute('DELETE FROM demo_snapshot WHERE turn=?', (tid,))
+                    self.db.execute('DELETE FROM demo_dispatch_context WHERE turn=?', (tid,))
+                    self.db.execute('DELETE FROM demo_receipt WHERE operation=?', (tid,))
+                    for tbl in ('demo_mission_evidence', 'demo_mission_permit', 'demo_mission_step'):
+                        try:
+                            self.db.execute(f'DELETE FROM {tbl} WHERE turn=?', (tid,))
+                        except sqlite3.OperationalError:
+                            pass
+                self.db.execute('DELETE FROM chat_turn WHERE session=?', (sid,))
+            for aid in agent_ids:
+                self.db.execute('DELETE FROM demo_assignment WHERE agent=?', (aid,))
+                self.db.execute('DELETE FROM demo_employee WHERE id=?', (aid,))
+            self.db.execute('DELETE FROM chat_session WHERE project=?', (clean,))
+            self.db.execute('DELETE FROM agent_profile WHERE project=?', (clean,))
+            self.db.execute('DELETE FROM demo_project_skill WHERE project=?', (clean,))
+            self.db.execute('DELETE FROM demo_manager_applied WHERE project=?', (clean,))
+            self.db.execute('DELETE FROM demo_department WHERE project=?', (clean,))
+            self.db.execute('DELETE FROM demo_project WHERE name=?', (clean,))
+            self.audit('project.delete', clean)
+        return True
+
     def set_autonomy(self, project, value):
         if type(value) is not int or not 0 <= value <= 5:
             raise ValueError('İnisiyatif 0–5 olmalı.')

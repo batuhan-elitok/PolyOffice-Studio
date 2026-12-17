@@ -419,3 +419,140 @@ class DesktopWindowController:
                 user32.PostMessageW(self.hwnd, _WM_CLOSE, 0, 0)
                 return {"ok": True, "closing": True, "frameless": True, "maximized": self.maximized}
             raise ValueError(f"Geçersiz pencere işlemi: {act}")
+
+
+# ---- Native Microsoft Edge WebView2 Runtime Detection & Optional pywebview Shell ----
+
+def detect_webview2_runtime() -> dict:
+    """Detect whether Windows Edge WebView2 Runtime and optional `pywebview` shell are available."""
+    runtime_version = ""
+    runtime_installed = False
+    if os.name == "nt":
+        roots = (
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft" / "EdgeWebView" / "Application",
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Microsoft" / "EdgeWebView" / "Application",
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "EdgeWebView" / "Application",
+        )
+        ver_re = re.compile(r"^\d+\.\d+\.\d+\.\d+$")
+        for base in roots:
+            try:
+                if not base.is_dir():
+                    continue
+                versions = sorted(
+                    [p.name for p in base.iterdir() if p.is_dir() and ver_re.match(p.name)],
+                    key=lambda s: tuple(int(x) for x in s.split(".")),
+                    reverse=True,
+                )
+                if versions:
+                    runtime_installed = True
+                    runtime_version = versions[0]
+                    break
+            except OSError:
+                continue
+
+    pywebview_installed = False
+    try:
+        import importlib.util
+
+        pywebview_installed = importlib.util.find_spec("webview") is not None
+    except Exception:
+        pywebview_installed = False
+
+    return {
+        "runtime_installed": runtime_installed,
+        "runtime_version": runtime_version,
+        "pywebview_installed": pywebview_installed,
+        "native_ready": bool(runtime_installed and pywebview_installed),
+        "mode": "webview2" if (runtime_installed and pywebview_installed) else "chromium_app",
+    }
+
+
+class PyWebViewWindowBridge:
+    """JS-accessible native window bridge exposed as `window.pywebview.api` inside WebView2."""
+
+    def __init__(self) -> None:
+        self._window = None
+        self._maximized = True
+
+    def bind(self, window) -> None:
+        self._window = window
+
+    def status(self) -> dict:
+        return {"ok": True, "frameless": True, "maximized": bool(self._maximized), "shell": "webview2"}
+
+    def minimize(self) -> dict:
+        if self._window is not None:
+            self._window.minimize()
+        return self.status()
+
+    def toggle_maximize(self) -> dict:
+        if self._window is not None:
+            if self._maximized:
+                self._window.restore()
+                self._maximized = False
+            else:
+                self._window.maximize()
+                self._maximized = True
+        return self.status()
+
+    def move_by(self, dx: int = 0, dy: int = 0) -> dict:
+        if self._window is not None:
+            if self._maximized:
+                self._window.restore()
+                self._maximized = False
+            try:
+                self._window.move(int(self._window.x) + int(dx), int(self._window.y) + int(dy))
+            except Exception:
+                pass
+        return self.status()
+
+    def close(self) -> dict:
+        if self._window is not None:
+            self._window.destroy()
+        return {"ok": True, "closing": True, "frameless": True, "shell": "webview2"}
+
+
+def launch_native_webview2(
+    url: str,
+    title: str = "PolyOffice Studio — Çoklu AI Ofis",
+    *,
+    data_dir: Path | None = None,
+    on_closed: Callable[[], None] | None = None,
+) -> bool:
+    """Run a true native Windows Edge WebView2 frameless window via optional `pywebview`.
+
+    Returns `True` if the native WebView2 loop ran to completion, or `False` if WebView2 /
+    `pywebview` is unavailable so the caller seamlessly falls back to Chromium `--app`.
+    """
+    info = detect_webview2_runtime()
+    if not info["native_ready"]:
+        return False
+    try:
+        import webview  # type: ignore
+    except Exception:
+        return False
+
+    bridge = PyWebViewWindowBridge()
+    storage_dir = str((data_dir / "webview2-profile") if data_dir is not None else "")
+    window = webview.create_window(
+        title,
+        url=url,
+        frameless=True,
+        easy_drag=False,
+        maximized=True,
+        min_size=(960, 620),
+        background_color="#06080d",
+        js_api=bridge,
+    )
+    bridge.bind(window)
+    if on_closed is not None:
+        try:
+            window.events.closed += on_closed
+        except Exception:
+            pass
+    start_kwargs: dict = {"gui": "edgechromium", "private_mode": False}
+    if storage_dir:
+        Path(storage_dir).mkdir(parents=True, exist_ok=True)
+        start_kwargs["storage_path"] = storage_dir
+    webview.start(**start_kwargs)
+    return True

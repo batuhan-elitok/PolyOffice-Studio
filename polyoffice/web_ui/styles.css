@@ -8707,6 +8707,65 @@ html[data-theme="light"] .arch-insp-task-card {
   border-color: rgba(15, 23, 42, 0.1);
 }
 
+/* ===================================================================== */
+/* v2.32.0: Drag-and-Drop (Sidebar Tree & Arch Canvas) + Smooth Auto-Grow */
+/* ===================================================================== */
+.sb-chat-row[draggable="true"] {
+  cursor: grab;
+}
+.sb-chat-row.is-dragging,
+.sb-folder-row.is-dragging {
+  opacity: 0.45;
+  transform: scale(0.98);
+}
+.sb-folder-row.is-drop-target {
+  background: rgba(56, 189, 248, 0.16) !important;
+  outline: 1.5px dashed rgba(56, 189, 248, 0.72);
+  outline-offset: -2px;
+  border-radius: 7px;
+}
+.sb-root-dropzone {
+  margin: 4px 6px 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1.5px dashed rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.08);
+  color: #7dd3fc;
+  font-size: 11px;
+  font-weight: 600;
+  text-align: center;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.sb-root-dropzone.is-drop-target {
+  background: rgba(56, 189, 248, 0.2);
+  border-color: #38bdf8;
+}
+
+.arch-compact-card[draggable="true"] {
+  cursor: grab;
+}
+.arch-compact-card.is-drag-source {
+  opacity: 0.55;
+  outline: 1.5px dashed rgba(148, 163, 184, 0.65);
+}
+.arch-compact-card.is-drag-over {
+  border-color: #38bdf8 !important;
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35), 0 0 20px rgba(56, 189, 248, 0.25) !important;
+  transform: translateY(-1px);
+}
+
+#goalInput {
+  min-height: 44px;
+  max-height: 172px;
+  transition: height 95ms ease;
+}
+#observerInput {
+  min-height: 38px;
+  max-height: 132px;
+  transition: height 95ms ease;
+}
+
+
 
 
 

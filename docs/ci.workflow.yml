@@ -28,15 +28,16 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Check Frontend JS Syntax
+      - name: Check All Frontend JS Syntax
         shell: pwsh
         run: |
-          node --check polyoffice/web_ui/i18n.js
-          node --check polyoffice/web_ui/markdown.js
-          node --check polyoffice/web_ui/palette.js
-          node --check polyoffice/web_ui/annotator.js
-          node --check polyoffice/web_ui/async_ops.js
-          node --check polyoffice/web_ui/app.js
+          $jsFiles = Get-ChildItem -Path polyoffice/web_ui -Filter "*.js" | Sort-Object Name
+          if (-not $jsFiles) { throw "No JS files found in polyoffice/web_ui!" }
+          foreach ($f in $jsFiles) {
+            Write-Host "Checking $($f.Name)..."
+            node --check $f.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Compile-check all Python modules
         shell: pwsh
@@ -79,7 +80,6 @@ jobs:
                       boot = json.loads(r.read().decode('utf-8'))
                   proj = boot['active_project']
                   cid = boot['chats'][0]['id']
-                  # Load bundled offline Skills from samples/skills inside the portable package
                   req_sk = Request(
                       srv.base_url + '/api/skills/load-samples',
                       data=json.dumps({'project': proj}).encode('utf-8'),
@@ -89,7 +89,6 @@ jobs:
                   with urlopen(req_sk, timeout=10) as rsk:
                       sk_res = json.loads(rsk.read().decode('utf-8'))
                   assert sk_res['approved_count'] >= 20, f'Expected bundled skills, got {sk_res["approved_count"]}'
-                  # Send a Mock direct chat message and verify assistant reply is persisted
                   req_send = Request(
                       f'{srv.base_url}/api/chats/{cid}/send',
                       data=json.dumps({'project': proj, 'content': 'CI Smoke Mock Test', 'account_id': 'mock-local', 'model': 'mock-pro'}).encode('utf-8'),
@@ -107,20 +106,20 @@ jobs:
                           break
                       time.sleep(0.1)
                   assert replied, 'Mock reply not received in portable package smoke test'
-                  # Export backup ZIP and restore cleanly into restored_dir
                   zbytes, _ = srv.backend.export_safe_profile_zip()
                   res = restore_safe_profile_zip(zbytes, restored_dir)
                   assert res['ok'] and res['files_restored'] >= 2
               finally:
                   srv.stop()
-              # Boot from restored profile and confirm chat & skills survived intact
               srv2 = StudioServer(restored_dir, port=0, enabled=False)
               try:
                   boot2 = srv2.backend.bootstrap()
                   assert len(boot2['approved_skills']) >= 20
-                  ch2 = srv2.backend.get_chat(cid, proj)
-                  assert any('CI Smoke Mock Test' in m['content'] for m in ch2['messages'])
-                  print('PORTABLE SMOKE + RESTORE OK:', res['files_restored'], 'files,', len(boot2['approved_skills']), 'skills')
+                  assert any(
+                      m['role'] == 'assistant'
+                      for m in srv2.backend.get_chat(cid, proj)['messages']
+                  )
               finally:
                   srv2.stop()
+          print('PORTABLE ZIP SMOKE + RESTORE OK')
           "@

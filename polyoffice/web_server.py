@@ -72,14 +72,23 @@ from .data_guard import reject_credentials
 from .demo import DemoOffice, TITLES
 from .desktop_launcher import (
     DesktopWindowController,
+    PyWebViewWindowBridge,
     _TOKEN_SCRUB_RE,
     _find_chromium_app_browser,
     _report_startup_error,
     _scrub_startup_secret,
     _suppress_edge_compose_prefs,
+    detect_webview2_runtime,
     launch_desktop_window,
+    launch_native_webview2,
 )
 from .dispatch_context import MAX_SKILL_BYTES, digest as skill_digest
+from .folder_tree import (
+    load_folder_parents as _ft_load_folder_parents,
+    remove_folder_from_hierarchy as _ft_remove_folder_from_hierarchy,
+    rename_folder_in_hierarchy as _ft_rename_folder_in_hierarchy,
+    set_folder_parent as _ft_set_folder_parent,
+)
 from .mcp_client import MCP_PRESETS, MCPRegistry
 from .memory_store import (
     MAX_CHAT_SKILLS,
@@ -515,73 +524,119 @@ class StudioBackend:
         """Return `{child_folder: parent_folder}` mapping for nested Codex-style folders."""
         if known_projects is None:
             known_projects = {p["name"] for p in self.office_actor.call(lambda o: o.projects())}
-        if not self.folder_hierarchy_path.is_file():
-            return {}
-        try:
-            raw = json.loads(self.folder_hierarchy_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
-        if not isinstance(raw, dict):
-            return {}
-        cleaned: dict[str, str] = {}
-        for k, v in raw.items():
-            child = str(k or "").strip()
-            parent = str(v or "").strip()
-            if (
-                not child
-                or not parent
-                or child == parent
-                or child == GLOBAL_PROJECT_NAME
-                or child not in known_projects
-                or parent not in known_projects
-            ):
-                continue
-            cleaned[child] = parent
-        # Break any malformed cycles defensively
-        safe: dict[str, str] = {}
-        for child, parent in cleaned.items():
-            seen = {child}
-            cur = parent
-            cyclic = False
-            while cur:
-                if cur in seen:
-                    cyclic = True
-                    break
-                seen.add(cur)
-                cur = cleaned.get(cur, "")
-            if not cyclic:
-                safe[child] = parent
-        return safe
+        return _ft_load_folder_parents(
+            self.folder_hierarchy_path,
+            known_projects,
+            global_name=GLOBAL_PROJECT_NAME,
+        )
 
     def set_folder_parent(self, child: str, parent: str | None) -> dict[str, str]:
         """Nest `child` folder under `parent` (or move to root if `parent` is empty), preventing cycles."""
-        child_clean = str(child or "").strip()
-        parent_clean = str(parent or "").strip()
         known = {p["name"] for p in self.office_actor.call(lambda o: o.projects())}
-        if not child_clean or child_clean not in known:
-            raise ValueError("Klasör bulunamadı.")
-        if child_clean == GLOBAL_PROJECT_NAME:
-            raise ValueError("Global klasörü başka bir klasörün altına taşınamaz.")
         with self._lock:
-            cur_map = self.load_folder_parents(known)
-            if not parent_clean:
-                cur_map.pop(child_clean, None)
-            else:
-                if parent_clean not in known:
-                    raise ValueError("Üst klasör bulunamadı.")
-                if parent_clean == child_clean:
-                    raise ValueError("Bir klasör kendi içine taşınamaz.")
-                # Cycle check
-                walk = parent_clean
-                while walk:
-                    if walk == child_clean:
-                        raise ValueError("Döngüsel klasör ilişkisi oluşturulamaz.")
-                    walk = cur_map.get(walk, "")
-                cur_map[child_clean] = parent_clean
-            tmp_h = self.folder_hierarchy_path.with_suffix(".json.tmp")
-            tmp_h.write_text(json.dumps(cur_map, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp_h, self.folder_hierarchy_path)
-            return dict(cur_map)
+            return _ft_set_folder_parent(
+                self.folder_hierarchy_path,
+                known,
+                child,
+                parent,
+                global_name=GLOBAL_PROJECT_NAME,
+            )
+
+    def rename_project_folder(self, old_name: str, new_name: str) -> dict:
+        """Atomically rename a non-Global project folder across all local stores & hierarchy."""
+        src = str(old_name or "").strip()
+        dst = str(new_name or "").strip()
+        if not src or not dst:
+            raise ValueError("Eski ve yeni klasör adı gerekli.")
+        if src == GLOBAL_PROJECT_NAME or dst == GLOBAL_PROJECT_NAME:
+            raise ValueError("Global klasörü yeniden adlandırılamaz.")
+        if src == dst:
+            projects_now = self.office_actor.call(lambda o: o.projects())
+            return {
+                "ok": True,
+                "old_name": src,
+                "new_name": dst,
+                "projects": projects_now,
+                "project_parents": self.load_folder_parents({p["name"] for p in projects_now}),
+                "project_links": self.workspace.list_links(),
+                "project_chats": self.all_project_chats(projects_now, active_project=dst),
+            }
+        with self._lock:
+            self.office_actor.call(lambda o: o.rename_project(src, dst))
+            self.memory.rename_project(src, dst)
+            self.orchestrator.rename_project(src, dst)
+            self.workspace.rename_project_storage(src, dst)
+            self.brain.rename_project(src, dst)
+            projects_now = self.office_actor.call(lambda o: o.projects())
+            parents_now = _ft_rename_folder_in_hierarchy(
+                self.folder_hierarchy_path,
+                src,
+                dst,
+                {p["name"] for p in projects_now},
+                global_name=GLOBAL_PROJECT_NAME,
+            )
+            payload = {
+                "ok": True,
+                "old_name": src,
+                "new_name": dst,
+                "projects": projects_now,
+                "project_parents": parents_now,
+                "project_links": self.workspace.list_links(),
+                "project_chats": self.all_project_chats(projects_now, active_project=dst),
+            }
+        self.sse.publish("chats_updated", {"project": dst, "renamed_from": src})
+        return payload
+
+    def delete_project_folder(self, name: str) -> dict:
+        """Delete a non-Global project folder cleanly while preserving Global 2nd Brain & external PC files."""
+        target = str(name or "").strip()
+        if not target:
+            raise ValueError("Silinecek klasör adı gerekli.")
+        if target == GLOBAL_PROJECT_NAME:
+            raise ValueError("Global klasörü silinemez.")
+        with self._lock:
+            self.office_actor.call(lambda o: o.delete_project(target))
+            self.memory.delete_project(target)
+            self.workspace.delete_project_storage(target)
+            projects_now = self.office_actor.call(lambda o: o.projects())
+            parents_now = _ft_remove_folder_from_hierarchy(
+                self.folder_hierarchy_path,
+                target,
+                {p["name"] for p in projects_now},
+                global_name=GLOBAL_PROJECT_NAME,
+            )
+            next_active = next(
+                (p["name"] for p in projects_now if p["name"] != GLOBAL_PROJECT_NAME),
+                GLOBAL_PROJECT_NAME,
+            )
+            payload = {
+                "ok": True,
+                "deleted": target,
+                "active_project": next_active,
+                "projects": projects_now,
+                "project_parents": parents_now,
+                "project_links": self.workspace.list_links(),
+                "project_chats": self.all_project_chats(projects_now, active_project=next_active),
+            }
+        self.sse.publish("chats_updated", {"project": next_active, "deleted_project": target})
+        return payload
+
+    def move_chat_to_project(self, chat_id: str, to_project: str, *, from_project: str | None = None) -> dict:
+        """Move a chat thread and its messages into another existing project folder."""
+        dst = str(to_project or "").strip()
+        if not dst:
+            raise ValueError("Hedef klasör gerekli.")
+        known = {p["name"] for p in self.office_actor.call(lambda o: o.projects())}
+        if dst not in known:
+            raise LookupError("Hedef klasör bulunamadı.")
+        moved = self.memory.move_chat(chat_id, dst, from_project=from_project)
+        projects_now = self.office_actor.call(lambda o: o.projects())
+        self.sse.publish("chats_updated", {"project": dst, "chat_id": moved["id"], "moved": True})
+        return {
+            "ok": True,
+            "chat": moved,
+            "project_chats": self.all_project_chats(projects_now, active_project=dst),
+        }
 
     @staticmethod
     def _ensure_global_project(office: DemoOffice) -> None:
@@ -1650,11 +1705,14 @@ class StudioBackend:
             "global_project": GLOBAL_PROJECT_NAME,
             "project_chats": project_chats,
             "project_parents": self.load_folder_parents({p["name"] for p in projects}),
-            "window": (
-                self.window_controller.status()
-                if self.window_controller is not None
-                else {"frameless": False, "maximized": False}
-            ),
+            "window": {
+                **(
+                    self.window_controller.status()
+                    if self.window_controller is not None
+                    else {"frameless": False, "maximized": False}
+                ),
+                "webview2": detect_webview2_runtime(),
+            },
             "project_links": self.workspace.list_links(),
             "active_project_folder": str(self.workspace.linked_path(active) or "") if active else "",
             "pending_restore_review": self.get_pending_restore_review(),
@@ -5241,6 +5299,7 @@ class StudioBackend:
                 if team_tok["team_max_revisions"] is not None
                 else draft.max_revisions
             )
+            team_tool_cfg["token_mode"] = str(team_tok["mode"] or "default")
             job_id = self.orchestrator.create_job(
                 project,
                 draft.goal,
@@ -7710,6 +7769,23 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                     self._send_json({"ok": True, "project_parents": parents_now})
                     return
 
+                if path == "/api/projects/rename":
+                    if lan_mode:
+                        self._send_error_json("Klasör yeniden adlandırma yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    old_p = str(body.get("old_name") or body.get("project") or "").strip()
+                    new_p = str(body.get("new_name") or body.get("name") or "").strip()
+                    self._send_json(backend.rename_project_folder(old_p, new_p))
+                    return
+
+                if path == "/api/projects/delete":
+                    if lan_mode:
+                        self._send_error_json("Klasör silme yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    del_p = str(body.get("name") or body.get("project") or "").strip()
+                    self._send_json(backend.delete_project_folder(del_p))
+                    return
+
                 if path == "/api/window/action":
                     if lan_mode:
                         self._send_error_json("Pencere kontrolleri yalnızca bilgisayar ekranında kullanılabilir.", 403)
@@ -8109,6 +8185,16 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                             self._send_error_json("Bu cihaz oturumu bu sohbete karşılaştırma sonucu ekleyemez.", 403)
                             return
                     self._send_json(backend.adopt_compare_result(cid, body))
+                    return
+
+                if path.startswith("/api/chats/") and path.endswith("/move"):
+                    cid = urllib.parse.unquote(path[len("/api/chats/") : -len("/move")])
+                    if lan_mode:
+                        self._send_error_json("Sohbet taşıma yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    dst_p = str(body.get("to_project") or body.get("project") or "").strip()
+                    src_p = str(body.get("from_project") or "").strip() or None
+                    self._send_json(backend.move_chat_to_project(cid, dst_p, from_project=src_p))
                     return
 
                 if path.startswith("/api/chats/") and path.endswith("/update"):
@@ -8633,17 +8719,28 @@ def main(argv: list[str] | None = None) -> int:
         proc = None
         win_ctrl = None
         t0 = time.monotonic()
+        ran_native_wv2 = False
         if not args.no_browser:
-            proc = launch_desktop_window(server.launch_url(), base, disable_gpu=bool(args.disable_gpu))
-            if proc is not None and os.name == "nt":
-                win_ctrl = DesktopWindowController(
-                    proc,
-                    on_attached=lambda st: server.backend.sse.publish("window_state", st),
+            use_wv2 = str(os.environ.get("POLYOFFICE_USE_WEBVIEW2", "")).strip().lower() in ("1", "true", "yes", "on")
+            if use_wv2 and os.name == "nt":
+                ran_native_wv2 = launch_native_webview2(
+                    server.launch_url(),
+                    data_dir=base,
+                    on_closed=lambda: setattr(server.backend, "closed", True),
                 )
-                server.backend.window_controller = win_ctrl
-                win_ctrl.attach_async(timeout_s=12.0)
+            if not ran_native_wv2:
+                proc = launch_desktop_window(server.launch_url(), base, disable_gpu=bool(args.disable_gpu))
+                if proc is not None and os.name == "nt":
+                    win_ctrl = DesktopWindowController(
+                        proc,
+                        on_attached=lambda st: server.backend.sse.publish("window_state", st),
+                    )
+                    server.backend.window_controller = win_ctrl
+                    win_ctrl.attach_async(timeout_s=12.0)
         try:
-            if proc is not None:
+            if ran_native_wv2:
+                pass
+            elif proc is not None:
                 proc.wait()
                 if time.monotonic() - t0 < 3.0:
                     while not server.backend.closed:
