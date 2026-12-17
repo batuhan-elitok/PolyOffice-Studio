@@ -102,6 +102,7 @@ from .providers.process_guard import (
 )
 from .remote_access import RemoteAccessController, is_private_lan_host
 from .safe_cmd_tool import run_git_readonly
+from .shared_commands import command_context, validate_shortcuts
 from .second_brain import (
     BRAIN_FENCE_NOTICE,
     BrainLearnStreamFilter,
@@ -418,6 +419,9 @@ def deserialize_draft(raw: dict, fallback_project: str = "") -> PlanDraft:
     return draft
 
 
+GLOBAL_PROJECT_NAME = "Global"
+
+
 class StudioBackend:
     """Core thread-safe state and service layer behind PolyOffice Studio."""
 
@@ -501,7 +505,38 @@ class StudioBackend:
         self._oauth_login_timeout: float = 300.0
         self.model_sync_interval_sec: float = 1800.0
         self.closed = False
+        self.office_actor.call(self._ensure_global_project)
         self._load_live_model_cache()
+
+    @staticmethod
+    def _ensure_global_project(office: DemoOffice) -> None:
+        """Ensure the built-in `Global` everyday-conversations folder always exists."""
+        existing = {p["name"] for p in office.projects()}
+        if GLOBAL_PROJECT_NAME not in existing:
+            office.create_project(GLOBAL_PROJECT_NAME, 2)
+            office.seed_base(GLOBAL_PROJECT_NAME)
+
+    def all_project_chats(
+        self,
+        projects: list[dict],
+        *,
+        active_project: str = "",
+        allowed_projects: set[str] | None = None,
+        limit_per_project: int = 40,
+    ) -> dict[str, list[dict]]:
+        """Return chat lists grouped by project folder for the Codex-style sidebar tree."""
+        grouped: dict[str, list[dict]] = {}
+        for p in projects:
+            pname = str(p.get("name") or "").strip()
+            if not pname:
+                continue
+            if allowed_projects is not None and pname not in allowed_projects:
+                continue
+            if pname == active_project:
+                grouped[pname] = self._bootstrap_project_chats(pname)[:limit_per_project]
+            else:
+                grouped[pname] = self.memory.list_chats(pname)[:limit_per_project]
+        return grouped
 
     def _normalize_allowed_root_ids(self, raw_ids, *, default_snapshot: bool = True) -> list[str]:
         """Strictly validate external PC folder scope — NEVER silently broaden on invalid types.
@@ -1491,8 +1526,13 @@ class StudioBackend:
 
     def bootstrap(self, requested_project: str | None = None) -> dict:
         def _read_office(office: DemoOffice):
+            self._ensure_global_project(office)
             projects = office.projects()
-            active = requested_project if any(p["name"] == requested_project for p in projects) else (projects[0]["name"] if projects else "")
+            if any(p["name"] == requested_project for p in projects):
+                active = str(requested_project)
+            else:
+                non_global = [p["name"] for p in projects if p["name"] != GLOBAL_PROJECT_NAME]
+                active = non_global[0] if non_global else (projects[0]["name"] if projects else "")
             skills_full = approved_skills_catalog(office, project=active or None)
             skills = [
                 {
@@ -1516,13 +1556,16 @@ class StudioBackend:
             active_jobs = list(self.job_cancels.keys())
 
         policy = self.policy_store.load()
-        chats = self._bootstrap_project_chats(active) if active else []
+        project_chats = self.all_project_chats(projects, active_project=active)
+        chats = list(project_chats.get(active) or []) if active else []
         memories = self.memory.list_memories(active) if active else []
         return {
             "version": __version__,
             "enabled": self.enabled,
             "projects": projects,
             "active_project": active,
+            "global_project": GLOBAL_PROJECT_NAME,
+            "project_chats": project_chats,
             "project_links": self.workspace.list_links(),
             "active_project_folder": str(self.workspace.linked_path(active) or "") if active else "",
             "pending_restore_review": self.get_pending_restore_review(),
@@ -2139,6 +2182,7 @@ class StudioBackend:
     def plan_local(self, body: dict) -> dict:
         project = str(body.get("project") or "").strip()
         goal = str(body.get("goal") or "").strip()
+        validate_shortcuts(goal)
         if not project:
             raise ValueError("Proje belirtilmedi.")
         if not goal:
@@ -2190,6 +2234,7 @@ class StudioBackend:
     def start_ai_plan(self, body: dict) -> dict:
         project = str(body.get("project") or "").strip()
         goal = str(body.get("goal") or "").strip()
+        validate_shortcuts(goal)
         if not project or not goal:
             raise ValueError("Proje ve görev hedefi gerekli.")
         mgr_choice = body.get("manager_choice") or {}
@@ -2243,6 +2288,7 @@ class StudioBackend:
                     max_history_bytes=min(3000, tok_prof["hist_bytes"]),
                 )
         ref = self.collect_reference_context(project, include_files, include_pc_roots=include_files)
+        shortcut = command_context(goal, self.brain if use_brain else None)
         plan_id = "plan-" + str(uuid4())[:8]
         cancel_ev = threading.Event()
         with self._lock:
@@ -2314,7 +2360,7 @@ class StudioBackend:
                     manager_choice=(mgr_acc_id, mgr_model, mgr_effort),
                     model_cache=cache_copy,
                     allow_paid_api=allow_paid,
-                    reference=ref,
+                    reference=(shortcut + "\n\n" + ref) if shortcut else ref,
                     brain_context=brain_block,
                     memory_context=mem_block,
                     max_revisions=max_revisions,
@@ -2324,6 +2370,9 @@ class StudioBackend:
                     on_event=on_event,
                     cancel_event=cancel_ev,
                 )
+                # Keep command hints out of project file references. Resolve them again on execution.
+                if shortcut:
+                    draft.reference = ref
                 ser_draft = serialize_draft(draft)
                 with self._lock:
                     st = self.plan_states.get(plan_id)
@@ -2892,6 +2941,7 @@ class StudioBackend:
         """Run two AI models side-by-side in parallel on the exact same prompt & shared context."""
         proj = self._ensure_project_exists(body.get("project") or "")
         prompt = str(body.get("prompt") or "").strip()
+        validate_shortcuts(prompt)
         if not prompt:
             raise ValueError("Karşılaştırılacak soru/görev boş olamaz.")
         if len(prompt) > 24_000:
@@ -2927,6 +2977,9 @@ class StudioBackend:
             )
             if m_ctx:
                 ctx_parts.append(m_ctx)
+        shortcut = command_context(prompt, self.brain if use_brain else None)
+        if shortcut:
+            ctx_parts.append(shortcut)
         shared_ctx = "\n\n".join(ctx_parts)
         instruction = (
             "Sen PolyOffice Studio yan-yana model karşılaştırma oturumundaki bir yapay zeka asistanısın. "
@@ -3127,6 +3180,7 @@ class StudioBackend:
         proj = self._ensure_project_exists(body.get("project") or "")
         chat = self.memory.get_chat(chat_id, project=proj)
         content = str(body.get("content") or "").strip()
+        validate_shortcuts(content)
         raw_att_ids = body.get("attachments") if isinstance(body.get("attachments"), list) else []
         att_public, att_prompt_block, att_model_images = self.attachments.resolve_for_turn(raw_att_ids, project=proj)
         if not content and not att_public:
@@ -3270,6 +3324,9 @@ class StudioBackend:
             prompt_parts.append(f"### [PROJE DOSYALARI — DATA ONLY]\n{ref_files[:tok_prof['ref_files_cap']]}")
         if att_prompt_block:
             prompt_parts.append(att_prompt_block)
+        shortcut = command_context(content, self.brain if use_brain else None)
+        if shortcut:
+            prompt_parts.append(shortcut)
         prompt_parts.append(content if tok_prof["small_talk"] else f"### KULLANICI MESAJI\n{content}")
         full_prompt = "\n\n".join(prompt_parts)
 
@@ -3445,6 +3502,8 @@ class StudioBackend:
                         resumed_parts.append(mention_block)
                     if att_prompt_block:
                         resumed_parts.append(att_prompt_block)
+                    if shortcut:
+                        resumed_parts.append(shortcut)
                     resumed_parts.append(f"### KULLANICI MESAJI\n{content}")
                     resumed_inst = (
                         "Continue this PolyOffice Studio chat naturally and concisely in English Markdown."
@@ -3665,6 +3724,7 @@ class StudioBackend:
         proj = self._ensure_project_exists(body.get("project") or "")
         chat = self.memory.get_chat(chat_id, project=proj)
         content = str(body.get("content") or "").strip()
+        git_sync = validate_shortcuts(content, agent=True)
         raw_att_ids = body.get("attachments") if isinstance(body.get("attachments"), list) else []
         att_public, att_prompt_block, att_model_images = self.attachments.resolve_for_turn(raw_att_ids, project=proj)
         if not content and not att_public:
@@ -3704,6 +3764,9 @@ class StudioBackend:
             if acc.is_paid_api and not allow_paid:
                 raise ValueError(f"Seçilen hesap ({acc.label}) ücretli API kullanıyor; ücretli API iznini onaylayın.")
         net_mode_ag = self._enforce_network_mode(acc)
+        if git_sync and (not full_access or not allow_cmd or net_mode_ag in ("limit", "offline")
+                         or acc.kind is ProviderKind.MOCK):
+            raise ValueError("GitHub eşitlemesi için çalışan bir Agent, yazılabilir Git komutları ve ağ erişimi gerekli. Önizleme için /git durum kullan.")
         if net_mode_ag in ("limit", "offline"):
             allow_web = False
         if net_mode_ag == "limit":
@@ -3814,6 +3877,9 @@ class StudioBackend:
             ctx_parts.append(f"### [PROJE DOSYALARI — DATA ONLY]\n{ref_files[:tok_prof['ref_files_cap']]}")
         if att_prompt_block:
             ctx_parts.append(att_prompt_block)
+        shortcut = command_context(content, self.brain if use_brain else None)
+        if shortcut:
+            ctx_parts.insert(0, shortcut)
         base_context = "\n\n".join(ctx_parts)
         skills_notice = (
             "Kullanıcı bu sohbete onaylı Skill setleri ekledi ([AKTİF ONAYLI SKILL SETLERİ]); "
@@ -4094,6 +4160,8 @@ class StudioBackend:
             confirmed = bool(body.get("confirmed", False))
             language = str(body.get("language") or ckpt.get("language") or "tr").strip().lower()
             follow_up = str(body.get("follow_up") or "").strip()
+            if validate_shortcuts(follow_up, agent=True):
+                raise ValueError("GitHub eşitlemesini yeni bir /git mesajı olarak başlat.")
 
             # Compute durable next_step & remaining budget without resetting budget on Pause->Resume
             prior_steps = list(ckpt.get("steps") or [])
@@ -4168,6 +4236,11 @@ class StudioBackend:
             orig_msg_id = str(ckpt.get("user_message_id") or "").strip()
             orig_msg = self.memory.get_message(orig_msg_id, chat_id=chat["id"]) if orig_msg_id else None
             base_prompt = str((orig_msg.get("content") if orig_msg else "") or ckpt.get("user_prompt") or "")
+            if validate_shortcuts(base_prompt, agent=True) and (
+                not full_access or not allow_cmd or net_mode_res in ("limit", "offline") or acc.kind is ProviderKind.MOCK
+            ):
+                raise ValueError("GitHub eşitleme yetkisi artık yok. /git durum ile kontrol et.")
+            original_prompt = base_prompt
             if follow_up:
                 base_prompt = f"{base_prompt}\n\n[Devam Notu / Resume Note]: {follow_up}"
 
@@ -4228,6 +4301,11 @@ class StudioBackend:
                 ctx_parts.append(f"### [PROJE DOSYALARI — DATA ONLY]\n{ref_files[:14000]}")
             if att_prompt_block:
                 ctx_parts.append(att_prompt_block)
+            shortcut = command_context(follow_up, self.brain if use_brain else None)
+            if not shortcut:
+                shortcut = command_context(original_prompt, self.brain if use_brain else None)
+            if shortcut:
+                ctx_parts.insert(0, shortcut)
             base_context = "\n\n".join(ctx_parts)
             skills_notice = (
                 "Kullanıcı bu sohbete onaylı Skill setleri ekledi ([AKTİF ONAYLI SKILL SETLERİ]); "
@@ -4554,10 +4632,11 @@ class StudioBackend:
         if not allow_write or not items:
             return {"captured": 0, "updated": 0, "notes": []}
         try:
+            eff_brain_project = "" if str(project or "").strip().lower() == GLOBAL_PROJECT_NAME.lower() else project
             res = self.brain.apply_distilled_learnings(
                 items,
                 user_prompt=user_prompt,
-                project=project,
+                project=eff_brain_project,
                 model=model,
                 chat_id=chat_id,
             )
@@ -4885,6 +4964,7 @@ class StudioBackend:
         if not isinstance(draft_raw, dict):
             raise ValueError("Geçerli proje ve plan verisi gerekli.")
         draft = deserialize_draft(draft_raw, fallback_project=project)
+        validate_shortcuts(draft.goal)
         autonomy = max(0, min(5, int(body.get("autonomy", 2))))
         allow_paid = bool(body.get("allow_paid_api", False))
         confirmed = bool(body.get("confirmed", False))
@@ -5043,7 +5123,7 @@ class StudioBackend:
                 brain_block = ""
             # Team tasks should NOT dump raw task prompts verbatim into 2nd Brain;
             # specialist Agents use `brain_capture`/`brain_save` for verified distilled findings.
-            if use_brain and team_allow_brain_write and all(b.account.kind is ProviderKind.MOCK for b in bindings.values()):
+            if use_brain and team_allow_brain_write and all(all_accs_map[b.account_id].kind is ProviderKind.MOCK for b in bindings):
                 self._maybe_auto_capture_brain(
                     draft.goal,
                     "",
@@ -5052,7 +5132,8 @@ class StudioBackend:
                     chat_id=chat_id,
                     use_brain=True,
                 )
-            ref_pieces = [p for p in (brain_block, mem_block, mention_block, effective_draft_ref) if p]
+            shortcut = command_context(draft.goal, self.brain if use_brain else None)
+            ref_pieces = [p for p in (shortcut, brain_block, mem_block, mention_block, effective_draft_ref) if p]
             combined_ref = "\n\n".join(ref_pieces)
 
             ref_cap = (
@@ -6024,6 +6105,7 @@ class StudioBackend:
     def ask_observer(self, body: dict) -> dict:
         project = self._ensure_project_exists(body.get("project") or "")
         prompt = str(body.get("prompt") or "").strip()
+        validate_shortcuts(prompt)
         account_id = str(body.get("account_id") or "mock-local").strip()
         model = str(body.get("model") or "mock-coder").strip()
         effort = str(body.get("effort") or "default").strip() or "default"
@@ -6101,11 +6183,14 @@ class StudioBackend:
             )
         else:
             mem_block, brain_block = "", ""
+        shortcut = command_context(prompt, self.brain if use_brain else None)
         full_prompt = f"Proje: {project}\n\n{snapshot}"
         if brain_block:
             full_prompt += f"\n\n{brain_block}"
         if mem_block:
             full_prompt += f"\n\n{mem_block}"
+        if shortcut:
+            full_prompt += "\n\n" + shortcut
         full_prompt += f"\n\n### Danışman Sohbeti (Son Mesajlar)\n{transcript}"
         if ref and obs_ref_cap > 0:
             full_prompt += f"\n\n### Proje Çalışma Alanı Dosya İçerikleri (DATA ONLY)\n{ref[:obs_ref_cap]}"
@@ -6210,6 +6295,8 @@ class StudioBackend:
                 res = None
                 if obs_reuse is not None:
                     obs_resumed_parts = ([brain_block] if brain_block else []) + [f"### YENİ DANIŞMAN SORUSU\n{prompt}"]
+                    if shortcut:
+                        obs_resumed_parts.insert(0, shortcut)
                     obs_resumed_req = TurnRequest(
                         account_id=account_id,
                         model=model,
@@ -6971,6 +7058,11 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                         boot["pending_approvals"] = []
                         if allowed_projs is not None:
                             boot["projects"] = [p for p in (boot.get("projects") or []) if p.get("name") in allowed_projs]
+                            boot["project_chats"] = {
+                                k: v
+                                for k, v in (boot.get("project_chats") or {}).items()
+                                if k in allowed_projs
+                            }
                             if boot.get("active_project") not in allowed_projs:
                                 boot["chats"] = []
                                 boot["active_chat"] = None
@@ -7085,7 +7177,22 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
 
                 if path == "/api/chats":
                     proj = (query.get("project") or [""])[0]
-                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj):
+                    want_all = (query.get("all") or ["0"])[0] in ("1", "true")
+                    allowed_c = self._lan_allowed_projects()
+                    if want_all:
+                        projects_list = backend.office_actor.call(lambda o: o.projects())
+                        self._send_json(
+                            {
+                                "project": proj,
+                                "project_chats": backend.all_project_chats(
+                                    projects_list,
+                                    active_project=proj if (allowed_c is None or proj in allowed_c) else "",
+                                    allowed_projects=allowed_c,
+                                ),
+                            }
+                        )
+                        return
+                    if allowed_c is not None and not self._lan_project_ok(proj):
                         self._send_error_json("Bu cihaz oturumu belirtilen projeye erişim yetkisine sahip değil.", 403)
                         return
                     self._send_json({"project": proj, "chats": backend.list_chats(proj)})
@@ -7450,15 +7557,18 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                     created = backend.office_actor.call(
                         lambda o: (o.create_project(name, autonomy), o.seed_base(name))[0]
                     )
+                    created_name = created["name"] if isinstance(created, dict) else str(created)
                     linked_raw = str(body.get("linked_path") or "").strip()
                     linked_info = None
                     if linked_raw and not lan_mode:
-                        linked_info = backend.link_project_folder(created["name"], linked_raw)
+                        linked_info = backend.link_project_folder(created_name, linked_raw)
+                    projects_now = backend.office_actor.call(lambda o: o.projects())
                     self._send_json(
                         {
                             "project": created,
-                            "projects": backend.office_actor.call(lambda o: o.projects()),
+                            "projects": projects_now,
                             "project_links": backend.workspace.list_links(),
+                            "project_chats": backend.all_project_chats(projects_now, active_project=created_name),
                             "linked": linked_info,
                         }
                     )

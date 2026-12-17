@@ -19,9 +19,13 @@
     activeModalResolver: null,
     lastFocusedBeforeModal: null,
     project: '',
+    globalProjectName: 'Global',
     projectLinks: {},
     activeProjectFolder: '',
     chats: [],
+    projectChats: {}, // { projectName: ChatSummary[] }
+    collapsedFolders: {}, // { projectName: boolean }
+    topbarMoreOpen: false,
     activeChatId: null,
     activeChat: null,
     directChatStreaming: {}, // { chatId: { askId, text, thinking, model, accountLabel } }
@@ -161,8 +165,9 @@
     const isLan = Boolean(state.remote?.client_is_remote);
     const linkBtn = $('btnLinkProjectFolder');
     const modeSel = $('accessModeSelect');
+    const isGlobal = state.project === state.globalProjectName;
     if (linkBtn) {
-      linkBtn.classList.toggle('hidden', isLan || !state.project);
+      linkBtn.classList.toggle('hidden', isLan || !state.project || isGlobal);
       const linked = String(state.activeProjectFolder || (state.projectLinks && state.projectLinks[state.project]) || '').trim();
       if (linked) {
         const parts = linked.replace(/[/\\]+$/, '').split(/[/\\]/);
@@ -176,6 +181,7 @@
         linkBtn.title = t('topbar.link_folder_title');
       }
     }
+    if ($('tmmAccessRow')) $('tmmAccessRow').classList.toggle('hidden', isLan);
     if (modeSel) {
       modeSel.classList.toggle('hidden', isLan);
       const am = ['safe', 'project', 'full'].includes(state.policy?.access_mode) ? state.policy.access_mode : 'safe';
@@ -493,8 +499,8 @@
 
   function setGlobalStatus(text, tone = 'ready') {
     const pill = $('globalStatusPill');
-    pill.className = `status-pill status-${tone}`;
-    $('globalStatusText').textContent = text;
+    if (pill) pill.className = `status-pill status-${tone} hidden`;
+    if ($('globalStatusText')) $('globalStatusText').textContent = text;
   }
 
   // =========================================================================
@@ -521,6 +527,7 @@
     syncAutoFailoverUI();
     syncNetworkModeUI();
     state.project = data.active_project || '';
+    state.globalProjectName = data.global_project || 'Global';
     state.projectLinks = data.project_links || {};
     state.activeProjectFolder = data.active_project_folder || state.projectLinks[state.project] || '';
     syncProjectFolderAndAccessUI({ syncToggles: true });
@@ -531,16 +538,26 @@
 
     // Project select
     const psel = $('projectSelect');
-    psel.innerHTML = (data.projects || [])
-      .map((p) => `<option value="${esc(p.name)}" ${p.name === state.project ? 'selected' : ''}>${esc(p.name)}</option>`)
-      .join('');
-    $('expProjectName').textContent = state.project || 'Proje Yok';
+    if (psel) {
+      psel.innerHTML = (data.projects || [])
+        .map((p) => `<option value="${esc(p.name)}" ${p.name === state.project ? 'selected' : ''}>${esc(p.name)}</option>`)
+        .join('');
+    }
+    if ($('expProjectName')) $('expProjectName').textContent = state.project || 'Proje Yok';
     if ($('chatProjectLabel')) $('chatProjectLabel').textContent = state.project || 'Proje Yok';
     $('sbProject').textContent = state.project || '—';
     $('sbVersion').textContent = `v${data.version}`;
     $('sbMode').textContent = data.enabled ? t('sb.live_mode') : t('sb.test_mode');
 
     state.chats = data.chats || [];
+    state.projectChats =
+      data.project_chats && typeof data.project_chats === 'object'
+        ? { ...data.project_chats }
+        : (state.project ? { [state.project]: state.chats } : {});
+    if (state.project && !state.projectChats[state.project]) {
+      state.projectChats[state.project] = state.chats;
+    }
+    state.collapsedFolders[state.project] = false;
     state.memories = data.memories || [];
     state.brainStats = data.brain_stats || null;
     state.agentRoots = data.agent_roots || [];
@@ -1426,9 +1443,7 @@
       if (state.activeChatId) await selectChat(state.activeChatId, { silent: true, keepDraft: true });
     });
 
-    es.addEventListener('chats_updated', async (e) => {
-      const d = JSON.parse(e.data);
-      if (d.project && d.project !== state.project) return;
+    es.addEventListener('chats_updated', async () => {
       await loadChats(state.activeChatId);
     });
 
@@ -3746,10 +3761,55 @@
     }).catch(() => {});
   }
 
+  async function switchProjectFolder(targetProj, { preferredChatId = null, createChat = false, initialMode = null } = {}) {
+    if (!targetProj) return false;
+    if (targetProj !== state.project && state.openFile?.dirty) {
+      const ok = await confirmModal(
+        'Kaydedilmemiş Değişiklikler',
+        `<p><strong>${esc(state.openFile.path)}</strong> dosyasında kaydedilmemiş değişiklikler var. Klasör değiştirilsin mi?</p>`,
+        'Kaydetmeden Değiştir',
+        'btn-danger'
+      );
+      if (!ok) {
+        if ($('projectSelect')) $('projectSelect').value = state.project;
+        return false;
+      }
+    }
+    state.draft = null;
+    state.openFile = null;
+    state.currentJobId = null;
+    state.activeChatId = preferredChatId || null;
+    state.activeChat = null;
+    state.pendingAttachments = [];
+    state.collapsedFolders[targetProj] = false;
+    renderPendingAttachments();
+    await loadBootstrap(targetProj);
+    renderDraft();
+    renderWorkspaceEditor();
+    if (createChat) {
+      await createNewChat(initialMode, targetProj);
+    } else if (preferredChatId && state.activeChatId !== preferredChatId) {
+      await selectChat(preferredChatId, { silent: false });
+    }
+    return true;
+  }
+
   async function loadChats(preferredId = null) {
     if (!state.project) return;
-    const res = await api(`/api/chats?project=${encodeURIComponent(state.project)}`);
-    state.chats = res.chats || [];
+    try {
+      const res = await api(`/api/chats?all=1&project=${encodeURIComponent(state.project)}`);
+      if (res.project_chats && typeof res.project_chats === 'object') {
+        state.projectChats = res.project_chats;
+        state.chats = res.project_chats[state.project] || [];
+      } else {
+        state.chats = res.chats || [];
+        state.projectChats[state.project] = state.chats;
+      }
+    } catch {
+      const res = await api(`/api/chats?project=${encodeURIComponent(state.project)}`);
+      state.chats = res.chats || [];
+      state.projectChats[state.project] = state.chats;
+    }
     renderChatList();
     if (preferredId && state.chats.some((c) => c.id === preferredId)) {
       state.activeChatId = preferredId;
@@ -3761,60 +3821,162 @@
   function renderChatList() {
     const list = $('chatList');
     if (!list) return;
-    if ($('chatCountLabel')) $('chatCountLabel').textContent = t('sb.chats_count', { n: state.chats.length });
-    if (!state.chats.length) {
-      list.innerHTML = `<div class="muted-sm" style="padding:10px;">${esc(t('sb.no_chats'))}</div>`;
+    const isEn = curLang() === 'en';
+    const isLan = Boolean(state.remote?.client_is_remote);
+    const globalName = state.globalProjectName || 'Global';
+    const rawProjs = Array.isArray(state.bootstrap?.projects) ? state.bootstrap.projects.map((p) => p.name).filter(Boolean) : [];
+    const folderSet = new Set(rawProjs);
+    if (state.project) folderSet.add(state.project);
+    Object.keys(state.projectChats || {}).forEach((k) => {
+      if (k) folderSet.add(k);
+    });
+    const folders = Array.from(folderSet).sort((a, b) => {
+      if (a === globalName) return -1;
+      if (b === globalName) return 1;
+      return a.localeCompare(b, 'tr');
+    });
+
+    if (!folders.length) {
+      list.innerHTML = `<div class="muted-sm" style="padding:12px;">${esc(t('sb.no_chats'))}</div>`;
       return;
     }
-    list.innerHTML = state.chats
-      .map((c) => {
-        const isActive = c.id === state.activeChatId;
-        const modeCls = c.mode === 'chat' ? 'mode-chat' : c.mode === 'agent' ? 'mode-agent' : 'mode-team';
-        const modeTxt = c.mode === 'chat' ? t('mode.chat') : c.mode === 'agent' ? t('mode.agent') : t('mode.team');
+
+    const globeSvg = `<svg class="sb-f-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.3"/><path d="M2.4 8h11.2M8 2c1.7 1.7 2.5 3.7 2.5 6S9.7 12.3 8 14C6.3 12.3 5.5 10.3 5.5 8S6.3 3.7 8 2z" stroke="currentColor" stroke-width="1.2"/></svg>`;
+    const folderSvg = `<svg class="sb-f-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 4.6A1.6 1.6 0 013.6 3h2.8l1.4 1.5h4.6A1.6 1.6 0 0114 6.1v5.3A1.6 1.6 0 0112.4 13H3.6A1.6 1.6 0 012 11.4V4.6z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>`;
+    const chevSvg = `<svg class="sb-f-chev" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
+    list.innerHTML = folders
+      .map((fname) => {
+        const isGlobal = fname === globalName;
+        const isCurrentFolder = fname === state.project;
+        const folderChats = Array.isArray(state.projectChats?.[fname])
+          ? state.projectChats[fname]
+          : (isCurrentFolder ? state.chats : []);
+        const linkedPath = !isGlobal && state.projectLinks ? String(state.projectLinks[fname] || '').trim() : '';
+        const collapsed = Boolean(state.collapsedFolders[fname]);
+        const folderTitle = isGlobal
+          ? (isEn ? 'Global — Everyday & general chats' : 'Global — Gündelik ve genel sohbetler')
+          : linkedPath
+            ? `${fname} · ${linkedPath}`
+            : fname;
+
+        const chatsHtml = collapsed
+          ? ''
+          : folderChats.length
+            ? folderChats
+                .map((c) => {
+                  const isActive = isCurrentFolder && c.id === state.activeChatId;
+                  const dotCls = c.mode === 'chat' ? 'dot-chat' : c.mode === 'agent' ? 'dot-agent' : 'dot-team';
+                  const modeTxt = c.mode === 'chat' ? t('mode.chat') : c.mode === 'agent' ? t('mode.agent') : t('mode.team');
+                  const tip = `${c.title} · ${modeTxt} · ${t('sb.msgs_n', { n: c.message_count || 0 })}`;
+                  return `
+                    <div class="sb-chat-row ${isActive ? 'active' : ''}" data-cid="${esc(c.id)}" data-folder="${esc(fname)}" title="${esc(tip)}">
+                      <span class="sb-chat-dot ${dotCls}"></span>
+                      <span class="sb-chat-title">${c.pinned ? '📌 ' : ''}${esc(c.title)}</span>
+                      <span class="sb-chat-actions">
+                        <button type="button" class="sb-micro-btn" data-cact="rename" data-cid="${esc(c.id)}" data-folder="${esc(fname)}" title="${isEn ? 'Rename' : 'Yeniden Adlandır'}">✎</button>
+                        <button type="button" class="sb-micro-btn is-del" data-cact="delete" data-cid="${esc(c.id)}" data-folder="${esc(fname)}" title="${isEn ? 'Delete Chat' : 'Sohbeti Sil'}">✕</button>
+                      </span>
+                    </div>`;
+                })
+                .join('')
+            : `<button type="button" class="sb-empty-start" data-fact="new-chat" data-folder="${esc(fname)}">${isGlobal ? (isEn ? '+ Start everyday chat' : '+ Gündelik sohbet başlat') : (isEn ? '+ Start first chat' : '+ İlk sohbeti başlat')}</button>`;
+
         return `
-          <div class="chat-item ${isActive ? 'active' : ''}" data-cid="${esc(c.id)}">
-            <div class="chat-item-top">
-              <span class="chat-item-title" title="${esc(c.title)}">${c.pinned ? '📌 ' : ''}${esc(c.title)}</span>
-              <span class="chat-item-actions">
-                <button type="button" class="icon-btn-sm" data-cact="rename" data-cid="${esc(c.id)}" title="Yeniden Adlandır">✎</button>
-                <button type="button" class="icon-btn-sm" data-cact="delete" data-cid="${esc(c.id)}" title="Sohbeti Sil">✕</button>
+          <div class="sb-folder ${isCurrentFolder ? 'is-active' : ''} ${isGlobal ? 'is-global' : ''} ${collapsed ? 'is-collapsed' : ''}" data-folder="${esc(fname)}">
+            <div class="sb-folder-row" data-ftoggle="${esc(fname)}" title="${esc(folderTitle)}">
+              ${chevSvg}
+              ${isGlobal ? globeSvg : folderSvg}
+              <span class="sb-folder-name">${esc(fname)}</span>
+              ${linkedPath ? `<span class="sb-folder-linked-dot" title="${esc(linkedPath)}"></span>` : ''}
+              <span class="sb-folder-count">${folderChats.length}</span>
+              <span class="sb-folder-actions">
+                ${!isGlobal && !isLan ? `<button type="button" class="sb-micro-btn" data-fact="link-folder" data-folder="${esc(fname)}" title="${isEn ? 'Link PC Folder' : 'PC Klasörü Bağla'}">🔗</button>` : ''}
+                <button type="button" class="sb-micro-btn" data-fact="new-chat" data-folder="${esc(fname)}" title="${isEn ? `New chat in ${fname}` : `${fname} içinde yeni sohbet`}">+</button>
               </span>
             </div>
-            <div class="chat-item-meta">
-              <span class="chat-mode-tag ${modeCls}">${modeTxt}</span>
-              <span>${esc(t('sb.msgs_n', { n: c.message_count || 0 }))}${c.has_draft ? ` · ${esc(t('sb.planned'))}` : ''}${(c.skills || []).length ? ` · ✦ ${c.skills.length}` : ''}</span>
-            </div>
+            <div class="sb-folder-chats">${chatsHtml}</div>
           </div>`;
       })
       .join('');
 
-    list.querySelectorAll('.chat-item').forEach((el) => {
-      el.onclick = () => selectChat(el.dataset.cid);
+    list.querySelectorAll('[data-ftoggle]').forEach((row) => {
+      row.onclick = () => {
+        const fname = row.dataset.ftoggle;
+        state.collapsedFolders[fname] = !state.collapsedFolders[fname];
+        renderChatList();
+      };
     });
+
+    list.querySelectorAll('[data-fact="new-chat"]').forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        const fname = btn.dataset.folder;
+        const defMode = fname === globalName ? 'chat' : null;
+        await createNewChat(defMode, fname);
+      };
+    });
+
+    list.querySelectorAll('[data-fact="link-folder"]').forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        const fname = btn.dataset.folder;
+        if (fname && fname !== state.project) {
+          const ok = await switchProjectFolder(fname);
+          if (!ok) return;
+        }
+        $('btnLinkProjectFolder')?.click();
+      };
+    });
+
+    list.querySelectorAll('.sb-chat-row').forEach((el) => {
+      el.onclick = async () => {
+        const cid = el.dataset.cid;
+        const fname = el.dataset.folder;
+        if (fname && fname !== state.project) {
+          await switchProjectFolder(fname, { preferredChatId: cid });
+          closeMobileDrawers();
+          setView('planner');
+          return;
+        }
+        await selectChat(cid);
+      };
+    });
+
     list.querySelectorAll('[data-cact="rename"]').forEach((btn) => {
       btn.onclick = (e) => {
         e.stopPropagation();
-        const ch = state.chats.find((x) => x.id === btn.dataset.cid);
-        if (ch) openRenameChatModal(ch);
+        const fname = btn.dataset.folder || state.project;
+        const pool = state.projectChats?.[fname] || state.chats;
+        const ch = pool.find((x) => x.id === btn.dataset.cid);
+        if (ch) openRenameChatModal(ch, fname);
       };
     });
+
     list.querySelectorAll('[data-cact="delete"]').forEach((btn) => {
       btn.onclick = async (e) => {
         e.stopPropagation();
-        const ch = state.chats.find((x) => x.id === btn.dataset.cid);
+        const fname = btn.dataset.folder || state.project;
+        const pool = state.projectChats?.[fname] || state.chats;
+        const ch = pool.find((x) => x.id === btn.dataset.cid);
         if (!ch) return;
         const ok = await confirmModal(
           'Sohbeti Sil',
-          `<p><strong>${esc(ch.title)}</strong> sohbeti ve mesajları silinsin mi?</p><p class="muted-sm">Not: <strong>Ortak Proje Hafızası</strong> kayıtları silinmez ve korunur.</p>`,
+          `<p><strong>${esc(ch.title)}</strong> sohbeti ve mesajları silinsin mi?</p><p class="muted-sm">Not: <strong>2. Beyin ve Ortak Hafıza</strong> kayıtları silinmez ve korunur.</p>`,
           'Sil',
           'btn-danger'
         );
         if (!ok) return;
         try {
-          const res = await api(`/api/chats/${encodeURIComponent(ch.id)}?project=${encodeURIComponent(state.project)}`, { method: 'DELETE' });
-          state.chats = res.chats || [];
+          const res = await api(`/api/chats/${encodeURIComponent(ch.id)}?project=${encodeURIComponent(fname)}`, { method: 'DELETE' });
+          state.projectChats[fname] = res.chats || [];
+          if (fname === state.project) {
+            state.chats = res.chats || [];
+            if (state.activeChatId === ch.id && state.chats[0]) {
+              await selectChat(state.chats[0].id, { silent: true });
+            }
+          }
           renderChatList();
-          if (state.chats[0]) await selectChat(state.chats[0].id, { silent: true });
           toast('Sohbet silindi (ortak hafıza korundu).', 'ok');
         } catch (err) {
           toast(err.message, 'err');
@@ -3823,25 +3985,33 @@
     });
   }
 
-  async function createNewChat(initialMode = null) {
-    if (!state.project) return;
+  async function createNewChat(initialMode = null, targetProject = null) {
+    const proj = targetProject || state.project || state.globalProjectName || 'Global';
+    if (!proj) return;
+    if (proj !== state.project) {
+      await switchProjectFolder(proj, { createChat: true, initialMode });
+      return;
+    }
+    const modeToUse = initialMode || (proj === state.globalProjectName ? 'chat' : (state.workMode || 'team'));
     try {
       const res = await api('/api/chats', {
         method: 'POST',
         body: {
-          project: state.project,
+          project: proj,
           title: 'Yeni Sohbet',
-          mode: initialMode || state.workMode || 'team',
+          mode: modeToUse,
           model_choice: selectedManagerChoice(),
         },
       });
+      state.collapsedFolders[proj] = false;
       await loadChats(res.chat.id);
       await selectChat(res.chat.id, { silent: true });
+      setLeftPanel('chats');
       setView('planner');
       $('goalInput').value = '';
       syncComposerLinkChips();
       $('goalInput').focus();
-      toast('Yeni sohbet açıldı — bağımsız mimari ve ortak hafıza hazır.', 'ok', 2800);
+      toast(`${proj} içinde yeni sohbet açıldı.`, 'ok', 2400);
     } catch (err) {
       toast(err.message, 'err');
     }
@@ -3934,7 +4104,8 @@
     }
   }
 
-  function openRenameChatModal(chat) {
+  function openRenameChatModal(chat, targetProject = null) {
+    const proj = targetProject || chat.project || state.project;
     openModal(
       'Sohbeti Yeniden Adlandır',
       `<div class="form-field"><label>Sohbet Başlığı</label><input id="rcTitle" class="input-dark" value="${esc(chat.title)}" maxlength="120" /></div>`,
@@ -3949,10 +4120,10 @@
       try {
         const res = await api(`/api/chats/${encodeURIComponent(chat.id)}/update`, {
           method: 'POST',
-          body: { project: state.project, title: t },
+          body: { project: proj, title: t },
         });
         closeModal();
-        if (state.activeChatId === chat.id) {
+        if (state.activeChatId === chat.id && proj === state.project) {
           state.activeChat = res.chat;
           if ($('activeChatTitle')) $('activeChatTitle').textContent = res.chat.title;
         }
@@ -9147,15 +9318,63 @@
       btn.onclick = () => setView(btn.dataset.view);
     });
 
-    // Global status pill jumps to live view if jobs exist
-    $('globalStatusPill').onclick = () => {
-      if (state.jobs.length) setView('live');
-      else setView('providers');
+    // Soft 3-dot topbar dropdown menu
+    const syncTopbarMoreStates = () => {
+      const isEn = curLang() === 'en';
+      const expOpen = Boolean($('explorerPane') && !$('explorerPane').classList.contains('hidden'));
+      const obsOpen = Boolean($('observerPane') && !$('observerPane').classList.contains('hidden'));
+      if ($('tmmExplorerState')) $('tmmExplorerState').textContent = expOpen ? (isEn ? 'On' : 'Açık') : (isEn ? 'Off' : 'Kapalı');
+      if ($('tmmObserverState')) $('tmmObserverState').textContent = obsOpen ? (isEn ? 'On' : 'Açık') : (isEn ? 'Off' : 'Kapalı');
+      const rem = state.remote || {};
+      if ($('topbarMoreDot')) $('topbarMoreDot').classList.toggle('hidden', !(rem.enabled || rem.tunnel_enabled));
     };
-    $('quotaMiniBtn').onclick = () => setView('providers');
+    const setTopbarMoreOpen = (open) => {
+      state.topbarMoreOpen = Boolean(open);
+      const menu = $('topbarMoreMenu');
+      const btn = $('btnTopbarMore');
+      if (menu) {
+        menu.classList.toggle('open', state.topbarMoreOpen);
+        menu.setAttribute('aria-hidden', state.topbarMoreOpen ? 'false' : 'true');
+      }
+      if (btn) {
+        btn.classList.toggle('active', state.topbarMoreOpen);
+        btn.setAttribute('aria-expanded', state.topbarMoreOpen ? 'true' : 'false');
+      }
+      if (state.topbarMoreOpen) syncTopbarMoreStates();
+    };
+    if ($('btnTopbarMore')) {
+      $('btnTopbarMore').onclick = (e) => {
+        e.stopPropagation();
+        setTopbarMoreOpen(!state.topbarMoreOpen);
+      };
+    }
+    if ($('topbarMoreMenu')) {
+      $('topbarMoreMenu').onclick = (e) => e.stopPropagation();
+    }
+    document.addEventListener('click', () => {
+      if (state.topbarMoreOpen) setTopbarMoreOpen(false);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && state.topbarMoreOpen) setTopbarMoreOpen(false);
+    });
+
+    // Global status pill jumps to live view if jobs exist
+    if ($('globalStatusPill')) {
+      $('globalStatusPill').onclick = () => {
+        if (state.jobs.length) setView('live');
+        else setView('providers');
+      };
+    }
+    $('quotaMiniBtn').onclick = () => {
+      setTopbarMoreOpen(false);
+      setView('providers');
+    };
 
     if ($('btnRemoteAccess')) {
-      $('btnRemoteAccess').onclick = () => openRemoteAccessModal();
+      $('btnRemoteAccess').onclick = () => {
+        setTopbarMoreOpen(false);
+        openRemoteAccessModal();
+      };
     }
 
     // Mobile Bottom Navigation & Slide-Over Drawer
@@ -9190,15 +9409,18 @@
     // Toggle sidebars
     $('btnToggleExplorer').onclick = () => {
       if (window.innerWidth <= 768) {
+        setTopbarMoreOpen(false);
         toggleMobLeftDrawer();
         return;
       }
       state.userToggledExplorer = true;
       const hidden = $('explorerPane').classList.toggle('hidden');
       $('btnToggleExplorer').classList.toggle('active', !hidden);
+      syncTopbarMoreStates();
     };
     $('btnToggleObserver').onclick = () => {
       if (window.innerWidth <= 768) {
+        setTopbarMoreOpen(false);
         const opening = !document.body.classList.contains('mob-right-open');
         closeMobileDrawers();
         if (opening) {
@@ -9211,6 +9433,7 @@
       state.userToggledObserver = true;
       const hidden = $('observerPane').classList.toggle('hidden');
       $('btnToggleObserver').classList.toggle('active', !hidden);
+      syncTopbarMoreStates();
     };
 
     const applyResponsiveSidebars = () => {
@@ -9225,6 +9448,7 @@
         $('explorerPane').classList.toggle('hidden', hideExp);
         $('btnToggleExplorer').classList.toggle('active', !hideExp);
       }
+      syncTopbarMoreStates();
       if (state.officeSubTab === 'team' && state.archViewMode === 'graph') {
         requestAnimationFrame(() => drawArchFlowWires());
       }
@@ -9236,37 +9460,15 @@
       btn.onclick = () => setArchViewMode(btn.dataset.archview);
     });
 
-    // Project picker & new project
+    // Project picker & new folder/project
     $('projectSelect').onchange = async () => {
-      const targetProj = $('projectSelect').value;
-      if (state.openFile?.dirty) {
-        const ok = await confirmModal(
-          'Kaydedilmemiş Değişiklikler',
-          `<p><strong>${esc(state.openFile.path)}</strong> dosyasında kaydedilmemiş değişiklikler var. Proje değiştirilsin mi?</p>`,
-          'Kaydetmeden Değiştir',
-          'btn-danger'
-        );
-        if (!ok) {
-          $('projectSelect').value = state.project;
-          return;
-        }
-      }
-      state.draft = null;
-      state.openFile = null;
-      state.currentJobId = null;
-      state.activeChatId = null;
-      state.activeChat = null;
-      state.pendingAttachments = [];
-      renderPendingAttachments();
-      await loadBootstrap(targetProj);
-      renderDraft();
-      renderWorkspaceEditor();
+      await switchProjectFolder($('projectSelect').value);
     };
     $('btnNewProject').onclick = () => {
       const isEn = curLang() === 'en';
       openModal(
-        isEn ? 'Create New Project' : 'Yeni Proje Oluştur',
-        `<div class="form-field"><label>${isEn ? 'Project Name' : 'Proje Adı'}</label><input id="npName" class="input-dark" placeholder="${isEn ? 'e.g. PolyOffice Dev' : 'Örn: PolyOffice Geliştirme'}" /></div>
+        isEn ? 'Create New Folder' : 'Yeni Klasör Oluştur',
+        `<div class="form-field"><label>${isEn ? 'Folder / Project Name' : 'Klasör / Proje Adı'}</label><input id="npName" class="input-dark" placeholder="${isEn ? 'e.g. PolyOffice Dev' : 'Örn: PolyOffice Geliştirme'}" /></div>
          <div class="form-field" style="margin-top:10px;">
            <label>${isEn ? 'Link Real PC Folder (Optional)' : 'Gerçek PC Klasörü Bağla (Opsiyonel)'}</label>
            <div style="display:flex;gap:6px;">
@@ -9303,9 +9505,10 @@
           await api('/api/projects', { method: 'POST', body: { name, linked_path } });
           closeModal();
           state.draft = null;
+          state.collapsedFolders[name] = false;
           await loadBootstrap(name);
           renderDraft();
-          toast(linked_path ? `${name} oluşturuldu ve klasöre bağlandı.` : `Proje oluşturuldu: ${name}`, 'ok');
+          toast(linked_path ? `${name} klasörü oluşturuldu ve PC klasörüne bağlandı.` : `Klasör oluşturuldu: ${name}`, 'ok');
         } catch (err) {
           toast(err.message, 'err');
         }
@@ -9321,6 +9524,7 @@
 
     if ($('btnLinkProjectFolder')) {
       $('btnLinkProjectFolder').onclick = () => {
+        setTopbarMoreOpen(false);
         if (!state.project) return;
         const isEn = curLang() === 'en';
         const curLinked = String(state.activeProjectFolder || (state.projectLinks && state.projectLinks[state.project]) || '').trim();
@@ -9614,6 +9818,8 @@
         setLeftPanel('memory');
       };
     }
+    if ($('btnBackToFoldersFromMem')) $('btnBackToFoldersFromMem').onclick = () => setLeftPanel('chats');
+    if ($('btnBackToFoldersFromFiles')) $('btnBackToFoldersFromFiles').onclick = () => setLeftPanel('chats');
     if ($('memorySearchInput')) $('memorySearchInput').oninput = () => loadMemories();
 
     // Office sub-tabs (💬 Sohbet | 🧩 Ekip & Mimari)
@@ -9660,6 +9866,7 @@
     });
     if ($('btnOpenHelp')) {
       $('btnOpenHelp').onclick = () => {
+        setTopbarMoreOpen(false);
         openModal(
           t('help.title'),
           t('help.body'),
@@ -10227,11 +10434,13 @@
     // Theme Cycling (Dark / Light / High Contrast — persisted in localStorage)
     const THEME_ORDER = ['dark', 'light', 'contrast'];
     const THEME_ICONS = { dark: '🌙', light: '☀', contrast: '◐' };
+    const THEME_NAMES = { dark: 'Koyu', light: 'Açık', contrast: 'Kontrast' };
     function applyTheme(theme) {
       const th = THEME_ORDER.includes(theme) ? theme : 'dark';
       document.documentElement.setAttribute('data-theme', th);
       try { localStorage.setItem('po_theme', th); } catch {}
       if ($('themeCycleIcon')) $('themeCycleIcon').textContent = THEME_ICONS[th] || '🌙';
+      if ($('themeCycleLabel')) $('themeCycleLabel').textContent = THEME_NAMES[th] || 'Koyu';
     }
     try { applyTheme(localStorage.getItem('po_theme') || 'dark'); } catch { applyTheme('dark'); }
     if ($('btnThemeCycle')) {
@@ -10975,6 +11184,7 @@
     const tunActive = Boolean(rem.tunnel_enabled);
     const anyActive = lanActive || tunActive;
     btn.classList.toggle('is-active', anyActive);
+    if ($('topbarMoreDot')) $('topbarMoreDot').classList.toggle('hidden', !anyActive);
     if (rem.client_is_remote) {
       txt.textContent = rem.via_tunnel
         ? (isEn ? '🌍 Remote' : '🌍 Uzaktan Bağlı')
