@@ -225,15 +225,17 @@ class TestV2192HangRecoveryAndApiCancel(unittest.TestCase):
 
     def test_frontend_auto_launch_race_and_observer_reconcile_guards(self):
         app_js = (WEB_UI_DIR / "app.js").read_text(encoding="utf-8")
+        obs_js = (WEB_UI_DIR / "live_observer_view.js").read_text(encoding="utf-8")
+        combined_js = app_js + "\n" + obs_js
         # Auto-launch intent captured BEFORE POST /api/plan/ai & correlated via POAsyncOps
         self.assertIn("const wantAutoLaunch = state.execMode === 'auto';", app_js)
         self.assertIn("autoLaunch: wantAutoLaunch", app_js)
         self.assertIn("POAsyncOps", app_js)
         self.assertIn("ops.bindServerId('plan'", app_js)
         # Observer reconcile wired on SSE reconnect & safety timer via /api/observer/<id>
-        self.assertIn("async function reconcileActiveObserver(askId)", app_js)
-        self.assertIn("reconcileActiveObserver(state.observerStreamingId)", app_js)
-        self.assertIn("api(`/api/observer/${encodeURIComponent(askId)}`)", app_js)
+        self.assertIn("async function reconcileActiveObserver(askId)", combined_js)
+        self.assertIn("reconcileActiveObserver(state.observerStreamingId)", combined_js)
+        self.assertIn("api(`/api/observer/${encodeURIComponent(askId)}`)", combined_js)
 
 
 if __name__ == "__main__":

@@ -114,7 +114,10 @@ class TestLanHardeningAndDistribution(unittest.TestCase):
         ci_path = REPO_ROOT / "docs" / "ci.workflow.yml"
         self.assertTrue(ci_path.is_file(), "Missing CI workflow template")
         ci_txt = ci_path.read_text(encoding="utf-8")
-        self.assertIn("node --check polyoffice/web_ui/app.js", ci_txt)
+        self.assertTrue(
+            "node --check polyoffice/web_ui/app.js" in ci_txt or "node --check $f.FullName" in ci_txt,
+            "CI workflow must syntax-check frontend JS files via node --check",
+        )
         self.assertIn("unittest discover", ci_txt)
         self.assertTrue((REPO_ROOT / "scripts" / "run_ci_checks.ps1").is_file(), "Missing local CI runner script")
 

@@ -5,12 +5,14 @@ checks, and credential-free runtime diagnostics into a focused, testable module.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import sqlite3
 import sys
 import tempfile
@@ -383,3 +385,247 @@ def build_diagnostic_report(backend) -> dict:
     # Final defensive verification: ensure zero credentials ever enter diagnostic JSON
     reject_credentials(json.dumps(report, ensure_ascii=False))
     return report
+
+
+def export_studio_profile_zip(
+    backend,
+    *,
+    max_member_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+) -> tuple[bytes, str]:
+    """Build a hot-consistent, credential-free portable backup ZIP of the user's PolyOffice profile.
+
+    Includes:
+    - `demo.sqlite` (projects, skills, team jobs — hot SQLite `.backup()`)
+    - `studio-memory.sqlite` (chats, messages, shared memories — hot SQLite `.backup()`)
+    - `second_brain/` (all `.md` notes, credential-screened)
+    - `model_policy.json` (model/effort/token/internet policy)
+    - `manifest.json` (version, UTC timestamp, SHA-256 checksums, security exclusions)
+
+    Security invariant:
+    - NEVER exports DPAPI vault keys, OAuth tokens, remote LAN PINs, `.env`, `*.key`, `*.pem`, or secrets.
+    """
+    from .pc_fs_tool import _is_sensitive_name
+
+    member_cap = _STUDIO_PROFILE_MAX_MEMBER_BYTES if max_member_bytes is None else int(max_member_bytes)
+    total_cap = _STUDIO_PROFILE_MAX_TOTAL_BYTES if max_total_bytes is None else int(max_total_bytes)
+
+    buf = io.BytesIO()
+    manifest_files: list[dict] = []
+    total_unpacked = 0
+
+    def _add_bytes(zf: zipfile.ZipFile, arcname: str, data: bytes) -> None:
+        nonlocal total_unpacked
+        sz = len(data)
+        if sz > member_cap:
+            raise ValueError(
+                f"Yedeklenecek tek dosya ({arcname}: {sz // (1024 * 1024)} MiB) geri yüklenebilir üst sınırı "
+                f"({member_cap // (1024 * 1024)} MiB) aştığı için yedekleme durduruldu."
+            )
+        if total_unpacked + sz > total_cap:
+            raise ValueError(
+                f"Toplam açılmış profil boyutu geri yüklenebilir üst sınırı "
+                f"({total_cap // (1024 * 1024)} MiB) aştığı için yedekleme durduruldu."
+            )
+        total_unpacked += sz
+        zf.writestr(arcname, data)
+        manifest_files.append({
+            "path": arcname,
+            "bytes": sz,
+            "sha256": hashlib.sha256(data).hexdigest(),
+        })
+
+    def _sqlite_hot_bytes(src_conn: sqlite3.Connection) -> bytes:
+        fd, tmp_name = tempfile.mkstemp(prefix="po-bak-", suffix=".sqlite")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            dst = sqlite3.connect(str(tmp_path))
+            try:
+                src_conn.backup(dst)
+            finally:
+                dst.close()
+            return tmp_path.read_bytes()
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        # 1) Hot-consistent SQLite snapshots (projects/skills, chats/memory, and Team DAG jobs)
+        demo_bytes = backend.office_actor.call(lambda o: _sqlite_hot_bytes(o.db))
+        _add_bytes(zf, "demo.sqlite", demo_bytes)
+
+        with backend.memory._lock:
+            mem_bytes = _sqlite_hot_bytes(backend.memory.db)
+        _add_bytes(zf, "studio-memory.sqlite", mem_bytes)
+
+        orch_db_path = backend.base_dir / "multimodel-office.sqlite"
+        if orch_db_path.is_file():
+            try:
+                src_o = sqlite3.connect(str(orch_db_path))
+                try:
+                    orch_bytes = _sqlite_hot_bytes(src_o)
+                finally:
+                    src_o.close()
+            except (sqlite3.Error, OSError) as exc:
+                raise ValueError(f"Ekip görev veritabanı (multimodel-office.sqlite) yedeklenemedi: {exc}") from None
+            # NEVER swallow size-cap errors from _add_bytes: fail loudly instead of emitting a partial ZIP!
+            _add_bytes(zf, "multimodel-office.sqlite", orch_bytes)
+
+        # 2) Model / Token / Internet policy & project folder link metadata (zero credentials)
+        pol_path = backend.base_dir / "model_policy.json"
+        if pol_path.is_file():
+            pol_raw = pol_path.read_bytes()
+            try:
+                reject_credentials(pol_raw.decode("utf-8", errors="replace"))
+                _add_bytes(zf, "model_policy.json", pol_raw)
+            except ValueError:
+                pass
+        linked_folders = backend.workspace.list_links()
+        links_path = backend.base_dir / "project_links.json"
+        if links_path.is_file():
+            links_raw = links_path.read_bytes()
+            try:
+                reject_credentials(links_raw.decode("utf-8", errors="replace"))
+                _add_bytes(zf, "project_links.json", links_raw)
+            except ValueError:
+                pass
+        hier_path = backend.folder_hierarchy_path
+        if hier_path.is_file():
+            hier_raw = hier_path.read_bytes()
+            try:
+                reject_credentials(hier_raw.decode("utf-8", errors="replace"))
+                _add_bytes(zf, "folder_hierarchy.json", hier_raw)
+            except ValueError:
+                pass
+
+        # 3) Second Brain Markdown vault (credential-screened)
+        brain_root = backend.base_dir / "second_brain"
+        if brain_root.is_dir():
+            for fpath in sorted(brain_root.rglob("*.md")):
+                if not fpath.is_file() or fpath.is_symlink():
+                    continue
+                rel = fpath.relative_to(brain_root)
+                if any(_is_sensitive_name(part) for part in rel.parts):
+                    continue
+                try:
+                    raw = fpath.read_bytes()
+                    if b"\x00" in raw[:4096] or len(raw) > 512_000:
+                        continue
+                    reject_credentials(raw.decode("utf-8", errors="replace"))
+                    _add_bytes(zf, f"second_brain/{rel.as_posix()}", raw)
+                except (OSError, ValueError):
+                    continue
+
+        # 4) Project workspace files (credential-screened text/source files, bounded at 15 MB)
+        ws_root = backend.workspace.base
+        ws_budget = 15 * 1024 * 1024
+        ws_used = 0
+        skip_ws_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "library", "temp"}
+        if ws_root.is_dir():
+            for fpath in sorted(ws_root.rglob("*")):
+                if ws_used >= ws_budget:
+                    break
+                if not fpath.is_file() or fpath.is_symlink():
+                    continue
+                rel = fpath.relative_to(ws_root)
+                if any(p.lower() in skip_ws_dirs or _is_sensitive_name(p) for p in rel.parts):
+                    continue
+                try:
+                    sz = fpath.stat().st_size
+                    if sz > 512_000 or ws_used + sz > ws_budget:
+                        continue
+                    raw = fpath.read_bytes()
+                    if b"\x00" in raw[:4096]:
+                        continue
+                    reject_credentials(raw.decode("utf-8", errors="replace"))
+                    _add_bytes(zf, f"workspaces/{rel.as_posix()}", raw)
+                    ws_used += len(raw)
+                except (OSError, ValueError):
+                    continue
+
+        # 5) Safe user attachments (bounded at 10 MB; text attachments credential-screened)
+        att_root = backend.base_dir / "attachments"
+        att_budget = 10 * 1024 * 1024
+        att_used = 0
+        if att_root.is_dir():
+            for fpath in sorted(att_root.rglob("*")):
+                if att_used >= att_budget:
+                    break
+                if not fpath.is_file() or fpath.is_symlink():
+                    continue
+                rel = fpath.relative_to(att_root)
+                if any(_is_sensitive_name(p) for p in rel.parts):
+                    continue
+                try:
+                    sz = fpath.stat().st_size
+                    if sz > 2 * 1024 * 1024 or att_used + sz > att_budget:
+                        continue
+                    raw = fpath.read_bytes()
+                    if b"\x00" not in raw[:4096]:
+                        reject_credentials(raw.decode("utf-8", errors="replace"))
+                    _add_bytes(zf, f"attachments/{rel.as_posix()}", raw)
+                    att_used += len(raw)
+                except (OSError, ValueError):
+                    continue
+
+        # 6) Signed-style SHA-256 manifest declaring exact format, schema version & included/excluded sections
+        manifest = {
+            "app": "PolyOffice Studio",
+            "format": STUDIO_PROFILE_BACKUP_FORMAT,
+            "schema_version": STUDIO_PROFILE_SCHEMA_VERSION,
+            "version": __version__,
+            "exported_at_epoch": int(time.time()),
+            "exported_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "file_count": len(manifest_files),
+            "included_sections": [
+                "demo.sqlite",
+                "studio-memory.sqlite",
+                "multimodel-office.sqlite",
+                "model_policy.json",
+                "project_links.json",
+                "second_brain",
+                "workspaces",
+                "attachments",
+            ],
+            "linked_external_folders": linked_folders,
+            "external_linked_files_included": False,
+            "excluded_scope_notes": [
+                "Uygulama içi yönetilen proje çalışma alanları (workspaces/) arşive dahildir.",
+                "Bağlı harici PC klasörlerinin (project_links.json) yalnızca yol bağlantıları kaydedilir; klasör içindeki harici dosyalar diskte kalır ve profil ZIP'ine kopyalanmaz.",
+            ],
+            "excluded_for_security": [
+                "provider_vault_dpapi_secrets",
+                "oauth_tokens",
+                "remote_lan_pin",
+                "env_and_key_files",
+                "agent_backups",
+                "linked_external_pc_folder_contents",
+            ],
+            "files": manifest_files,
+        }
+        zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
+
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    fname = f"polyoffice-profile-backup-{stamp}.zip"
+    return buf.getvalue(), fname
+
+def restore_studio_profile_zip_b64(backend, data_b64: str, *, profile_name: str = "") -> dict:
+    """Verify and restore a PolyOffice Studio profile ZIP into a brand-new sibling profile folder.
+
+    Never overwrites the active profile directory.
+    """
+    raw_b64 = str(data_b64 or "").strip()
+    if not raw_b64:
+        raise ValueError("Yedek ZIP verisi boş.")
+    if "," in raw_b64[:80] and raw_b64.lower().startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1]
+    try:
+        zip_bytes = base64.b64decode(raw_b64, validate=True)
+    except Exception:
+        raise ValueError("Geçersiz base64 ZIP verisi.") from None
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", str(profile_name or "").strip()).strip("_")[:36]
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+    folder_name = f"PolyOfficeRestored_{slug}_{stamp}" if slug else f"PolyOfficeRestored_{stamp}"
+    dest = backend.base_dir.parent / folder_name
+    return restore_safe_profile_zip(zip_bytes, dest)
+

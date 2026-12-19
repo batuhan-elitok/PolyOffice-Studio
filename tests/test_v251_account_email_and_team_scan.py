@@ -149,7 +149,11 @@ class TestV251AccountEmailAndTeamScan(unittest.TestCase):
                 backend.close()
 
     def test_03_app_js_displays_bound_email_and_passes_include_files_on_team_start(self):
-        js = (REPO_ROOT / "polyoffice" / "web_ui" / "app.js").read_text(encoding="utf-8")
+        js = (
+            (REPO_ROOT / "polyoffice" / "web_ui" / "app.js").read_text(encoding="utf-8")
+            + "\n"
+            + (REPO_ROOT / "polyoffice" / "web_ui" / "providers_view.js").read_text(encoding="utf-8")
+        )
         self.assertIn("a.bound_email", js)
         self.assertIn("📧 ${esc(boundEmail)}", js)
         self.assertIn("include_files: Boolean($('chkIncludeFiles')?.checked)", js)

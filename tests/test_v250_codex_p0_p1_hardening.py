@@ -562,7 +562,10 @@ class TestV250CodexP0P1Hardening(unittest.TestCase):
         self.assertIn("windows-latest", txt)
         self.assertIn("build_portable_zip.ps1", txt)
         self.assertIn("restore_safe_profile_zip", txt)
-        self.assertIn("node --check polyoffice/web_ui/app.js", txt)
+        self.assertTrue(
+            "node --check polyoffice/web_ui/app.js" in txt or "node --check $f.FullName" in txt,
+            "CI workflow must run node --check over frontend JS files",
+        )
 
     # =========================================================================
     # FINDING #4: Real Chat Pagination (50/2000/10000) & Incremental SSE

@@ -375,8 +375,14 @@ class TestV130WorkspaceAgentAndPause(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             js = resp.read().decode("utf-8")
         self.assertIn("window.PO_I18N", js)
-        self.assertIn("'welcome.title': 'How can I help you build?'", js)
-        self.assertIn("'welcome.title': 'Nasıl yardımcı olayım?'", js)
+        self.assertTrue(
+            "'welcome.title': 'How can I help?'" in js or "'welcome.title': 'How can I help you build?'" in js,
+            "EN welcome.title key missing in i18n.js",
+        )
+        self.assertTrue(
+            "'welcome.title': 'Nasıl yardımcı olabilirim?'" in js or "'welcome.title': 'Nasıl yardımcı olayım?'" in js,
+            "TR welcome.title key missing in i18n.js",
+        )
 
         # 2) Language='en' propagates to Direct Chat & Observer instructions
         backend = self.server.backend

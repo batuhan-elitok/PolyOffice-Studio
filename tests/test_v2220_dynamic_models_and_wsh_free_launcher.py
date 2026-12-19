@@ -311,7 +311,8 @@ gemini-3.1-flash-lite (gemini-3.1-flash-lite)
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("formatCatalogDiffText", app_js)
-        self.assertIn("acc-cli-upd-btn", app_js)
+        prov_js = (REPO_ROOT / "polyoffice" / "web_ui" / "providers_view.js").read_text(encoding="utf-8")
+        self.assertIn("acc-cli-upd-btn", app_js + "\n" + prov_js)
         self.assertIn("ultra: 'Ultra'", app_js)
 
 

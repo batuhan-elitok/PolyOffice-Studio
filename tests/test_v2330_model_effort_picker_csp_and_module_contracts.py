@@ -40,12 +40,18 @@ class TestV2330Upgrades(unittest.TestCase):
             for tok in re.findall(r"\b([A-Za-z_$][\w$]*)\b", line):
                 top_defs.add(tok)
 
-        # Parse EVERY `window.PO*.create({ ... })` block and verify every shorthand/value reference is top-level defined
-        create_blocks = list(re.finditer(r"window\.(PO[A-Za-z0-9_]+)\.create\(\{(.*?)\n\s*\}\);", app_src, re.S))
-        self.assertGreaterEqual(len(create_blocks), 6, "Expected >= 6 extracted PO* frontend modules")
+        # Parse EVERY `window.PO*.create({ ... })` AND `window.PolyOfficeModules.create*({ ... })` block
+        create_blocks = list(
+            re.finditer(
+                r"window\.(?:(PO[A-Za-z0-9_]+)\.create|PolyOfficeModules\.(create[A-Za-z0-9_]+))\(\{(.*?)\n\s*\}\);",
+                app_src,
+                re.S,
+            )
+        )
+        self.assertGreaterEqual(len(create_blocks), 9, "Expected >= 9 extracted frontend modules")
         for m in create_blocks:
-            mod_name = m.group(1)
-            body = m.group(2)
+            mod_name = m.group(1) or m.group(2)
+            body = m.group(3)
             for raw_entry in body.splitlines():
                 line = raw_entry.strip().rstrip(",")
                 if not line or line.startswith("//"):

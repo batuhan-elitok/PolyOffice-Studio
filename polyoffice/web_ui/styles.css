@@ -8459,21 +8459,22 @@ html[data-theme="light"] .arch-wire-tag-txt {
 /* 2. Zero-overflow Ultra-Compact 3-Zone Architecture Grid (fits even with BOTH sidebars open!) */
 .arch-stage {
   padding: 12px 14px;
-  overflow-x: hidden;
+  overflow-x: auto;
 }
 .arch-layout-v2 {
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.48fr) 1px minmax(0, 0.92fr);
-  gap: 12px;
+  grid-template-columns: minmax(168px, 1fr) minmax(236px, 1.48fr) 1px minmax(164px, 0.92fr);
+  gap: 10px;
   padding: 2px 0 4px;
 }
 .arch-zone {
   gap: 7px;
+  min-width: 0;
 }
 .arch-zone-mgr {
-  padding-right: 26px;
+  padding-right: 20px;
 }
 .arch-zone-team {
-  padding-right: 48px;
+  padding-right: 36px;
 }
 .arch-zone-advisor {
   padding-left: 4px;
@@ -8804,45 +8805,77 @@ html[data-theme="light"] .arch-insp-task-card {
   opacity: 1;
 }
 
-/* Hover-Reveal Message Actions (ChatGPT / Antigravity calm reading) */
+/* Hover-Reveal Message Actions (ChatGPT / Antigravity calm reading — zero dead vertical gap) */
 .chat-turn .chat-turn-actions,
 .chat-turn-assistant .chat-turn-actions,
 .chat-turn-user .chat-turn-actions {
   opacity: 0;
-  transition: opacity 150ms ease;
+  max-height: 0;
+  overflow: hidden;
+  margin-top: 0;
+  pointer-events: none;
+  transition: opacity 150ms ease, max-height 160ms ease;
 }
 .chat-turn:hover .chat-turn-actions,
 .chat-turn:focus-within .chat-turn-actions,
 .chat-turn:last-child .chat-turn-actions,
+.chat-turn:last-of-type .chat-turn-actions,
 .chat-turn-assistant:hover .chat-turn-actions,
 .chat-turn-assistant:focus-within .chat-turn-actions,
 .chat-turn-assistant:last-child .chat-turn-actions,
+.chat-turn-assistant:last-of-type .chat-turn-actions,
 .chat-turn-user:hover .chat-turn-actions,
 .chat-turn-user:focus-within .chat-turn-actions,
-.chat-turn-user:last-child .chat-turn-actions {
+.chat-turn-user:last-child .chat-turn-actions,
+.chat-turn-user:last-of-type .chat-turn-actions {
   opacity: 1;
+  max-height: 96px;
+  pointer-events: auto;
 }
 @media (hover: none) {
   .chat-turn .chat-turn-actions,
   .chat-turn-assistant .chat-turn-actions,
   .chat-turn-user .chat-turn-actions {
     opacity: 1;
+    max-height: 96px;
+    pointer-events: auto;
   }
 }
 
-/* Structured Grouped Composer Settings Tray */
+/* Structured Grouped Composer Settings Tray (overflow-proof on narrow desktop & mobile) */
 .composer-options-tray {
   gap: 8px;
   padding: 10px 12px;
   border-radius: 10px;
+  max-height: min(260px, 42vh);
+  overflow-y: auto;
+  overflow-x: hidden;
+  box-sizing: border-box;
+  max-width: 100%;
 }
 .composer-tray-section {
   display: grid;
-  grid-template-columns: 98px 1fr;
+  grid-template-columns: 98px minmax(0, 1fr);
   align-items: center;
   gap: 8px 10px;
   padding-bottom: 7px;
   border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+  min-width: 0;
+}
+.composer-tray-section .composer-tray-row,
+.composer-options-tray .composer-tray-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.composer-options-tray select,
+.composer-options-tray .seg-inline {
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
 }
 .composer-tray-section:last-of-type {
   padding-bottom: 0;
@@ -8861,7 +8894,7 @@ html[data-theme="light"] .arch-insp-task-card {
   opacity: 0.8;
   padding-top: 2px;
 }
-@media (max-width: 760px) {
+@media (max-width: 1440px) {
   .composer-tray-section {
     grid-template-columns: 1fr;
     gap: 5px;

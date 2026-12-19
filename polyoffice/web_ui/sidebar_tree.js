@@ -437,9 +437,9 @@
               ${linkedPath ? `<span class="sb-folder-linked-dot" title="${esc(linkedPath)}"></span>` : ''}
               <span class="sb-folder-count">${totalCount}</span>
               <span class="sb-folder-actions">
-                ${!isGlobal && !isLan ? `<button type="button" class="sb-micro-btn" data-fact="new-subfolder" data-folder="${esc(fname)}" title="${isEn ? `New subfolder in ${fname}` : `${fname} içine alt klasör`}">📁</button>` : ''}
+                ${!isGlobal && !isLan ? `<button type="button" class="sb-micro-btn" data-fact="new-subfolder" data-folder="${esc(fname)}" title="${isEn ? `New subfolder in ${esc(fname)}` : `${esc(fname)} içine alt klasör`}">📁</button>` : ''}
                 ${!isGlobal && !isLan ? `<button type="button" class="sb-micro-btn" data-fact="link-folder" data-folder="${esc(fname)}" title="${isEn ? 'Link PC Folder' : 'PC Klasörü Bağla'}">🔗</button>` : ''}
-                <button type="button" class="sb-micro-btn" data-fact="new-chat" data-folder="${esc(fname)}" title="${isEn ? `New chat in ${fname}` : `${fname} içinde yeni sohbet`}">+</button>
+                <button type="button" class="sb-micro-btn" data-fact="new-chat" data-folder="${esc(fname)}" title="${isEn ? `New chat in ${esc(fname)}` : `${esc(fname)} içinde yeni sohbet`}">+</button>
               </span>
             </div>
             <div class="sb-folder-chats">${subFoldersHtml}${chatsHtml}</div>
