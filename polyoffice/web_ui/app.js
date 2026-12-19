@@ -2475,8 +2475,10 @@
       renderDraft();
       renderInlinePlanReadyCard();
       saveActiveChatDraft();
-      setOfficeSubTab('chat');
-      scrollChatToBottom(true);
+      if (state.officeSubTab !== 'team') {
+        setOfficeSubTab('chat');
+        scrollChatToBottom(true);
+      }
       toast(
         state.execMode === 'auto'
           ? 'Hızlı plan hazır, görev başlatılıyor…'
@@ -2629,6 +2631,7 @@
         removeDraftMember,
         removeDraftTask,
         startPlan,
+        renderDraft,
         persistDraftSilently: saveActiveChatDraft,
       });
     }
@@ -2677,6 +2680,7 @@
       }
       if ($('planComplexityBadge')) $('planComplexityBadge').classList.add('hidden');
       if ($('planRationale')) $('planRationale').classList.add('hidden');
+      renderInlinePlanReadyCard();
       renderArchFlowGraph();
       return;
     }
@@ -8325,12 +8329,37 @@
       };
     }
     if ($('btnToggleComposerOptions') && $('composerOptionsTray')) {
-      $('btnToggleComposerOptions').onclick = () => {
+      const closeComposerTray = () => {
+        const tray = $('composerOptionsTray');
+        if (!tray || tray.classList.contains('hidden')) return;
+        tray.classList.add('hidden');
+        $('btnToggleComposerOptions')?.classList.remove('is-open');
+        $('btnToggleComposerOptions')?.setAttribute('aria-expanded', 'false');
+      };
+      $('btnToggleComposerOptions').onclick = (ev) => {
+        ev.stopPropagation();
         const tray = $('composerOptionsTray');
         const opening = tray.classList.contains('hidden');
         tray.classList.toggle('hidden', !opening);
         $('btnToggleComposerOptions').classList.toggle('is-open', opening);
         $('btnToggleComposerOptions').setAttribute('aria-expanded', opening ? 'true' : 'false');
+      };
+      document.addEventListener('click', (ev) => {
+        const tray = $('composerOptionsTray');
+        if (!tray || tray.classList.contains('hidden')) return;
+        if (ev.target.closest('#composerOptionsTray, #btnToggleComposerOptions')) return;
+        closeComposerTray();
+      });
+      document.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape') closeComposerTray();
+      });
+    }
+    if ($('btnCloseObserverPane')) {
+      $('btnCloseObserverPane').onclick = () => {
+        $('observerPane')?.classList.add('hidden');
+        $('btnToggleObserver')?.classList.remove('active');
+        state.userToggledObserver = true;
+        if (typeof syncTopbarMoreStates === 'function') syncTopbarMoreStates();
       };
     }
     if ($('chkIncludeFiles')) $('chkIncludeFiles').onchange = syncComposerOptionsSummary;

@@ -140,41 +140,46 @@
 
     <!-- MAIN WORKBENCH BODY -->
     <div class="workbench">
-      <!-- VS CODE ACTIVITY BAR -->
+      <!-- CLEAN LEFT ACTIVITY RAIL (5 Primary Views Top + 3 Utility Views Bottom) -->
       <nav class="activity-bar" aria-label="Ana Görünümler">
-        <button class="act-btn active" data-view="planner" title="Ofis & Ekip Planlayıcı">
-          <svg viewBox="0 0 24 24" fill="none"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5" stroke="currentColor" stroke-width="1.5"/></svg>
-          <span class="act-label" data-i18n="nav.office">Ofis</span>
-        </button>
-        <button class="act-btn" data-view="live" title="Canlı DAG & Akış">
-          <svg viewBox="0 0 24 24" fill="none"><path d="M5 12h4l2-6 4 12 2-6h2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span class="act-label" data-i18n="nav.live">Akış</span>
-          <span id="badgeLive" class="act-badge hidden">0</span>
-        </button>
-        <button class="act-btn" data-view="files" title="Dosyalar & Diff İnceleme">
-          <svg viewBox="0 0 24 24" fill="none"><path d="M4 6a2 2 0 012-2h4.5l2 2H18a2 2 0 012 2v10a2 2 0 01-2 2H6a2 2 0 01-2-2V6z" stroke="currentColor" stroke-width="1.7"/></svg>
-          <span class="act-label" data-i18n="nav.files">Dosya</span>
-        </button>
-        <button class="act-btn" data-view="skills" title="Skill Merkezi">
-          <svg viewBox="0 0 24 24" fill="none"><path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4L12 2z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
-          <span class="act-label" data-i18n="nav.skills">Skill</span>
-        </button>
-        <button class="act-btn" data-view="brain" title="2. Beyin — Uygulama Geneli Bilgi Kasası">
-          <svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="6" r="2.3" stroke="currentColor" stroke-width="1.6"/><circle cx="5.5" cy="16.5" r="2.3" stroke="currentColor" stroke-width="1.6"/><circle cx="18.5" cy="16.5" r="2.3" stroke="currentColor" stroke-width="1.6"/><path d="M10.8 8L6.8 14.5M13.2 8l4 6.5M7.8 16.5h8.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-          <span class="act-label" data-i18n="nav.brain">2. Beyin</span>
-        </button>
-        <button class="act-btn" data-view="agent" title="Agent & PC Klasör İzinleri · Geri Al Yedekleri">
-          <svg viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="14" rx="2.5" stroke="currentColor" stroke-width="1.7"/><path d="M8 9l3 2.5L8 14M13 14h3.5M8 21h8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span class="act-label" data-i18n="nav.agent">Agent</span>
-        </button>
-        <button class="act-btn" data-view="providers" title="Sağlayıcılar & Canlı Kota">
-          <svg viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="6" rx="2" stroke="currentColor" stroke-width="1.7"/><rect x="3" y="14" width="18" height="6" rx="2" stroke="currentColor" stroke-width="1.7"/><circle cx="7.5" cy="7" r="1" fill="currentColor"/><circle cx="7.5" cy="17" r="1" fill="currentColor"/></svg>
-          <span class="act-label" data-i18n="nav.models">Model</span>
-        </button>
-        <button class="act-btn" data-view="analytics" title="Geçmiş & Kaynak Analizi">
-          <svg viewBox="0 0 24 24" fill="none"><path d="M4 19h16M7 16v-5M12 16V8M17 16v-8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-          <span class="act-label" data-i18n="nav.analytics">Analiz</span>
-        </button>
+        <div class="act-group act-group-primary">
+          <button class="act-btn active" data-view="planner" title="Ofis &amp; Sohbet">
+            <svg viewBox="0 0 24 24" fill="none"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5" stroke="currentColor" stroke-width="1.5"/></svg>
+            <span class="act-label" data-i18n="nav.office">Ofis</span>
+          </button>
+          <button class="act-btn" data-view="files" title="Dosyalar &amp; Diff İnceleme">
+            <svg viewBox="0 0 24 24" fill="none"><path d="M4 6a2 2 0 012-2h4.5l2 2H18a2 2 0 012 2v10a2 2 0 01-2 2H6a2 2 0 01-2-2V6z" stroke="currentColor" stroke-width="1.7"/></svg>
+            <span class="act-label" data-i18n="nav.files">Dosya</span>
+          </button>
+          <button class="act-btn" data-view="brain" title="2. Beyin — Bilgi Kasası">
+            <svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="6" r="2.3" stroke="currentColor" stroke-width="1.6"/><circle cx="5.5" cy="16.5" r="2.3" stroke="currentColor" stroke-width="1.6"/><circle cx="18.5" cy="16.5" r="2.3" stroke="currentColor" stroke-width="1.6"/><path d="M10.8 8L6.8 14.5M13.2 8l4 6.5M7.8 16.5h8.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+            <span class="act-label" data-i18n="nav.brain">2. Beyin</span>
+          </button>
+          <button class="act-btn" data-view="skills" title="Skill Merkezi">
+            <svg viewBox="0 0 24 24" fill="none"><path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4L12 2z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+            <span class="act-label" data-i18n="nav.skills">Skill</span>
+          </button>
+          <button class="act-btn" data-view="providers" title="Sağlayıcılar &amp; Modeller">
+            <svg viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="6" rx="2" stroke="currentColor" stroke-width="1.7"/><rect x="3" y="14" width="18" height="6" rx="2" stroke="currentColor" stroke-width="1.7"/><circle cx="7.5" cy="7" r="1" fill="currentColor"/><circle cx="7.5" cy="17" r="1" fill="currentColor"/></svg>
+            <span class="act-label" data-i18n="nav.models">Model</span>
+          </button>
+        </div>
+        <div class="act-group act-group-util">
+          <div class="act-divider" aria-hidden="true"></div>
+          <button class="act-btn is-util" data-view="live" title="Canlı DAG &amp; Akış">
+            <svg viewBox="0 0 24 24" fill="none"><path d="M5 12h4l2-6 4 12 2-6h2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span class="act-label" data-i18n="nav.live">Akış</span>
+            <span id="badgeLive" class="act-badge hidden">0</span>
+          </button>
+          <button class="act-btn is-util" data-view="agent" title="Agent &amp; PC Klasör İzinleri">
+            <svg viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="14" rx="2.5" stroke="currentColor" stroke-width="1.7"/><path d="M8 9l3 2.5L8 14M13 14h3.5M8 21h8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span class="act-label" data-i18n="nav.agent">Agent</span>
+          </button>
+          <button class="act-btn is-util" data-view="analytics" title="Kullanım &amp; Analiz">
+            <svg viewBox="0 0 24 24" fill="none"><path d="M4 19h16M7 16v-5M12 16V8M17 16v-8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+            <span class="act-label" data-i18n="nav.analytics">Analiz</span>
+          </button>
+        </div>
       </nav>
 
       <!-- COLLAPSIBLE CODEX-STYLE LEFT SIDEBAR (FOLDERS & NESTED CHATS) -->
@@ -299,6 +304,7 @@
                     </div>
                     <div class="section-actions">
                       <button id="btnArchRunQuick" type="button" class="btn btn-sm btn-primary hidden">▶ Başlat</button>
+                      <button id="btnArchReplanQuick" type="button" class="btn btn-sm btn-ghost hidden" title="Mevcut ekip taslağını sıfırla ve yeniden planla">↻ Yeniden Planla</button>
                       <button id="btnAddMember" class="btn btn-sm btn-secondary" data-i18n="team.add_member">+ Uzman Ekle</button>
                       <button id="btnAddTask" class="btn btn-sm btn-secondary" data-i18n="team.add_task">+ Görev Ekle</button>
                       <button id="btnOpenPolicyQuick" class="btn btn-sm btn-ghost" data-i18n="team.policy">⚙ Kurallar</button>
@@ -342,24 +348,21 @@
                   </button>
                 </div>
 
-                <!-- Collapsible Composer Options Tray (Closed by default for calm, focused chat) -->
+                <!-- Structured Collapsible Composer Options Tray (Grouped cleanly into Budget / Context / Team) -->
                 <div id="composerOptionsTray" class="composer-options-tray hidden">
-                  <div class="composer-tray-row">
-                    <div id="inlineEffortBar" class="inline-effort-bar" role="group" aria-label="Düşünme Seviyesi">
-                      <button type="button" class="eff-chip" data-ieff="low" data-i18n="composer.eff_low">Düşük</button>
-                      <button type="button" class="eff-chip active" data-ieff="medium" data-i18n="composer.eff_med">Orta</button>
-                      <button type="button" class="eff-chip" data-ieff="high" data-i18n="composer.eff_high">Yüksek</button>
-                      <button type="button" class="eff-chip" data-ieff="xhigh" data-i18n="composer.eff_max">Maks</button>
-                    </div>
-                      <button type="button" id="btnChatSkills" class="btn-skill-dock" title="Bu sohbete onaylı Skill Seti ekle veya düzenle">
-                        <span class="spark-icon">✦</span>
-                        <span data-i18n="composer.skills">Skill'ler</span>
-                        <span id="chatSkillsCountBadge" class="inline-count hidden">0</span>
-                      </button>
+                  <div class="composer-tray-section">
+                    <span class="tray-sec-lbl">Model &amp; Bütçe</span>
+                    <div class="composer-tray-row">
+                      <div id="inlineEffortBar" class="inline-effort-bar" role="group" aria-label="Düşünme Seviyesi">
+                        <button type="button" class="eff-chip" data-ieff="low" data-i18n="composer.eff_low">Düşük</button>
+                        <button type="button" class="eff-chip active" data-ieff="medium" data-i18n="composer.eff_med">Orta</button>
+                        <button type="button" class="eff-chip" data-ieff="high" data-i18n="composer.eff_high">Yüksek</button>
+                        <button type="button" class="eff-chip" data-ieff="xhigh" data-i18n="composer.eff_max">Maks</button>
+                      </div>
 
                       <label class="dock-mini-lbl" title="Token kullanım bütçesi: Limit, Tasarruf, Dengeli veya Ultra." data-i18n-title="composer.tok_tip">
                         <span data-i18n="composer.tok_lbl">Token</span>
-                        <select id="tokenModeSelect" class="select-compact" style="width:112px;">
+                        <select id="tokenModeSelect" class="select-compact" style="width:104px;">
                           <option value="limit" data-i18n="composer.tok_limit">Limit</option>
                           <option value="saver" data-i18n="composer.tok_saver">Tasarruf</option>
                           <option value="default" selected data-i18n="composer.tok_default">Dengeli</option>
@@ -369,7 +372,7 @@
 
                       <label class="dock-mini-lbl" title="İnternet kullanımı: Varsayılan, Tasarruf (≤2 MB), Limit (0 indirme) veya Çevrimdışı." data-i18n-title="composer.net_tip">
                         <span data-i18n="composer.net_lbl">İnternet</span>
-                        <select id="networkModeSelect" class="select-compact" style="width:140px;">
+                        <select id="networkModeSelect" class="select-compact" style="width:136px;">
                           <option value="default" selected data-i18n="composer.net_default">Varsayılan</option>
                           <option value="saver" data-i18n="composer.net_saver">Tasarruf (≤2 MB)</option>
                           <option value="limit" data-i18n="composer.net_limit">Limit (0 İndirme)</option>
@@ -377,47 +380,17 @@
                         </select>
                       </label>
 
-                    <!-- Agent & Team compact settings -->
-                    <div class="dock-extra-settings">
-                      <button type="button" id="btnAgentRootsDock" class="btn-agent-dock agent-only-ctrl hidden" title="Agent'ın erişebileceği PC klasörlerini ve Geri Al yedeklerini yönet">
-                        <span>📁</span>
-                        <span id="agentRootsDockLabel">PC Klasörü (0)</span>
+                      <button type="button" id="btnChatSkills" class="btn-skill-dock" title="Bu sohbete onaylı Skill Seti ekle veya düzenle">
+                        <span class="spark-icon">✦</span>
+                        <span data-i18n="composer.skills">Skill'ler</span>
+                        <span id="chatSkillsCountBadge" class="inline-count hidden">0</span>
                       </button>
+                    </div>
+                  </div>
 
-                      <label class="dock-mini-lbl agent-only-ctrl hidden" title="Agent’ın tek görevde yapabileceği otonom dosya/araç işlem sınırı (sonsuz döngü koruması)." data-i18n-title="composer.steps_tip">
-                        <span data-i18n="composer.steps">Derinlik</span>
-                        <select id="agentStepsSelect" class="select-compact" style="width:118px;">
-                          <option value="8" data-i18n="composer.depth_fast">⚡ Hızlı (8)</option>
-                          <option value="16" selected data-i18n="composer.depth_bal">⚖ Dengeli (16)</option>
-                          <option value="32" data-i18n="composer.depth_deep">🚀 Derin (32)</option>
-                          <option value="60" data-i18n="composer.depth_max">∞ Sınırsız (60)</option>
-                        </select>
-                      </label>
-
-                      <div class="seg-toggle seg-sm team-only-ctrl" id="execModeToggle" title="Planlama Davranışı">
-                        <button type="button" class="seg-btn active" data-mode="review" data-i18n="composer.plan_review">Önce Planla</button>
-                        <button type="button" class="seg-btn" data-mode="auto" data-i18n="composer.plan_auto">Otomatik Başlat</button>
-                      </div>
-
-                      <select id="complexitySelect" class="select-compact team-only-ctrl" title="Görev Zorluğu / Efor Profili">
-                        <option value="auto" selected data-i18n="composer.eff_auto">Efor: Otomatik</option>
-                        <option value="economy" data-i18n="composer.eff_eco">Hafif · Ekonomik</option>
-                        <option value="balanced" data-i18n="composer.eff_bal">Orta · Dengeli</option>
-                        <option value="deep" data-i18n="composer.eff_deep">Derin · Maksimum</option>
-                      </select>
-
-                      <label class="dock-mini-lbl team-only-ctrl" title="QA Revizyon Turu">
-                        <span>QA</span>
-                        <select id="revSelect" class="select-compact" style="width:48px;">
-                          <option value="0">0</option>
-                          <option value="1" selected>1</option>
-                          <option value="2">2</option>
-                          <option value="3">3</option>
-                          <option value="4">4</option>
-                          <option value="5">5</option>
-                        </select>
-                      </label>
-
+                  <div class="composer-tray-section">
+                    <span class="tray-sec-lbl">Bağlam &amp; İzinler</span>
+                    <div class="composer-tray-row dock-extra-settings">
                       <label class="chip-toggle chip-compact chip-brain is-on" id="useBrainToggleWrap" title="Açıkken karar ve tercihlerin otomatik öğrenilir ve az tokenla dal takibiyle kullanılır. Kapatırsan AI tamamen özgün yanıt verir." data-i18n-title="composer.brain_tip">
                         <input type="checkbox" id="chkUseBrain" checked />
                         <span id="useBrainLabel" data-i18n="composer.brain_on">◈ 2. Beyin</span>
@@ -426,6 +399,21 @@
                       <label class="chip-toggle chip-compact">
                         <input type="checkbox" id="chkIncludeFiles" />
                         <span data-i18n="composer.files">Dosyalar</span>
+                      </label>
+
+                      <button type="button" id="btnAgentRootsDock" class="btn-agent-dock agent-only-ctrl hidden" title="Agent'ın erişebileceği PC klasörlerini ve Geri Al yedeklerini yönet">
+                        <span>📁</span>
+                        <span id="agentRootsDockLabel">PC Klasörü (0)</span>
+                      </button>
+
+                      <label class="dock-mini-lbl agent-only-ctrl hidden" title="Agent’ın tek görevde yapabileceği otonom dosya/araç işlem sınırı (sonsuz döngü koruması)." data-i18n-title="composer.steps_tip">
+                        <span data-i18n="composer.steps">Derinlik</span>
+                        <select id="agentStepsSelect" class="select-compact" style="width:112px;">
+                          <option value="8" data-i18n="composer.depth_fast">Hızlı (8)</option>
+                          <option value="16" selected data-i18n="composer.depth_bal">Dengeli (16)</option>
+                          <option value="32" data-i18n="composer.depth_deep">Derin (32)</option>
+                          <option value="60" data-i18n="composer.depth_max">Sınırsız (60)</option>
+                        </select>
                       </label>
 
                       <label class="chip-toggle chip-compact agent-only-ctrl hidden" title="Açıkken Agent herkese açık web sayfalarını salt-okunur okuyabilir (SSRF korumalı; yerel/özel ağ kapalı)." data-i18n-title="composer.web_tip">
@@ -454,8 +442,36 @@
                       </label>
                     </div>
                   </div>
-                  <!-- Friendly 1-Line Contextual Mode Tip inside Settings Tray -->
-                  <div id="composerModeTip" class="composer-mode-tip" data-i18n="mode.tip_chat">💬 Sohbet Modu: Tek modelle hızlı, en düşük tokenlı sohbet. Enter gönderir · Shift+Enter yeni satır.</div>
+
+                  <div class="composer-tray-section team-only-ctrl">
+                    <span class="tray-sec-lbl">Ekip Akışı</span>
+                    <div class="composer-tray-row">
+                      <div class="seg-toggle seg-sm" id="execModeToggle" title="Planlama Davranışı">
+                        <button type="button" class="seg-btn active" data-mode="review" data-i18n="composer.plan_review">Önce Planla</button>
+                        <button type="button" class="seg-btn" data-mode="auto" data-i18n="composer.plan_auto">Otomatik Başlat</button>
+                      </div>
+
+                      <select id="complexitySelect" class="select-compact" title="Görev Zorluğu / Efor Profili">
+                        <option value="auto" selected data-i18n="composer.eff_auto">Efor: Otomatik</option>
+                        <option value="economy" data-i18n="composer.eff_eco">Hafif · Ekonomik</option>
+                        <option value="balanced" data-i18n="composer.eff_bal">Orta · Dengeli</option>
+                        <option value="deep" data-i18n="composer.eff_deep">Derin · Maksimum</option>
+                      </select>
+
+                      <label class="dock-mini-lbl" title="QA Revizyon Turu">
+                        <span>QA</span>
+                        <select id="revSelect" class="select-compact" style="width:48px;">
+                          <option value="0">0</option>
+                          <option value="1" selected>1</option>
+                          <option value="2">2</option>
+                          <option value="3">3</option>
+                          <option value="4">4</option>
+                          <option value="5">5</option>
+                        </select>
+                      </label>
+                    </div>
+                  </div>
+                  <div id="composerModeTip" class="composer-mode-tip" data-i18n="mode.tip_chat">Sohbet: Tek modelle hızlı yanıt.</div>
                 </div>
 
                 <!-- Active In-Chat Skills Strip (visible whenever 1+ skills are attached to this chat) -->
@@ -919,7 +935,10 @@
             <span class="pane-title" data-i18n="obs.title">DANIŞMAN</span>
             <span class="obs-tag" data-i18n="obs.badge">Salt Okunur</span>
           </div>
-          <button id="btnClearObserver" class="icon-btn-sm" title="Sohbeti Temizle">⌫</button>
+          <div class="obs-head-actions">
+            <button id="btnClearObserver" class="icon-btn-sm" title="Sohbeti Temizle" aria-label="Sohbeti Temizle">⌫</button>
+            <button id="btnCloseObserverPane" class="icon-btn-sm" title="Danışman Panelini Kapat" aria-label="Danışman Panelini Kapat">✕</button>
+          </div>
         </div>
 
         <div class="obs-model-bar">

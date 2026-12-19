@@ -62,6 +62,7 @@
       removeDraftMember,
       removeDraftTask,
       startPlan,
+      renderDraft,
       persistDraftSilently,
     } = ctx;
 
@@ -318,6 +319,16 @@
         $('btnArchRunQuick').classList.toggle('hidden', !d);
         $('btnArchRunQuick').onclick = startPlan;
       }
+      if ($('btnArchReplanQuick')) {
+        $('btnArchReplanQuick').classList.toggle('hidden', !d);
+        $('btnArchReplanQuick').onclick = () => {
+          state.draft = null;
+          if (typeof renderDraft === 'function') renderDraft();
+          else renderArchFlowGraph();
+          if (typeof persistDraftSilently === 'function') persistDraftSilently();
+          toast(isEn ? 'Draft cleared — ready to re-plan.' : 'Taslak sıfırlandı — yeni plan oluşturabilirsin.', 'info');
+        };
+      }
 
       const mgrStatusDot = mgrPlanning
         ? `<span class="arch-mini-stat is-running" title="${isEn ? 'Planning…' : 'Planlıyor…'}"><i class="arch-pulse-dot"></i></span>`
@@ -415,8 +426,8 @@
             <span class="arch-port port-l"></span>
             <span class="arch-c-empty-lbl">${isEn ? 'No sub-team yet' : 'Henüz alt ekip yok'}</span>
             <div class="arch-c-empty-btns">
-              <button type="button" class="btn btn-xs btn-primary" id="_archAddSpecEmpty">+ ${isEn ? 'Add' : 'Uzman'}</button>
-              <button type="button" class="btn btn-xs btn-secondary" id="_archQuickPlanBtn">⚡ ${isEn ? 'Quick' : 'Hızlı Plan'}</button>
+              <button type="button" class="btn btn-xs btn-primary" id="_archAddSpecEmpty">+ ${isEn ? 'Specialist' : 'Uzman'}</button>
+              <button type="button" class="btn btn-xs btn-secondary" id="_archQuickPlanBtn">${isEn ? 'Quick Plan' : 'Hızlı Plan'}</button>
               <button type="button" class="btn btn-xs btn-ghost" id="_archAiPlanBtn">✦ ${isEn ? 'AI Plan' : 'AI Planla'}</button>
             </div>
           </div>`;
