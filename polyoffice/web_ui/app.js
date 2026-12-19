@@ -2859,7 +2859,7 @@
         </div>
         <div class="form-field">
           <label>Özel Model Kimliği (isteğe bağlı, boş bırakırsan yukarıdaki seçilir)</label>
-          <input id="edMemCustomModel" class="input-dark mono" placeholder="Örn: gemini-4-neon veya özel model ID" />
+          <input id="edMemCustomModel" class="input-dark mono" placeholder="Özel model kimliği (isteğe bağlı)" />
         </div>
         <div class="form-field">
           <label>Atanacak Onaylı Skill'ler (Sınırsız)</label>
@@ -3240,6 +3240,10 @@
 
   function setOfficeSubTab(tab) {
     state.officeSubTab = tab === 'team' ? 'team' : 'chat';
+    if (state.officeSubTab === 'team' && state.workMode !== 'team') {
+      state.workMode = 'team';
+      applyWorkModeUI();
+    }
     document.querySelectorAll('#officeSubTabs .seg-btn').forEach((b) => {
       b.classList.toggle('active', b.dataset.osub === state.officeSubTab);
     });
@@ -5033,7 +5037,7 @@
        <div class="form-row-2">
          <div class="form-field">
            <label>Başlık</label>
-           <input id="memTitle" class="input-dark" value="${esc(prefill.title || '')}" placeholder="Örn: Unity 6 URP & Input System kuralı" maxlength="120" />
+           <input id="memTitle" class="input-dark" value="${esc(prefill.title || '')}" placeholder="Kayıt başlığı" maxlength="120" />
          </div>
          <div class="form-field">
            <label>Kategori</label>
@@ -6287,7 +6291,7 @@
         </p>
         <div class="form-field">
           <label>${isEn ? 'Account Name' : 'Hesap Adı'}</label>
-          <input id="renameAccInput" class="input-dark" maxlength="80" value="${esc(acc.label)}" placeholder="${esc(isEn ? 'e.g. Personal Gemini, School Gemini, Work GPT' : 'Ör: Kişisel Gemini, Okul Gemini, İş GPT')}" />
+          <input id="renameAccInput" class="input-dark" maxlength="80" value="${esc(acc.label)}" placeholder="${esc(isEn ? 'Account label' : 'Hesap adı')}" />
         </div>
       `,
       `
@@ -7040,7 +7044,7 @@
       '🔌 MCP Sunucusu Ekle (Stdio)',
       `<div class="form-field">
         <label>Sunucu Adı</label>
-        <input id="mcpAddName" class="input-dark" value="${esc(p.name || '')}" placeholder="Örn: GitHub MCP veya Yerel Python MCP" />
+        <input id="mcpAddName" class="input-dark" value="${esc(p.name || '')}" placeholder="Sunucu adı" />
       </div>
       <div class="form-field">
         <label>Komut (Executable)</label>
@@ -7926,7 +7930,7 @@
            <div class="form-field">
              <label>${isEn ? 'Local Folder Path' : 'Yerel Klasör Yolu'}</label>
              <div style="display:flex;gap:6px;">
-               <input id="linkFolderInput" class="input-dark" style="flex:1;" value="${esc(curLinked)}" placeholder="C:\\Users\\...\\PolyOffice_v1.0_dev" />
+               <input id="linkFolderInput" class="input-dark" style="flex:1;" value="${esc(curLinked)}" placeholder="Yerel klasör yolu" />
                <button type="button" class="btn btn-ghost btn-sm" id="_lfBrowse">📂 ${isEn ? 'Browse' : 'Klasör Seç'}</button>
              </div>
            </div>`,

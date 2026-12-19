@@ -158,8 +158,8 @@
       openModal(
         title,
         `<div class="form-field">
-           <label>${isDir ? 'Klasör yolu (örn: src/utils)' : 'Dosya yolu (örn: todo.py veya docs/plan.md)'}</label>
-           <input id="newEntryPath" class="input-dark mono" placeholder="${isDir ? 'src' : 'app.py'}" />
+           <label>${isDir ? 'Klasör yolu' : 'Dosya yolu'}</label>
+           <input id="newEntryPath" class="input-dark mono" placeholder="${isDir ? 'klasor/yolu' : 'dosya.py'}" />
          </div>`,
         `<button class="btn btn-ghost" id="_cCancel">Vazgeç</button>
          <button class="btn btn-primary" id="_cOk">Oluştur</button>`

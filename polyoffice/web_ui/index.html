@@ -221,7 +221,7 @@
             </div>
           </div>
           <div class="explorer-body">
-            <div class="explorer-section-label" id="expProjectName">SUBÜ ASIC</div>
+            <div class="explorer-section-label" id="expProjectName">Proje</div>
             <div id="explorerTree" class="file-tree"></div>
             <div id="explorerArtifactsBox" class="explorer-artifacts hidden">
               <div class="explorer-section-label accent-emerald" data-i18n="sb.ai_artifacts">AI ADAY DOSYALAR</div>
@@ -261,31 +261,10 @@
             <!-- MIDDLE SCROLLABLE STAGE (AUTO-SCROLLING CHAT STREAM OR TEAM ARCHITECT) -->
             <div id="officeSub-chat" class="chat-ws-scroll">
               <div class="chat-ws-inner">
-                <!-- Clean Novice-Friendly Interactive Welcome Guide (only when chat has 0 messages) -->
+                <!-- Minimal, Calm Welcome State (ChatGPT / Antigravity / Codex style) -->
                 <div id="chatEmptyWelcome" class="chat-empty-welcome">
-                  <div class="chat-welcome-badge">PolyOffice Studio</div>
-                  <h2 data-i18n="welcome.title">Nasıl yardımcı olayım?</h2>
-                  <p data-i18n="welcome.subtitle">Başlamak için bir mod seç veya hemen yaz — başka modele geçsen bile proje hafızası ve 2. Beyin korunur.</p>
-                  <div class="welcome-mode-grid">
-                    <button type="button" class="welcome-mode-card" data-pick-mode="chat">
-                      <strong data-i18n="welcome.card_chat_t">💬 Doğrudan Sohbet</strong>
-                      <span data-i18n="welcome.card_chat_d">Tek modelle hızlı ve en az tokenlı konuş. Günlük soru, beyin fırtınası ve hızlı kod için ideal.</span>
-                    </button>
-                    <button type="button" class="welcome-mode-card card-emerald" data-pick-mode="agent">
-                      <strong data-i18n="welcome.card_agent_t">🤖 Agent (Proje &amp; PC)</strong>
-                      <span data-i18n="welcome.card_agent_d">AI doğrudan proje içinde dosya oluşturur/düzenler veya izinli PC klasörlerinde çalışır (1-tık Geri Al).</span>
-                    </button>
-                    <button type="button" class="welcome-mode-card card-violet" data-pick-mode="team">
-                      <strong data-i18n="welcome.card_team_t">⚡ Çoklu Ajan Ekibi</strong>
-                      <span data-i18n="welcome.card_team_d">Büyük mimari, çok dosyalı geliştirme ve çapraz-model QA denetimi için paralel AI ekibi kurar.</span>
-                    </button>
-                  </div>
-                  <div class="starter-row" id="starterPrompts" style="justify-content:center;margin-top:14px;">
-                    <button type="button" class="starter-chip" data-starter-mode="agent" data-i18n="welcome.starter_dev" data-prompt="Bu projede src/app.py adında temiz bir görev yöneticisi oluştur ve tests/test_app.py birim testini yaz." data-prompt-en="Create a clean task manager at src/app.py inside this project and write unit tests at tests/test_app.py.">Proje İçinde Uygulama Geliştir</button>
-                    <button type="button" class="starter-chip" data-starter-mode="chat" data-i18n="welcome.starter_chat" data-prompt="Mevcut proje için temiz mimari önerisi ve ilk 5 adımı maddeler halinde çıkar." data-prompt-en="Propose a clean architecture and the first 5 actionable steps for the current project.">Hızlı Teknik Özet Al</button>
-                    <button type="button" class="starter-chip" data-starter-mode="team" data-i18n="welcome.starter_arch" data-prompt="Mevcut proje için REST API mimarisi, veri şeması ve güvenlik tehdit modeli dokümanı (docs/architecture.md) hazırla ve Eleştirmen ile açıkları tara." data-prompt-en="Design a REST API architecture, data schema, and security threat model (docs/architecture.md) and review it with a Critic.">Mimari &amp; Güvenlik Tasarla</button>
-                    <button type="button" class="starter-chip" data-starter-mode="team" data-i18n="welcome.starter_ux" data-prompt="Modern karanlık temalı tek sayfa ürün tanıtım arayüzü (index.html, styles.css) tasarla, erişilebilirlik ve UX açısından denetle." data-prompt-en="Build a modern dark-theme landing page (index.html, styles.css) and audit it for UX and accessibility.">Modern Arayüz Oluştur</button>
-                  </div>
+                  <h2 data-i18n="welcome.title">Nasıl yardımcı olabilirim?</h2>
+                  <p data-i18n="welcome.subtitle">Sohbet, Agent veya Ekip modunu seçip yazmaya başla.</p>
                 </div>
 
                 <!-- Multi-turn Conversation Thread (always scrolls to newest message at bottom!) -->
@@ -342,9 +321,9 @@
                 <div id="agentApprovalDock" class="agent-approval-dock hidden" role="alertdialog" aria-live="assertive"></div>
                 <div class="composer-top-strip composer-primary-bar">
                   <div class="seg-toggle seg-sm" id="workModeToggle" role="tablist">
-                    <button type="button" class="seg-btn active" data-wmode="chat" data-i18n="mode.chat">💬 Sohbet</button>
-                    <button type="button" class="seg-btn" data-wmode="agent" data-i18n="mode.agent" title="Proje içi dosya geliştirme + izinli PC klasörleri + 2. Beyin">🤖 Agent</button>
-                    <button type="button" class="seg-btn" data-wmode="team" data-i18n="mode.team">⚡ Ekip</button>
+                    <button type="button" class="seg-btn active" data-wmode="chat" data-i18n="mode.chat">Sohbet</button>
+                    <button type="button" class="seg-btn" data-wmode="agent" data-i18n="mode.agent" title="Proje içi dosya geliştirme ve izinli PC klasörleri">Agent</button>
+                    <button type="button" class="seg-btn" data-wmode="team" data-i18n="mode.team">Ekip</button>
                   </div>
 
                   <button type="button" id="managerPickerBtn" class="model-picker-trigger mp-dock" aria-haspopup="listbox" aria-expanded="false">
@@ -378,23 +357,23 @@
                         <span id="chatSkillsCountBadge" class="inline-count hidden">0</span>
                       </button>
 
-                      <label class="dock-mini-lbl" title="Token kullanım bütçesi: Limit (en az token), Tasarruf, Varsayılan (dengeli), Ultra (maksimum derinlik)." data-i18n-title="composer.tok_tip">
-                        <span data-i18n="composer.tok_lbl">⚡ Token</span>
-                        <select id="tokenModeSelect" class="select-compact" style="width:128px;">
-                          <option value="limit" data-i18n="composer.tok_limit">🪫 Limit (En Az)</option>
-                          <option value="saver" data-i18n="composer.tok_saver">🌱 Tasarruf</option>
-                          <option value="default" selected data-i18n="composer.tok_default">⚖ Varsayılan</option>
-                          <option value="ultra" data-i18n="composer.tok_ultra">🚀 Ultra (Maks)</option>
+                      <label class="dock-mini-lbl" title="Token kullanım bütçesi: Limit, Tasarruf, Dengeli veya Ultra." data-i18n-title="composer.tok_tip">
+                        <span data-i18n="composer.tok_lbl">Token</span>
+                        <select id="tokenModeSelect" class="select-compact" style="width:112px;">
+                          <option value="limit" data-i18n="composer.tok_limit">Limit</option>
+                          <option value="saver" data-i18n="composer.tok_saver">Tasarruf</option>
+                          <option value="default" selected data-i18n="composer.tok_default">Dengeli</option>
+                          <option value="ultra" data-i18n="composer.tok_ultra">Ultra</option>
                         </select>
                       </label>
 
-                      <label class="dock-mini-lbl" title="İnternet kullanımı: Varsayılan (tam), Tasarruf (ufak indirme ≤2 MB, arka plan yok), Limit (en az veri, 0 indirme), Çevrimdışı (0 İnternet — yalnız yerel)." data-i18n-title="composer.net_tip">
-                        <span data-i18n="composer.net_lbl">📶 İnternet</span>
-                        <select id="networkModeSelect" class="select-compact" style="width:154px;">
-                          <option value="default" selected data-i18n="composer.net_default">🌐 Varsayılan</option>
-                          <option value="saver" data-i18n="composer.net_saver">📉 Tasarruf (≤2 MB)</option>
-                          <option value="limit" data-i18n="composer.net_limit">🪫 Limit (0 İndirme)</option>
-                          <option value="offline" data-i18n="composer.net_offline">✈ Çevrimdışı (0 Net)</option>
+                      <label class="dock-mini-lbl" title="İnternet kullanımı: Varsayılan, Tasarruf (≤2 MB), Limit (0 indirme) veya Çevrimdışı." data-i18n-title="composer.net_tip">
+                        <span data-i18n="composer.net_lbl">İnternet</span>
+                        <select id="networkModeSelect" class="select-compact" style="width:140px;">
+                          <option value="default" selected data-i18n="composer.net_default">Varsayılan</option>
+                          <option value="saver" data-i18n="composer.net_saver">Tasarruf (≤2 MB)</option>
+                          <option value="limit" data-i18n="composer.net_limit">Limit (0 İndirme)</option>
+                          <option value="offline" data-i18n="composer.net_offline">Çevrimdışı</option>
                         </select>
                       </label>
 
@@ -451,22 +430,22 @@
 
                       <label class="chip-toggle chip-compact agent-only-ctrl hidden" title="Açıkken Agent herkese açık web sayfalarını salt-okunur okuyabilir (SSRF korumalı; yerel/özel ağ kapalı)." data-i18n-title="composer.web_tip">
                         <input type="checkbox" id="chkAllowWeb" />
-                        <span data-i18n="composer.web_lbl">🌐 Web</span>
+                        <span data-i18n="composer.web_lbl">Web</span>
                       </label>
 
                       <label class="chip-toggle chip-compact chip-warn agent-only-ctrl hidden" id="allowCmdToggleWrap" title="Varsayılan olarak kapalıdır. Açıkken Agent izinli doğrulama/test komutlarını işletim sistemi düzeyinde yalıtılmış (dosya+ağ sınırlı) işçide çalıştırabilir." data-i18n-title="composer.cmd_tip">
                         <input type="checkbox" id="chkAllowCmd" />
-                        <span data-i18n="composer.cmd_lbl">⌘ Komut İzni</span>
+                        <span data-i18n="composer.cmd_lbl">Komut İzni</span>
                       </label>
 
                       <label class="chip-toggle chip-compact agent-only-ctrl hidden" id="requireApprovalToggleWrap" title="Açıkken Agent yüksek riskli araçları (komut, web indirme, PC dosyası yazma/silme, yazan MCP) çalıştırmadan önce sizden onay ister (HITL).">
                         <input type="checkbox" id="chkRequireApproval" />
-                        <span>🛡 Onay</span>
+                        <span>Onay</span>
                       </label>
 
                       <label class="chip-toggle chip-compact" title="Uzun bir görev bittiğinde veya hata verdiğinde hafif ses ve arka plan bildirimi ver." data-i18n-title="composer.notify_tip">
                         <input type="checkbox" id="chkNotifyDone" checked />
-                        <span data-i18n="composer.notify_lbl">🔔 Bildirim</span>
+                        <span data-i18n="composer.notify_lbl">Bildirim</span>
                       </label>
 
                       <label class="chip-toggle chip-warn chip-compact">
@@ -491,15 +470,15 @@
 
                 <div class="composer-input-row" style="position:relative;">
                   <div id="composerSuggestPopover" class="composer-suggest-pop hidden" role="listbox" aria-label="Dosya ve Komut Önerileri"></div>
-                  <textarea id="goalInput" class="composer-textarea dock-textarea" rows="2" spellcheck="false" autocomplete="off" data-ms-editor="false" placeholder="Mesajını yaz… (@dosya · /komut · Ctrl+K · link yapıştır · görsel/PDF/Word/PPTX/ses/video sürükle veya Ctrl+V)"></textarea>
+                  <textarea id="goalInput" class="composer-textarea dock-textarea" rows="2" spellcheck="false" autocomplete="off" data-ms-editor="false" placeholder="Bir şey sor…"></textarea>
                   <div class="composer-actions dock-actions">
-                    <button type="button" id="btnAttachFile" class="btn-attach-icon" title="Belge, görsel, PDF, Word, PPTX, ses, video veya kod ekle (sürükle-bırak / Ctrl+V)" aria-label="Dosya, belge veya medya ekle">
+                    <button type="button" id="btnAttachFile" class="btn-attach-icon" title="Dosya, belge veya medya ekle" aria-label="Dosya, belge veya medya ekle">
                       <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
                         <path d="M10 3.8v8.6M6.5 7.3L10 3.8l3.5 3.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
                         <path d="M4 13.4v1.6A1.5 1.5 0 005.5 16.5h9a1.5 1.5 0 001.5-1.5v-1.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
                       </svg>
                     </button>
-                    <button type="button" id="btnVoiceInput" class="btn-attach-icon btn-voice-icon" title="Sesli Komut / Dikte (Mikrofon → Metin · 0 API maliyeti)" aria-label="Sesli girdi">
+                    <button type="button" id="btnVoiceInput" class="btn-attach-icon btn-voice-icon" title="Sesli girdi" aria-label="Sesli girdi">
                       <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
                         <rect x="7" y="2.8" width="6" height="9.2" rx="3" stroke="currentColor" stroke-width="1.75"/>
                         <path d="M4.5 9.8a5.5 5.5 0 0011 0M10 15.3v2.4M7.2 17.7h5.6" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
@@ -512,10 +491,10 @@
                     <button id="btnStartPlan" class="btn btn-sm btn-primary team-only-ctrl">
                       <span>▶</span> <span data-i18n="composer.start">Başlat</span>
                     </button>
-                    <button id="btnPauseDirectChat" class="btn btn-sm btn-amber hidden" data-i18n="composer.pause">⏸ Duraklat</button>
-                    <button id="btnStopDirectChat" class="btn btn-sm btn-danger hidden" data-i18n="composer.stop_close">⏹ Bitir</button>
+                    <button id="btnPauseDirectChat" class="btn btn-sm btn-amber hidden" data-i18n="composer.pause">Duraklat</button>
+                    <button id="btnStopDirectChat" class="btn btn-sm btn-danger hidden" data-i18n="composer.stop_close">Bitir</button>
                     <button id="btnSendAgent" class="btn btn-sm btn-emerald agent-only-ctrl hidden">
-                      <span>🤖</span> <span data-i18n="composer.run_agent">Çalıştır</span> ↵
+                      <span data-i18n="composer.run_agent">Çalıştır</span> ↵
                     </button>
                     <button id="btnSendDirectChat" class="btn btn-sm btn-primary chat-only-ctrl">
                       <span data-i18n="composer.send">Gönder</span> ↵
@@ -646,7 +625,7 @@
             </div>
 
             <div class="filter-bar">
-              <input id="skillSearch" type="search" class="input-dark search-input" placeholder="Skill ara (örn. qa, security, verilog, api…)" data-i18n-placeholder="skills.search_ph" />
+              <input id="skillSearch" type="search" class="input-dark search-input" placeholder="Skill ara…" data-i18n-placeholder="skills.search_ph" />
               <div class="seg-toggle" id="skillFilterToggle">
                 <button type="button" class="seg-btn active" data-sfilter="all" data-i18n="skills.f_all">Tümü</button>
                 <button type="button" class="seg-btn" data-sfilter="approved" data-i18n="skills.f_approved">Onaylı</button>
@@ -874,7 +853,7 @@
               </div>
 
               <div class="agent-add-root-bar">
-                <input id="agentRootPathInput" class="input-dark mono" style="flex:2;min-width:260px;" placeholder="Tam klasör yolu (ör. D:\Projeler\UnityOyunum veya C:\Users\...\Masaüstü\Test)" data-i18n-placeholder="agent.path_ph" />
+                <input id="agentRootPathInput" class="input-dark mono" style="flex:2;min-width:260px;" placeholder="Klasör yolu" data-i18n-placeholder="agent.path_ph" />
                 <input id="agentRootLabelInput" class="input-dark" style="flex:1;min-width:140px;" placeholder="Etiket (isteğe bağlı)" data-i18n-placeholder="agent.label_ph" />
                 <label class="chip-toggle chip-compact" title="İşaretlenirse Agent bu klasörde yalnız okur, dosya değiştiremez">
                   <input type="checkbox" id="agentRootReadOnly" checked />
@@ -960,13 +939,13 @@
         <div id="observerMessages" class="obs-messages">
           <div class="obs-welcome">
             <div class="obs-welcome-icon">✦</div>
-            <div class="obs-welcome-title" data-i18n="obs.empty_t">Bağımsız Proje Danışmanı</div>
-            <p data-i18n="obs.empty_d">Bu projenin tüm sohbet geçmişini, ekip görevlerini, 2. Beyin notlarını, proje dosyalarını ve Agent işlemlerini salt-okunur olarak görür. Dosya değiştirmez.</p>
+            <div class="obs-welcome-title" data-i18n="obs.empty_t">Proje Danışmanı</div>
+            <p data-i18n="obs.empty_d">Proje geçmişini, dosyaları ve 2. Beyin notlarını salt-okunur inceler.</p>
           </div>
         </div>
 
         <div class="obs-composer">
-          <textarea id="observerInput" class="obs-textarea" rows="2" spellcheck="false" autocomplete="off" data-ms-editor="false" placeholder="Proje hakkında sor… (Enter gönderir)" data-i18n-placeholder="obs.ph"></textarea>
+          <textarea id="observerInput" class="obs-textarea" rows="2" spellcheck="false" autocomplete="off" data-ms-editor="false" placeholder="Danışmana sor…" data-i18n-placeholder="obs.ph"></textarea>
           <button id="btnObserverSend" class="obs-send-btn" title="Gönder">↑</button>
         </div>
       </aside>
@@ -1046,7 +1025,7 @@
     <div class="cp-dialog" role="dialog" aria-modal="true" aria-label="Komut ve Arama Paleti">
       <div class="cp-input-row">
         <span>🔍</span>
-        <input id="cmdPaletteInput" type="text" autocomplete="off" spellcheck="false" placeholder="Sohbet, 2. Beyin notu, dosya, skill veya komut ara… (↑↓ · Enter · Esc)" />
+        <input id="cmdPaletteInput" type="text" autocomplete="off" spellcheck="false" placeholder="Sohbet, not, dosya veya komut ara…" />
       </div>
       <div id="cmdPaletteList" class="cp-list" role="listbox"></div>
     </div>

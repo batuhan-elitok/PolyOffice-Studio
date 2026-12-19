@@ -320,12 +320,12 @@
           <div id="skFormPane">
             <div class="form-field">
               <label>Skill Adı <span id="skSlugHint" class="muted-sm mono" style="margin-left:6px;">${reviseSkill ? esc(reviseSkill.name) : ''}</span></label>
-              <input id="skName" class="input-dark mono" value="${esc(reviseSkill?.name || '')}" ${reviseSkill ? 'disabled' : ''} placeholder="ör. unity-csharp-gameplay veya samimi-sohbet" />
+              <input id="skName" class="input-dark mono" value="${esc(reviseSkill?.name || '')}" ${reviseSkill ? 'disabled' : ''} placeholder="skill-adi" />
             </div>
             <div class="form-row-2">
               <div class="form-field">
                 <label>Kısa Açıklama</label>
-                <input id="skDesc" class="input-dark" value="${esc(initDesc)}" placeholder="Bu Skill ne zaman ve hangi kurallarla kullanılmalı?" />
+                <input id="skDesc" class="input-dark" value="${esc(initDesc)}" placeholder="Skill açıklaması" />
               </div>
               <div class="form-field">
                 <label>${curLang() === 'en' ? 'Category' : 'Kategori'}</label>
@@ -336,13 +336,13 @@
             </div>
             <div class="form-field">
               <label>Skill Yönergesi (Markdown · önerilen &lt; 5.5 KB)</label>
-              <textarea id="skBody" class="form-textarea mono" rows="7" placeholder="## Kurallar\n- Tüm fonksiyonlarda tip açıklaması kullan\n- Kenar durumları için unittest yaz">${esc(initBody)}</textarea>
+              <textarea id="skBody" class="form-textarea mono" rows="7" placeholder="Skill yönergeleri (Markdown)…">${esc(initBody)}</textarea>
             </div>
           </div>
           <div id="skRawPane" class="hidden">
             <div class="form-field">
               <label>Tam SKILL.md İçeriği (YAML frontmatter: name + description zorunlu)</label>
-              <textarea id="skRawMd" class="form-textarea mono" rows="11" placeholder="---\nname: unity-csharp-gameplay\ndescription: Unity C# oyun mekaniği kuralları\n---\n\n## Kurallar\n- ...">${esc(initRaw)}</textarea>
+              <textarea id="skRawMd" class="form-textarea mono" rows="11" placeholder="---&#10;name: skill-adi&#10;description: Kısa açıklama&#10;---">${esc(initRaw)}</textarea>
             </div>
           </div>
           <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">

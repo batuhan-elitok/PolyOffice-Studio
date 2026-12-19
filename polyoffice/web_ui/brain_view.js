@@ -438,7 +438,7 @@
           <p class="muted-sm" style="margin:0;">Notun <strong>Obsidian uyumlu .md</strong> olarak kaydedilir; <strong>Global</strong> seçersen tüm projelerde ve tüm modellerde (Ollama, Codex, Gemini, Claude, DeepSeek) ilgili sorularda otomatik hatırlanır.</p>
           <div class="form-field">
             <label>Başlık</label>
-            <input id="bnTitle" class="input-dark" value="${esc(prefill.title || '')}" placeholder="Örn: Unity 6 URP & Input System Standartları" maxlength="140" />
+            <input id="bnTitle" class="input-dark" value="${esc(prefill.title || '')}" placeholder="Not başlığı" maxlength="140" />
           </div>
           <div class="form-row-2">
             <div class="form-field">
@@ -457,15 +457,15 @@
           </div>
           <div class="form-field">
             <label>Ne zaman aç? (Yol Haritası yön ipucu — isteğe bağlı)</label>
-            <input id="bnUseWhen" class="input-dark" value="${esc(prefill.use_when || '')}" placeholder="Örn: Arayüz tasarımı veya ton kararı verirken yön pusulası olarak aç" maxlength="160" />
+            <input id="bnUseWhen" class="input-dark" value="${esc(prefill.use_when || '')}" placeholder="Bu not hangi bağlamda kullanılmalı?" maxlength="160" />
           </div>
           <div class="form-field">
-            <label>Etiketler (virgülle ayır — örn: unity, mimari, csharp)</label>
-            <input id="bnTags" class="input-dark mono" value="${esc(curTags)}" placeholder="unity, mimari, performans" />
+            <label>Etiketler (virgülle ayır)</label>
+            <input id="bnTags" class="input-dark mono" value="${esc(curTags)}" placeholder="etiket1, etiket2" />
           </div>
           <div class="form-field">
             <label>İçerik (Markdown · başka notlara [[not-slug]] ile bağlanabilirsin)</label>
-            <textarea id="bnBody" class="form-textarea" rows="8" placeholder="Kalıcı kural, mimari karar, öğrenilen ders veya referans özeti…">${esc(prefill.content || '')}</textarea>
+            <textarea id="bnBody" class="form-textarea" rows="8" placeholder="Not içeriği…">${esc(prefill.content || '')}</textarea>
           </div>
           <label class="chip-toggle">
             <input type="checkbox" id="bnPinned" ${prefill.pinned ? 'checked' : ''} />

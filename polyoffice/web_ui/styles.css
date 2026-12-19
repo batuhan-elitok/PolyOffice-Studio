@@ -6877,11 +6877,12 @@ html[data-theme="contrast"] {
   max-width: 840px;
 }
 .chat-empty-welcome {
-  margin: 56px auto 24px;
-  max-width: 720px;
+  margin: 16vh auto 24px;
+  max-width: 560px;
   padding: 12px 10px 8px;
   border: none;
   background: transparent;
+  text-align: center;
 }
 .chat-welcome-badge {
   font-size: 10.5px;
@@ -6891,14 +6892,14 @@ html[data-theme="contrast"] {
   color: var(--text-secondary);
 }
 .chat-empty-welcome h2 {
-  font-size: 26px;
-  font-weight: 650;
+  font-size: 27px;
+  font-weight: 600;
   letter-spacing: -0.03em;
-  margin: 4px 0 10px;
+  margin: 0 0 8px;
 }
 .chat-empty-welcome p {
   font-size: 13.5px;
-  max-width: 540px;
+  max-width: 440px;
   margin: 0 auto;
   color: var(--text-muted);
 }

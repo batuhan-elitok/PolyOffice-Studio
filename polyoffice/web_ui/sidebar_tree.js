@@ -115,7 +115,7 @@
           : (isEn ? 'Create New Folder' : 'Yeni Klasör Oluştur'),
         `<div class="form-field">
            <label>${isEn ? 'Folder / Project Name' : 'Klasör / Proje Adı'}</label>
-           <input id="npName" class="input-dark" placeholder="${defaultParent ? (isEn ? 'e.g. Frontend / RTL / Notes' : 'Örn: Donanım / Arayüz / Notlar') : (isEn ? 'e.g. PolyOffice Dev' : 'Örn: PolyOffice Geliştirme')}" />
+           <input id="npName" class="input-dark" placeholder="${isEn ? 'Folder name' : 'Klasör adı'}" />
          </div>
          <div class="form-field" style="margin-top:10px;">
            <label>${isEn ? 'Parent Folder (Optional — Nested Folders)' : 'Üst Klasör (Opsiyonel — İç İçe Klasör)'}</label>
@@ -124,7 +124,7 @@
          <div class="form-field" style="margin-top:10px;">
            <label>${isEn ? 'Link Real PC Folder (Optional)' : 'Gerçek PC Klasörü Bağla (Opsiyonel)'}</label>
            <div style="display:flex;gap:6px;">
-             <input id="npLinkedPath" class="input-dark" style="flex:1;" placeholder="${isEn ? 'e.g. C:\\Projects\\MyRepo' : 'Örn: C:\\Projeler\\PolyOffice_v1.0_dev'}" />
+             <input id="npLinkedPath" class="input-dark" style="flex:1;" placeholder="${isEn ? 'Local folder path (optional)' : 'Yerel klasör yolu (isteğe bağlı)'}" />
              <button type="button" class="btn btn-ghost btn-sm" id="_npPickFolder">📂 ${isEn ? 'Browse' : 'Seç'}</button>
            </div>
            <div class="muted" style="font-size:11px;margin-top:4px;">${isEn ? 'When linked, Files, Agent, Team & Advisor work directly on your real codebase with automatic Undo backups.' : 'Bağlandığında Dosyalar, Agent, Ekip ve Danışman doğrudan gerçek kod klasöründe otomatik Geri Al yedeğiyle çalışır.'}</div>
