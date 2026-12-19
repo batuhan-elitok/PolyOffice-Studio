@@ -157,6 +157,7 @@ class TestV290BackupMentionsUriAndNetModes(unittest.TestCase):
             [shutil.which("node") or "node", "-e", node_script],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=True,
             **win_kw,
         )

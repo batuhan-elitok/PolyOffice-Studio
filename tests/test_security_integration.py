@@ -77,7 +77,12 @@ class ProfileAndTrustRoot(unittest.TestCase):
             if result.returncode:
                 self.skipTest('junction unavailable')
             try:
-                self.assertTrue(os.path.isjunction(alias))
+                is_junc = (
+                    os.path.isjunction(alias)
+                    if hasattr(os.path, 'isjunction')
+                    else bool(getattr(os.lstat(alias), 'st_file_attributes', 0) & 0x400)
+                )
+                self.assertTrue(is_junc)
                 with self.assertRaises(ValueError):
                     Workspace(alias/'project', lambda _: True)
                 with self.assertRaises(ValueError):

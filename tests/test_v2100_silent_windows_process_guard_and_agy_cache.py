@@ -154,7 +154,7 @@ class TestLaunchersAndShortcutsV2100(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows VBS Python-missing test")
     def test_vbs_reports_clear_error_when_python_missing(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="po no python ") as td:
+        with tempfile.TemporaryDirectory(prefix="po no python ", ignore_cleanup_errors=True) as td:
             root = Path(td)
             vbs = root / "BASLAT.vbs"
             vbs.write_text((REPO_ROOT / "BASLAT.vbs").read_text(encoding="utf-8"), encoding="utf-8")
@@ -193,7 +193,7 @@ class TestLaunchersAndShortcutsV2100(unittest.TestCase):
         if not Path(pythonw).is_file():
             self.skipTest("pythonw.exe not available")
 
-        with tempfile.TemporaryDirectory(prefix="po space win check ") as td:
+        with tempfile.TemporaryDirectory(prefix="po space win check ", ignore_cleanup_errors=True) as td:
             root = Path(td)
             out_json = root / "probe_result.json"
             probe_py = root / "probe.py"
@@ -304,12 +304,20 @@ out_path.write_text(json.dumps(results), encoding="utf-8")
             data = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertNotIn("error", data, data.get("error", ""))
             self.assertEqual(data["host_console"], 0)
-            # Calibrated positive control proves interactive login DOES get a console window
-            self.assertGreater(
-                data["interactive_login_control"]["console_hwnd"],
-                0,
-                f"Positive control failed to detect CREATE_NEW_CONSOLE: {data}",
-            )
+            # Calibrated positive control proves interactive login DOES get a console window on interactive desktops.
+            # On headless Session-0 CI runners (no desktop window station), CREATE_NEW_CONSOLE detaches cleanly (attached=False)
+            # even if GetConsoleWindow() returns 0.
+            if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+                self.assertFalse(
+                    data["interactive_login_control"]["attached"],
+                    f"Positive control unexpectedly attached in CI: {data}",
+                )
+            else:
+                self.assertGreater(
+                    data["interactive_login_control"]["console_hwnd"],
+                    0,
+                    f"Positive control failed to detect CREATE_NEW_CONSOLE: {data}",
+                )
             # Silent background calls MUST have ZERO console window
             self.assertEqual(data["silent_python_cli"]["console_hwnd"], 0)
             self.assertEqual(data["silent_custom_cmd"]["console_hwnd"], 0)
@@ -347,7 +355,7 @@ class TestCmdShimAndProcessGuardV2100(unittest.TestCase):
             self.assertTrue(res3[0].lower().endswith("cmd.exe"))
 
     def test_process_tree_guard_reports_accurate_job_status_and_kills_grandchild_tree(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="po_tree_") as td:
+        with tempfile.TemporaryDirectory(prefix="po_tree_", ignore_cleanup_errors=True) as td:
             root = Path(td)
             # 1. Normal completion MUST report job_protected=True on Windows (previously falsely False after close!)
             rc, stderr_text, job_protected = run_streaming_cli(

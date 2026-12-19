@@ -141,7 +141,12 @@ class BackupHardeningTests(unittest.TestCase):
                 if result.returncode:
                     self.skipTest('NTFS junction unavailable')
                 try:
-                    self.assertTrue(os.path.isjunction(junction))
+                    is_junc = (
+                        os.path.isjunction(junction)
+                        if hasattr(os.path, 'isjunction')
+                        else bool(getattr(os.lstat(junction), 'st_file_attributes', 0) & 0x400)
+                    )
+                    self.assertTrue(is_junc)
                     if junction.parent == self.fx.ws:
                         with self.assertRaises(ValueError):
                             b.create_backup(self.fx.source, self.fx.root / 'new.zip', closed=True)
