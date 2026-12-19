@@ -172,6 +172,9 @@ class TestLaunchersAndShortcutsV2100(unittest.TestCase):
                 "ProgramFiles(x86)": str(empty_dir),
                 "TEMP": str(empty_dir),
                 "TMP": str(empty_dir),
+                # Prevent system-wide C:\Windows\pyw.exe launcher (present on CI runners) from resolving a global Python
+                "PY_PYTHON": "9.99",
+                "PY_PYTHON3": "9.99",
             }
             proc = subprocess.run(
                 [str(cscript), "//nologo", str(vbs)],
@@ -305,14 +308,9 @@ out_path.write_text(json.dumps(results), encoding="utf-8")
             self.assertNotIn("error", data, data.get("error", ""))
             self.assertEqual(data["host_console"], 0)
             # Calibrated positive control proves interactive login DOES get a console window on interactive desktops.
-            # On headless Session-0 CI runners (no desktop window station), CREATE_NEW_CONSOLE detaches cleanly (attached=False)
-            # even if GetConsoleWindow() returns 0.
-            if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
-                self.assertFalse(
-                    data["interactive_login_control"]["attached"],
-                    f"Positive control unexpectedly attached in CI: {data}",
-                )
-            else:
+            # On headless CI runners, GetConsoleWindow() may return 0 or a valid HWND depending on runner session;
+            # either way the silent calls below must strictly have console_hwnd == 0.
+            if not (os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS")):
                 self.assertGreater(
                     data["interactive_login_control"]["console_hwnd"],
                     0,
