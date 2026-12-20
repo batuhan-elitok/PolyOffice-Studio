@@ -392,6 +392,7 @@ _LAN_GET_EXACT = frozenset(
         "/api/brain/notes",
         "/api/brain/graph",
         "/api/search",
+        "/api/quota/live",
     }
 )
 _LAN_GET_PREFIXES = (
@@ -408,6 +409,7 @@ _LAN_POST_EXACT = frozenset(
         "/api/compare",
         "/api/observer/ask",
         "/api/observer/clear",
+        "/api/observer/threads",
         "/api/attachments/upload",
     }
 )
@@ -446,17 +448,25 @@ def _is_lan_route_allowed(method: str, path: str) -> bool:
             parts = rest.split("/")
             if len(parts) == 2 and parts[0] and parts[1] == "cancel":
                 return True
+            if len(parts) == 3 and parts[0] == "threads" and parts[1] and parts[2] in ("update", "delete"):
+                return True
             return False
         return False
     return False
 
 
 def collect_live_quotas(backend, kind_short_map: dict) -> dict:
-    """Return immediate structured per-account quota, daily usage, and reset metadata."""
+    """Return immediate structured per-account quota, daily usage, and reset metadata.
+
+    Deduplicates CLI profiles that resolve to the exact same `(kind, bound_email)` session
+    (e.g. multiple Antigravity profiles sharing one OS-level `agy` login) so identical
+    quota cards never appear twice.
+    """
     from .budget_guard import ProviderKind
 
     accounts = [a for a in backend.all_accounts() if a.kind is not ProviderKind.MOCK]
     rows: list[dict] = []
+    seen_session_idx: dict[tuple[str, str], int] = {}
     latest_ts = 0
     for acc in accounts:
         ser = backend.serialize_account(acc)
@@ -464,10 +474,11 @@ def collect_live_quotas(backend, kind_short_map: dict) -> dict:
         checked_at = int(h.get("quota_checked_at") or h.get("checked_at") or 0)
         if checked_at > latest_ts:
             latest_ts = checked_at
-        rows.append({
+        bound_email = str(ser.get("bound_email") or "").strip()
+        row = {
             "account_id": acc.id,
             "label": ser.get("label") or acc.label,
-            "bound_email": ser.get("bound_email") or "",
+            "bound_email": bound_email,
             "kind": acc.kind.value,
             "kind_short": ser.get("kind_short") or kind_short_map.get(acc.kind, acc.kind.value),
             "is_paid_api": bool(acc.is_paid_api),
@@ -480,7 +491,22 @@ def collect_live_quotas(backend, kind_short_map: dict) -> dict:
             "daily_usd": float((ser.get("today") or {}).get("usd") or 0.0),
             "max_daily_usd": float(acc.max_daily_usd or 0.0),
             "checked_at": checked_at,
-        })
+            "merged_profiles": 1,
+        }
+        dedup_key = (acc.kind.value, bound_email.lower()) if bound_email else None
+        if dedup_key and dedup_key in seen_session_idx:
+            prev = rows[seen_session_idx[dedup_key]]
+            prev["daily_calls"] += row["daily_calls"]
+            prev["daily_tokens"] += row["daily_tokens"]
+            prev["daily_usd"] = round(prev["daily_usd"] + row["daily_usd"], 6)
+            prev["merged_profiles"] = int(prev.get("merged_profiles") or 1) + 1
+            if (row["usage"] and not prev["usage"]) or (row["checked_at"] > prev["checked_at"] and row["usage"]):
+                prev["usage"] = row["usage"]
+                prev["checked_at"] = row["checked_at"]
+            continue
+        if dedup_key:
+            seen_session_idx[dedup_key] = len(rows)
+        rows.append(row)
     return {
         "accounts": rows,
         "checked_at": latest_ts,
@@ -501,7 +527,8 @@ def run_live_quota_refresh(
     from concurrent.futures import ThreadPoolExecutor
     from .budget_guard import ProviderKind
 
-    if not backend.enabled or backend._network_mode() == "offline":
+    net_mode = backend._network_mode()
+    if not backend.enabled or net_mode == "offline" or (net_mode == "limit" and not force):
         return collect_live_quotas(backend, kind_short_map)
     now_m = time.monotonic()
     with backend._lock:

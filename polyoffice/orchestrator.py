@@ -558,6 +558,15 @@ class MultiAgentOrchestrator:
                 )
             ]
 
+    def list_all_jobs(self) -> list[dict]:
+        with self._db_lock:
+            return [
+                dict(r)
+                for r in self.db.execute(
+                    "SELECT * FROM dag_job ORDER BY created_at DESC, rowid DESC"
+                )
+            ]
+
     def nodes(self, job_id: str) -> list[dict]:
         with self._db_lock:
             return [
@@ -593,19 +602,38 @@ class MultiAgentOrchestrator:
                     affected_jobs.add(c["job_id"])
                 for jid in affected_jobs:
                     self.db.execute(
-                        "UPDATE dag_job SET state='uncertain', detail='Kesilen tur; belirsiz adım otomatik tekrarlanmaz.', updated_at=? WHERE id=?",
+                        "UPDATE dag_job SET state='uncertain', detail='Kesilen tur; belirsiz adım otomatik tekrarlanmaz (Devam Et ile kaldığı yerden sürdürebilirsin).', updated_at=? WHERE id=?",
                         (int(time.time()), jid),
                     )
                 self.db.execute("DELETE FROM dag_claim")
+                # Also recover any job left in 'running' between waves (no active claim) as safely paused
+                orphan_running = self.db.execute(
+                    "SELECT id FROM dag_job WHERE state='running'"
+                ).fetchall()
+                for orow in orphan_running:
+                    oid = orow["id"]
+                    self.db.execute(
+                        "UPDATE dag_node SET state='paused' WHERE job_id=? AND state='running'",
+                        (oid,),
+                    )
+                    self.db.execute(
+                        "UPDATE dag_job SET state='paused', detail='Uygulama kapandığı için görev duraklatıldı; kaldığı yerden devam edebilirsin.', updated_at=? WHERE id=?",
+                        (int(time.time()), oid),
+                    )
+                    self._event(oid, "interrupted_paused", "Uygulama kapanışı sonrası görev duraklatıldı; kaldığı yerden devam ettirilebilir.")
                 return len(claims)
 
     def resume_paused(self, job_id: str, account_id: str | None = None) -> int:
-        """Re-queue user-paused or quota-paused nodes without re-running completed nodes."""
+        """Re-queue paused, quota-paused, interrupted (uncertain), cancelled, or failed nodes without re-running completed nodes."""
         with self.tx():
+            job_row = self.db.execute("SELECT state FROM dag_job WHERE id=?", (job_id,)).fetchone()
+            job_prev_state = str(job_row["state"] or "") if job_row else ""
+            resumable_states = ("paused", "quota_paused", "uncertain", "cancelled", "failed")
+            placeholders = ",".join("?" for _ in resumable_states)
             if account_id:
                 cur = self.db.execute(
-                    "UPDATE dag_node SET state='ready' WHERE job_id=? AND account_id=? AND state IN ('paused', 'quota_paused')",
-                    (job_id, account_id),
+                    f"UPDATE dag_node SET state='ready', finished_at=NULL WHERE job_id=? AND account_id=? AND state IN ({placeholders})",
+                    (job_id, account_id, *resumable_states),
                 )
                 if self.registry.budget is not None:
                     self.registry.budget.clear_quota_pause(account_id)
@@ -617,23 +645,33 @@ class MultiAgentOrchestrator:
                     )
                 ]
                 cur = self.db.execute(
-                    "UPDATE dag_node SET state='ready' WHERE job_id=? AND state IN ('paused', 'quota_paused')",
-                    (job_id,),
+                    f"UPDATE dag_node SET state='ready', finished_at=NULL WHERE job_id=? AND state IN ({placeholders})",
+                    (job_id, *resumable_states),
                 )
+                # If the job was previously stopped/cancelled/failed/interrupted, also restore skipped downstream nodes that never completed
+                if job_prev_state in ("cancelled", "failed", "uncertain", "paused", "quota_paused"):
+                    cur_skip = self.db.execute(
+                        "UPDATE dag_node SET state='ready', finished_at=NULL WHERE job_id=? AND state='skipped' AND (answer IS NULL OR answer='')",
+                        (job_id,),
+                    )
+                    requeued_extra = int(cur_skip.rowcount or 0)
+                else:
+                    requeued_extra = 0
                 if self.registry.budget is not None:
                     for aid in paused_accounts:
                         self.registry.budget.clear_quota_pause(aid)
             ready_cnt = self.db.execute(
                 "SELECT COUNT(*) FROM dag_node WHERE job_id=? AND state='ready'", (job_id,)
             ).fetchone()[0]
-            if cur.rowcount > 0 or ready_cnt > 0:
+            requeued = int(cur.rowcount or 0) + (0 if account_id else requeued_extra)
+            if requeued > 0 or ready_cnt > 0:
                 self.db.execute(
                     "UPDATE dag_job SET state='ready', detail='Görev kaldığı yerden devam ediyor.', updated_at=? WHERE id=?",
                     (int(time.time()), job_id),
                 )
-                requeued = cur.rowcount if cur.rowcount > 0 else ready_cnt
-                self._event(job_id, "job_resumed", f"{requeued} bekleyen düğüm devam ettiriliyor.")
-            return cur.rowcount if cur.rowcount > 0 else ready_cnt
+                eff_cnt = requeued if requeued > 0 else ready_cnt
+                self._event(job_id, "job_resumed", f"{eff_cnt} bekleyen adım kaldığı yerden devam ettiriliyor.")
+            return requeued if requeued > 0 else ready_cnt
 
     def resume_quota_paused(self, job_id: str, account_id: str | None = None) -> int:
         """Backward-compatible alias for resuming quota-paused and user-paused nodes."""

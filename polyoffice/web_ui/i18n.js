@@ -351,7 +351,7 @@
       'models.accounts_hint': 'API anahtarları yalnızca Windows DPAPI kasasında şifrelenir',
       'agent.backups_hint': "Agent'ın PC'de yaptığı her değişiklik diff ve atomik yedekle saklanır",
       'analytics.title': 'Maliyet, Token & Performans Analizi',
-      'analytics.subtitle': 'Çoklu ajan ekip (DAG) görevlerinin model, çalışan ve hesap bazlı kullanımı.',
+      'analytics.subtitle': 'Sohbet, Agent, Ekip ve Danışman kullanımını proje, global ve tarih bazlı izle.',
 
       // Observer Sidebar
       'obs.title': 'DANIŞMAN',
@@ -750,7 +750,7 @@
       'models.accounts_hint': 'API keys are encrypted exclusively inside Windows DPAPI vault',
       'agent.backups_hint': 'Every PC file edit by Agent is stored with a unified diff and atomic Undo backup',
       'analytics.title': 'Cost, Token & Performance Analytics',
-      'analytics.subtitle': 'Usage breakdown across Multi-Agent Team (DAG) jobs by model, specialist, and account.',
+      'analytics.subtitle': 'Track Chat, Agent, Team, and Observer usage by project, global scope, and date range.',
 
       // Observer Sidebar
       'obs.title': 'OBSERVER',

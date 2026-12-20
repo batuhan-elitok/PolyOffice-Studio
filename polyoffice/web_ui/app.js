@@ -75,6 +75,10 @@
     skills: [],
     sharedCommands: [],
     liveQuotas: null,
+    observerThreads: [],
+    activeObserverThreadId: '',
+    observerMessagesByThread: {},
+    observerStreams: {},
     observerMessages: [],
     observerStreamingId: null,
     observerStreamingText: '',
@@ -513,7 +517,11 @@
   // BOOTSTRAP & SSE REAL-TIME STREAM
   // =========================================================================
   async function loadBootstrap(requestedProject = null) {
-    const q = requestedProject ? `?project=${encodeURIComponent(requestedProject)}` : '';
+    let effReq = requestedProject;
+    if (effReq === null) {
+      try { effReq = localStorage.getItem('po_active_project') || null; } catch {}
+    }
+    const q = effReq ? `?project=${encodeURIComponent(effReq)}` : '';
     const data = await api(`/api/bootstrap${q}`);
     state.bootstrap = data;
     state.remote = data.remote || null;
@@ -533,6 +541,9 @@
     syncAutoFailoverUI();
     syncNetworkModeUI();
     state.project = data.active_project || '';
+    if (state.project) {
+      try { localStorage.setItem('po_active_project', state.project); } catch {}
+    }
     state.globalProjectName = data.global_project || 'Global';
     state.projectLinks = data.project_links || {};
     state.projectParents = data.project_parents && typeof data.project_parents === 'object' ? { ...data.project_parents } : {};
@@ -601,9 +612,13 @@
     if (state.view === 'brain') loadBrain();
     if (state.view === 'agent') loadAgentScreen();
 
+    let savedChatId = null;
+    try { savedChatId = state.project ? localStorage.getItem(`po_active_chat::${state.project}`) : null; } catch {}
     const targetChatId =
       state.activeChatId && state.chats.some((c) => c.id === state.activeChatId)
         ? state.activeChatId
+        : savedChatId && state.chats.some((c) => c.id === savedChatId)
+        ? savedChatId
         : state.chats[0]?.id || null;
 
     await Promise.all([
@@ -898,7 +913,12 @@
       const val = entry.variants[eff]?.value || entry.defaultValue;
       setHiddenSelectValue(sel, val);
       syncModelPickerTrigger(target);
-      if (target === 'manager' && state.activeChatId && state.project) {
+      try {
+        localStorage.setItem(target === 'observer' ? 'po_observer_model' : 'po_manager_model', val);
+      } catch {}
+      if (target === 'observer') {
+        persistActiveObserverPrefs();
+      } else if (target === 'manager' && state.activeChatId && state.project) {
         const mc = selectedManagerChoice();
         api(`/api/chats/${encodeURIComponent(state.activeChatId)}/update`, {
           method: 'POST',
@@ -1113,8 +1133,15 @@
   function updateModelSelectors() {
     const pool = state.bootstrap?.model_pool || [];
     const accounts = state.bootstrap?.accounts || [];
-    const prevMgr = $('managerSelect').value;
-    const prevObs = $('observerModelSelect').value;
+    let savedMgr = '';
+    let savedObs = '';
+    try {
+      savedMgr = localStorage.getItem('po_manager_model') || '';
+      savedObs = localStorage.getItem('po_observer_model') || '';
+    } catch {}
+    const activeObsTh = (state.observerThreads || []).find((x) => x.id === state.activeObserverThreadId);
+    const prevMgr = $('managerSelect').value || savedMgr;
+    const prevObs = $('observerModelSelect').value || activeObsTh?.model_choice || savedObs;
 
     const liveItems = pool.filter((c) => c.kind !== 'mock');
     const mockItems = pool.filter((c) => c.kind === 'mock');
@@ -1315,6 +1342,7 @@
     }
     updateModelSelectors();
       updateTopbarQuotaAndCounts();
+      limitsGhostMod().renderLimitsPopover();
       renderPlannerQuickStats();
       if (state.view === 'providers') renderProvidersView();
       const diffTxt = formatCatalogDiffText(evData.catalog_diff);
@@ -1735,26 +1763,8 @@
 
     es.addEventListener('observer_delta', (e) => {
       const d = JSON.parse(e.data);
-      if (d.project && d.project !== state.project) return;
-      const ev = ops.handleEvent({
-        kind: 'observer',
-        phase: 'delta',
-        serverId: d.ask_id,
-        clientRequestId: d.client_request_id,
-      });
-      if (!ev.matched) return;
-      if (d.kind === 'attempt_reset') {
-        if (d.ask_id) state.observerStreamingId = d.ask_id;
-        state.observerStreamingText = '';
-        renderObserverMessages();
-        return;
-      }
-      if (d.kind === 'text_delta' && d.text) {
-        if (d.ask_id) state.observerStreamingId = d.ask_id;
-        state.observerStreamingText += d.text;
-        renderObserverMessages();
-        if (state.officeSubTab === 'team') renderArchFlowGraph();
-      }
+      handleObserverDelta(d);
+      if (state.officeSubTab === 'team') renderArchFlowGraph();
     });
 
     es.addEventListener('observer_done', (e) => {
@@ -3485,6 +3495,7 @@
 
   function setWorkMode(mode, { persist = true } = {}) {
     state.workMode = mode === 'chat' ? 'chat' : mode === 'agent' ? 'agent' : 'team';
+    try { localStorage.setItem('po_work_mode', state.workMode); } catch {}
     applyWorkModeUI();
     if (persist && state.activeChatId && state.project) {
       api(`/api/chats/${encodeURIComponent(state.activeChatId)}/update`, {
@@ -3615,6 +3626,7 @@
       if (reqSeq !== state.chatSelectSeq || reqProj !== state.project) return;
       const chat = res.chat;
       state.activeChatId = chat.id;
+      try { localStorage.setItem(`po_active_chat::${reqProj}`, chat.id); } catch {}
       state.activeChat = chat;
       if ($('activeChatTitle')) $('activeChatTitle').textContent = chat.title;
 
@@ -4446,6 +4458,26 @@
 
         let jobCtrlHeaderHtml = '';
         let jobPausedBannerHtml = '';
+        const msgJob = isCurrentJob
+          ? state.currentJob
+          : (m.job_id ? (state.jobDetails?.[m.job_id] || (state.jobs || []).find((x) => x.id === m.job_id)) : null);
+        if (msgJob && !msgJob.is_active && (msgJob.can_resume || msgJob.state === 'paused' || msgJob.state === 'quota_paused' || msgJob.state === 'uncertain')) {
+          const pDesc = msgJob.state === 'quota_paused'
+            ? t('turn.quota_job_desc')
+            : msgJob.state === 'uncertain'
+            ? 'Görev yarıda kesildi — tamamlanan adımlar korundu, kaldığı yerden devam edebilirsin.'
+            : msgJob.state === 'cancelled'
+            ? 'Görev durdurulmuştu — tamamlanan adımlar korundu, istersen kaldığı yerden devam ettirebilirsin.'
+            : t('turn.paused_job_desc');
+          jobPausedBannerHtml = `
+            <div class="paused-task-banner">
+              <span class="paused-task-msg"><strong>${esc(stateLabel(msgJob.state))}</strong> — ${esc(pDesc)}</span>
+              <div class="paused-task-actions">
+                <button type="button" class="btn btn-sm btn-emerald" data-resume-job="${esc(msgJob.id)}">${esc(t('turn.resume_btn'))}</button>
+                ${msgJob.state !== 'cancelled' ? `<button type="button" class="btn btn-sm btn-danger" data-terminate-job="${esc(msgJob.id)}">${esc(t('turn.close_btn'))}</button>` : ''}
+              </div>
+            </div>`;
+        }
         if (isCurrentJob) {
           const j = state.currentJob;
           if (j.is_active) {
@@ -4453,16 +4485,6 @@
             jobCtrlHeaderHtml = `
               <button type="button" class="copy-out-btn" style="color:#fcd34d;border-color:rgba(245,158,11,0.45);" data-pause-job="${esc(j.id)}">${esc(t('live.pause'))}</button>
               <button type="button" class="copy-out-btn" style="color:#fda4af;border-color:rgba(244,63,94,0.45);" data-terminate-job="${esc(j.id)}">${esc(t('live.terminate'))}</button>`;
-          } else if (j.state === 'paused' || j.state === 'quota_paused') {
-            const pDesc = j.state === 'quota_paused' ? t('turn.quota_job_desc') : t('turn.paused_job_desc');
-            jobPausedBannerHtml = `
-              <div class="paused-task-banner">
-                <span class="paused-task-msg"><strong>${esc(stateLabel(j.state))}</strong> — ${esc(pDesc)}</span>
-                <div class="paused-task-actions">
-                  <button type="button" class="btn btn-sm btn-emerald" data-resume-job="${esc(j.id)}">${esc(t('turn.resume_btn'))}</button>
-                  <button type="button" class="btn btn-sm btn-danger" data-terminate-job="${esc(j.id)}">${esc(t('turn.close_btn'))}</button>
-                </div>
-              </div>`;
           }
           const primary = extractPrimaryAnswer(j);
           if (primary.text) displayContent = primary.text;
@@ -5261,11 +5283,16 @@
         renderHomeAnswer,
         renderLiveFocusBar,
         renderToolStepsTimeline,
+        resumeJob,
+        selectChat,
+        setHiddenSelectValue,
         setView,
         state,
         stateLabel,
         statePillClass,
         stripToolCallProtocol,
+        switchProjectFolder,
+        syncModelPickerTrigger,
         t,
         toast,
         tokenBreakdownForJob,
@@ -5281,6 +5308,9 @@
   function renderTheaterOutput(...args) { return liveObserverViewMod().renderTheaterOutput(...args); }
   function loadAnalytics(...args) { return liveObserverViewMod().loadAnalytics(...args); }
   function loadObserverHistory(...args) { return liveObserverViewMod().loadObserverHistory(...args); }
+  function createObserverThread(...args) { return liveObserverViewMod().createObserverThread(...args); }
+  function persistActiveObserverPrefs(...args) { return liveObserverViewMod().persistActiveObserverPrefs(...args); }
+  function handleObserverDelta(...args) { return liveObserverViewMod().handleObserverDelta(...args); }
   function applyObserverDone(...args) { return liveObserverViewMod().applyObserverDone(...args); }
   function applyObserverError(...args) { return liveObserverViewMod().applyObserverError(...args); }
   function reconcileActiveObserver(...args) { return liveObserverViewMod().reconcileActiveObserver(...args); }
@@ -5644,6 +5674,7 @@
       }
       state.userToggledObserver = true;
       const hidden = $('observerPane').classList.toggle('hidden');
+      try { localStorage.setItem('po_observer_open', hidden ? '0' : '1'); } catch {}
       $('btnToggleObserver').classList.toggle('active', !hidden);
       syncTopbarMoreStates();
       if (state.officeSubTab === 'team') requestAnimationFrame(() => drawArchFlowWires());
@@ -6284,10 +6315,55 @@
         $('observerPane')?.classList.add('hidden');
         $('btnToggleObserver')?.classList.remove('active');
         state.userToggledObserver = true;
+        try { localStorage.setItem('po_observer_open', '0'); } catch {}
         if (typeof syncTopbarMoreStates === 'function') syncTopbarMoreStates();
       };
     }
-    if ($('chkIncludeFiles')) $('chkIncludeFiles').onchange = syncComposerOptionsSummary;
+    if ($('btnNewObserverTab')) {
+      $('btnNewObserverTab').onclick = () => createObserverThread().catch((err) => toast(err.message, 'err'));
+    }
+    if ($('chkObserverFiles')) {
+      try {
+        const savedOf = localStorage.getItem('po_observer_files');
+        if (savedOf !== null) $('chkObserverFiles').checked = savedOf === '1';
+      } catch {}
+      $('chkObserverFiles').onchange = () => persistActiveObserverPrefs();
+    }
+    try {
+      const savedObsOpen = localStorage.getItem('po_observer_open');
+      if (savedObsOpen === '0') {
+        $('observerPane')?.classList.add('hidden');
+        state.userToggledObserver = true;
+      } else if (savedObsOpen === '1') {
+        $('observerPane')?.classList.remove('hidden');
+        state.userToggledObserver = true;
+      }
+      const savedWm = localStorage.getItem('po_work_mode');
+      if (savedWm && ['chat', 'agent', 'team'].includes(savedWm)) {
+        state.workMode = savedWm;
+        applyWorkModeUI();
+      }
+      const savedBrain = localStorage.getItem('po_use_brain');
+      if (savedBrain !== null && $('chkUseBrain')) $('chkUseBrain').checked = savedBrain === '1';
+      const savedIncF = localStorage.getItem('po_include_files');
+      if (savedIncF !== null && $('chkIncludeFiles')) $('chkIncludeFiles').checked = savedIncF === '1';
+      const savedSteps = localStorage.getItem('po_agent_steps');
+      if (savedSteps && $('agentStepsSelect') && [...$('agentStepsSelect').options].some((o) => o.value === savedSteps)) {
+        $('agentStepsSelect').value = savedSteps;
+      }
+      const savedComp = localStorage.getItem('po_complexity');
+      if (savedComp && $('complexitySelect') && [...$('complexitySelect').options].some((o) => o.value === savedComp)) {
+        $('complexitySelect').value = savedComp;
+      }
+      const savedRev = localStorage.getItem('po_rev_rounds');
+      if (savedRev && $('revSelect') && [...$('revSelect').options].some((o) => o.value === savedRev)) {
+        $('revSelect').value = savedRev;
+      }
+    } catch {}
+    if ($('chkIncludeFiles')) $('chkIncludeFiles').onchange = () => { try { localStorage.setItem('po_include_files', $('chkIncludeFiles').checked ? '1' : '0'); } catch {} syncComposerOptionsSummary(); };
+    if ($('agentStepsSelect')) $('agentStepsSelect').onchange = () => { try { localStorage.setItem('po_agent_steps', $('agentStepsSelect').value); } catch {} };
+    if ($('complexitySelect')) $('complexitySelect').onchange = () => { try { localStorage.setItem('po_complexity', $('complexitySelect').value); } catch {} };
+    if ($('revSelect')) $('revSelect').onchange = () => { try { localStorage.setItem('po_rev_rounds', $('revSelect').value); } catch {} };
     if ($('chkAllowWeb')) $('chkAllowWeb').onchange = syncComposerOptionsSummary;
     if ($('chkAllowCmd')) $('chkAllowCmd').onchange = syncComposerOptionsSummary;
     if ($('chkRequireApproval')) {
@@ -6346,7 +6422,10 @@
 
     // 2. Beyin per-turn bypass toggle
     if ($('chkUseBrain')) {
-      $('chkUseBrain').onchange = syncUseBrainUI;
+      $('chkUseBrain').onchange = () => {
+        try { localStorage.setItem('po_use_brain', $('chkUseBrain').checked ? '1' : '0'); } catch {}
+        syncUseBrainUI();
+      };
       syncUseBrainUI();
     }
 
@@ -7572,8 +7651,16 @@
       }
     });
     $('btnClearObserver').onclick = async () => {
-      await api('/api/observer/clear', { method: 'POST', body: { project: state.project } });
+      const res = await api('/api/observer/clear', {
+        method: 'POST',
+        body: { project: state.project, thread_id: state.activeObserverThreadId || undefined },
+      });
       state.observerMessages = [];
+      if (state.activeObserverThreadId && state.observerMessagesByThread) {
+        state.observerMessagesByThread[state.activeObserverThreadId] = [];
+      }
+      if (Array.isArray(res?.threads)) state.observerThreads = res.threads;
+      liveObserverViewMod().renderObserverTabs();
       renderObserverMessages();
     };
 

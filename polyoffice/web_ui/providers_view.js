@@ -413,11 +413,17 @@
       const detected = state.bootstrap?.detected || {};
       const pool = state.bootstrap?.model_pool || [];
 
-      // 1. Live Quota Hero
+      // 1. Live Quota Hero (deduplicated per provider kind + active email + bucket + window)
       const allUsageRows = [];
+      const seenQuotaKeys = new Set();
       for (const acc of accounts) {
+        const emailNorm = String(acc.bound_email || '').trim().toLowerCase();
+        const displayOwner = acc.bound_email ? `${acc.bound_email} (${acc.kind_short || acc.kind})` : acc.label;
         for (const ur of acc.health?.usage || []) {
-          allUsageRows.push({ account: acc.label, ...ur });
+          const dedupKey = `${acc.kind || ''}|${emailNorm || acc.id}|${String(ur.bucket || '').toLowerCase()}|${String(ur.window || '').toLowerCase()}`;
+          if (seenQuotaKeys.has(dedupKey)) continue;
+          seenQuotaKeys.add(dedupKey);
+          allUsageRows.push({ account: displayOwner, ...ur });
         }
       }
       if (allUsageRows.length) {

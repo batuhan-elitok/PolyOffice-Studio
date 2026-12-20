@@ -729,12 +729,11 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                     return
                 if path == "/api/observer":
                     proj = (query.get("project") or [""])[0]
+                    tid = (query.get("thread_id") or [""])[0] or None
                     if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj):
                         self._send_error_json("Bu cihaz oturumu belirtilen projeye erişim yetkisine sahip değil.", 403)
                         return
-                    with backend._lock:
-                        msgs = list(backend.observer_history.get(proj, []))
-                    self._send_json({"project": proj, "messages": msgs})
+                    self._send_json(backend.get_observer_state(proj, thread_id=tid))
                     return
                 if path.startswith("/api/observer/") and path.count("/") == 3:
                     aid = urllib.parse.unquote(path[len("/api/observer/"):])
@@ -748,10 +747,17 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                     return
                 if path == "/api/analytics":
                     proj = (query.get("project") or [""])[0]
-                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj):
-                        self._send_error_json("Bu cihaz oturumu belirtilen projeye erişim yetkisine sahip değil.", 403)
-                        return
-                    self._send_json(backend.analytics(proj))
+                    rng = (query.get("range") or ["all"])[0]
+                    mode_f = (query.get("mode") or ["all"])[0]
+                    lan_allowed = self._lan_allowed_projects()
+                    if lan_allowed is not None:
+                        if proj in ("", "__all__", "all"):
+                            self._send_error_json("Bu cihaz oturumu tüm projeler analizine erişemez.", 403)
+                            return
+                        if not self._lan_project_ok(proj):
+                            self._send_error_json("Bu cihaz oturumu belirtilen projeye erişim yetkisine sahip değil.", 403)
+                            return
+                    self._send_json(backend.analytics(proj, range_key=rng, mode_filter=mode_f))
                     return
                 if path.startswith("/api/plan/") and path.count("/") == 3:
                     pid = urllib.parse.unquote(path[len("/api/plan/"):])
@@ -1509,15 +1515,35 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                     self._send_json(backend.cancel_observer(aid))
                     return
 
+                if path == "/api/observer/threads":
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(body.get("project")):
+                        self._send_error_json("Bu cihaz oturumu belirtilen projenin danışmanına erişemez.", 403)
+                        return
+                    self._send_json(backend.create_observer_thread(body))
+                    return
+
+                if path.startswith("/api/observer/threads/") and path.endswith("/update"):
+                    tid = urllib.parse.unquote(path[len("/api/observer/threads/") : -len("/update")])
+                    if self._lan_allowed_projects() is not None and body.get("project") and not self._lan_project_ok(body.get("project")):
+                        self._send_error_json("Bu cihaz oturumu belirtilen projenin danışmanını güncelleyemez.", 403)
+                        return
+                    self._send_json(backend.update_observer_thread(tid, body))
+                    return
+
+                if path.startswith("/api/observer/threads/") and path.endswith("/delete"):
+                    tid = urllib.parse.unquote(path[len("/api/observer/threads/") : -len("/delete")])
+                    if self._lan_allowed_projects() is not None and body.get("project") and not self._lan_project_ok(body.get("project")):
+                        self._send_error_json("Bu cihaz oturumu belirtilen projenin danışman sekmesini silemez.", 403)
+                        return
+                    self._send_json(backend.delete_observer_thread(tid, project=body.get("project")))
+                    return
+
                 if path == "/api/observer/clear":
                     proj = str(body.get("project") or "").strip()
                     if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj):
                         self._send_error_json("Bu cihaz oturumu belirtilen projenin danışman geçmişini temizleyemez.", 403)
                         return
-                    with backend._lock:
-                        backend.observer_history[proj] = []
-                        backend.observer_provider_sessions.pop(proj, None)
-                    self._send_json({"cleared": True})
+                    self._send_json(backend.clear_observer_history(proj, thread_id=body.get("thread_id")))
                     return
 
                 if path == "/api/compare":

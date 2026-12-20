@@ -27,11 +27,16 @@
       renderHomeAnswer,
       renderLiveFocusBar,
       renderToolStepsTimeline,
+      resumeJob,
+      selectChat,
+      setHiddenSelectValue,
       setView,
       state,
       stateLabel,
       statePillClass,
       stripToolCallProtocol,
+      switchProjectFolder,
+      syncModelPickerTrigger,
       t,
       toast,
       tokenBreakdownForJob,
@@ -147,10 +152,10 @@
       $('lkTokens').title = tokBreak.label;
       $('lkArtifacts').textContent = String((j.artifacts || []).length);
 
-      const isPausedJob = !j.is_active && (j.state === 'paused' || j.state === 'quota_paused');
+      const isPausedJob = !j.is_active && (Boolean(j.can_resume) || j.state === 'paused' || j.state === 'quota_paused' || j.state === 'uncertain');
       if ($('btnLivePause')) $('btnLivePause').classList.toggle('hidden', !j.is_active);
       $('btnLiveResume').classList.toggle('hidden', !isPausedJob);
-      $('btnLiveStop').classList.toggle('hidden', !(j.is_active || isPausedJob));
+      $('btnLiveStop').classList.toggle('hidden', !(j.is_active || j.state === 'paused' || j.state === 'quota_paused'));
       $('btnLiveArtifacts').textContent = `${t('live.artifacts')} (${(j.artifacts || []).length})`;
 
       // Visual Live DAG Nodes
@@ -356,68 +361,260 @@
     }
 
     // =========================================================================
-    // SCREEN 6: ANALYTICS & HISTORY
+    // SCREEN 6: ANALYTICS & HISTORY (Global / Per-Project / Time-Range / Modes)
     // =========================================================================
+    let analyticsFiltersBound = false;
+
+    function getAnalyticsFilters() {
+      let scope = '__all__';
+      let range = '7d';
+      let mode = 'all';
+      try {
+        scope = localStorage.getItem('po_analytics_scope') || '__all__';
+        range = localStorage.getItem('po_analytics_range') || '7d';
+        mode = localStorage.getItem('po_analytics_mode') || 'all';
+      } catch {}
+      return { scope, range, mode };
+    }
+
+    function setAnalyticsFilters(patch) {
+      const cur = getAnalyticsFilters();
+      const next = { ...cur, ...patch };
+      try {
+        localStorage.setItem('po_analytics_scope', next.scope);
+        localStorage.setItem('po_analytics_range', next.range);
+        localStorage.setItem('po_analytics_mode', next.mode);
+      } catch {}
+      return next;
+    }
+
+    function bindAnalyticsFiltersOnce() {
+      if (analyticsFiltersBound) return;
+      analyticsFiltersBound = true;
+      const scopeSel = $('analyticsScopeSelect');
+      if (scopeSel) {
+        scopeSel.onchange = () => {
+          setAnalyticsFilters({ scope: scopeSel.value || '__all__' });
+          loadAnalytics().catch(() => {});
+        };
+      }
+      document.querySelectorAll('#analyticsRangeToggle .seg-btn').forEach((b) => {
+        b.onclick = () => {
+          setAnalyticsFilters({ range: b.dataset.arange || '7d' });
+          loadAnalytics().catch(() => {});
+        };
+      });
+      document.querySelectorAll('#analyticsModeToggle .seg-btn').forEach((b) => {
+        b.onclick = () => {
+          setAnalyticsFilters({ mode: b.dataset.amode || 'all' });
+          loadAnalytics().catch(() => {});
+        };
+      });
+    }
+
     async function loadAnalytics() {
-      if (!state.project) return;
-      const data = await api(`/api/analytics?project=${encodeURIComponent(state.project)}`);
+      bindAnalyticsFiltersOnce();
+      const isEn = curLang() === 'en';
+      const isRemote = Boolean(state.remote?.client_is_remote);
+      let { scope, range, mode } = getAnalyticsFilters();
+      if (isRemote && (scope === '__all__' || !scope)) {
+        scope = state.project || '';
+      }
+      const qScope = scope === '__all__' ? '__all__' : (scope || state.project || '__all__');
+      const data = await api(
+        `/api/analytics?project=${encodeURIComponent(qScope)}&range=${encodeURIComponent(range)}&mode=${encodeURIComponent(mode)}`
+      );
       state.analytics = data;
-      const k = data.kpi;
+
+      // Sync filter bar UI
+      const scopeSel = $('analyticsScopeSelect');
+      if (scopeSel) {
+        const projs = Array.isArray(data.projects) ? data.projects : [];
+        const allOpt = isRemote ? '' : `<option value="__all__">${isEn ? '🌐 Global (All Projects)' : '🌐 Global (Tüm Projeler)'}</option>`;
+        scopeSel.innerHTML =
+          allOpt +
+          projs.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join('');
+        const targetVal = data.scope || qScope;
+        if ([...scopeSel.options].some((o) => o.value === targetVal)) {
+          scopeSel.value = targetVal;
+        }
+      }
+      document.querySelectorAll('#analyticsRangeToggle .seg-btn').forEach((b) => {
+        b.classList.toggle('active', b.dataset.arange === (data.range || range));
+      });
+      document.querySelectorAll('#analyticsModeToggle .seg-btn').forEach((b) => {
+        b.classList.toggle('active', b.dataset.amode === (data.mode || mode));
+      });
+
+      const k = data.kpi || {};
+      const fmtShortDur = (ms) => {
+        const s = Math.round(Number(ms || 0) / 1000);
+        if (s < 60) return `${s}s`;
+        const m = Math.floor(s / 60);
+        if (m < 60) return `${m}dk ${s % 60}s`;
+        return `${Math.floor(m / 60)}sa ${m % 60}dk`;
+      };
+      const fmtK = (n) => {
+        const v = Number(n || 0);
+        if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+        if (v >= 1_000) return `${(v / 1_000).toFixed(1)}K`;
+        return String(v);
+      };
 
       $('analyticsKpiGrid').innerHTML = `
-        <div class="kpi-card"><div class="kpi-card-label">Toplam Görev</div><div class="kpi-card-val">${fmtNum(k.total_jobs)}</div></div>
-        <div class="kpi-card"><div class="kpi-card-label">Tamamlanan</div><div class="kpi-card-val" style="color:var(--accent-emerald);">${fmtNum(k.completed_jobs)}</div></div>
-        <div class="kpi-card"><div class="kpi-card-label">Toplam Token</div><div class="kpi-card-val">${fmtNum(k.total_tokens)}</div></div>
-        <div class="kpi-card"><div class="kpi-card-label">Üretilen Dosya</div><div class="kpi-card-val" style="color:var(--accent-sky);">${fmtNum(k.total_artifacts)}</div></div>
-        <div class="kpi-card"><div class="kpi-card-label">Tahmini API Maliyeti</div><div class="kpi-card-val">$${Number(k.total_usd || 0).toFixed(4)}</div></div>
+        <div class="kpi-card">
+          <div class="kpi-card-label">${isEn ? 'Total Tokens' : 'Toplam Token'}</div>
+          <div class="kpi-card-val">${fmtNum(k.total_tokens || 0)}</div>
+          <div class="kpi-card-sub">Giriş ${fmtK(k.input_tokens)} · Çıkış ${fmtK(k.output_tokens)} · Önbellek %${k.cache_hit_pct || 0}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-card-label">${isEn ? 'Requests & Turns' : 'Toplam Çağrı'}</div>
+          <div class="kpi-card-val">${fmtNum(k.total_calls || 0)}</div>
+          <div class="kpi-card-sub">Sohbet ${k.chat_turns || 0} · Agent ${k.agent_turns || 0} · Ekip ${k.team_node_calls || 0} · Danışman ${k.observer_turns || 0}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-card-label">${isEn ? 'Team Jobs' : 'Ekip Görevleri'}</div>
+          <div class="kpi-card-val" style="color:var(--accent-emerald);">${fmtNum(k.completed_jobs || 0)} / ${fmtNum(k.total_jobs || 0)}</div>
+          <div class="kpi-card-sub">Başarı oranı %${k.success_rate_pct || 0} · ${k.active_days || 0} aktif gün</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-card-label">${isEn ? 'Active AI Time' : 'Toplam AI Süresi'}</div>
+          <div class="kpi-card-val" style="color:var(--accent-sky);">${fmtShortDur(k.total_duration_ms)}</div>
+          <div class="kpi-card-sub">Ort. yanıt ${fmtShortDur(k.avg_duration_ms)} · ${fmtNum(k.total_artifacts || 0)} dosya</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-card-label">${isEn ? 'API Cost & Savings' : 'API Maliyeti & Tasarruf'}</div>
+          <div class="kpi-card-val">$${Number(k.total_usd || 0).toFixed(4)}</div>
+          <div class="kpi-card-sub" style="color:var(--accent-emerald);">Abonelikle tahmini ~$${Number(k.estimated_saved_usd || 0).toFixed(2)} tasarruf</div>
+        </div>
       `;
 
-      const renderBreakdown = (el, rows) => {
-        if (!rows.length) {
-          el.innerHTML = '<div class="empty-inline">Henüz kayıtlı kullanım verisi yok.</div>';
+      // Daily bar chart
+      const series = Array.isArray(data.daily_series) ? data.daily_series : [];
+      const chartEl = $('analyticsDailyChart');
+      if (chartEl) {
+        const maxDayTok = Math.max(1, ...series.map((d) => d.tokens || 0));
+        const totalSeriesTok = series.reduce((a, d) => a + (d.tokens || 0), 0);
+        if ($('analyticsTrendMeta')) {
+          $('analyticsTrendMeta').textContent = `${series.length} gün · ${fmtNum(totalSeriesTok)} tok`;
+        }
+        if (!series.length || totalSeriesTok === 0) {
+          chartEl.innerHTML = `<div class="empty-inline">${isEn ? 'No activity recorded in this range.' : 'Seçilen aralıkta kayıtlı aktivite yok.'}</div>`;
+        } else {
+          chartEl.innerHTML = `<div class="adc-bars">${series
+            .map((d) => {
+              const hPct = d.tokens > 0 ? Math.max(6, Math.round((d.tokens / maxDayTok) * 100)) : 2;
+              return `
+                <div class="adc-col" title="${esc(`${d.date}: ${fmtNum(d.tokens)} tok · ${d.calls} çağrı · ${d.jobs} ekip görevi`)}">
+                  <div class="adc-val">${d.tokens > 0 ? esc(fmtK(d.tokens)) : ''}</div>
+                  <div class="adc-track"><div class="adc-fill ${d.tokens > 0 ? '' : 'is-zero'}" style="height:${hPct}%;"></div></div>
+                  <div class="adc-lbl">${esc(d.label)}</div>
+                </div>`;
+            })
+            .join('')}</div>`;
+        }
+      }
+
+      const renderBreakdown = (el, rows, emptyMsg) => {
+        if (!el) return;
+        if (!rows || !rows.length) {
+          el.innerHTML = `<div class="empty-inline">${esc(emptyMsg || (isEn ? 'No usage data yet.' : 'Henüz kayıtlı kullanım verisi yok.'))}</div>`;
           return;
         }
         const maxTok = Math.max(1, ...rows.map((r) => r.total_tokens || 1));
         el.innerHTML = rows
+          .slice(0, 10)
           .map(
             (r) => `
             <div class="breakdown-row">
               <div class="breakdown-top">
-                <span class="mono">${esc(r.label)}</span>
-                <span class="muted-sm">${fmtNum(r.total_tokens)} tok · ${r.calls} çağrı</span>
+                <span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(r.label)}">${esc(r.label)}</span>
+                <span class="muted-sm">${fmtNum(r.total_tokens)} tok · ${r.calls} çağrı${r.jobs ? ` · ${r.jobs} ekip` : ''}</span>
               </div>
-              <div class="breakdown-bar"><span style="width:${Math.max(4, Math.round((r.total_tokens / maxTok) * 100))}%"></span></div>
+              <div class="breakdown-bar"><span style="width:${Math.max(3, Math.round((r.total_tokens / maxTok) * 100))}%"></span></div>
             </div>`
           )
           .join('');
       };
 
+      renderBreakdown($('analyticsByProject'), data.by_project || []);
+      renderBreakdown($('analyticsByMode'), data.by_mode || []);
       renderBreakdown($('analyticsByModel'), data.by_model || []);
-      renderBreakdown($('analyticsByAgent'), data.by_agent || []);
+      renderBreakdown($('analyticsByAccount'), data.by_account || []);
+      renderBreakdown($('analyticsByAgent'), data.by_agent || [], isEn ? 'No team agent usage yet.' : 'Bu aralıkta ekip uzmanı kullanımı yok.');
+
+      // Top chats list (clickable to jump right into chat)
+      const topChatsEl = $('analyticsTopChats');
+      const topChats = Array.isArray(data.top_chats) ? data.top_chats : [];
+      if (topChatsEl) {
+        if (!topChats.length) {
+          topChatsEl.innerHTML = `<div class="empty-inline">${isEn ? 'No chat usage in this range.' : 'Bu aralıkta sohbet kullanımı yok.'}</div>`;
+        } else {
+          const maxC = Math.max(1, ...topChats.map((c) => c.total_tokens || 1));
+          topChatsEl.innerHTML = topChats
+            .slice(0, 8)
+            .map(
+              (c) => `
+              <div class="breakdown-row breakdown-clickable" data-ac-chat="${esc(c.chat_id)}" data-ac-proj="${esc(c.project)}">
+                <div class="breakdown-top">
+                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;" title="${esc(c.title)}">${esc(c.title)} <span class="muted-sm">· ${esc(c.project)}</span></span>
+                  <span class="muted-sm mono">${fmtNum(c.total_tokens)} tok · ${c.calls}</span>
+                </div>
+                <div class="breakdown-bar"><span style="width:${Math.max(4, Math.round((c.total_tokens / maxC) * 100))}%"></span></div>
+              </div>`
+            )
+            .join('');
+          topChatsEl.querySelectorAll('[data-ac-chat]').forEach((row) => {
+            row.onclick = async () => {
+              const targetProj = row.dataset.acProj || state.project;
+              const targetCid = row.dataset.acChat;
+              setView('home');
+              if (targetProj && targetProj !== state.project && typeof switchProjectFolder === 'function') {
+                await switchProjectFolder(targetProj);
+              }
+              if (targetCid && typeof selectChat === 'function') {
+                await selectChat(targetCid);
+              }
+            };
+          });
+        }
+      }
 
       const jobs = data.jobs || [];
       $('analyticsJobsTable').innerHTML = jobs.length
         ? `<table class="data-table">
-             <thead><tr><th>ID</th><th>Hedef</th><th>Durum</th><th>Düğüm</th><th>Dosya</th><th>Token</th><th>Tarih</th></tr></thead>
+             <thead><tr><th>Proje</th><th>Hedef</th><th>Durum</th><th>Düğüm</th><th>Dosya</th><th>Token</th><th>Tarih</th><th></th></tr></thead>
              <tbody>
                ${jobs
                  .map(
                    (j) => `
-                   <tr data-jid="${esc(j.id)}">
-                     <td class="mono">${esc(j.id.slice(0, 8))}</td>
-                     <td style="color:var(--text-primary);">${esc(j.goal.slice(0, 72))}</td>
+                   <tr data-jid="${esc(j.id)}" data-jproj="${esc(j.project || '')}">
+                     <td class="mono">${esc(j.project || '—')}</td>
+                     <td style="color:var(--text-primary);">${esc((j.goal || '').slice(0, 68))}</td>
                      <td><span class="pill ${statePillClass(j.state)}">${esc(stateLabel(j.state))}</span></td>
                      <td>${j.completed_nodes}/${j.node_count}</td>
                      <td>${j.artifact_count}</td>
                      <td class="mono">${fmtNum(j.total_tokens)}</td>
                      <td>${fmtTime(j.created_at)}</td>
+                     <td>${j.can_resume ? `<button type="button" class="btn btn-sm btn-emerald" data-an-resume="${esc(j.id)}">▶ Devam Et</button>` : ''}</td>
                    </tr>`
                  )
                  .join('')}
              </tbody>
            </table>`
-        : '<div class="empty-inline">Bu projede henüz görev geçmişi yok.</div>';
+        : '<div class="empty-inline">Bu aralıkta henüz ekip görev geçmişi yok.</div>';
 
+      document.querySelectorAll('#analyticsJobsTable [data-an-resume]').forEach((btn) => {
+        btn.onclick = async (e) => {
+          e.stopPropagation();
+          const jid = btn.dataset.anResume;
+          if (!jid) return;
+          if (typeof resumeJob === 'function') {
+            await resumeJob(jid);
+            setView('live');
+          }
+        };
+      });
       document.querySelectorAll('#analyticsJobsTable tbody tr').forEach((tr) => {
         tr.onclick = () => {
           state.currentJobId = tr.dataset.jid;
@@ -427,13 +624,177 @@
     }
 
     // =========================================================================
-    // RIGHT OBSERVER (DANIŞMAN) SIDEBAR
+    // RIGHT OBSERVER (DANIŞMAN) SIDEBAR — PERSISTENT MULTI-TAB THREADS
     // =========================================================================
-    async function loadObserverHistory() {
+    function getObsStream(tid = state.activeObserverThreadId) {
+      if (!tid) return null;
+      state.observerStreams ||= {};
+      return state.observerStreams[tid] || null;
+    }
+
+    function syncActiveObsMirror() {
+      const tid = state.activeObserverThreadId || '';
+      const st = getObsStream(tid);
+      state.observerStreamingId = st?.askId || null;
+      state.observerStreamingText = st?.text || '';
+      state.observerStartedAt = st?.startedAt || 0;
+    }
+
+    function applyObserverThreadModel(threadObj) {
+      if (!threadObj) return;
+      const sel = $('observerModelSelect');
+      let savedModel = String(threadObj.model_choice || '').trim();
+      if (!savedModel) {
+        try { savedModel = localStorage.getItem('po_observer_model') || ''; } catch {}
+      }
+      if (sel && savedModel && [...sel.options].some((o) => o.value === savedModel)) {
+        if (typeof setHiddenSelectValue === 'function') setHiddenSelectValue(sel, savedModel);
+        else sel.value = savedModel;
+        if (typeof syncModelPickerTrigger === 'function') syncModelPickerTrigger('observer');
+      }
+      if ($('chkObserverFiles')) {
+        $('chkObserverFiles').checked = threadObj.include_files !== false;
+      }
+    }
+
+    function renderObserverTabs() {
+      const listEl = $('observerTabsList');
+      if (!listEl) return;
+      const threads = Array.isArray(state.observerThreads) ? state.observerThreads : [];
+      const activeId = state.activeObserverThreadId || '';
+      const fmtTokShort = (n) => (n >= 1000 ? `${Math.round(n / 1000)}K` : n > 0 ? String(n) : '');
+      listEl.innerHTML = threads
+        .map((th) => {
+          const isAct = th.id === activeId;
+          const st = getObsStream(th.id);
+          const tok = Number(th.total_tokens || 0);
+          const tokLbl = fmtTokShort(tok);
+          const ctxCls = tok >= 120000 ? 'ctx-hot' : tok >= 60000 ? 'ctx-warm' : '';
+          return `
+            <div class="obs-tab-chip ${isAct ? 'active' : ''}" role="tab" aria-selected="${isAct ? 'true' : 'false'}" data-obs-tab="${esc(th.id)}" title="${esc(th.title)}${tok ? ` · ${fmtNum(tok)} tok` : ''}">
+              ${st ? '<span class="obs-tab-live-dot"></span>' : ''}
+              <span class="obs-tab-title">${esc(th.title)}</span>
+              ${tokLbl ? `<span class="obs-tab-tok ${ctxCls}">${esc(tokLbl)}</span>` : ''}
+              ${threads.length > 1 ? `<button type="button" class="obs-tab-close" data-obs-close="${esc(th.id)}" title="Sekmeyi kapat" aria-label="Sekmeyi kapat">×</button>` : ''}
+            </div>`;
+        })
+        .join('');
+
+      listEl.querySelectorAll('[data-obs-tab]').forEach((el) => {
+        el.onclick = () => {
+          const tid = el.dataset.obsTab;
+          if (tid && tid !== state.activeObserverThreadId) {
+            selectObserverThread(tid).catch(() => {});
+          }
+        };
+      });
+      listEl.querySelectorAll('[data-obs-close]').forEach((btn) => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          deleteObserverThread(btn.dataset.obsClose).catch(() => {});
+        };
+      });
+    }
+
+    async function loadObserverHistory(requestedThreadId = null) {
       if (!state.project) return;
-      const res = await api(`/api/observer?project=${encodeURIComponent(state.project)}`);
+      let tid = requestedThreadId;
+      if (!tid) {
+        try { tid = localStorage.getItem(`po_obs_tab::${state.project}`) || ''; } catch {}
+      }
+      const q = tid ? `&thread_id=${encodeURIComponent(tid)}` : '';
+      const res = await api(`/api/observer?project=${encodeURIComponent(state.project)}${q}`);
+      state.observerThreads = Array.isArray(res.threads) ? res.threads : [];
+      state.activeObserverThreadId = res.active_thread_id || state.observerThreads[0]?.id || '';
+      state.observerMessagesByThread ||= {};
+      if (state.activeObserverThreadId) {
+        state.observerMessagesByThread[state.activeObserverThreadId] = res.messages || [];
+        try { localStorage.setItem(`po_obs_tab::${state.project}`, state.activeObserverThreadId); } catch {}
+      }
       state.observerMessages = res.messages || [];
+      const activeTh = state.observerThreads.find((x) => x.id === state.activeObserverThreadId);
+      applyObserverThreadModel(activeTh);
+      syncActiveObsMirror();
+      renderObserverTabs();
       renderObserverMessages();
+    }
+
+    async function selectObserverThread(threadId) {
+      if (!threadId || !state.project) return;
+      state.activeObserverThreadId = threadId;
+      try { localStorage.setItem(`po_obs_tab::${state.project}`, threadId); } catch {}
+      const activeTh = (state.observerThreads || []).find((x) => x.id === threadId);
+      applyObserverThreadModel(activeTh);
+      await loadObserverHistory(threadId);
+    }
+
+    async function createObserverThread() {
+      if (!state.project) return;
+      const curModel = $('observerModelSelect')?.value || '';
+      const curFiles = $('chkObserverFiles') ? $('chkObserverFiles').checked : true;
+      const res = await api('/api/observer/threads', {
+        method: 'POST',
+        body: {
+          project: state.project,
+          model_choice: curModel,
+          include_files: curFiles,
+        },
+      });
+      state.observerThreads = res.threads || [];
+      state.activeObserverThreadId = res.active_thread_id || res.thread?.id || '';
+      state.observerMessages = [];
+      state.observerMessagesByThread ||= {};
+      if (state.activeObserverThreadId) {
+        state.observerMessagesByThread[state.activeObserverThreadId] = [];
+        try { localStorage.setItem(`po_obs_tab::${state.project}`, state.activeObserverThreadId); } catch {}
+      }
+      syncActiveObsMirror();
+      renderObserverTabs();
+      renderObserverMessages();
+      if ($('observerInput')) $('observerInput').focus();
+    }
+
+    async function deleteObserverThread(threadId) {
+      if (!threadId || !state.project) return;
+      const res = await api(`/api/observer/threads/${encodeURIComponent(threadId)}/delete`, {
+        method: 'POST',
+        body: { project: state.project },
+      });
+      if (state.observerStreams) delete state.observerStreams[threadId];
+      if (state.observerMessagesByThread) delete state.observerMessagesByThread[threadId];
+      state.observerThreads = res.threads || [];
+      state.activeObserverThreadId = res.active_thread_id || state.observerThreads[0]?.id || '';
+      state.observerMessages = res.messages || [];
+      if (state.activeObserverThreadId) {
+        try { localStorage.setItem(`po_obs_tab::${state.project}`, state.activeObserverThreadId); } catch {}
+      }
+      const activeTh = state.observerThreads.find((x) => x.id === state.activeObserverThreadId);
+      applyObserverThreadModel(activeTh);
+      syncActiveObsMirror();
+      renderObserverTabs();
+      renderObserverMessages();
+    }
+
+    async function persistActiveObserverPrefs() {
+      const tid = state.activeObserverThreadId;
+      const mc = $('observerModelSelect')?.value || '';
+      const inc = $('chkObserverFiles') ? $('chkObserverFiles').checked : true;
+      try {
+        if (mc) localStorage.setItem('po_observer_model', mc);
+        localStorage.setItem('po_observer_files', inc ? '1' : '0');
+      } catch {}
+      if (!tid || !state.project) return;
+      const th = (state.observerThreads || []).find((x) => x.id === tid);
+      if (th) {
+        th.model_choice = mc;
+        th.include_files = inc;
+      }
+      try {
+        await api(`/api/observer/threads/${encodeURIComponent(tid)}/update`, {
+          method: 'POST',
+          body: { project: state.project, model_choice: mc, include_files: inc },
+        });
+      } catch {}
     }
 
     function stopObserverTimer() {
@@ -443,40 +804,77 @@
       }
     }
 
+    function hasAnyActiveObserverStream() {
+      return Object.keys(state.observerStreams || {}).length > 0;
+    }
+
+    function handleObserverDelta(d) {
+      if (!d) return;
+      if (d.project && d.project !== state.project) return;
+      const tid = String(d.thread_id || state.activeObserverThreadId || '');
+      const st = getObsStream(tid);
+      if (!st) return;
+      if (d.ask_id && st.askId === 'pending') st.askId = d.ask_id;
+      if (d.ask_id && st.askId && d.ask_id !== st.askId) return;
+      if (d.kind === 'attempt_reset') {
+        st.text = '';
+      } else if (d.kind === 'text_delta' && d.text) {
+        st.text += d.text;
+      } else {
+        return;
+      }
+      if (tid === state.activeObserverThreadId) {
+        syncActiveObsMirror();
+        renderObserverMessages();
+      }
+    }
+
     function applyObserverDone(d) {
       if (!d) return;
       if (d.project && d.project !== state.project) return;
+      const tid = String(d.thread_id || state.activeObserverThreadId || '');
       const aid = String(d.ask_id || d.message?.id || '');
-      const ev = ops.handleEvent({
+      ops.handleEvent({
         kind: 'observer',
         phase: 'done',
         serverId: aid,
         clientRequestId: d.client_request_id,
       });
-      if (!ev.matched) return;
-      state.observerStreamingId = null;
-      state.observerStreamingText = '';
-      stopObserverTimer();
-      if (d.message && !state.observerMessages.some((m) => m.id === d.message.id)) {
-        state.observerMessages.push(d.message);
+      if (state.observerStreams && tid) delete state.observerStreams[tid];
+      if (!hasAnyActiveObserverStream()) stopObserverTimer();
+      if (Array.isArray(d.threads)) {
+        state.observerThreads = d.threads;
       }
+      state.observerMessagesByThread ||= {};
+      if (tid && d.message) {
+        const list = (state.observerMessagesByThread[tid] ||= tid === state.activeObserverThreadId ? state.observerMessages : []);
+        if (!list.some((m) => m.id === d.message.id)) {
+          list.push(d.message);
+        }
+        if (tid === state.activeObserverThreadId) {
+          state.observerMessages = list;
+        }
+      }
+      syncActiveObsMirror();
+      renderObserverTabs();
       renderObserverMessages();
     }
 
     function applyObserverError(d) {
       if (!d) return;
       if (d.project && d.project !== state.project) return;
+      const tid = String(d.thread_id || state.activeObserverThreadId || '');
       const aid = String(d.ask_id || '');
-      const ev = ops.handleEvent({
+      ops.handleEvent({
         kind: 'observer',
         phase: d.cancelled ? 'cancelled' : 'error',
         serverId: aid,
         clientRequestId: d.client_request_id,
       });
-      if (!ev.matched) return;
-      state.observerStreamingId = null;
-      state.observerStreamingText = '';
-      stopObserverTimer();
+      if (state.observerStreams && tid) delete state.observerStreams[tid];
+      if (!hasAnyActiveObserverStream()) stopObserverTimer();
+      syncActiveObsMirror();
+      renderObserverTabs();
       toast(d.cancelled ? 'Danışman yanıtı iptal edildi.' : `Danışman hatası: ${d.error || 'Bilinmeyen hata'}`, d.cancelled ? 'warn' : 'err', 5000);
       renderObserverMessages();
     }
@@ -485,18 +883,20 @@
       if (!askId || askId === 'pending') return;
       const st = await api(`/api/observer/${encodeURIComponent(askId)}`);
       const cid = st.client_request_id || ops.active('observer')?.reqId || '';
+      const tid = st.thread_id || state.activeObserverThreadId || '';
       if (st.status === 'done' && st.message) {
-        applyObserverDone({ ask_id: askId, client_request_id: cid, project: st.project || state.project, message: st.message });
+        applyObserverDone({ ask_id: askId, client_request_id: cid, project: st.project || state.project, thread_id: tid, message: st.message });
       } else if (st.status === 'error' || st.status === 'cancelled') {
         applyObserverError({
           ask_id: askId,
           client_request_id: cid,
           project: st.project || state.project,
+          thread_id: tid,
           error: st.error || 'Danışman isteği tamamlanamadı.',
           cancelled: st.status === 'cancelled' || Boolean(st.cancelled),
         });
-      } else if (st.status === 'unknown' && state.observerStreamingId === askId) {
-        applyObserverError({ ask_id: askId, client_request_id: cid, project: state.project, error: 'Danışman isteği sunucuda bulunamadı.' });
+      } else if (st.status === 'unknown' && getObsStream(tid)?.askId === askId) {
+        applyObserverError({ ask_id: askId, client_request_id: cid, project: state.project, thread_id: tid, error: 'Danışman isteği sunucuda bulunamadı.' });
       }
     }
 
@@ -505,43 +905,55 @@
       let ticks = 0;
       state.observerTimer = setInterval(() => {
         ticks += 1;
-        if (!state.observerStreamingId) {
+        if (!hasAnyActiveObserverStream()) {
           stopObserverTimer();
           return;
         }
-        const secs = Math.max(0, Math.floor((Date.now() - (state.observerStartedAt || Date.now())) / 1000));
-        const el = $('obsLiveElapsed');
-        if (el) el.textContent = `${curLang() === 'en' ? 'Answering…' : 'Yanıtlıyor…'} ${secs}s`;
-        if (ticks % 5 === 0 && state.observerStreamingId && state.observerStreamingId !== 'pending') {
-          reconcileActiveObserver(state.observerStreamingId).catch(() => {});
+        const curSt = getObsStream(state.activeObserverThreadId);
+        if (curSt) {
+          const secs = Math.max(0, Math.floor((Date.now() - (curSt.startedAt || Date.now())) / 1000));
+          const el = $('obsLiveElapsed');
+          if (el) el.textContent = `${curLang() === 'en' ? 'Answering…' : 'Yanıtlıyor…'} ${secs}s`;
+        }
+        if (ticks % 5 === 0) {
+          for (const st of Object.values(state.observerStreams || {})) {
+            if (st.askId && st.askId !== 'pending') {
+              reconcileActiveObserver(st.askId).catch(() => {});
+            }
+          }
         }
       }, 1000);
     }
 
     async function cancelActiveObserver() {
+      const tid = state.activeObserverThreadId || '';
+      const st = getObsStream(tid);
       const cancelledOp = ops.cancelActive('observer');
-      const aid = cancelledOp?.serverId || state.observerStreamingId;
+      const aid = st?.askId || cancelledOp?.serverId || state.observerStreamingId;
       if (aid && aid !== 'pending') {
         try {
           await api(`/api/observer/${encodeURIComponent(aid)}/cancel`, { method: 'POST', body: {} });
         } catch {}
       }
-      state.observerStreamingId = null;
-      state.observerStreamingText = '';
-      stopObserverTimer();
+      if (state.observerStreams && tid) delete state.observerStreams[tid];
+      if (!hasAnyActiveObserverStream()) stopObserverTimer();
+      syncActiveObsMirror();
+      renderObserverTabs();
       renderObserverMessages();
       toast('Danışman yanıtı iptal edildi.', 'warn', 2800);
     }
 
     function renderObserverMessages() {
       const box = $('observerMessages');
-      const obsBusy = Boolean(state.observerStreamingId);
+      if (!box) return;
+      const curSt = getObsStream(state.activeObserverThreadId);
+      const obsBusy = Boolean(curSt);
       if ($('btnObserverSend')) $('btnObserverSend').classList.toggle('hidden', obsBusy);
       if ($('btnObserverStop')) {
         $('btnObserverStop').classList.toggle('hidden', !obsBusy);
         $('btnObserverStop').onclick = cancelActiveObserver;
       }
-      if (!state.observerMessages.length && !state.observerStreamingId) {
+      if (!state.observerMessages.length && !obsBusy) {
         box.innerHTML = `
           <div class="obs-welcome">
             <div class="obs-welcome-icon">✦</div>
@@ -569,15 +981,15 @@
           </div>`;
         })
         .join('');
-      if (state.observerStreamingId) {
-        const secs = Math.max(0, Math.floor((Date.now() - (state.observerStartedAt || Date.now())) / 1000));
+      if (curSt) {
+        const secs = Math.max(0, Math.floor((Date.now() - (curSt.startedAt || Date.now())) / 1000));
         html += `
           <div class="obs-msg assistant">
             <div class="obs-live-head">
               <span class="obs-live-status"><span class="home-answer-dot running"></span><span id="obsLiveElapsed">${curLang() === 'en' ? 'Answering…' : 'Yanıtlıyor…'} ${secs}s</span></span>
               <button type="button" id="btnCancelObserver" class="obs-cancel-btn">■ ${curLang() === 'en' ? 'Cancel' : 'İptal'}</button>
             </div>
-            <div class="obs-msg-body">${formatRichText(state.observerStreamingText || '…')}</div>
+            <div class="obs-msg-body">${formatRichText(curSt.text || '…')}</div>
           </div>`;
       }
       const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 90;
@@ -585,7 +997,7 @@
       if ($('btnCancelObserver')) {
         $('btnCancelObserver').onclick = cancelActiveObserver;
       }
-      if (nearBottom || !state.observerStreamingId) {
+      if (nearBottom || !obsBusy) {
         box.scrollTop = box.scrollHeight;
       }
     }
@@ -593,8 +1005,9 @@
     async function sendObserverPrompt() {
       const prompt = $('observerInput').value.trim();
       if (!prompt) return;
-      if (state.observerStreamingId) {
-        return toast('Danışman zaten yanıt üretiyor; lütfen bekleyin veya İptal tıklayın.', 'warn');
+      const tid = state.activeObserverThreadId || '';
+      if (getObsStream(tid)) {
+        return toast('Bu danışman sekmesi şu an yanıt üretiyor; başka sekme açabilir veya İptal tıklayabilirsin.', 'warn');
       }
       const raw = $('observerModelSelect').value || 'mock-local::mock-coder::medium';
       const [account_id, model, effort] = raw.split('::');
@@ -615,10 +1028,17 @@
       autoSizeObserverInput();
       const obsOp = ops.begin({ kind: 'observer', project: state.project });
       const tmpId = `tmp-${Date.now()}`;
-      state.observerMessages.push({ id: tmpId, role: 'user', text: prompt });
-      state.observerStreamingId = 'pending';
-      state.observerStreamingText = '';
-      state.observerStartedAt = Date.now();
+      state.observerMessages.push({ id: tmpId, thread_id: tid, role: 'user', text: prompt });
+      state.observerStreams ||= {};
+      const streamKey = tid || '__default__';
+      state.observerStreams[streamKey] = {
+        askId: 'pending',
+        reqId: obsOp.reqId,
+        text: '',
+        startedAt: Date.now(),
+      };
+      syncActiveObsMirror();
+      renderObserverTabs();
       renderObserverMessages();
       startObserverTimer();
       const obsBox = $('observerMessages');
@@ -629,6 +1049,7 @@
           method: 'POST',
           body: {
             project: state.project,
+            thread_id: tid || undefined,
             client_request_id: obsOp.reqId,
             prompt,
             account_id,
@@ -642,26 +1063,34 @@
             confirmed: true,
           },
         });
+        const realTid = res?.thread_id || tid;
+        if (realTid && realTid !== streamKey) {
+          state.observerStreams[realTid] = state.observerStreams[streamKey];
+          delete state.observerStreams[streamKey];
+          state.activeObserverThreadId = realTid;
+        }
         const aid = res?.ask_id || '';
         const bind = ops.bindServerId('observer', obsOp.reqId, aid);
         if (bind.shouldCancelServer && aid) {
           api(`/api/observer/${encodeURIComponent(aid)}/cancel`, { method: 'POST', body: {} }).catch(() => {});
           return;
         }
-        if (bind.bound && aid) {
-          state.observerStreamingId = aid;
+        if (aid && state.observerStreams[realTid]) {
+          state.observerStreams[realTid].askId = aid;
+          syncActiveObsMirror();
           if (state.sseHadDisconnect) {
             reconcileActiveObserver(aid).catch(() => {});
           }
         }
       } catch (err) {
-        const ev = ops.handleEvent({ kind: 'observer', phase: 'error', clientRequestId: obsOp.reqId });
-        if (!ev.matched) return;
-        state.observerStreamingId = null;
-        stopObserverTimer();
+        ops.handleEvent({ kind: 'observer', phase: 'error', clientRequestId: obsOp.reqId });
+        if (state.observerStreams) delete state.observerStreams[streamKey];
+        if (!hasAnyActiveObserverStream()) stopObserverTimer();
+        syncActiveObsMirror();
         state.observerMessages = state.observerMessages.filter((m) => m.id !== tmpId);
         if (!$('observerInput').value.trim()) $('observerInput').value = prompt;
         toast(err.message, 'err', 5000);
+        renderObserverTabs();
         renderObserverMessages();
       }
     }
@@ -673,9 +1102,15 @@
       renderTheaterOutput,
       loadAnalytics,
       loadObserverHistory,
+      selectObserverThread,
+      createObserverThread,
+      deleteObserverThread,
+      persistActiveObserverPrefs,
+      handleObserverDelta,
       applyObserverDone,
       applyObserverError,
       reconcileActiveObserver,
+      renderObserverTabs,
       renderObserverMessages,
       sendObserverPrompt,
     };

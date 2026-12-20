@@ -5494,6 +5494,9 @@ class StudioBackend(StudioObserverMixin):
                 u = json.loads(n["usage"] or "{}")
                 if isinstance(u.get("total_tokens"), int):
                     total_tok += u["total_tokens"]
+            is_active = j["id"] in running_ids
+            has_incomplete = any(n["state"] != "completed" for n in nodes) if nodes else False
+            can_resume = (not is_active) and (j["state"] in ("paused", "quota_paused", "uncertain", "cancelled", "failed")) and has_incomplete
             out.append(
                 {
                     "id": j["id"],
@@ -5509,7 +5512,8 @@ class StudioBackend(StudioObserverMixin):
                     "completed_nodes": completed_n,
                     "artifact_count": len(arts),
                     "total_tokens": total_tok,
-                    "is_active": j["id"] in running_ids,
+                    "is_active": is_active,
+                    "can_resume": can_resume,
                 }
             )
         return out
@@ -5607,6 +5611,7 @@ class StudioBackend(StudioObserverMixin):
             is_active = job_id in self.job_cancels
             buf = list(self.stream_buffers.get(job_id, [])) if include_buffers else []
 
+        has_incomplete_d = any(n["state"] != "completed" for n in nodes_out) if nodes_out else False
         detail_out = {
             "id": job["id"],
             "project": job["project"],
@@ -5618,6 +5623,7 @@ class StudioBackend(StudioObserverMixin):
             "created_at": job["created_at"],
             "updated_at": job["updated_at"],
             "is_active": is_active,
+            "can_resume": (not is_active) and (job["state"] in ("paused", "quota_paused", "uncertain", "cancelled", "failed")) and has_incomplete_d,
             "agents": agents_list,
             "nodes": nodes_out,
             "artifacts": arts_out,

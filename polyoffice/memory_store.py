@@ -103,6 +103,31 @@ SCHEMA = (
     )""",
     """CREATE INDEX IF NOT EXISTS idx_project_memory_proj
        ON project_memory(project, pinned DESC, updated_at DESC)""",
+    """CREATE TABLE IF NOT EXISTS observer_thread(
+        id TEXT PRIMARY KEY,
+        project TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT 'Danışman 1',
+        model_choice TEXT NOT NULL DEFAULT '',
+        include_files INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_observer_thread_proj
+       ON observer_thread(project, created_at ASC)""",
+    """CREATE TABLE IF NOT EXISTS observer_message(
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES observer_thread(id) ON DELETE CASCADE,
+        project TEXT NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        model TEXT NOT NULL DEFAULT '',
+        usage_json TEXT NOT NULL DEFAULT '{}',
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        token_mode TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_observer_message_thread
+       ON observer_message(thread_id, created_at ASC)""",
 )
 
 
@@ -1171,3 +1196,301 @@ class MemoryStore:
             f"```json\n{serialized}\n```"
         )
         return block, stats
+
+    # ------------------------------------------------------------------
+    # PERSISTENT MULTI-TAB OBSERVER (DANIŞMAN) THREADS & MESSAGES
+    # ------------------------------------------------------------------
+    def _serialize_observer_thread(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
+        tid = str(row["id"])
+        agg = conn.execute(
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(CASE WHEN role='assistant' THEN 1 ELSE 0 END), 0) AS asst_cnt "
+            "FROM observer_message WHERE thread_id=?",
+            (tid,),
+        ).fetchone()
+        tok_rows = conn.execute(
+            "SELECT usage_json FROM observer_message WHERE thread_id=? AND role='assistant'",
+            (tid,),
+        ).fetchall()
+        total_tok = 0
+        for tr in tok_rows:
+            try:
+                u = json.loads(tr["usage_json"] or "{}")
+                total_tok += int(u.get("total_tokens") or (int(u.get("input_tokens") or 0) + int(u.get("output_tokens") or 0)))
+            except Exception:
+                pass
+        return {
+            "id": tid,
+            "project": row["project"],
+            "title": row["title"],
+            "model_choice": row["model_choice"] or "",
+            "include_files": bool(row["include_files"]),
+            "message_count": int(agg["cnt"] or 0) if agg else 0,
+            "assistant_turns": int(agg["asst_cnt"] or 0) if agg else 0,
+            "total_tokens": total_tok,
+            "created_at": int(row["created_at"] or 0),
+            "updated_at": int(row["updated_at"] or 0),
+        }
+
+    def list_observer_threads(self, project: str) -> list[dict]:
+        proj = _clean_project(project)
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT * FROM observer_thread WHERE project=? ORDER BY created_at ASC",
+                (proj,),
+            ).fetchall()
+            return [self._serialize_observer_thread(conn, r) for r in rows]
+
+    def create_observer_thread(
+        self,
+        project: str,
+        *,
+        title: str = "",
+        model_choice: str = "",
+        include_files: bool = True,
+    ) -> dict:
+        proj = _clean_project(project)
+        now = int(time.time())
+        with self._tx() as conn:
+            existing_cnt = int(
+                conn.execute("SELECT COUNT(*) FROM observer_thread WHERE project=?", (proj,)).fetchone()[0] or 0
+            )
+            clean_t = _clean_title(title, fallback=f"Danışman {existing_cnt + 1}")
+            mc = str(model_choice or "").strip()[:180]
+            if mc:
+                reject_credentials(mc)
+            tid = "obst-" + str(uuid4())[:8]
+            conn.execute(
+                "INSERT INTO observer_thread(id, project, title, model_choice, include_files, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (tid, proj, clean_t, mc, 1 if include_files else 0, now, now),
+            )
+            row = conn.execute("SELECT * FROM observer_thread WHERE id=?", (tid,)).fetchone()
+            return self._serialize_observer_thread(conn, row)
+
+    def ensure_observer_thread(
+        self,
+        project: str,
+        thread_id: str | None = None,
+        *,
+        model_choice: str = "",
+        include_files: bool = True,
+    ) -> dict:
+        proj = _clean_project(project)
+        tid = str(thread_id or "").strip()
+        with self._tx() as conn:
+            if tid:
+                row = conn.execute(
+                    "SELECT * FROM observer_thread WHERE id=? AND project=?",
+                    (tid, proj),
+                ).fetchone()
+                if row:
+                    return self._serialize_observer_thread(conn, row)
+            row = conn.execute(
+                "SELECT * FROM observer_thread WHERE project=? ORDER BY created_at ASC LIMIT 1",
+                (proj,),
+            ).fetchone()
+            if row:
+                return self._serialize_observer_thread(conn, row)
+        return self.create_observer_thread(
+            proj,
+            title="Danışman 1",
+            model_choice=model_choice,
+            include_files=include_files,
+        )
+
+    def update_observer_thread(
+        self,
+        thread_id: str,
+        *,
+        project: str | None = None,
+        title: str | None = None,
+        model_choice: str | None = None,
+        include_files: bool | None = None,
+    ) -> dict:
+        tid = str(thread_id or "").strip()
+        if not tid:
+            raise ValueError("Geçerli danışman sekmesi gerekli.")
+        now = int(time.time())
+        with self._tx() as conn:
+            if project is not None:
+                row = conn.execute(
+                    "SELECT * FROM observer_thread WHERE id=? AND project=?",
+                    (tid, _clean_project(project)),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM observer_thread WHERE id=?", (tid,)).fetchone()
+            if not row:
+                raise LookupError("Danışman sekmesi bulunamadı.")
+            new_title = _clean_title(title, fallback=row["title"]) if title is not None else row["title"]
+            if model_choice is not None:
+                new_mc = str(model_choice or "").strip()[:180]
+                if new_mc:
+                    reject_credentials(new_mc)
+            else:
+                new_mc = row["model_choice"]
+            new_inc = (1 if include_files else 0) if include_files is not None else int(row["include_files"])
+            conn.execute(
+                "UPDATE observer_thread SET title=?, model_choice=?, include_files=?, updated_at=? WHERE id=?",
+                (new_title, new_mc, new_inc, now, tid),
+            )
+            upd = conn.execute("SELECT * FROM observer_thread WHERE id=?", (tid,)).fetchone()
+            return self._serialize_observer_thread(conn, upd)
+
+    def delete_observer_thread(self, thread_id: str, *, project: str | None = None) -> bool:
+        tid = str(thread_id or "").strip()
+        if not tid:
+            return False
+        with self._tx() as conn:
+            if project is not None:
+                cur = conn.execute(
+                    "DELETE FROM observer_thread WHERE id=? AND project=?",
+                    (tid, _clean_project(project)),
+                )
+            else:
+                cur = conn.execute("DELETE FROM observer_thread WHERE id=?", (tid,))
+            return cur.rowcount > 0
+
+    def get_observer_messages(self, thread_id: str, *, project: str | None = None, limit: int = 200) -> list[dict]:
+        tid = str(thread_id or "").strip()
+        if not tid:
+            return []
+        with self._tx() as conn:
+            if project is not None:
+                rows = conn.execute(
+                    "SELECT * FROM observer_message WHERE thread_id=? AND project=? ORDER BY created_at ASC, rowid ASC LIMIT ?",
+                    (tid, _clean_project(project), max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM observer_message WHERE thread_id=? ORDER BY created_at ASC, rowid ASC LIMIT ?",
+                    (tid, max(1, int(limit))),
+                ).fetchall()
+            out: list[dict] = []
+            for r in rows:
+                try:
+                    usage = json.loads(r["usage_json"] or "{}")
+                except Exception:
+                    usage = {}
+                out.append({
+                    "id": r["id"],
+                    "thread_id": r["thread_id"],
+                    "role": r["role"],
+                    "text": r["content"],
+                    "model": r["model"] or "",
+                    "usage": usage,
+                    "duration_ms": int(r["duration_ms"] or 0),
+                    "token_mode": r["token_mode"] or "",
+                    "at": int(r["created_at"] or 0),
+                })
+            return out
+
+    def append_observer_message(
+        self,
+        thread_id: str,
+        project: str,
+        *,
+        msg_id: str,
+        role: str,
+        text: str,
+        model: str = "",
+        usage: dict | None = None,
+        duration_ms: int = 0,
+        token_mode: str = "",
+        at: int | None = None,
+    ) -> dict:
+        proj = _clean_project(project)
+        tid = str(thread_id or "").strip()
+        content = str(text or "")[:MAX_MESSAGE_CONTENT_LEN]
+        try:
+            reject_credentials(content)
+        except ValueError:
+            content = "[hassas içerik güvenlik nedeniyle kaydedilmedi]"
+        ts = int(at or time.time())
+        usage_json = json.dumps(usage or {}, ensure_ascii=False)
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO observer_message(id, thread_id, project, role, content, model, usage_json, duration_ms, token_mode, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    str(msg_id),
+                    tid,
+                    proj,
+                    "assistant" if role == "assistant" else "user",
+                    content,
+                    str(model or "")[:120],
+                    usage_json,
+                    max(0, int(duration_ms or 0)),
+                    str(token_mode or "")[:32],
+                    ts,
+                ),
+            )
+            conn.execute("UPDATE observer_thread SET updated_at=? WHERE id=?", (ts, tid))
+        return {
+            "id": str(msg_id),
+            "thread_id": tid,
+            "role": "assistant" if role == "assistant" else "user",
+            "text": content,
+            "model": str(model or ""),
+            "usage": dict(usage or {}),
+            "duration_ms": max(0, int(duration_ms or 0)),
+            "token_mode": str(token_mode or ""),
+            "at": ts,
+        }
+
+    def clear_observer_thread(self, thread_id: str, *, project: str | None = None) -> int:
+        tid = str(thread_id or "").strip()
+        if not tid:
+            return 0
+        with self._tx() as conn:
+            if project is not None:
+                cur = conn.execute(
+                    "DELETE FROM observer_message WHERE thread_id=? AND project=?",
+                    (tid, _clean_project(project)),
+                )
+            else:
+                cur = conn.execute("DELETE FROM observer_message WHERE thread_id=?", (tid,))
+            conn.execute("UPDATE observer_thread SET updated_at=? WHERE id=?", (int(time.time()), tid))
+            return int(cur.rowcount or 0)
+
+    def analytics_rows(self, *, project: str | None = None, since_ts: int = 0) -> dict:
+        """Return lightweight chat_message + observer_message telemetry rows for Analytics."""
+        with self._tx() as conn:
+            params: list = []
+            where = ["m.role='assistant'"]
+            if project:
+                where.append("m.project=?")
+                params.append(_clean_project(project))
+            if since_ts > 0:
+                where.append("m.created_at>=?")
+                params.append(int(since_ts))
+            w_sql = " AND ".join(where)
+            chat_rows = conn.execute(
+                f"SELECT m.id, m.chat_id, COALESCE(t.title, '') AS chat_title, m.project, m.mode, "
+                f"m.account_id, m.account_label, m.model, m.effort, m.usage_json, m.job_id, m.meta_json, m.created_at "
+                f"FROM chat_message m LEFT JOIN chat_thread t ON t.id = m.chat_id "
+                f"WHERE {w_sql} ORDER BY m.created_at DESC LIMIT 5000",
+                params,
+            ).fetchall()
+
+            obs_params: list = []
+            obs_where = ["role='assistant'"]
+            if project:
+                obs_where.append("project=?")
+                obs_params.append(_clean_project(project))
+            if since_ts > 0:
+                obs_where.append("created_at>=?")
+                obs_params.append(int(since_ts))
+            obs_rows = conn.execute(
+                f"SELECT id, thread_id, project, model, usage_json, duration_ms, token_mode, created_at "
+                f"FROM observer_message WHERE {' AND '.join(obs_where)} ORDER BY created_at DESC LIMIT 3000",
+                obs_params,
+            ).fetchall()
+
+            proj_rows = conn.execute(
+                "SELECT DISTINCT project FROM chat_thread UNION SELECT DISTINCT project FROM observer_thread"
+            ).fetchall()
+            return {
+                "chat_messages": [dict(r) for r in chat_rows],
+                "observer_messages": [dict(r) for r in obs_rows],
+                "projects": sorted({str(r[0]) for r in proj_rows if r[0]}),
+            }

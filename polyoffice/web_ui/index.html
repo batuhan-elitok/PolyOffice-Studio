@@ -779,14 +779,57 @@
             <div class="screen-header">
               <div>
                 <h1 data-i18n="analytics.title">Maliyet, Token &amp; Performans Analizi</h1>
-                <p class="hero-sub" data-i18n="analytics.subtitle">Çoklu ajan ekip (DAG) görevlerinin model, çalışan ve hesap bazlı kullanımı.</p>
+                <p class="hero-sub" data-i18n="analytics.subtitle">Sohbet, Agent, Ekip ve Danışman kullanımını proje, global ve tarih bazlı izle.</p>
               </div>
               <div class="header-actions">
                 <button id="btnRefreshAnalytics" class="btn btn-ghost" data-i18n="agent.refresh">↻ Yenile</button>
               </div>
             </div>
 
+            <div class="analytics-filter-bar" id="analyticsFilterBar">
+              <label class="analytics-scope-wrap">
+                <span class="muted-sm">Kapsam</span>
+                <select id="analyticsScopeSelect" class="select-compact" aria-label="Analiz kapsamı">
+                  <option value="__all__">🌐 Global (Tüm Projeler)</option>
+                </select>
+              </label>
+
+              <div class="seg-toggle seg-sm" id="analyticsRangeToggle" role="group" aria-label="Zaman aralığı">
+                <button type="button" class="seg-btn" data-arange="24h">Bugün (24s)</button>
+                <button type="button" class="seg-btn active" data-arange="7d">Son 7 Gün</button>
+                <button type="button" class="seg-btn" data-arange="30d">Son 30 Gün</button>
+                <button type="button" class="seg-btn" data-arange="all">Tümü</button>
+              </div>
+
+              <div class="seg-toggle seg-sm" id="analyticsModeToggle" role="group" aria-label="Çalışma modu">
+                <button type="button" class="seg-btn active" data-amode="all">Tümü</button>
+                <button type="button" class="seg-btn" data-amode="chat">Sohbet</button>
+                <button type="button" class="seg-btn" data-amode="agent">Agent</button>
+                <button type="button" class="seg-btn" data-amode="team">Ekip</button>
+                <button type="button" class="seg-btn" data-amode="observer">Danışman</button>
+              </div>
+            </div>
+
             <div class="analytics-kpi-grid" id="analyticsKpiGrid"></div>
+
+            <div class="card-panel">
+              <div class="card-panel-head">
+                <h3>Günlük Token &amp; Çağrı Trendi</h3>
+                <span id="analyticsTrendMeta" class="hint-text"></span>
+              </div>
+              <div id="analyticsDailyChart" class="analytics-daily-chart"></div>
+            </div>
+
+            <div class="analytics-split">
+              <div class="card-panel">
+                <div class="card-panel-head"><h3>Proje Bazlı Kullanım</h3></div>
+                <div id="analyticsByProject" class="breakdown-list"></div>
+              </div>
+              <div class="card-panel">
+                <div class="card-panel-head"><h3>Mod Bazlı Dağılım</h3></div>
+                <div id="analyticsByMode" class="breakdown-list"></div>
+              </div>
+            </div>
 
             <div class="analytics-split">
               <div class="card-panel">
@@ -794,15 +837,26 @@
                 <div id="analyticsByModel" class="breakdown-list"></div>
               </div>
               <div class="card-panel">
+                <div class="card-panel-head"><h3>Hesap / Sağlayıcı Bazlı Kullanım</h3></div>
+                <div id="analyticsByAccount" class="breakdown-list"></div>
+              </div>
+            </div>
+
+            <div class="analytics-split">
+              <div class="card-panel">
                 <div class="card-panel-head"><h3 data-i18n="analytics.by_agent">Ajan / Çalışan Bazlı Kullanım</h3></div>
                 <div id="analyticsByAgent" class="breakdown-list"></div>
+              </div>
+              <div class="card-panel">
+                <div class="card-panel-head"><h3>En Yoğun Sohbetler</h3></div>
+                <div id="analyticsTopChats" class="breakdown-list"></div>
               </div>
             </div>
 
             <div class="card-panel">
               <div class="card-panel-head">
                 <h3 data-i18n="analytics.history">Görev Geçmişi</h3>
-                <span class="hint-text">Detayı görmek için satıra tıkla</span>
+                <span class="hint-text">Detayı görmek için satıra tıkla · Yarım kalan görevleri doğrudan devam ettirebilirsin</span>
               </div>
               <div id="analyticsJobsTable" class="table-wrap"></div>
             </div>
@@ -964,9 +1018,14 @@
             <span class="obs-tag" data-i18n="obs.badge">Salt Okunur</span>
           </div>
           <div class="obs-head-actions">
-            <button id="btnClearObserver" class="icon-btn-sm" title="Sohbeti Temizle" aria-label="Sohbeti Temizle">⌫</button>
+            <button id="btnClearObserver" class="icon-btn-sm" title="Aktif Sekmeyi Temizle" aria-label="Aktif Sekmeyi Temizle">⌫</button>
             <button id="btnCloseObserverPane" class="icon-btn-sm" title="Danışman Panelini Kapat" aria-label="Danışman Panelini Kapat">✕</button>
           </div>
+        </div>
+
+        <div id="observerTabsBar" class="obs-tabs-bar" role="tablist" aria-label="Danışman sohbet pencereleri">
+          <div id="observerTabsList" class="obs-tabs-list"></div>
+          <button type="button" id="btnNewObserverTab" class="obs-tab-add" title="Yeni danışman penceresi aç (temiz bağlam / ayrı model)" aria-label="Yeni danışman penceresi aç">+</button>
         </div>
 
         <div class="obs-model-bar">

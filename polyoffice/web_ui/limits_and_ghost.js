@@ -76,14 +76,17 @@
       }
       const accounts = (state.bootstrap?.accounts || []).filter((a) => a.kind !== 'mock');
       let latest = 0;
-      const rows = accounts.map((a) => {
+      const rows = [];
+      const seenIdx = new Map();
+      for (const a of accounts) {
         const h = a.health || {};
         const chk = Number(h.quota_checked_at || h.checked_at || 0);
         if (chk > latest) latest = chk;
-        return {
+        const email = String(a.bound_email || '').trim();
+        const row = {
           account_id: a.id,
           label: a.label,
-          bound_email: a.bound_email || '',
+          bound_email: email,
           kind: a.kind,
           kind_short: a.kind_short || a.kind,
           is_paid_api: Boolean(a.is_paid_api),
@@ -96,7 +99,20 @@
           max_daily_usd: Number(a.max_daily_usd || 0),
           checked_at: chk,
         };
-      });
+        const dkey = email ? `${a.kind}|${email.toLowerCase()}` : '';
+        if (dkey && seenIdx.has(dkey)) {
+          const prev = rows[seenIdx.get(dkey)];
+          prev.daily_calls += row.daily_calls;
+          prev.daily_tokens += row.daily_tokens;
+          if ((row.usage.length && !prev.usage.length) || (row.checked_at > prev.checked_at && row.usage.length)) {
+            prev.usage = row.usage;
+            prev.checked_at = row.checked_at;
+          }
+          continue;
+        }
+        if (dkey) seenIdx.set(dkey, rows.length);
+        rows.push(row);
+      }
       return { accounts: rows, checked_at: latest };
     }
 
@@ -108,15 +124,13 @@
       const snap = buildRowsFromState();
       const isEn = curLang() === 'en';
       let minPct = null;
-      const primaryPcts = [];
       for (const acc of snap.accounts || []) {
         const rows = Array.isArray(acc.usage) ? acc.usage : [];
-        if (!rows.length) continue;
-        const fiveH = rows.find((r) => String(r.window || '').toLowerCase().includes('five') || String(r.window || '').toLowerCase().includes('5')) || rows[0];
-        const p = parsePct(fiveH?.remaining);
-        if (p !== null) {
-          primaryPcts.push(p);
-          if (minPct === null || p < minPct) minPct = p;
+        for (const r of rows) {
+          const p = parsePct(r?.remaining);
+          if (p !== null && (minPct === null || p < minPct)) {
+            minPct = p;
+          }
         }
       }
       if (minPct !== null) {
