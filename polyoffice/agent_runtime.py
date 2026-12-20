@@ -854,8 +854,12 @@ class AgentToolRegistry:
                 f"- BATCH independent read/search/web calls (up to {MAX_TOOLS_PER_TURN} `<<<TOOL_CALL>>>` blocks in one turn) instead of burning one turn per item!\n"
                 + ("- For web research: start with 1–2 `web_search` calls, then `web_fetch` ONLY the 3–6 most relevant verified URLs in parallel (do NOT crawl 15–30 speculative URLs; report unreachable/timed-out sites concisely).\n" if allow_web else "")
                 + "- Prefer `ws_list`/`ws_search`/`ws_read` and `fs_list`/`fs_search`/`fs_read` for inspection; use `cmd_run` for targeted tests, builds, or syntax checks.\n"
-                "- SPEED RULE: NEVER run full `unittest discover` across 100+ test files in one `cmd_run` (it will time out). Run ONLY 2–6 targeted test files (`python -B -m unittest tests/test_a.py tests/test_b.py`) with `timeout: 30–45`, and never launch >2 heavy `cmd_run` calls in parallel.\n"
-                "- NEVER report a bug or security issue (`shell=True`, `0.0.0.0`, XSS, SQLi) from a raw keyword count alone; read exact surrounding lines first.\n"
+                + (
+                    "- SPEED RULE: Never run full `unittest discover` across 100+ files in one `cmd_run` (timeouts); run 2–6 targeted test files (`timeout: 30–45`) and <=2 heavy `cmd_run` in parallel.\n"
+                    if allow_cmd
+                    else ""
+                )
+                + "- NEVER report a bug or security issue (`shell=True`, `0.0.0.0`, XSS, SQLi) from a raw keyword count alone; read exact surrounding lines first.\n"
                 "- After editing code, run `cmd_run` (if enabled) to verify changes actually pass. Always read existing files before editing.\n"
                 "- When finished, reply WITHOUT `<<<TOOL_CALL>>>` in crisp, verified English Markdown citing exact `file:line` evidence."
             )
@@ -910,13 +914,13 @@ class AgentToolRegistry:
                 f"Aktif MCP Sunucuları: {srv_summ_tr}\n"
             )
         brain_lines_tr = (
-            '21. `brain_search` — args: `{"query":"<sorgu veya yol haritası için boş>"}` — Yeni bir item/modül/script yazmadan ÖNCE 2. Beyin\'deki eski alan revize kurallarını (`revision-rule`) ve yeniden kullanılabilir varlıkları (`reusable-asset`) tara; varsa mevcut dosyayı (`source_path`) çekip uyarlayarak token tasarrufu sağla.\n'
+            '21. `brain_search` — args: `{"query":"<sorgu veya boş=yol haritası>"}` — Önce 2. Beyin notlarını, revize kurallarını (`revision-rule`) ve yeniden kullanılabilir varlıkları (`reusable-asset`) tara.\n'
             '22. `brain_read` — args: `{"slug":"<not-slug>"}` — 2. Beyin notunun tam içeriğini oku.\n'
             + (
-                '23. `brain_capture` — args: `{"user_message":"<ham sohbeti kopyalamadan 3. şahıs/kural diliyle damıtılmış tek kısa cümle (<=300 bayt)>","scope":"global|project"}` — Kalıcı kullanıcı tercihini, tekrarlayan revize kuralını veya doğrulanmış proje kararını 2. Beyin\'e kaydet.\n'
-                '24. `brain_save` — args: `{"title":"<başlık>","content":"<markdown + kaynak dosya yolu ve yeniden kullanım özeti>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<ipucu>","tags":["reusable-asset","alan"]}` — Yeniden kullanılabilir bir item/prefab/script/modül oluşturduğunda (`para:"resources"`, `scope:"global"`) veya alan revize rehberi güncellediğinde (`para:"areas"`, `scope:"global"`) 2. Beyin\'e kaydet.\n\n'
+                '23. `brain_capture` — args: `{"user_message":"<3. şahıs/kural diliyle tek kısa cümle (<=300B)>","scope":"global|project"}` — Kalıcı tercih, revize kuralı veya proje kararı kaydet.\n'
+                '24. `brain_save` — args: `{"title":"<başlık>","content":"<markdown + source_path>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<ipucu>","tags":["reusable-asset"]}` — Yeniden kullanılabilir varlık (`resources`) veya alan revize rehberi (`areas`) kaydet.\n\n'
                 if eff_brain_write
-                else "(Bu görevde kullanıcı 2. Beyin'e YAZMAYI kapattı — yalnızca okuma izni var; yeni hafıza kaydı oluşturma.)\n\n"
+                else "(Bu görevde 2. Beyin salt-okunurdur; yeni kayıt oluşturma.)\n\n"
             )
             if use_brain
             else "(Bu görev için 2. Beyin KAPALI — hafıza notlarını okuma veya kaydetme araçları devre dışıdır.)\n\n"
@@ -951,8 +955,12 @@ class AgentToolRegistry:
             f"- Bağımsız okuma/arama/web çağrılarını tek seferde TOPLU gönder (en fazla {MAX_TOOLS_PER_TURN} `<<<TOOL_CALL>>>` bloğu).\n"
             + ("- Web araştırmasında önce 1–2 `web_search` çağrısıyla güncel sonuç ve gerçek URL'leri bul; ardından YALNIZCA en ilgili 3–6 sayfayı paralel `web_fetch` ile oku (15–30 tahminî site gezme; açılmayan/zaman aşımına uğrayan siteleri kısa erişim notuyla geç).\n" if allow_web else "")
             + "- Kod incelemede `ws_list`/`ws_search`/`ws_read` (veya `fs_*`) kullan; test/derleme/sözdizimi için `cmd_run` çalıştır.\n"
-            "- HIZ KURALI: 100+ dosyalık tüm test paketini tek `cmd_run` içinde `unittest discover` ile çalıştırma (zaman aşımına uğrar). Yalnızca ilgili 2–6 hedef test dosyasını (`python -B -m unittest tests/test_a.py tests/test_b.py`) `timeout: 30–45` ile çalıştır; tek turda 2'den fazla ağır `cmd_run` paralel başlatma.\n"
-            "- Ham anahtar kelime sayısıyla (`shell=True`, `0.0.0.0`, XSS, SQL enjeksiyonu) hata raporlama; önce ilgili satırları okuyup doğrula.\n"
+            + (
+                "- HIZ KURALI: 100+ test dosyasını tek `unittest discover` ile çalıştırma (zaman aşımı); yalnız 2–6 hedef test dosyasını (`timeout: 30–45`) ve paralel en fazla 2 ağır `cmd_run` çalıştır.\n"
+                if allow_cmd
+                else ""
+            )
+            + "- Ham anahtar kelime sayısıyla (`shell=True`, `0.0.0.0`, XSS, SQL enjeksiyonu) hata raporlama; önce ilgili satırları okuyup doğrula.\n"
             "- Kod düzenledikten sonra izinliyse `cmd_run` ile test et. Mevcut dosyayı düzenlemeden önce mutlaka oku.\n"
             "- Görev tamamlandığında `<<<TOOL_CALL>>>` OLMADAN, `dosya:satır` kanıtlarıyla net Türkçe Markdown yanıt ver."
         )
