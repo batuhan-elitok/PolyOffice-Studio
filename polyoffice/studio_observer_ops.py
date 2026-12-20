@@ -27,6 +27,109 @@ from .studio_realtime import resolve_token_profile
 class StudioObserverMixin:
     """Mixin inherited by StudioBackend for read-only Observer/Advisor & Analytics operations."""
 
+    def _record_live_agent_event(
+        self,
+        chat_id: str,
+        project: str,
+        ev: dict,
+        *,
+        model: str = "",
+        goal: str = "",
+        max_steps: int = 0,
+    ) -> None:
+        """Track live Universal Agent progress so Advisor has real-time visibility and errors never lose steps."""
+        cid = str(chat_id or "").strip()
+        if not cid or not isinstance(ev, dict):
+            return
+        with self._lock:
+            cur = self.live_agent_runs.get(cid)
+            if cur is None:
+                cur = {
+                    "chat_id": cid,
+                    "project": str(project or ""),
+                    "model": str(model or ""),
+                    "goal": str(goal or "")[:180],
+                    "started_at": int(time.time()),
+                    "current_step": 1,
+                    "max_steps": int(max_steps or 0),
+                    "focus": "",
+                    "steps": [],
+                    "stream_tail": "",
+                }
+                self.live_agent_runs[cid] = cur
+            if ev.get("max_steps"):
+                cur["max_steps"] = int(ev.get("max_steps") or cur["max_steps"])
+            turn_no = ev.get("turn") or ev.get("step")
+            kind = str(ev.get("kind") or "")
+            if kind in ("step_start", "focus") and turn_no:
+                cur["current_step"] = int(turn_no)
+            if ev.get("focus"):
+                cur["focus"] = str(ev.get("focus") or "")[:160]
+            if kind == "tool_done":
+                cur["steps"].append(
+                    {
+                        "step": ev.get("step"),
+                        "tool": str(ev.get("tool") or ""),
+                        "focus": str(ev.get("focus") or "")[:120],
+                        "ok": bool(ev.get("ok")),
+                        "summary": str(ev.get("summary") or "")[:140],
+                        "duration_ms": ev.get("duration_ms"),
+                    }
+                )
+                if len(cur["steps"]) > 30:
+                    cur["steps"] = cur["steps"][-30:]
+            elif kind in ("text_delta", "thinking_delta") and ev.get("text"):
+                cur["stream_tail"] = (cur["stream_tail"] + str(ev.get("text") or ""))[-240:]
+
+    def _clear_live_agent_run(self, chat_id: str) -> dict | None:
+        with self._lock:
+            return self.live_agent_runs.pop(str(chat_id or "").strip(), None)
+
+    def _persist_agent_error_message(
+        self,
+        chat_id: str,
+        project: str,
+        acc,
+        model: str,
+        effort: str,
+        run_id: str,
+        elapsed_ms: int,
+        exc: Exception,
+        live_snap: dict | None,
+    ) -> dict | None:
+        """Persist a visible partial/error assistant message so long Agent runs never vanish silently."""
+        try:
+            steps = list((live_snap or {}).get("steps") or [])
+            err_txt = str(exc or "Bilinmeyen hata")[:320]
+            parts = [f"⚠ **Agent görevi hata/zaman aşımı nedeniyle durdu:** {err_txt}"]
+            if steps:
+                parts.append(f"\n**Hata öncesi tamamlanan adımlar ({len(steps)}):**")
+                for s in steps[-12:]:
+                    ok_ch = "✓" if s.get("ok") else "✕"
+                    ms_s = f" ({s['duration_ms']}ms)" if s.get("duration_ms") is not None else ""
+                    parts.append(f"- {ok_ch} **#{s.get('step', '?')} (`{s.get('tool', '')}`){ms_s}:** {s.get('summary', '')}")
+            return self.memory.add_message(
+                chat_id,
+                project=project,
+                role="assistant",
+                content="\n".join(parts),
+                mode="agent",
+                account_id=acc.id,
+                account_label=acc.label,
+                model=model,
+                effort=effort,
+                meta={
+                    "run_id": run_id,
+                    "duration_ms": max(1, int(elapsed_ms)),
+                    "stopped_reason": "error",
+                    "error": err_txt,
+                    "agent_steps": steps,
+                },
+                auto_title=False,
+            )
+        except Exception:
+            return None
+
     def _build_observer_project_snapshot(
         self,
         project: str,
@@ -61,6 +164,30 @@ class StudioObserverMixin:
                 st for st in self.plan_states.values()
                 if st.get("status") == "running" and (not project or st.get("project") == project)
             ]
+            active_agents = [
+                {**v, "steps": list(v.get("steps") or [])}
+                for cid, v in getattr(self, "live_agent_runs", {}).items()
+                if cid in self.chat_cancels and (not project or v.get("project") == project)
+            ]
+        now_ts = int(time.time())
+        for ag in active_agents[:2]:
+            ag_el = max(0, now_ts - int(ag.get("started_at") or now_ts))
+            ag_steps = ag.get("steps") or []
+            ms_cap = ag.get("max_steps") or "?"
+            live_lines.append(
+                f"- [Evrensel Agent ÇALIŞIYOR] Model: {ag.get('model') or '?'} · Adım {ag.get('current_step', 1)}/{ms_cap} "
+                f"· Süre: {ag_el}s · {len(ag_steps)} araç adımı — {_safe_text(ag.get('goal', ''), 100)}"
+            )
+            if ag.get("focus"):
+                live_lines.append(f"    Şu anki odak/araç: {_safe_text(ag['focus'], 140)}")
+            for st_rec in ag_steps[-6:]:
+                ok_ch = "✓" if st_rec.get("ok") else "✕"
+                ms_txt = f" ({st_rec['duration_ms']}ms)" if st_rec.get("duration_ms") is not None else ""
+                live_lines.append(
+                    f"    Adım #{st_rec.get('step', '?')} {ok_ch} {_safe_text(st_rec.get('focus') or st_rec.get('tool') or '', 95)}{ms_txt}: {_safe_text(st_rec.get('summary') or '', 100)}"
+                )
+            if ag.get("stream_tail"):
+                live_lines.append(f"    Son canlı akış: {_safe_text(ag['stream_tail'], 160)}")
         if active_plans:
             for pl in active_plans[:2]:
                 live_lines.append(
@@ -74,7 +201,6 @@ class StudioObserverMixin:
         ]
         if not focus_jobs and proj_jobs:
             focus_jobs = proj_jobs[:1]
-        now_ts = int(time.time())
         for fj in focus_jobs[:2]:
             jid = fj["id"]
             is_live = jid in active_job_ids

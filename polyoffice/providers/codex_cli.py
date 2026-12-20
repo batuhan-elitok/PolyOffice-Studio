@@ -1,6 +1,7 @@
 """OpenAI Codex CLI (ChatGPT subscription) adapter with live JSONL streaming."""
 import json
 import tempfile
+import threading
 import time
 from uuid import UUID
 
@@ -283,6 +284,8 @@ class CodexCliAdapter:
             "error_text": "",
         }
 
+        result_done_ev = threading.Event()
+
         def handle_line(raw_line: bytes):
             line = raw_line.strip()
             if not line:
@@ -327,6 +330,7 @@ class CodexCliAdapter:
                     safe_emit(on_event, TurnEvent("thinking_delta", text=text))
             elif kind == "turn.completed":
                 state["done"] = True
+                result_done_ev.set()
                 u = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
                 usage = normalize_usage(
                     {
@@ -348,6 +352,15 @@ class CodexCliAdapter:
         with cli_sandbox_cwd(self.kind, request.workdir) as cwd:
             argv = self.build_argv(cmd_prefix, request, cwd)
             env = sanitized_cli_env(extra=profile_env_for_account(profile), strip_api_keys=True)
+            runner_extra: dict = {}
+            if self._runner is run_streaming_cli:
+                runner_extra["done_signal"] = result_done_ev
+                runner_extra["done_grace_seconds"] = 3.0
+                eff_low = str(request.effort or "default").lower()
+                runner_extra["idle_timeout"] = min(
+                    request.timeout_seconds,
+                    150 if eff_low in ("high", "xhigh", "max", "ultra") else 105,
+                )
             returncode, stderr_text, job_protected = self._runner(
                 argv,
                 combined,
@@ -356,6 +369,7 @@ class CodexCliAdapter:
                 timeout=request.timeout_seconds,
                 cancel_event=cancel_event,
                 on_line=handle_line,
+                **runner_extra,
             )
 
         diag_label = process_diagnostic(stderr_text.encode("utf-8", "replace"))

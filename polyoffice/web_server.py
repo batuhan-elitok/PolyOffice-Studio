@@ -422,6 +422,7 @@ class StudioBackend(StudioObserverMixin):
         self.chat_pause_flags: dict[str, threading.Event] = {}
         self.chat_provider_sessions: dict[str, dict] = {}
         self.chat_turn_states: dict[str, dict] = {}
+        self.live_agent_runs: dict[str, dict] = {}
         self._resuming_messages: set[str] = set()
         self._oauth_procs: dict[str, tuple[subprocess.Popen, ProcessTreeGuard]] = {}
         self._oauth_login_timeout: float = 300.0
@@ -3800,6 +3801,7 @@ class StudioBackend(StudioObserverMixin):
             }
 
         def on_agent_ev(ev: dict):
+            self._record_live_agent_event(chat["id"], proj, ev, model=model, goal=content, max_steps=max_steps)
             self.sse.publish(
                 "agent_step",
                 {"chat_id": chat["id"], "project": proj, **ev},
@@ -3853,6 +3855,7 @@ class StudioBackend(StudioObserverMixin):
                     max_output_tokens=tok_prof["agent_max_output"],
                     start_step=1,
                     attachments=att_model_images,
+                    synthesize_on_max_steps=True,
                 )
                 is_paused = res.stopped_reason == "paused"
                 clean_ag_text, ag_learned_items = extract_brain_learn_blocks(res.text)
@@ -3977,6 +3980,9 @@ class StudioBackend(StudioObserverMixin):
                 if acc.kind is not ProviderKind.MOCK:
                     self._schedule_quota_refresh(acc.id)
             except Exception as exc:
+                live_snap = self._clear_live_agent_run(chat["id"])
+                elapsed_err_ms = max(1, int(round((time.monotonic() - agent_started_mono) * 1000)))
+                err_msg = self._persist_agent_error_message(chat["id"], proj, acc, model, effort, run_id, elapsed_err_ms, exc, live_snap)
                 with self._lock:
                     st = self.chat_turn_states.get(chat["id"])
                     if st is not None and st.get("run_id") == run_id:
@@ -3984,9 +3990,10 @@ class StudioBackend(StudioObserverMixin):
                         st["error"] = str(exc)
                 self.sse.publish(
                     "agent_error",
-                    {"chat_id": chat["id"], "project": proj, "run_id": run_id, "error": str(exc)},
+                    {"chat_id": chat["id"], "project": proj, "run_id": run_id, "error": str(exc), "message": err_msg, "chat_meta": self._chat_meta_summary(chat["id"], proj)},
                 )
             finally:
+                self._clear_live_agent_run(chat["id"])
                 with self._lock:
                     if self.chat_cancels.get(chat["id"]) is cancel_ev:
                         self.chat_cancels.pop(chat["id"], None)
@@ -4261,6 +4268,7 @@ class StudioBackend(StudioObserverMixin):
                         approval_gate=approval_gate_res,
                         start_step=saved_next_step,
                         attachments=att_model_images,
+                        synthesize_on_max_steps=True,
                     )
                     is_paused = res.stopped_reason == "paused"
                     clean_res_text, res_learned_items = extract_brain_learn_blocks(res.text)
@@ -5241,7 +5249,7 @@ class StudioBackend(StudioObserverMixin):
             is_safe = access_mode == "safe"
             read_only_tools = bool(is_qa or is_safe)
             tok_mode = str(cfg.get("token_mode") or "default")
-            max_steps = 5 if tok_mode == "limit" else (8 if (is_qa or is_safe) else (16 if full_access else 12))
+            max_steps = 4 if (is_qa and tok_mode in ("limit", "saver")) else (5 if is_qa else (5 if tok_mode == "limit" else (8 if is_safe else (14 if full_access else 10))))
 
             def on_tool_ev(ev: dict):
                 if cb is None:
@@ -5344,7 +5352,7 @@ class StudioBackend(StudioObserverMixin):
                 offline_mode=(node_net in ("limit", "offline")),
                 network_mode=node_net,
                 policy_resolver=self._live_policy_snapshot,
-                max_output_tokens=8192,
+                max_output_tokens=4096 if is_qa else 8192,
                 start_step=1,
             )
             if cancel_event.is_set() or res.stopped_reason == "cancelled":

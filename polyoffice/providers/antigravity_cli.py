@@ -62,6 +62,7 @@ _TIERED_BASES = (
     "gemini-4-neon",
     "gemini-4-carbon",
     "gemini-4-hydrogen",
+    "gemini-helium",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
 )
@@ -435,6 +436,8 @@ class AntigravityCliAdapter:
             "error_msg": "",
         }
 
+        result_done_ev = threading.Event()
+
         def _capture_usage(u: dict):
             if not isinstance(u, dict) or not u:
                 return
@@ -516,6 +519,7 @@ class AntigravityCliAdapter:
                 state["error_msg"] = str(msg)[:240]
             elif etype in ("result", "completed", "done") or ("response" in ev and not etype):
                 state["done"] = True
+                result_done_ev.set()
                 res_obj = ev.get("result") if isinstance(ev.get("result"), dict) else ev
                 _capture_session(res_obj.get("conversation_id") or res_obj.get("session_id"))
                 status_val = str(res_obj.get("status", "ok")).lower()
@@ -530,6 +534,15 @@ class AntigravityCliAdapter:
         with cli_sandbox_cwd(self.kind, request.workdir) as cwd:
             argv = self.build_argv(cmd_prefix, request)
             env = sanitized_cli_env(strip_api_keys=True)
+            runner_extra: dict = {}
+            if self._runner is run_streaming_cli:
+                runner_extra["done_signal"] = result_done_ev
+                runner_extra["done_grace_seconds"] = 3.0
+                eff_low = str(request.effort or "default").lower()
+                runner_extra["idle_timeout"] = min(
+                    request.timeout_seconds,
+                    150 if eff_low in ("high", "xhigh", "max", "ultra") else 105,
+                )
             returncode, stderr_text, job_protected = self._runner(
                 argv,
                 stdin_payload,
@@ -538,6 +551,7 @@ class AntigravityCliAdapter:
                 timeout=request.timeout_seconds,
                 cancel_event=cancel_event,
                 on_line=handle_line,
+                **runner_extra,
             )
 
         diag = _classify_agy_stderr(stderr_text + " " + state["error_msg"])

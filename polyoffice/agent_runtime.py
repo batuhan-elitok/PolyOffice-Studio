@@ -1725,6 +1725,7 @@ class UniversalAgentRunner:
         max_output_tokens: int = 4096,
         start_step: int | None = None,
         attachments: tuple[dict, ...] = (),
+        synthesize_on_max_steps: bool = False,
     ) -> AgentRunResult:
         rid = run_id or ("agent-" + str(uuid4())[:8])
         limit = max(1, min(HARD_MAX_STEPS, int(max_steps or DEFAULT_MAX_STEPS)))
@@ -1790,6 +1791,9 @@ class UniversalAgentRunner:
         stopped_reason = "completed"
         last_failed_sig: tuple[str, str] | None = None
         repeat_fail_count = 0
+        failed_sig_counts: dict[tuple[str, str], int] = {}
+        cmd_timeout_count = 0
+        read_cache_sigs: set[tuple[str, str]] = set()
         protocol_err_count = 0
         eff_start_step = max(1, int(start_step)) if start_step is not None else (len(steps_trace) + 1)
         end_step = eff_start_step + limit - 1
@@ -1842,17 +1846,37 @@ class UniversalAgentRunner:
                         used += eb
                     history_txt = "\n\n".join(reversed(kept))
                 if is_en:
+                    wrap_note = ""
+                    if limit >= 2 and step_idx == end_step:
+                        wrap_note = (
+                            "\n⚠ FINAL TURN: Do NOT emit any new `<<<TOOL_CALL>>>` blocks. "
+                            "Synthesize all verified evidence gathered so far into your complete, final English Markdown answer NOW."
+                        )
+                    elif limit >= 3 and step_idx == end_step - 1:
+                        wrap_note = (
+                            "\nℹ ALMOST AT STEP LIMIT (1 turn left after this): run only the single most essential verification if needed, then conclude."
+                        )
                     prompt_parts.append(
                         f"### PREVIOUS AGENT STEPS & TOOL OUTPUTS (Turn {step_idx}/{end_step})\n{history_txt}\n\n"
                         f"Based on the tool results above, either emit 1..{MAX_TOOLS_PER_TURN} `<<<TOOL_CALL>>>` blocks "
                         "for the next batch of actions, or — if verified and ready — return the final English Markdown "
-                        "answer WITHOUT any `<<<TOOL_CALL>>>` blocks."
+                        f"answer WITHOUT any `<<<TOOL_CALL>>>` blocks.{wrap_note}"
                     )
                 else:
+                    wrap_note = ""
+                    if limit >= 2 and step_idx == end_step:
+                        wrap_note = (
+                            "\n⚠ SON TUR: Yeni `<<<TOOL_CALL>>>` bloğu ÇAĞIRMA! "
+                            "Şimdiye kadar topladığın doğrulanmış kanıtlarla eksiksiz nihai Türkçe Markdown yanıtını HEMEN yaz."
+                        )
+                    elif limit >= 3 and step_idx == end_step - 1:
+                        wrap_note = (
+                            "\nℹ ADIM SINIRINA YAKLAŞTIN (bundan sonra son 1 tur kaldı): yalnız en kritik tek doğrulamayı yapıp ardından net sonuca bağla."
+                        )
                     prompt_parts.append(
                         f"### ÖNCEKİ AGENT ADIMLARI VE ARAÇ ÇIKTILARI (Tur {step_idx}/{end_step})\n{history_txt}\n\n"
                         f"Yukarıdaki araç sonuçlarına göre sıradaki 1..{MAX_TOOLS_PER_TURN} `<<<TOOL_CALL>>>` çağrısını "
-                        "toplu yap veya kanıtların tamamsa araç bloğu OLMADAN nihai Türkçe Markdown yanıtını ver."
+                        f"toplu yap veya kanıtların tamamsa araç bloğu OLMADAN nihai Türkçe Markdown yanıtını ver.{wrap_note}"
                     )
 
             full_step_prompt = "\n\n".join(prompt_parts)
@@ -1865,26 +1889,44 @@ class UniversalAgentRunner:
                 if len(batch_txt.encode("utf-8")) > MAX_SCRATCHPAD_BYTES:
                     batch_txt = _truncate_utf8(batch_txt, MAX_SCRATCHPAD_BYTES)
                 if is_en:
+                    sess_wrap = (
+                        " FINAL TURN: do NOT call tools; deliver the complete verified final answer NOW."
+                        if (limit >= 2 and step_idx == end_step)
+                        else (
+                            " (Penultimate turn: only essential checks left.)"
+                            if (limit >= 3 and step_idx == end_step - 1)
+                            else ""
+                        )
+                    )
                     req_instruction = (
                         f"Continue the ongoing PolyOffice Agent task (Turn {step_idx}/{end_step}). "
                         f"You may batch up to {MAX_TOOLS_PER_TURN} independent `<<<TOOL_CALL>>>` blocks in one turn, "
-                        "or give your final verified answer without `<<<TOOL_CALL>>>`."
+                        f"or give your final verified answer without `<<<TOOL_CALL>>>`.{sess_wrap}"
                     )
                     req_prompt = (
                         f"### LATEST TOOL RESULTS (Turn {step_idx - 1})\n{batch_txt}\n\n"
                         "Inspect these results carefully. Emit your next `<<<TOOL_CALL>>>` batch if more verification/edits "
-                        "are needed, or deliver your final verified Markdown response without `<<<TOOL_CALL>>>`."
+                        f"are needed, or deliver your final verified Markdown response without `<<<TOOL_CALL>>>`.{sess_wrap}"
                     )
                 else:
+                    sess_wrap = (
+                        " SON TUR: Yeni araç ÇAĞIRMA; topladığın tüm kanıtlarla eksiksiz nihai yanıtını HEMEN yaz."
+                        if (limit >= 2 and step_idx == end_step)
+                        else (
+                            " (Sondan bir önceki tur: yalnız en kritik doğrulamayı yapıp bitir.)"
+                            if (limit >= 3 and step_idx == end_step - 1)
+                            else ""
+                        )
+                    )
                     req_instruction = (
                         f"Devam eden PolyOffice Agent görevini sürdür (Tur {step_idx}/{end_step}). "
                         f"Gerekirse tek turda {MAX_TOOLS_PER_TURN} adede kadar bağımsız `<<<TOOL_CALL>>>` bloğunu toplu çağır "
-                        "veya bulguların doğrulandıysa `<<<TOOL_CALL>>>` OLMADAN nihai yanıtını ver."
+                        f"veya bulguların doğrulandıysa `<<<TOOL_CALL>>>` OLMADAN nihai yanıtını ver.{sess_wrap}"
                     )
                     req_prompt = (
                         f"### SON ARAÇ ÇIKTILARI (Tur {step_idx - 1})\n{batch_txt}\n\n"
                         "Yukarıdaki sonuçlara göre sıradaki `<<<TOOL_CALL>>>` çağrılarını (toplu) yap veya görev tamamlandıysa "
-                        "`<<<TOOL_CALL>>>` OLMADAN doğrulamalı Türkçe Markdown yanıtını ver."
+                        f"`<<<TOOL_CALL>>>` OLMADAN doğrulamalı Türkçe Markdown yanıtını ver.{sess_wrap}"
                     )
                 reject_credentials(req_prompt)
                 req_session_id = active_session_id
@@ -1918,6 +1960,13 @@ class UniversalAgentRunner:
                         emit({"kind": "thinking_delta", "step": step_idx, "text": ev.text})
                     elif ev.kind == "text_delta" and ev.text:
                         sf.feed(ev.text)
+                    elif ev.kind == "progress" and ev.detail:
+                        prog_lbl = (
+                            "Model connected, reasoning…"
+                            if is_en
+                            else "Model bağlandı, düşünüyor…"
+                        )
+                        emit({"kind": "focus", "step": step_idx, "max_steps": end_step, "focus": prog_lbl})
 
                 return sf, _on_ev
 
@@ -2222,6 +2271,21 @@ class UniversalAgentRunner:
 
             def _exec_one(item: dict) -> tuple[bool, dict, str, int]:
                 t0 = time.monotonic()
+                t_low = item["tool"].lower()
+                # Fast dedup for identical unchanged file reads in the same run (saves latency & context tokens)
+                if t_low in ("ws_read", "fs_read"):
+                    rc_sig = (t_low, item["args_preview"])
+                    if rc_sig in read_cache_sigs:
+                        return (
+                            True,
+                            {
+                                "already_read": True,
+                                "path": str((item["args"] or {}).get("path") or ""),
+                                "hint": "Bu dosya ve satır aralığını bu görevde zaten okudun (değişmedi); önceki çıktıdan devam et.",
+                            },
+                            f"Önbellekten atlandı (zaten okundu): {item['focus']}",
+                            0,
+                        )
                 if approval_gate is not None:
                     risk_lvl, risk_reason = classify_tool_risk(
                         item["tool"],
@@ -2292,24 +2356,35 @@ class UniversalAgentRunner:
                 )
                 return ok_i, res_i, sum_i, int((time.monotonic() - t0) * 1000)
 
-            all_readonly_batch = len(prepared_calls) > 1 and all(
-                p["tool"].lower() in _READ_ONLY_BATCH_TOOLS for p in prepared_calls
-            )
             executed_results: list[tuple[dict, bool, dict, str, int]] = []
             interrupted_mid_batch = False
-            if all_readonly_batch:
-                with ThreadPoolExecutor(max_workers=min(MAX_TOOLS_PER_TURN, len(prepared_calls))) as pool:
-                    futures = [pool.submit(_exec_one, item) for item in prepared_calls]
-                    for item, fut in zip(prepared_calls, futures):
-                        ok_i, res_i, sum_i, ms_i = fut.result()
-                        executed_results.append((item, ok_i, res_i, sum_i, ms_i))
-            else:
-                for item in prepared_calls:
-                    if pause_ev.is_set() or cancel_ev.is_set():
-                        interrupted_mid_batch = True
-                        break
+            # Execute consecutive runs of read-only tools in parallel even inside mixed batches (e.g. ws_read + cmd_run)!
+            idx_p = 0
+            n_prep = len(prepared_calls)
+            while idx_p < n_prep:
+                if pause_ev.is_set() or cancel_ev.is_set():
+                    interrupted_mid_batch = True
+                    break
+                if prepared_calls[idx_p]["tool"].lower() in _READ_ONLY_BATCH_TOOLS:
+                    ro_end = idx_p + 1
+                    while ro_end < n_prep and prepared_calls[ro_end]["tool"].lower() in _READ_ONLY_BATCH_TOOLS:
+                        ro_end += 1
+                    ro_slice = prepared_calls[idx_p:ro_end]
+                    if len(ro_slice) > 1:
+                        with ThreadPoolExecutor(max_workers=min(MAX_TOOLS_PER_TURN, len(ro_slice))) as pool:
+                            futures = [pool.submit(_exec_one, item) for item in ro_slice]
+                            for item, fut in zip(ro_slice, futures):
+                                ok_i, res_i, sum_i, ms_i = fut.result()
+                                executed_results.append((item, ok_i, res_i, sum_i, ms_i))
+                    else:
+                        ok_i, res_i, sum_i, ms_i = _exec_one(ro_slice[0])
+                        executed_results.append((ro_slice[0], ok_i, res_i, sum_i, ms_i))
+                    idx_p = ro_end
+                else:
+                    item = prepared_calls[idx_p]
                     ok_i, res_i, sum_i, ms_i = _exec_one(item)
                     executed_results.append((item, ok_i, res_i, sum_i, ms_i))
+                    idx_p += 1
 
             current_batch_entries: list[str] = []
             abort_repeated_tool: tuple[str, str] | None = None
@@ -2383,15 +2458,32 @@ class UniversalAgentRunner:
                             else "\nℹ EFFICIENCY NOTE: 8+ web pages have already been fetched in this run. "
                             "Synthesize your verified findings into the final answer now instead of crawling more speculative URLs."
                         )
+                if ok and tool_name.lower() in _MUTATING_TOOLS:
+                    read_cache_sigs.clear()
+                elif ok and tool_name.lower() in ("ws_read", "fs_read") and not tool_res.get("already_read"):
+                    read_cache_sigs.add((tool_name.lower(), args_preview))
+
                 if not ok:
                     fail_sig = (tool_name.lower(), args_preview)
-                    if fail_sig == last_failed_sig:
-                        repeat_fail_count += 1
-                        nudge = (
+                    failed_sig_counts[fail_sig] = failed_sig_counts.get(fail_sig, 0) + 1
+                    total_sig_fails = failed_sig_counts[fail_sig]
+                    if tool_name.lower() == "cmd_run" and tool_res.get("timed_out"):
+                        cmd_timeout_count += 1
+                        if cmd_timeout_count >= 2:
+                            nudge += (
+                                "\n⚠ ZAMAN AŞIMI KORUMASI: Bu görevde 2+ komut zaman aşımına uğradı. "
+                                "Geniş test paketlerini tekrar çalıştırma; elindeki kanıtlarla doğrudan net yanıtını yaz."
+                                if not is_en
+                                else "\n⚠ TIMEOUT GUARD: 2+ commands already timed out in this run. "
+                                "Stop running slow suites and synthesize your final verified answer now."
+                            )
+                    if fail_sig == last_failed_sig or total_sig_fails >= 2:
+                        repeat_fail_count = max(repeat_fail_count + 1, total_sig_fails)
+                        nudge += (
                             "\n⚠ UYARI: Aynı başarısız araç çağrısını tekrarladın. "
                             "Aynı girdiyi tekrar deneme — farklı bir yol/araç dene veya durumu kullanıcıya açıkça raporlayıp bitir."
                         )
-                        if repeat_fail_count >= 3 and abort_repeated_tool is None:
+                        if (repeat_fail_count >= 3 or total_sig_fails >= 3) and abort_repeated_tool is None:
                             abort_repeated_tool = (tool_name, human_summary)
                     else:
                         last_failed_sig = fail_sig
@@ -2440,10 +2532,72 @@ class UniversalAgentRunner:
                 break
             if step_idx == end_step:
                 stopped_reason = "max_steps"
-                final_text = (
-                    f"Agent maksimum adım sınırına ({limit}) ulaştı. Yapılan işlemler:\n\n"
-                    + "\n".join(f"- **#{s['step']} (`{s['tool']}`):** {s['summary']}" for s in steps_trace)
-                )
+                synthesized_text = ""
+                if synthesize_on_max_steps and limit >= 2 and steps_trace and not pause_ev.is_set() and not cancel_ev.is_set():
+                    emit(
+                        {
+                            "kind": "focus",
+                            "step": end_step,
+                            "max_steps": end_step,
+                            "focus": "Synthesizing final answer from collected evidence…" if is_en else "Toplanan kanıtlardan nihai yanıt derleniyor…",
+                        }
+                    )
+                    syn_hist = "\n\n".join(scratchpad[-14:])
+                    if len(syn_hist.encode("utf-8")) > MAX_SCRATCHPAD_BYTES:
+                        syn_hist = _truncate_utf8(syn_hist, MAX_SCRATCHPAD_BYTES)
+                    syn_inst = (
+                        "You have reached the tool step limit. Do NOT output any `<<<TOOL_CALL>>>` blocks. "
+                        "Using ONLY the verified evidence already gathered below, write the complete, clear final English Markdown answer."
+                        if is_en
+                        else "Araç adım sınırına ulaşıldı. HİÇBİR `<<<TOOL_CALL>>>` bloğu yazma. "
+                        "Yalnızca aşağıda toplanmış doğrulanmış kanıtlara dayanarak kullanıcıya eksiksiz, net ve kanıtlı nihai Türkçe Markdown yanıtını yaz."
+                    )
+                    syn_prompt = (
+                        f"### USER TASK\n{user_prompt}\n\n### VERIFIED EVIDENCE COLLECTED\n{syn_hist}"
+                        if is_en
+                        else f"### KULLANICI GÖREVİ\n{user_prompt}\n\n### TOPLANAN DOĞRULANMIŞ KANITLAR\n{syn_hist}"
+                    )
+                    try:
+                        reject_credentials(syn_prompt)
+                        syn_sf, syn_on_ev = _make_turn_hooks()
+                        syn_req = TurnRequest(
+                            account_id=account.id,
+                            model=model,
+                            effort="medium" if effort in ("high", "xhigh", "max", "ultra") else effort,
+                            instruction=syn_inst,
+                            prompt=syn_prompt,
+                            session_id=None,
+                            max_output_tokens=out_cap,
+                            timeout_seconds=120,
+                            allow_native_tools=False,
+                            metadata={"kind": "universal_agent_synthesis", "project": project, "run_id": rid},
+                        )
+                        syn_res = self.registry.execute_turn(
+                            syn_req,
+                            consent,
+                            job_id=(budget_job_id or rid),
+                            step_id=(f"{step_prefix}:syn" if step_prefix else "syn"),
+                            on_event=syn_on_ev,
+                            cancel_event=cancel_ev,
+                        )
+                        syn_sf.flush()
+                        for k in total_usage:
+                            v = (syn_res.usage or {}).get(k)
+                            if isinstance(v, int):
+                                total_usage[k] += v
+                        cand_syn = strip_tool_call_blocks(syn_res.text).strip()
+                        if cand_syn:
+                            synthesized_text = cand_syn
+                            stopped_reason = "completed"
+                    except Exception:
+                        synthesized_text = ""
+                if synthesized_text:
+                    final_text = synthesized_text
+                else:
+                    final_text = (
+                        f"Agent maksimum adım sınırına ({limit}) ulaştı. Yapılan işlemler:\n\n"
+                        + "\n".join(f"- **#{s['step']} (`{s['tool']}`):** {s['summary']}" for s in steps_trace)
+                    )
 
         if not total_usage["total_tokens"]:
             total_usage["total_tokens"] = total_usage["input_tokens"] + total_usage["output_tokens"]

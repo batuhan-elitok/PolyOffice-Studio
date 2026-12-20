@@ -634,6 +634,9 @@ def run_streaming_cli(
     timeout: int = 180,
     cancel_event=None,
     on_line=None,
+    done_signal: threading.Event | None = None,
+    done_grace_seconds: float = 3.0,
+    idle_timeout: int | None = None,
 ) -> tuple[int, str, bool]:
     """Run a CLI subprocess inside ProcessTreeGuard, streaming stdout line-by-line."""
     if cancel_event is not None and cancel_event.is_set():
@@ -653,10 +656,14 @@ def run_streaming_cli(
         kwargs["start_new_session"] = True
 
     timed_out = False
+    idle_timed_out = False
+    done_grace_exited = False
     cancelled = False
     job_protected = False
     stderr_chunks: list[bytes] = []
     stderr_bytes = 0
+    last_activity = [time.monotonic()]
+    done_seen_at = [0.0]
 
     with ProcessTreeGuard() as guard:
         try:
@@ -692,6 +699,7 @@ def run_streaming_cli(
                     chunk = proc.stderr.read(4096)
                     if not chunk:
                         break
+                    last_activity[0] = time.monotonic()
                     if stderr_bytes < MAX_STDERR_CAPTURE:
                         take = chunk[: MAX_STDERR_CAPTURE - stderr_bytes]
                         stderr_chunks.append(take)
@@ -700,14 +708,28 @@ def run_streaming_cli(
                 pass
 
         def watchdog():
-            nonlocal timed_out, cancelled
+            nonlocal timed_out, idle_timed_out, done_grace_exited, cancelled
             deadline = time.monotonic() + timeout
+            eff_idle = float(idle_timeout) if (idle_timeout is not None and idle_timeout > 0) else 0.0
+            grace = max(0.5, float(done_grace_seconds or 3.0))
             while not done_event.wait(0.05):
+                now_m = time.monotonic()
                 if cancel_event is not None and cancel_event.is_set():
                     cancelled = True
                     guard.terminate(proc)
                     return
-                if time.monotonic() >= deadline:
+                if done_signal is not None and done_signal.is_set():
+                    if done_seen_at[0] <= 0.0:
+                        done_seen_at[0] = now_m
+                    elif (now_m - done_seen_at[0]) >= grace:
+                        done_grace_exited = True
+                        guard.terminate(proc)
+                        return
+                if eff_idle > 0.0 and (now_m - last_activity[0]) >= eff_idle:
+                    idle_timed_out = True
+                    guard.terminate(proc)
+                    return
+                if now_m >= deadline:
                     timed_out = True
                     guard.terminate(proc)
                     return
@@ -726,6 +748,7 @@ def run_streaming_cli(
                 raw_line = proc.stdout.readline(256 * 1024)
                 if not raw_line:
                     break
+                last_activity[0] = time.monotonic()
                 total_stdout += len(raw_line)
                 if total_stdout > MAX_STDOUT_BYTES:
                     guard.terminate(proc)
@@ -751,6 +774,14 @@ def run_streaming_cli(
     stderr_text = b"".join(stderr_chunks).decode("utf-8", "replace")
     if cancelled:
         raise ProviderCancelledError("CLI turu kullanıcı tarafından durduruldu.", reason="user_cancelled")
+    if done_grace_exited:
+        # Final result event already arrived cleanly; child lingered holding stdout open -> treat as rc=0!
+        return 0, stderr_text, job_protected
+    if idle_timed_out:
+        raise ProviderUncertainError(
+            f"CLI süreci {idle_timeout} sn boyunca hiç çıktı vermediği için durduruldu (sessiz takılma koruması).",
+            reason="cli_idle_timeout",
+        )
     if timed_out:
         raise ProviderUncertainError("CLI turu zaman aşımına uğradı; otomatik tekrar yok.", reason="cli_timeout")
     return returncode, stderr_text, job_protected

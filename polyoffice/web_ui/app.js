@@ -1716,12 +1716,13 @@
       const cur = state.agentStreaming[d.chat_id];
       if (cur && cur.runId !== 'pending' && d.run_id && cur.runId !== d.run_id) return;
       delete state.agentStreaming[d.chat_id];
-      state.chatErrors[d.chat_id] = { error: `Agent: ${d.error || 'Bilinmeyen hata'}`, at: Date.now() };
+      if (d.message && d.chat_id === state.activeChatId) applyIncrementalChatDone(d);
+      else state.chatErrors[d.chat_id] = { error: `Agent: ${d.error || 'Bilinmeyen hata'}`, at: Date.now() };
       if (d.chat_id === state.activeChatId) syncStreamingStopButtons(d.chat_id);
       toast(`Agent: ${d.error}`, 'err', 7000);
       notifyTaskEvent(curLang() === 'en' ? 'Agent Error' : 'Agent Hatası', d.error || '', 'err');
       if (d.chat_id === state.activeChatId) {
-        renderChatThread();
+        if (!d.message) renderChatThread();
         scrollChatToBottom(true);
       }
     });
