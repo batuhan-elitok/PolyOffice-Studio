@@ -409,6 +409,7 @@ _LAN_POST_EXACT = frozenset(
         "/api/compare",
         "/api/observer/ask",
         "/api/observer/clear",
+        "/api/observer/advisors",
         "/api/observer/threads",
         "/api/attachments/upload",
     }
@@ -448,7 +449,7 @@ def _is_lan_route_allowed(method: str, path: str) -> bool:
             parts = rest.split("/")
             if len(parts) == 2 and parts[0] and parts[1] == "cancel":
                 return True
-            if len(parts) == 3 and parts[0] == "threads" and parts[1] and parts[2] in ("update", "delete"):
+            if len(parts) == 3 and parts[0] in ("threads", "advisors") and parts[1] and parts[2] in ("update", "delete"):
                 return True
             return False
         return False

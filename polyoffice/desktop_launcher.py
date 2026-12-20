@@ -138,8 +138,12 @@ def _report_startup_error(base: Path | None, title: str, message: str) -> None:
 # ---- Windows Frameless Soft Window Chrome Controller (Zero Extra Dependencies) ----
 
 _GWL_STYLE = -16
-_WS_CAPTION = 0x00C00000
+_WS_MAXIMIZEBOX = 0x00010000
+_WS_MINIMIZEBOX = 0x00020000
 _WS_THICKFRAME = 0x00040000
+_WS_SYSMENU = 0x00080000
+_WS_CAPTION = 0x00C00000
+_SW_MAXIMIZE = 3
 _SW_MINIMIZE = 6
 _SW_RESTORE = 9
 _SWP_NOSIZE = 0x0001
@@ -147,6 +151,8 @@ _SWP_NOZORDER = 0x0004
 _SWP_NOACTIVATE = 0x0010
 _SWP_FRAMECHANGED = 0x0020
 _WM_CLOSE = 0x0010
+_WM_SYSCOMMAND = 0x0112
+_SC_MOVE_CAPTION = 0xF012
 _MONITOR_DEFAULTTONEAREST = 2
 _DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 _DWMWA_WINDOW_CORNER_PREFERENCE = 33
@@ -189,9 +195,21 @@ class DesktopWindowController:
             if not alive and self.attached:
                 self.attached = False
                 self.hwnd = 0
+            is_max = bool(self.maximized)
+            if alive and os.name == "nt":
+                try:
+                    import ctypes
+                    is_max = bool(ctypes.windll.user32.IsZoomed(self.hwnd))
+                    self.maximized = is_max
+                except Exception:
+                    pass
+            if not alive:
+                return {"frameless": False, "maximized": False}
             return {
-                "frameless": alive,
-                "maximized": bool(self.maximized) if alive else False,
+                "frameless": False,
+                "native_snap": True,
+                "drag_enabled": True,
+                "maximized": is_max,
             }
 
     def stop(self) -> None:
@@ -306,7 +324,7 @@ class DesktopWindowController:
         user32 = ctypes.windll.user32
         dwmapi = getattr(ctypes.windll, "dwmapi", None)
 
-        # Apply Windows 11 dark titlebar color + rounded corners cleanly
+        # Apply Windows 11 dark titlebar color (#06080d) + rounded corners cleanly
         if dwmapi is not None:
             try:
                 val_dark = ctypes.c_int(1)
@@ -318,24 +336,25 @@ class DesktopWindowController:
             except Exception:
                 pass
 
+        # CRITICAL FOR WINDOWS 11 AERO SNAP:
+        # Preserve WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_SYSMENU
+        # so dragging to left/right screen edges (50/50 split), dragging down from maximized,
+        # Win+Left/Right, Snap Layouts, and edge resizing all work 100% natively!
         get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
         set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
         get_long.restype = ctypes.c_ssize_t
         style = int(get_long(hwnd, _GWL_STYLE))
-        # Strip OS titlebar (WS_CAPTION). When maximized to work area, strip WS_THICKFRAME to avoid 8px edge overhang.
-        new_style = style & ~_WS_CAPTION
+        snap_flags = _WS_CAPTION | _WS_THICKFRAME | _WS_MAXIMIZEBOX | _WS_MINIMIZEBOX | _WS_SYSMENU
+        if (style & snap_flags) != snap_flags:
+            set_long(hwnd, _GWL_STYLE, ctypes.c_ssize_t(style | snap_flags))
+            user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, _SWP_NOSIZE | 0x0002 | _SWP_NOZORDER | _SWP_FRAMECHANGED)
+
         if maximize:
-            new_style &= ~_WS_THICKFRAME
+            if not user32.IsZoomed(hwnd):
+                user32.ShowWindow(hwnd, _SW_MAXIMIZE)
         else:
-            new_style |= _WS_THICKFRAME
-        # Ensure window is not in OS SW_MAXIMIZE state so SetWindowPos respects rcWork cleanly
-        if user32.IsZoomed(hwnd):
-            user32.ShowWindow(hwnd, _SW_RESTORE)
-        set_long(hwnd, _GWL_STYLE, ctypes.c_ssize_t(new_style))
-        if maximize:
-            wx, wy, ww, wh = self._get_work_area(hwnd)
-            user32.SetWindowPos(hwnd, 0, wx, wy, ww, wh, _SWP_NOZORDER | _SWP_FRAMECHANGED)
-        else:
+            if user32.IsZoomed(hwnd):
+                user32.ShowWindow(hwnd, _SW_RESTORE)
             rx, ry, rw, rh = self._compute_restored_rect(hwnd)
             user32.SetWindowPos(hwnd, 0, rx, ry, rw, rh, _SWP_NOZORDER | _SWP_FRAMECHANGED)
 
@@ -343,8 +362,8 @@ class DesktopWindowController:
         if self._restored_rect is not None:
             return self._restored_rect
         wx, wy, ww, wh = self._get_work_area(hwnd)
-        rw = max(960, int(ww * 0.86))
-        rh = max(640, int(wh * 0.86))
+        rw = max(560, min(int(ww * 0.78), ww - 40))
+        rh = max(500, min(int(wh * 0.84), wh - 30))
         rx = wx + max(0, (ww - rw) // 2)
         ry = wy + max(0, (wh - rh) // 2)
         self._restored_rect = (rx, ry, rw, rh)
@@ -406,7 +425,7 @@ class DesktopWindowController:
                 user32.ShowWindow(self.hwnd, _SW_MINIMIZE)
                 return {"ok": True, **self.status()}
             if act == "toggle_maximize":
-                if self.maximized:
+                if user32.IsZoomed(self.hwnd):
                     self.maximized = False
                     self._apply_frameless_style(self.hwnd, maximize=False)
                 else:
@@ -414,11 +433,23 @@ class DesktopWindowController:
                     self.maximized = True
                     self._apply_frameless_style(self.hwnd, maximize=True)
                 return {"ok": True, **self.status()}
+            if act in ("snap_left", "snap_right"):
+                if user32.IsZoomed(self.hwnd):
+                    user32.ShowWindow(self.hwnd, _SW_RESTORE)
+                self.maximized = False
+                wx, wy, ww, wh = self._get_work_area(self.hwnd)
+                half_w = max(480, ww // 2)
+                sx = wx if act == "snap_left" else (wx + ww - half_w)
+                user32.SetWindowPos(self.hwnd, 0, sx, wy, half_w, wh, _SWP_NOZORDER | _SWP_FRAMECHANGED)
+                self._restored_rect = (sx, wy, half_w, wh)
+                return {"ok": True, **self.status()}
             if act == "start_drag":
-                # Native Windows unmaximize-under-cursor + OS caption drag (smooth 60fps + Aero Snap)
-                if self.maximized:
+                # Native Windows unmaximize-under-cursor + WM_SYSCOMMAND(SC_MOVE|HTCAPTION)
+                # Works from ANY thread (unlike ReleaseCapture) and triggers 100% native Aero Snap!
+                if user32.IsZoomed(self.hwnd) or self.maximized:
                     self.maximized = False
-                    self._apply_frameless_style(self.hwnd, maximize=False)
+                    if user32.IsZoomed(self.hwnd):
+                        user32.ShowWindow(self.hwnd, _SW_RESTORE)
                     wx, wy, ww, wh = self._get_work_area(self.hwnd)
                     _, _, rw, rh = self._compute_restored_rect(self.hwnd)
                     r_x = max(0.12, min(0.88, float(ratio_x if ratio_x is not None else 0.5)))
@@ -429,9 +460,7 @@ class DesktopWindowController:
                     user32.SetWindowPos(self.hwnd, 0, nx, ny, rw, rh, _SWP_NOZORDER | _SWP_FRAMECHANGED)
                     self._restored_rect = (nx, ny, rw, rh)
                 try:
-                    user32.ReleaseCapture()
-                    # WM_NCLBUTTONDOWN (0x00A1), HTCAPTION (2) hands drag cleanly to Windows DWM
-                    user32.PostMessageW(self.hwnd, 0x00A1, 2, 0)
+                    user32.PostMessageW(self.hwnd, _WM_SYSCOMMAND, _SC_MOVE_CAPTION, 0)
                 except Exception:
                     pass
                 return {"ok": True, **self.status()}
@@ -594,7 +623,7 @@ def launch_native_webview2(
         frameless=True,
         easy_drag=False,
         maximized=True,
-        min_size=(960, 620),
+        min_size=(480, 500),
         background_color="#06080d",
         js_api=bridge,
     )

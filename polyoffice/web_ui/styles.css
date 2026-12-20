@@ -9386,6 +9386,134 @@ html[data-theme="light"] .tlm-bar-val.tone-danger { color: #be123c; }
   border-color: rgba(129, 140, 248, 0.45);
   color: var(--text-primary);
 }
+.obs-tab-scroll {
+  flex-shrink: 0;
+  width: 20px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(15, 23, 42, 0.72);
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.obs-tab-scroll:hover {
+  background: rgba(99, 102, 241, 0.24);
+  border-color: rgba(129, 140, 248, 0.5);
+}
+[data-theme="light"] .obs-tab-scroll {
+  background: rgba(255, 255, 255, 0.92);
+}
+
+/* Per-Advisor Inner Chats Bar */
+.obs-chats-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: rgba(15, 23, 42, 0.14);
+}
+[data-theme="light"] .obs-chats-bar {
+  background: rgba(15, 23, 42, 0.02);
+}
+.obs-chat-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  outline: none;
+}
+.obs-chat-new-btn {
+  flex-shrink: 0;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(99, 102, 241, 0.12);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.obs-chat-new-btn:hover {
+  background: rgba(99, 102, 241, 0.24);
+  border-color: rgba(129, 140, 248, 0.5);
+}
+.obs-chat-del-btn {
+  flex-shrink: 0;
+  width: 24px;
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.obs-chat-del-btn:hover {
+  color: #fb7185;
+  border-color: rgba(244, 63, 94, 0.45);
+  background: rgba(244, 63, 94, 0.12);
+}
+
+/* Multi-Advisor Stack in Live Architecture View */
+.arch-advisor-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.arch-adv-add-btn {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  border: 1px solid rgba(167, 139, 250, 0.35);
+  background: rgba(139, 92, 246, 0.14);
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.15s ease;
+}
+.arch-adv-add-btn:hover {
+  background: rgba(139, 92, 246, 0.32);
+}
+.arch-node.is-advisor.is-selected-advisor {
+  border-color: rgba(167, 139, 250, 0.55);
+  box-shadow: 0 0 0 1px rgba(167, 139, 250, 0.25);
+}
+
+/* Clean Half-Screen Split Snap Layout (e.g. 768px side-by-side on 1536px/1920px laptop) */
+@media (max-width: 960px) and (min-width: 769px) {
+  .sidebar-left {
+    width: 200px;
+    min-width: 170px;
+  }
+  .sidebar-right {
+    width: 260px;
+    min-width: 220px;
+  }
+}
 
 /* Rich Analytics Filter Bar & Daily Bar Chart */
 .analytics-filter-bar {

@@ -23,6 +23,7 @@
       formatRichText,
       isBrainEnabled,
       ops,
+      renderArchFlowGraph,
       renderExplorerArtifacts,
       renderHomeAnswer,
       renderLiveFocusBar,
@@ -657,75 +658,234 @@
       }
     }
 
-    function renderObserverTabs() {
+    let obsScrollBound = false;
+
+    function syncObsTabsScrollArrows() {
+      const listEl = $('observerTabsList');
+      const leftBtn = $('btnObsTabsLeft');
+      const rightBtn = $('btnObsTabsRight');
+      if (!listEl || !leftBtn || !rightBtn) return;
+      const canLeft = listEl.scrollLeft > 2;
+      const canRight = listEl.scrollLeft + listEl.clientWidth < listEl.scrollWidth - 2;
+      leftBtn.classList.toggle('hidden', !canLeft);
+      rightBtn.classList.toggle('hidden', !canRight);
+    }
+
+    function bindObsTabsScrollOnce() {
+      if (obsScrollBound) return;
       const listEl = $('observerTabsList');
       if (!listEl) return;
+      obsScrollBound = true;
+      listEl.addEventListener('scroll', syncObsTabsScrollArrows, { passive: true });
+      listEl.addEventListener('wheel', (e) => {
+        if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+          listEl.scrollLeft += e.deltaY;
+          e.preventDefault();
+          syncObsTabsScrollArrows();
+        }
+      }, { passive: false });
+      if ($('btnObsTabsLeft')) {
+        $('btnObsTabsLeft').onclick = () => {
+          listEl.scrollBy({ left: -140, behavior: 'smooth' });
+          setTimeout(syncObsTabsScrollArrows, 180);
+        };
+      }
+      if ($('btnObsTabsRight')) {
+        $('btnObsTabsRight').onclick = () => {
+          listEl.scrollBy({ left: 140, behavior: 'smooth' });
+          setTimeout(syncObsTabsScrollArrows, 180);
+        };
+      }
+      window.addEventListener('resize', syncObsTabsScrollArrows);
+      if (typeof ResizeObserver !== 'undefined') {
+        try {
+          new ResizeObserver(syncObsTabsScrollArrows).observe(listEl);
+        } catch {}
+      }
+    }
+
+    function renderObserverInnerChats() {
+      const sel = $('observerChatSelect');
+      const delBtn = $('btnDeleteObserverChat');
+      if (!sel) return;
       const threads = Array.isArray(state.observerThreads) ? state.observerThreads : [];
-      const activeId = state.activeObserverThreadId || '';
+      const activeTid = state.activeObserverThreadId || threads[0]?.id || '';
       const fmtTokShort = (n) => (n >= 1000 ? `${Math.round(n / 1000)}K` : n > 0 ? String(n) : '');
-      listEl.innerHTML = threads
+      sel.innerHTML = threads
         .map((th) => {
-          const isAct = th.id === activeId;
-          const st = getObsStream(th.id);
-          const tok = Number(th.total_tokens || 0);
+          const tokLbl = fmtTokShort(Number(th.total_tokens || 0));
+          const streaming = Boolean(getObsStream(th.id));
+          const lbl = `${streaming ? '● ' : ''}${th.title}${tokLbl ? ` (${tokLbl} tok)` : ''}`;
+          return `<option value="${esc(th.id)}" ${th.id === activeTid ? 'selected' : ''}>${esc(lbl)}</option>`;
+        })
+        .join('');
+      sel.onchange = () => {
+        const nextTid = sel.value;
+        if (nextTid && nextTid !== state.activeObserverThreadId) {
+          selectObserverThread(nextTid).catch(() => {});
+        }
+      };
+      if (delBtn) {
+        delBtn.classList.toggle('hidden', threads.length <= 1);
+        delBtn.onclick = () => {
+          if (state.activeObserverThreadId && threads.length > 1) {
+            deleteObserverThread(state.activeObserverThreadId).catch(() => {});
+          }
+        };
+      }
+    }
+
+    function renderObserverTabs() {
+      bindObsTabsScrollOnce();
+      const listEl = $('observerTabsList');
+      if (!listEl) return;
+      const advisors = Array.isArray(state.observerAdvisors) ? state.observerAdvisors : [];
+      const activeAid = state.activeObserverAdvisorId || advisors[0]?.id || '';
+      const fmtTokShort = (n) => (n >= 1000 ? `${Math.round(n / 1000)}K` : n > 0 ? String(n) : '');
+      listEl.innerHTML = advisors
+        .map((adv) => {
+          const isAct = adv.id === activeAid;
+          const advThreadIds = new Set((adv.threads || []).map((t) => t.id));
+          const isStreaming = Object.keys(state.observerStreams || {}).some((tid) => advThreadIds.has(tid));
+          const tok = Number(adv.total_tokens || 0);
           const tokLbl = fmtTokShort(tok);
           const ctxCls = tok >= 120000 ? 'ctx-hot' : tok >= 60000 ? 'ctx-warm' : '';
+          const modShort = String(adv.model_choice || '').split('::')[1] || '';
           return `
-            <div class="obs-tab-chip ${isAct ? 'active' : ''}" role="tab" aria-selected="${isAct ? 'true' : 'false'}" data-obs-tab="${esc(th.id)}" title="${esc(th.title)}${tok ? ` · ${fmtNum(tok)} tok` : ''}">
-              ${st ? '<span class="obs-tab-live-dot"></span>' : ''}
-              <span class="obs-tab-title">${esc(th.title)}</span>
+            <div class="obs-tab-chip ${isAct ? 'active' : ''}" role="tab" aria-selected="${isAct ? 'true' : 'false'}" data-obs-adv="${esc(adv.id)}" title="${esc(`${adv.name}${modShort ? ` · ${modShort}` : ''}${tok ? ` · ${fmtNum(tok)} tok` : ''}`)}">
+              ${isStreaming ? '<span class="obs-tab-live-dot"></span>' : ''}
+              <span class="obs-tab-title">${esc(adv.name)}</span>
               ${tokLbl ? `<span class="obs-tab-tok ${ctxCls}">${esc(tokLbl)}</span>` : ''}
-              ${threads.length > 1 ? `<button type="button" class="obs-tab-close" data-obs-close="${esc(th.id)}" title="Sekmeyi kapat" aria-label="Sekmeyi kapat">×</button>` : ''}
+              ${advisors.length > 1 ? `<button type="button" class="obs-tab-close" data-obs-adv-close="${esc(adv.id)}" title="Danışmanı sil" aria-label="Danışmanı sil">×</button>` : ''}
             </div>`;
         })
         .join('');
 
-      listEl.querySelectorAll('[data-obs-tab]').forEach((el) => {
+      listEl.querySelectorAll('[data-obs-adv]').forEach((el) => {
         el.onclick = () => {
-          const tid = el.dataset.obsTab;
-          if (tid && tid !== state.activeObserverThreadId) {
-            selectObserverThread(tid).catch(() => {});
+          const aid = el.dataset.obsAdv;
+          if (aid && aid !== state.activeObserverAdvisorId) {
+            selectObserverAdvisor(aid).catch(() => {});
           }
         };
       });
-      listEl.querySelectorAll('[data-obs-close]').forEach((btn) => {
+      listEl.querySelectorAll('[data-obs-adv-close]').forEach((btn) => {
         btn.onclick = (e) => {
           e.stopPropagation();
-          deleteObserverThread(btn.dataset.obsClose).catch(() => {});
+          deleteObserverAdvisor(btn.dataset.obsAdvClose).catch(() => {});
         };
       });
+      const actEl = listEl.querySelector('.obs-tab-chip.active');
+      if (actEl && typeof actEl.scrollIntoView === 'function') {
+        try { actEl.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch {}
+      }
+      renderObserverInnerChats();
+      requestAnimationFrame(syncObsTabsScrollArrows);
     }
 
-    async function loadObserverHistory(requestedThreadId = null) {
+    async function loadObserverHistory(requestedThreadId = null, requestedAdvisorId = null) {
       if (!state.project) return;
+      let aid = requestedAdvisorId;
       let tid = requestedThreadId;
-      if (!tid) {
-        try { tid = localStorage.getItem(`po_obs_tab::${state.project}`) || ''; } catch {}
+      if (!aid && !tid) {
+        try {
+          aid = localStorage.getItem(`po_obs_adv::${state.project}`) || '';
+          tid = localStorage.getItem(`po_obs_tab::${state.project}`) || '';
+        } catch {}
       }
-      const q = tid ? `&thread_id=${encodeURIComponent(tid)}` : '';
+      const qp = [];
+      if (aid) qp.push(`advisor_id=${encodeURIComponent(aid)}`);
+      if (tid) qp.push(`thread_id=${encodeURIComponent(tid)}`);
+      const q = qp.length ? `&${qp.join('&')}` : '';
       const res = await api(`/api/observer?project=${encodeURIComponent(state.project)}${q}`);
+      state.observerAdvisors = Array.isArray(res.advisors) ? res.advisors : [];
+      state.activeObserverAdvisorId = res.active_advisor_id || state.observerAdvisors[0]?.id || '';
       state.observerThreads = Array.isArray(res.threads) ? res.threads : [];
       state.activeObserverThreadId = res.active_thread_id || state.observerThreads[0]?.id || '';
       state.observerMessagesByThread ||= {};
+      if (state.activeObserverAdvisorId) {
+        try { localStorage.setItem(`po_obs_adv::${state.project}`, state.activeObserverAdvisorId); } catch {}
+      }
       if (state.activeObserverThreadId) {
         state.observerMessagesByThread[state.activeObserverThreadId] = res.messages || [];
         try { localStorage.setItem(`po_obs_tab::${state.project}`, state.activeObserverThreadId); } catch {}
       }
       state.observerMessages = res.messages || [];
+      const activeAdv = state.observerAdvisors.find((x) => x.id === state.activeObserverAdvisorId);
       const activeTh = state.observerThreads.find((x) => x.id === state.activeObserverThreadId);
-      applyObserverThreadModel(activeTh);
+      applyObserverThreadModel(activeAdv?.model_choice ? activeAdv : activeTh);
       syncActiveObsMirror();
       renderObserverTabs();
       renderObserverMessages();
+      if (state.officeSubTab === 'team' && typeof renderArchFlowGraph === 'function') renderArchFlowGraph();
+    }
+
+    async function selectObserverAdvisor(advisorId) {
+      if (!advisorId || !state.project) return;
+      state.activeObserverAdvisorId = advisorId;
+      try { localStorage.setItem(`po_obs_adv::${state.project}`, advisorId); } catch {}
+      const adv = (state.observerAdvisors || []).find((x) => x.id === advisorId);
+      applyObserverThreadModel(adv);
+      await loadObserverHistory(null, advisorId);
+    }
+
+    async function createObserverAdvisor() {
+      if (!state.project) return;
+      const curModel = $('observerModelSelect')?.value || '';
+      const curFiles = $('chkObserverFiles') ? $('chkObserverFiles').checked : true;
+      const res = await api('/api/observer/advisors', {
+        method: 'POST',
+        body: {
+          project: state.project,
+          model_choice: curModel,
+          include_files: curFiles,
+        },
+      });
+      state.observerAdvisors = res.advisors || [];
+      state.activeObserverAdvisorId = res.active_advisor_id || res.advisor?.id || '';
+      state.observerThreads = res.threads || [];
+      state.activeObserverThreadId = res.active_thread_id || state.observerThreads[0]?.id || '';
+      state.observerMessages = res.messages || [];
+      if (state.activeObserverAdvisorId) {
+        try { localStorage.setItem(`po_obs_adv::${state.project}`, state.activeObserverAdvisorId); } catch {}
+      }
+      if (state.activeObserverThreadId) {
+        try { localStorage.setItem(`po_obs_tab::${state.project}`, state.activeObserverThreadId); } catch {}
+      }
+      syncActiveObsMirror();
+      renderObserverTabs();
+      renderObserverMessages();
+      if (state.officeSubTab === 'team' && typeof renderArchFlowGraph === 'function') renderArchFlowGraph();
+      if ($('observerInput')) $('observerInput').focus();
+    }
+
+    async function deleteObserverAdvisor(advisorId) {
+      if (!advisorId || !state.project) return;
+      const res = await api(`/api/observer/advisors/${encodeURIComponent(advisorId)}/delete`, {
+        method: 'POST',
+        body: { project: state.project },
+      });
+      state.observerAdvisors = res.advisors || [];
+      state.activeObserverAdvisorId = res.active_advisor_id || state.observerAdvisors[0]?.id || '';
+      state.observerThreads = res.threads || [];
+      state.activeObserverThreadId = res.active_thread_id || state.observerThreads[0]?.id || '';
+      state.observerMessages = res.messages || [];
+      if (state.activeObserverAdvisorId) {
+        try { localStorage.setItem(`po_obs_adv::${state.project}`, state.activeObserverAdvisorId); } catch {}
+      }
+      const activeAdv = state.observerAdvisors.find((x) => x.id === state.activeObserverAdvisorId);
+      applyObserverThreadModel(activeAdv);
+      syncActiveObsMirror();
+      renderObserverTabs();
+      renderObserverMessages();
+      if (state.officeSubTab === 'team' && typeof renderArchFlowGraph === 'function') renderArchFlowGraph();
     }
 
     async function selectObserverThread(threadId) {
       if (!threadId || !state.project) return;
       state.activeObserverThreadId = threadId;
       try { localStorage.setItem(`po_obs_tab::${state.project}`, threadId); } catch {}
-      const activeTh = (state.observerThreads || []).find((x) => x.id === threadId);
-      applyObserverThreadModel(activeTh);
-      await loadObserverHistory(threadId);
+      await loadObserverHistory(threadId, state.activeObserverAdvisorId || null);
     }
 
     async function createObserverThread() {
@@ -736,10 +896,13 @@
         method: 'POST',
         body: {
           project: state.project,
+          advisor_id: state.activeObserverAdvisorId || undefined,
           model_choice: curModel,
           include_files: curFiles,
         },
       });
+      if (Array.isArray(res.advisors)) state.observerAdvisors = res.advisors;
+      if (res.active_advisor_id) state.activeObserverAdvisorId = res.active_advisor_id;
       state.observerThreads = res.threads || [];
       state.activeObserverThreadId = res.active_thread_id || res.thread?.id || '';
       state.observerMessages = [];
@@ -751,6 +914,7 @@
       syncActiveObsMirror();
       renderObserverTabs();
       renderObserverMessages();
+      if (state.officeSubTab === 'team' && typeof renderArchFlowGraph === 'function') renderArchFlowGraph();
       if ($('observerInput')) $('observerInput').focus();
     }
 
@@ -758,24 +922,26 @@
       if (!threadId || !state.project) return;
       const res = await api(`/api/observer/threads/${encodeURIComponent(threadId)}/delete`, {
         method: 'POST',
-        body: { project: state.project },
+        body: { project: state.project, advisor_id: state.activeObserverAdvisorId || undefined },
       });
       if (state.observerStreams) delete state.observerStreams[threadId];
       if (state.observerMessagesByThread) delete state.observerMessagesByThread[threadId];
+      if (Array.isArray(res.advisors)) state.observerAdvisors = res.advisors;
+      if (res.active_advisor_id) state.activeObserverAdvisorId = res.active_advisor_id;
       state.observerThreads = res.threads || [];
       state.activeObserverThreadId = res.active_thread_id || state.observerThreads[0]?.id || '';
       state.observerMessages = res.messages || [];
       if (state.activeObserverThreadId) {
         try { localStorage.setItem(`po_obs_tab::${state.project}`, state.activeObserverThreadId); } catch {}
       }
-      const activeTh = state.observerThreads.find((x) => x.id === state.activeObserverThreadId);
-      applyObserverThreadModel(activeTh);
       syncActiveObsMirror();
       renderObserverTabs();
       renderObserverMessages();
+      if (state.officeSubTab === 'team' && typeof renderArchFlowGraph === 'function') renderArchFlowGraph();
     }
 
     async function persistActiveObserverPrefs() {
+      const aid = state.activeObserverAdvisorId;
       const tid = state.activeObserverThreadId;
       const mc = $('observerModelSelect')?.value || '';
       const inc = $('chkObserverFiles') ? $('chkObserverFiles').checked : true;
@@ -783,18 +949,34 @@
         if (mc) localStorage.setItem('po_observer_model', mc);
         localStorage.setItem('po_observer_files', inc ? '1' : '0');
       } catch {}
-      if (!tid || !state.project) return;
+      const adv = (state.observerAdvisors || []).find((x) => x.id === aid);
+      if (adv) {
+        adv.model_choice = mc;
+        adv.include_files = inc;
+      }
       const th = (state.observerThreads || []).find((x) => x.id === tid);
       if (th) {
         th.model_choice = mc;
         th.include_files = inc;
       }
+      if (state.officeSubTab === 'team' && typeof renderArchFlowGraph === 'function') renderArchFlowGraph();
+      if (!state.project) return;
       try {
-        await api(`/api/observer/threads/${encodeURIComponent(tid)}/update`, {
-          method: 'POST',
-          body: { project: state.project, model_choice: mc, include_files: inc },
-        });
+        if (tid) {
+          const res = await api(`/api/observer/threads/${encodeURIComponent(tid)}/update`, {
+            method: 'POST',
+            body: { project: state.project, model_choice: mc, include_files: inc },
+          });
+          if (Array.isArray(res?.advisors)) state.observerAdvisors = res.advisors;
+        } else if (aid) {
+          const res = await api(`/api/observer/advisors/${encodeURIComponent(aid)}/update`, {
+            method: 'POST',
+            body: { project: state.project, model_choice: mc, include_files: inc },
+          });
+          if (Array.isArray(res?.advisors)) state.observerAdvisors = res.advisors;
+        }
       } catch {}
+      renderObserverTabs();
     }
 
     function stopObserverTimer() {
@@ -842,7 +1024,10 @@
       });
       if (state.observerStreams && tid) delete state.observerStreams[tid];
       if (!hasAnyActiveObserverStream()) stopObserverTimer();
-      if (Array.isArray(d.threads)) {
+      if (Array.isArray(d.advisors)) {
+        state.observerAdvisors = d.advisors;
+      }
+      if (Array.isArray(d.threads) && (!d.advisor_id || d.advisor_id === state.activeObserverAdvisorId)) {
         state.observerThreads = d.threads;
       }
       state.observerMessagesByThread ||= {};
@@ -1049,6 +1234,7 @@
           method: 'POST',
           body: {
             project: state.project,
+            advisor_id: state.activeObserverAdvisorId || undefined,
             thread_id: tid || undefined,
             client_request_id: obsOp.reqId,
             prompt,
@@ -1102,6 +1288,9 @@
       renderTheaterOutput,
       loadAnalytics,
       loadObserverHistory,
+      selectObserverAdvisor,
+      createObserverAdvisor,
+      deleteObserverAdvisor,
       selectObserverThread,
       createObserverThread,
       deleteObserverThread,

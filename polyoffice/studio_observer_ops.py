@@ -323,39 +323,111 @@ class StudioObserverMixin:
             raw_snapshot = enc[:cap_b].decode("utf-8", "ignore").rstrip() + "\n…(özet kısaltıldı)"
         return raw_snapshot
 
-    # ---- Persistent Multi-Tab Observer (Danışman) ----
+    # ---- Persistent Multi-Advisor & Inner-Chat Observer (Danışman) ----
 
-    def get_observer_state(self, project: str, thread_id: str | None = None) -> dict:
+    def get_observer_state(
+        self,
+        project: str,
+        thread_id: str | None = None,
+        *,
+        advisor_id: str | None = None,
+    ) -> dict:
         proj = self._ensure_project_exists(project)
-        threads = self.memory.list_observer_threads(proj)
-        if not threads:
-            default_th = self.memory.ensure_observer_thread(proj)
-            threads = [default_th]
+        advisors = self.memory.list_observer_advisors(proj)
+        if not advisors:
+            advisors = [self.memory.ensure_observer_advisor(proj)]
         req_tid = str(thread_id or "").strip()
-        active = next((t for t in threads if t["id"] == req_tid), None) or threads[0]
-        msgs = self.memory.get_observer_messages(active["id"], project=proj)
+        req_aid = str(advisor_id or "").strip()
+        active_adv = None
+        active_th = None
+        if req_tid:
+            for adv in advisors:
+                hit = next((t for t in adv.get("threads") or [] if t["id"] == req_tid), None)
+                if hit:
+                    active_adv = adv
+                    active_th = hit
+                    break
+        if active_adv is None and req_aid:
+            active_adv = next((a for a in advisors if a["id"] == req_aid), None)
+        if active_adv is None:
+            active_adv = advisors[0]
+        adv_threads = list(active_adv.get("threads") or [])
+        if not adv_threads:
+            new_th = self.memory.create_observer_thread(
+                proj,
+                advisor_id=active_adv["id"],
+                title="Sohbet 1",
+                model_choice=active_adv.get("model_choice") or "",
+                include_files=bool(active_adv.get("include_files", True)),
+            )
+            advisors = self.memory.list_observer_advisors(proj)
+            active_adv = next((a for a in advisors if a["id"] == active_adv["id"]), advisors[0])
+            adv_threads = list(active_adv.get("threads") or [new_th])
+        if active_th is None:
+            active_th = adv_threads[0]
+        msgs = self.memory.get_observer_messages(active_th["id"], project=proj)
         with self._lock:
             self.observer_history[proj] = list(msgs)
         return {
             "project": proj,
-            "threads": threads,
-            "active_thread_id": active["id"],
+            "advisors": advisors,
+            "active_advisor_id": active_adv["id"],
+            "threads": adv_threads,
+            "active_thread_id": active_th["id"],
             "messages": msgs,
         }
 
+    def create_observer_advisor(self, body: dict) -> dict:
+        proj = self._ensure_project_exists(body.get("project") or "")
+        adv = self.memory.create_observer_advisor(
+            proj,
+            name=str(body.get("name") or "").strip(),
+            model_choice=str(body.get("model_choice") or "").strip(),
+            include_files=bool(body.get("include_files", True)),
+        )
+        state = self.get_observer_state(proj, advisor_id=adv["id"])
+        return {"advisor": adv, **state}
+
+    def update_observer_advisor(self, advisor_id: str, body: dict) -> dict:
+        proj = str(body.get("project") or "").strip() or None
+        adv = self.memory.update_observer_advisor(
+            advisor_id,
+            project=proj,
+            name=body.get("name") if "name" in body else None,
+            model_choice=body.get("model_choice") if "model_choice" in body else None,
+            include_files=bool(body.get("include_files")) if "include_files" in body else None,
+        )
+        return {"advisor": adv, "advisors": self.memory.list_observer_advisors(adv["project"])}
+
+    def delete_observer_advisor(self, advisor_id: str, project: str | None = None) -> dict:
+        proj = self._ensure_project_exists(project or "") if project else None
+        aid = str(advisor_id or "").strip()
+        deleted = self.memory.delete_observer_advisor(aid, project=proj)
+        if proj:
+            state = self.get_observer_state(proj)
+            return {"deleted": deleted, **state}
+        return {"deleted": deleted}
+
     def create_observer_thread(self, body: dict) -> dict:
         proj = self._ensure_project_exists(body.get("project") or "")
+        aid = str(body.get("advisor_id") or "").strip() or None
         th = self.memory.create_observer_thread(
             proj,
+            advisor_id=aid,
             title=str(body.get("title") or "").strip(),
             model_choice=str(body.get("model_choice") or "").strip(),
             include_files=bool(body.get("include_files", True)),
         )
-        threads = self.memory.list_observer_threads(proj)
+        advisors = self.memory.list_observer_advisors(proj)
+        eff_aid = th.get("advisor_id") or ""
+        adv_threads = self.memory.list_observer_threads(proj, advisor_id=eff_aid) if eff_aid else self.memory.list_observer_threads(proj)
         return {
             "project": proj,
+            "advisor_id": eff_aid,
+            "active_advisor_id": eff_aid,
+            "advisors": advisors,
             "thread": th,
-            "threads": threads,
+            "threads": adv_threads,
             "active_thread_id": th["id"],
             "messages": [],
         }
@@ -369,9 +441,24 @@ class StudioObserverMixin:
             model_choice=body.get("model_choice") if "model_choice" in body else None,
             include_files=bool(body.get("include_files")) if "include_files" in body else None,
         )
-        return {"thread": th, "threads": self.memory.list_observer_threads(th["project"])}
+        aid = th.get("advisor_id") or ""
+        if aid and ("model_choice" in body or "include_files" in body):
+            try:
+                self.memory.update_observer_advisor(
+                    aid,
+                    project=th["project"],
+                    model_choice=body.get("model_choice") if "model_choice" in body else None,
+                    include_files=bool(body.get("include_files")) if "include_files" in body else None,
+                )
+            except Exception:
+                pass
+        return {
+            "thread": th,
+            "threads": self.memory.list_observer_threads(th["project"], advisor_id=aid or None),
+            "advisors": self.memory.list_observer_advisors(th["project"]),
+        }
 
-    def delete_observer_thread(self, thread_id: str, project: str | None = None) -> dict:
+    def delete_observer_thread(self, thread_id: str, project: str | None = None, advisor_id: str | None = None) -> dict:
         proj = self._ensure_project_exists(project or "") if project else None
         tid = str(thread_id or "").strip()
         deleted = self.memory.delete_observer_thread(tid, project=proj)
@@ -379,7 +466,7 @@ class StudioObserverMixin:
             for k in [k for k in self.observer_provider_sessions if isinstance(k, tuple) and k[1] == tid]:
                 self.observer_provider_sessions.pop(k, None)
         if proj:
-            state = self.get_observer_state(proj)
+            state = self.get_observer_state(proj, advisor_id=advisor_id)
             return {"deleted": deleted, **state}
         return {"deleted": deleted}
 
@@ -391,7 +478,15 @@ class StudioObserverMixin:
             self.observer_history[proj] = []
             self.observer_provider_sessions.pop((proj, th["id"]), None)
             self.observer_provider_sessions.pop(proj, None)
-        return {"cleared": True, "project": proj, "thread_id": th["id"], "threads": self.memory.list_observer_threads(proj)}
+        aid = th.get("advisor_id") or None
+        return {
+            "cleared": True,
+            "project": proj,
+            "advisor_id": aid or "",
+            "thread_id": th["id"],
+            "threads": self.memory.list_observer_threads(proj, advisor_id=aid),
+            "advisors": self.memory.list_observer_advisors(proj),
+        }
 
     def ask_observer(self, body: dict) -> dict:
         project = self._ensure_project_exists(body.get("project") or "")
@@ -428,13 +523,16 @@ class StudioObserverMixin:
                 raise ValueError(f"Seçilen Danışman hesabı ({acc.label}) ücretli API kullanıyor; 'API İzni' seçeneğini onaylayın.")
 
         model_choice_str = f"{account_id}::{model}::{effort}"
+        req_advisor_id = str(body.get("advisor_id") or "").strip() or None
         thread = self.memory.ensure_observer_thread(
             project,
             thread_id=body.get("thread_id"),
+            advisor_id=req_advisor_id,
             model_choice=model_choice_str,
             include_files=include_files_pref,
         )
         thread_id = thread["id"]
+        advisor_id = str(thread.get("advisor_id") or req_advisor_id or "")
         try:
             self.memory.update_observer_thread(
                 thread_id,
@@ -442,6 +540,13 @@ class StudioObserverMixin:
                 model_choice=model_choice_str,
                 include_files=include_files_pref,
             )
+            if advisor_id:
+                self.memory.update_observer_advisor(
+                    advisor_id,
+                    project=project,
+                    model_choice=model_choice_str,
+                    include_files=include_files_pref,
+                )
         except Exception:
             pass
 
@@ -712,7 +817,8 @@ class StudioObserverMixin:
                     **saved_msg,
                     "session_reused": bool(same_sid),
                 }
-                threads_snap = self.memory.list_observer_threads(project)
+                advisors_snap = self.memory.list_observer_advisors(project)
+                threads_snap = self.memory.list_observer_threads(project, advisor_id=advisor_id or None)
                 with self._lock:
                     self.observer_history.setdefault(project, []).append(msg)
                     if can_reuse_obs and res.session_id and not (res.diagnostics or {}).get("failover_to"):
@@ -737,9 +843,11 @@ class StudioObserverMixin:
                         "ask_id": ask_id,
                         "client_request_id": client_req_id,
                         "project": project,
+                        "advisor_id": advisor_id,
                         "thread_id": thread_id,
                         "message": msg,
                         "threads": threads_snap,
+                        "advisors": advisors_snap,
                     },
                 )
                 if acc.kind is not ProviderKind.MOCK:
@@ -769,7 +877,7 @@ class StudioObserverMixin:
                     self.observer_cancels.pop(ask_id, None)
 
         threading.Thread(target=worker, daemon=True, name=f"polyoffice-{ask_id}").start()
-        return {"ask_id": ask_id, "client_request_id": client_req_id, "thread_id": thread_id}
+        return {"ask_id": ask_id, "client_request_id": client_req_id, "advisor_id": advisor_id, "thread_id": thread_id}
 
     def get_observer_status(self, ask_id: str) -> dict:
         with self._lock:

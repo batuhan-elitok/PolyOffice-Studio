@@ -28,6 +28,7 @@
     collapsedFolders: {}, // { projectName: boolean }
     topbarMoreOpen: false,
     windowFrameless: false,
+    windowDragEnabled: false,
     windowMaximized: false,
     archLiveTickTimer: null,
     activeChatId: null,
@@ -75,6 +76,8 @@
     skills: [],
     sharedCommands: [],
     liveQuotas: null,
+    observerAdvisors: [],
+    activeObserverAdvisorId: '',
     observerThreads: [],
     activeObserverThreadId: '',
     observerMessagesByThread: {},
@@ -550,6 +553,7 @@
     state.activeProjectFolder = data.active_project_folder || state.projectLinks[state.project] || '';
     if (data.window && typeof data.window === 'object') {
       state.windowFrameless = Boolean(data.window.frameless);
+      state.windowDragEnabled = Boolean(data.window.drag_enabled || data.window.frameless);
       state.windowMaximized = Boolean(data.window.maximized);
       syncWindowControlsUI();
     }
@@ -1783,6 +1787,7 @@
       try {
         const d = JSON.parse(e.data || '{}');
         state.windowFrameless = Boolean(d.frameless);
+        state.windowDragEnabled = Boolean(d.drag_enabled || d.frameless);
         state.windowMaximized = Boolean(d.maximized);
         syncWindowControlsUI();
       } catch {}
@@ -2670,6 +2675,9 @@
         startPlan,
         renderDraft,
         persistDraftSilently: saveActiveChatDraft,
+        selectObserverAdvisor,
+        createObserverAdvisor,
+        createObserverThread,
       });
     }
     return _archMod;
@@ -5279,6 +5287,7 @@
         formatRichText,
         isBrainEnabled,
         ops,
+        renderArchFlowGraph,
         renderExplorerArtifacts,
         renderHomeAnswer,
         renderLiveFocusBar,
@@ -5308,6 +5317,8 @@
   function renderTheaterOutput(...args) { return liveObserverViewMod().renderTheaterOutput(...args); }
   function loadAnalytics(...args) { return liveObserverViewMod().loadAnalytics(...args); }
   function loadObserverHistory(...args) { return liveObserverViewMod().loadObserverHistory(...args); }
+  function selectObserverAdvisor(...args) { return liveObserverViewMod().selectObserverAdvisor(...args); }
+  function createObserverAdvisor(...args) { return liveObserverViewMod().createObserverAdvisor(...args); }
   function createObserverThread(...args) { return liveObserverViewMod().createObserverThread(...args); }
   function persistActiveObserverPrefs(...args) { return liveObserverViewMod().persistActiveObserverPrefs(...args); }
   function handleObserverDelta(...args) { return liveObserverViewMod().handleObserverDelta(...args); }
@@ -5718,12 +5729,14 @@
           res = await api('/api/window/action', { method: 'POST', body: payload });
         }
         if (res && typeof res.frameless === 'boolean') state.windowFrameless = res.frameless;
+        if (res && typeof res.drag_enabled === 'boolean') state.windowDragEnabled = res.drag_enabled;
         if (res && typeof res.maximized === 'boolean') state.windowMaximized = res.maximized;
         syncWindowControlsUI();
       } catch {}
     };
     window.addEventListener('pywebviewready', () => {
       state.windowFrameless = true;
+      state.windowDragEnabled = true;
       state.windowMaximized = true;
       syncWindowControlsUI();
     });
@@ -5733,8 +5746,8 @@
     const topbarEl = document.querySelector('.topbar');
     if (topbarEl) {
       topbarEl.addEventListener('dblclick', (e) => {
-        if (!state.windowFrameless) return;
-        if (e.target.closest('button, input, select, a, .topbar-more-menu')) return;
+        if (!(state.windowFrameless || state.windowDragEnabled)) return;
+        if (e.target.closest('button, input, select, a, .topbar-more-menu, .topbar-limits-menu')) return;
         callWindowAction({ action: 'toggle_maximize' });
       });
       let dragArmed = false;
@@ -5759,8 +5772,8 @@
         if (pendingDX || pendingDY) flushDrag();
       };
       topbarEl.addEventListener('mousedown', (e) => {
-        if (!state.windowFrameless || e.button !== 0) return;
-        if (e.target.closest('button, input, select, a, .topbar-more-menu')) return;
+        if (!(state.windowFrameless || state.windowDragEnabled) || e.button !== 0) return;
+        if (e.target.closest('button, input, select, a, .topbar-more-menu, .topbar-limits-menu')) return;
         dragArmed = true;
         dragActive = false;
         startSX = lastSX = e.screenX;
@@ -6318,6 +6331,9 @@
         try { localStorage.setItem('po_observer_open', '0'); } catch {}
         if (typeof syncTopbarMoreStates === 'function') syncTopbarMoreStates();
       };
+    }
+    if ($('btnNewObserverAdvisor')) {
+      $('btnNewObserverAdvisor').onclick = () => createObserverAdvisor().catch((err) => toast(err.message, 'err'));
     }
     if ($('btnNewObserverTab')) {
       $('btnNewObserverTab').onclick = () => createObserverThread().catch((err) => toast(err.message, 'err'));

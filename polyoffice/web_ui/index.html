@@ -1023,9 +1023,11 @@
           </div>
         </div>
 
-        <div id="observerTabsBar" class="obs-tabs-bar" role="tablist" aria-label="Danışman sohbet pencereleri">
+        <div id="observerTabsBar" class="obs-tabs-bar" role="tablist" aria-label="Danışman modelleri">
+          <button type="button" id="btnObsTabsLeft" class="obs-tab-scroll hidden" title="Sola kaydır" aria-label="Sola kaydır">‹</button>
           <div id="observerTabsList" class="obs-tabs-list"></div>
-          <button type="button" id="btnNewObserverTab" class="obs-tab-add" title="Yeni danışman penceresi aç (temiz bağlam / ayrı model)" aria-label="Yeni danışman penceresi aç">+</button>
+          <button type="button" id="btnObsTabsRight" class="obs-tab-scroll hidden" title="Sağa kaydır" aria-label="Sağa kaydır">›</button>
+          <button type="button" id="btnNewObserverAdvisor" class="obs-tab-add" title="Yeni danışman ekle (farklı model / bağımsız gözlemci)" aria-label="Yeni danışman ekle">+</button>
         </div>
 
         <div class="obs-model-bar">
@@ -1040,6 +1042,12 @@
             <input type="checkbox" id="chkObserverFiles" checked />
             <span data-i18n="obs.files">Dosyalar</span>
           </label>
+        </div>
+
+        <div id="observerChatsBar" class="obs-chats-bar" aria-label="Danışman sohbetleri">
+          <select id="observerChatSelect" class="obs-chat-select" aria-label="Danışman sohbeti seç"></select>
+          <button type="button" id="btnNewObserverTab" class="obs-chat-new-btn" title="Bu danışman içinde yeni temiz sohbet aç" aria-label="Bu danışman içinde yeni sohbet aç">+ Sohbet</button>
+          <button type="button" id="btnDeleteObserverChat" class="obs-chat-del-btn hidden" title="Aktif iç sohbeti sil" aria-label="Aktif iç sohbeti sil">×</button>
         </div>
 
         <div id="observerMessages" class="obs-messages">

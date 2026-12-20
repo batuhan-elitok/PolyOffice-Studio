@@ -103,10 +103,22 @@ SCHEMA = (
     )""",
     """CREATE INDEX IF NOT EXISTS idx_project_memory_proj
        ON project_memory(project, pinned DESC, updated_at DESC)""",
+    """CREATE TABLE IF NOT EXISTS observer_advisor(
+        id TEXT PRIMARY KEY,
+        project TEXT NOT NULL,
+        name TEXT NOT NULL DEFAULT 'Danışman 1',
+        model_choice TEXT NOT NULL DEFAULT '',
+        include_files INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_observer_advisor_proj
+       ON observer_advisor(project, created_at ASC)""",
     """CREATE TABLE IF NOT EXISTS observer_thread(
         id TEXT PRIMARY KEY,
         project TEXT NOT NULL,
-        title TEXT NOT NULL DEFAULT 'Danışman 1',
+        advisor_id TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL DEFAULT 'Sohbet 1',
         model_choice TEXT NOT NULL DEFAULT '',
         include_files INTEGER NOT NULL DEFAULT 1,
         created_at INTEGER NOT NULL,
@@ -206,6 +218,9 @@ class MemoryStore:
             cols = {r[1] for r in self.db.execute("PRAGMA table_info(chat_thread)").fetchall()}
             if "skills_json" not in cols:
                 self.db.execute("ALTER TABLE chat_thread ADD COLUMN skills_json TEXT NOT NULL DEFAULT '[]'")
+            obs_cols = {r[1] for r in self.db.execute("PRAGMA table_info(observer_thread)").fetchall()}
+            if "advisor_id" not in obs_cols:
+                self.db.execute("ALTER TABLE observer_thread ADD COLUMN advisor_id TEXT NOT NULL DEFAULT ''")
             self.db.commit()
 
     def close(self) -> None:
@@ -1198,12 +1213,39 @@ class MemoryStore:
         return block, stats
 
     # ------------------------------------------------------------------
-    # PERSISTENT MULTI-TAB OBSERVER (DANIŞMAN) THREADS & MESSAGES
+    # PERSISTENT MULTI-ADVISOR PERSONAS & INNER CHAT THREADS (DANIŞMAN)
     # ------------------------------------------------------------------
+    def _backfill_observer_advisors(self, conn: sqlite3.Connection, proj: str) -> None:
+        """Attach any legacy `observer_thread` rows with empty advisor_id to a clean Advisor persona."""
+        orphans = conn.execute(
+            "SELECT * FROM observer_thread WHERE project=? AND (advisor_id IS NULL OR advisor_id='') ORDER BY created_at ASC",
+            (proj,),
+        ).fetchall()
+        if not orphans:
+            return
+        now = int(time.time())
+        first_adv = conn.execute(
+            "SELECT id FROM observer_advisor WHERE project=? ORDER BY created_at ASC LIMIT 1",
+            (proj,),
+        ).fetchone()
+        if first_adv:
+            adv_id = str(first_adv["id"])
+        else:
+            adv_id = "obsadv-" + str(uuid4())[:8]
+            lead = orphans[0]
+            conn.execute(
+                "INSERT INTO observer_advisor(id, project, name, model_choice, include_files, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (adv_id, proj, "Danışman 1", lead["model_choice"] or "", int(lead["include_files"]), int(lead["created_at"] or now), now),
+            )
+        for o in orphans:
+            conn.execute("UPDATE observer_thread SET advisor_id=? WHERE id=?", (adv_id, o["id"]))
+
     def _serialize_observer_thread(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
         tid = str(row["id"])
         agg = conn.execute(
-            "SELECT COUNT(*) AS cnt, COALESCE(SUM(CASE WHEN role='assistant' THEN 1 ELSE 0 END), 0) AS asst_cnt "
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(CASE WHEN role='assistant' THEN 1 ELSE 0 END), 0) AS asst_cnt, "
+            "COALESCE(SUM(CASE WHEN role='assistant' THEN duration_ms ELSE 0 END), 0) AS dur_ms "
             "FROM observer_message WHERE thread_id=?",
             (tid,),
         ).fetchone()
@@ -1221,48 +1263,210 @@ class MemoryStore:
         return {
             "id": tid,
             "project": row["project"],
+            "advisor_id": row["advisor_id"] or "",
             "title": row["title"],
             "model_choice": row["model_choice"] or "",
             "include_files": bool(row["include_files"]),
             "message_count": int(agg["cnt"] or 0) if agg else 0,
             "assistant_turns": int(agg["asst_cnt"] or 0) if agg else 0,
             "total_tokens": total_tok,
+            "total_duration_ms": int(agg["dur_ms"] or 0) if agg else 0,
             "created_at": int(row["created_at"] or 0),
             "updated_at": int(row["updated_at"] or 0),
         }
 
-    def list_observer_threads(self, project: str) -> list[dict]:
+    def _serialize_observer_advisor(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
+        aid = str(row["id"])
+        t_rows = conn.execute(
+            "SELECT * FROM observer_thread WHERE advisor_id=? AND project=? ORDER BY created_at ASC",
+            (aid, row["project"]),
+        ).fetchall()
+        threads = [self._serialize_observer_thread(conn, tr) for tr in t_rows]
+        return {
+            "id": aid,
+            "project": row["project"],
+            "name": row["name"],
+            "model_choice": row["model_choice"] or "",
+            "include_files": bool(row["include_files"]),
+            "thread_count": len(threads),
+            "message_count": sum(t["message_count"] for t in threads),
+            "total_tokens": sum(t["total_tokens"] for t in threads),
+            "total_duration_ms": sum(t["total_duration_ms"] for t in threads),
+            "threads": threads,
+            "created_at": int(row["created_at"] or 0),
+            "updated_at": int(row["updated_at"] or 0),
+        }
+
+    def list_observer_advisors(self, project: str) -> list[dict]:
         proj = _clean_project(project)
         with self._tx() as conn:
+            self._backfill_observer_advisors(conn, proj)
             rows = conn.execute(
-                "SELECT * FROM observer_thread WHERE project=? ORDER BY created_at ASC",
+                "SELECT * FROM observer_advisor WHERE project=? ORDER BY created_at ASC",
                 (proj,),
             ).fetchall()
-            return [self._serialize_observer_thread(conn, r) for r in rows]
+            return [self._serialize_observer_advisor(conn, r) for r in rows]
 
-    def create_observer_thread(
+    def create_observer_advisor(
         self,
         project: str,
         *,
-        title: str = "",
+        name: str = "",
         model_choice: str = "",
         include_files: bool = True,
     ) -> dict:
         proj = _clean_project(project)
         now = int(time.time())
         with self._tx() as conn:
+            self._backfill_observer_advisors(conn, proj)
             existing_cnt = int(
-                conn.execute("SELECT COUNT(*) FROM observer_thread WHERE project=?", (proj,)).fetchone()[0] or 0
+                conn.execute("SELECT COUNT(*) FROM observer_advisor WHERE project=?", (proj,)).fetchone()[0] or 0
             )
-            clean_t = _clean_title(title, fallback=f"Danışman {existing_cnt + 1}")
+            clean_n = _clean_title(name, fallback=f"Danışman {existing_cnt + 1}")
             mc = str(model_choice or "").strip()[:180]
+            if mc:
+                reject_credentials(mc)
+            aid = "obsadv-" + str(uuid4())[:8]
+            conn.execute(
+                "INSERT INTO observer_advisor(id, project, name, model_choice, include_files, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (aid, proj, clean_n, mc, 1 if include_files else 0, now, now),
+            )
+            tid = "obst-" + str(uuid4())[:8]
+            conn.execute(
+                "INSERT INTO observer_thread(id, project, advisor_id, title, model_choice, include_files, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (tid, proj, aid, "Sohbet 1", mc, 1 if include_files else 0, now, now),
+            )
+            row = conn.execute("SELECT * FROM observer_advisor WHERE id=?", (aid,)).fetchone()
+            return self._serialize_observer_advisor(conn, row)
+
+    def ensure_observer_advisor(
+        self,
+        project: str,
+        advisor_id: str | None = None,
+        *,
+        model_choice: str = "",
+        include_files: bool = True,
+    ) -> dict:
+        proj = _clean_project(project)
+        aid = str(advisor_id or "").strip()
+        with self._tx() as conn:
+            self._backfill_observer_advisors(conn, proj)
+            if aid:
+                row = conn.execute(
+                    "SELECT * FROM observer_advisor WHERE id=? AND project=?",
+                    (aid, proj),
+                ).fetchone()
+                if row:
+                    return self._serialize_observer_advisor(conn, row)
+            row = conn.execute(
+                "SELECT * FROM observer_advisor WHERE project=? ORDER BY created_at ASC LIMIT 1",
+                (proj,),
+            ).fetchone()
+            if row:
+                return self._serialize_observer_advisor(conn, row)
+        return self.create_observer_advisor(proj, name="Danışman 1", model_choice=model_choice, include_files=include_files)
+
+    def update_observer_advisor(
+        self,
+        advisor_id: str,
+        *,
+        project: str | None = None,
+        name: str | None = None,
+        model_choice: str | None = None,
+        include_files: bool | None = None,
+    ) -> dict:
+        aid = str(advisor_id or "").strip()
+        if not aid:
+            raise ValueError("Geçerli danışman kimliği gerekli.")
+        now = int(time.time())
+        with self._tx() as conn:
+            if project is not None:
+                row = conn.execute(
+                    "SELECT * FROM observer_advisor WHERE id=? AND project=?",
+                    (aid, _clean_project(project)),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM observer_advisor WHERE id=?", (aid,)).fetchone()
+            if not row:
+                raise LookupError("Danışman bulunamadı.")
+            new_name = _clean_title(name, fallback=row["name"]) if name is not None else row["name"]
+            if model_choice is not None:
+                new_mc = str(model_choice or "").strip()[:180]
+                if new_mc:
+                    reject_credentials(new_mc)
+            else:
+                new_mc = row["model_choice"]
+            new_inc = (1 if include_files else 0) if include_files is not None else int(row["include_files"])
+            conn.execute(
+                "UPDATE observer_advisor SET name=?, model_choice=?, include_files=?, updated_at=? WHERE id=?",
+                (new_name, new_mc, new_inc, now, aid),
+            )
+            upd = conn.execute("SELECT * FROM observer_advisor WHERE id=?", (aid,)).fetchone()
+            return self._serialize_observer_advisor(conn, upd)
+
+    def delete_observer_advisor(self, advisor_id: str, *, project: str | None = None) -> bool:
+        aid = str(advisor_id or "").strip()
+        if not aid:
+            return False
+        with self._tx() as conn:
+            if project is not None:
+                proj = _clean_project(project)
+                conn.execute("DELETE FROM observer_thread WHERE advisor_id=? AND project=?", (aid, proj))
+                cur = conn.execute("DELETE FROM observer_advisor WHERE id=? AND project=?", (aid, proj))
+            else:
+                conn.execute("DELETE FROM observer_thread WHERE advisor_id=?", (aid,))
+                cur = conn.execute("DELETE FROM observer_advisor WHERE id=?", (aid,))
+            return cur.rowcount > 0
+
+    def list_observer_threads(self, project: str, *, advisor_id: str | None = None) -> list[dict]:
+        proj = _clean_project(project)
+        aid = str(advisor_id or "").strip()
+        with self._tx() as conn:
+            self._backfill_observer_advisors(conn, proj)
+            if aid:
+                rows = conn.execute(
+                    "SELECT * FROM observer_thread WHERE project=? AND advisor_id=? ORDER BY created_at ASC",
+                    (proj, aid),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM observer_thread WHERE project=? ORDER BY created_at ASC",
+                    (proj,),
+                ).fetchall()
+            return [self._serialize_observer_thread(conn, r) for r in rows]
+
+    def create_observer_thread(
+        self,
+        project: str,
+        *,
+        advisor_id: str | None = None,
+        title: str = "",
+        model_choice: str = "",
+        include_files: bool = True,
+    ) -> dict:
+        proj = _clean_project(project)
+        adv = self.ensure_observer_advisor(proj, advisor_id=advisor_id, model_choice=model_choice, include_files=include_files)
+        aid = adv["id"]
+        now = int(time.time())
+        with self._tx() as conn:
+            existing_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM observer_thread WHERE project=? AND advisor_id=?",
+                    (proj, aid),
+                ).fetchone()[0]
+                or 0
+            )
+            clean_t = _clean_title(title, fallback=f"Sohbet {existing_cnt + 1}")
+            mc = str(model_choice or adv.get("model_choice") or "").strip()[:180]
             if mc:
                 reject_credentials(mc)
             tid = "obst-" + str(uuid4())[:8]
             conn.execute(
-                "INSERT INTO observer_thread(id, project, title, model_choice, include_files, created_at, updated_at) "
-                "VALUES(?,?,?,?,?,?,?)",
-                (tid, proj, clean_t, mc, 1 if include_files else 0, now, now),
+                "INSERT INTO observer_thread(id, project, advisor_id, title, model_choice, include_files, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (tid, proj, aid, clean_t, mc, 1 if include_files else 0, now, now),
             )
             row = conn.execute("SELECT * FROM observer_thread WHERE id=?", (tid,)).fetchone()
             return self._serialize_observer_thread(conn, row)
@@ -1272,12 +1476,15 @@ class MemoryStore:
         project: str,
         thread_id: str | None = None,
         *,
+        advisor_id: str | None = None,
         model_choice: str = "",
         include_files: bool = True,
     ) -> dict:
         proj = _clean_project(project)
         tid = str(thread_id or "").strip()
+        aid = str(advisor_id or "").strip()
         with self._tx() as conn:
+            self._backfill_observer_advisors(conn, proj)
             if tid:
                 row = conn.execute(
                     "SELECT * FROM observer_thread WHERE id=? AND project=?",
@@ -1285,15 +1492,24 @@ class MemoryStore:
                 ).fetchone()
                 if row:
                     return self._serialize_observer_thread(conn, row)
-            row = conn.execute(
-                "SELECT * FROM observer_thread WHERE project=? ORDER BY created_at ASC LIMIT 1",
-                (proj,),
-            ).fetchone()
-            if row:
-                return self._serialize_observer_thread(conn, row)
+            if aid:
+                row = conn.execute(
+                    "SELECT * FROM observer_thread WHERE project=? AND advisor_id=? ORDER BY created_at ASC LIMIT 1",
+                    (proj, aid),
+                ).fetchone()
+                if row:
+                    return self._serialize_observer_thread(conn, row)
+            else:
+                row = conn.execute(
+                    "SELECT * FROM observer_thread WHERE project=? ORDER BY created_at ASC LIMIT 1",
+                    (proj,),
+                ).fetchone()
+                if row:
+                    return self._serialize_observer_thread(conn, row)
         return self.create_observer_thread(
             proj,
-            title="Danışman 1",
+            advisor_id=aid or None,
+            title="Sohbet 1",
             model_choice=model_choice,
             include_files=include_files,
         )

@@ -64,6 +64,9 @@
       startPlan,
       renderDraft,
       persistDraftSilently,
+      selectObserverAdvisor,
+      createObserverAdvisor,
+      createObserverThread,
     } = ctx;
 
     function tickArchLiveTelemetry() {
@@ -533,25 +536,87 @@
         }
       }
 
-      const obsRaw = $('observerModelSelect')?.value || '';
-      const [obsAccId, obsModId, obsEff] = obsRaw.split('::');
-      const obsAcc = accountById(obsAccId);
-      const obsFam = inferModelFamily(obsModId || '', obsAcc?.family || 'mock');
-      const obsHex = archFamilyHex(obsFam, 'Observer');
-      const obsShortModel = prettyModelName(stripTierSuffix(obsModId || '').base || obsModId || (obsAcc?.default_model || 'Danışman'));
-      const obsRunning = Boolean(state.observerStreamingId);
-      if (obsRunning) anyRunning = true;
-      let obsTok = 0;
-      let obsSec = 0;
-      for (const om of (state.observerMessages || [])) {
-        if (om.role === 'assistant' && om.usage) {
-          obsTok += Number(om.usage.total_tokens || (Number(om.usage.input_tokens || 0) + Number(om.usage.output_tokens || 0)));
-          if (om.usage.duration_ms) obsSec += Number(om.usage.duration_ms) / 1000;
-        }
-      }
-      if (obsRunning && state.observerStartedAt) {
-        obsSec = Math.max(0.1, (Date.now() - state.observerStartedAt) / 1000);
-      }
+      const fallbackObsRaw = $('observerModelSelect')?.value || '';
+      const rawAdvisors = Array.isArray(state.observerAdvisors) && state.observerAdvisors.length
+        ? state.observerAdvisors
+        : [{
+            id: state.activeObserverAdvisorId || 'advisor-default',
+            name: isEn ? 'Advisor 1' : 'Danışman 1',
+            model_choice: fallbackObsRaw,
+            include_files: Boolean($('chkObserverFiles')?.checked ?? true),
+            thread_count: Math.max(1, (state.observerThreads || []).length),
+            total_tokens: 0,
+            total_duration_ms: 0,
+            threads: state.observerThreads || [],
+          }];
+
+      const advisorMetaById = {};
+      const advisorCardsHtml = rawAdvisors
+        .map((adv) => {
+          const isSelAdv = adv.id === state.activeObserverAdvisorId || rawAdvisors.length === 1;
+          const mc = String(adv.model_choice || (isSelAdv ? fallbackObsRaw : '') || fallbackObsRaw);
+          const [aAccId, aModId, aEff] = mc.split('::');
+          const aAcc = accountById(aAccId);
+          const aFam = inferModelFamily(aModId || '', aAcc?.family || 'mock');
+          const aHex = archFamilyHex(aFam, 'Observer');
+          const aShortModel = prettyModelName(stripTierSuffix(aModId || '').base || aModId || (aAcc?.default_model || 'Danışman'));
+          const advThreadIds = new Set((adv.threads || []).map((t) => t.id));
+          let aRunning = false;
+          let aLiveStart = 0;
+          for (const [tid, st] of Object.entries(state.observerStreams || {})) {
+            if (advThreadIds.has(tid) || (isSelAdv && (!advThreadIds.size || tid === state.activeObserverThreadId))) {
+              aRunning = true;
+              aLiveStart = Math.max(aLiveStart, Number(st?.startedAt || 0));
+            }
+          }
+          if (!aRunning && isSelAdv && state.observerStreamingId) {
+            aRunning = true;
+            aLiveStart = Number(state.observerStartedAt || 0);
+          }
+          if (aRunning) anyRunning = true;
+
+          let aTok = Number(adv.total_tokens || 0);
+          let aSec = Number(adv.total_duration_ms || 0) / 1000;
+          if (!aTok && isSelAdv) {
+            for (const om of (state.observerMessages || [])) {
+              if (om.role === 'assistant' && om.usage) {
+                aTok += Number(om.usage.total_tokens || (Number(om.usage.input_tokens || 0) + Number(om.usage.output_tokens || 0)));
+                if (om.duration_ms) aSec += Number(om.duration_ms) / 1000;
+              }
+            }
+          }
+          if (aRunning && aLiveStart) {
+            aSec = Math.max(aSec, (Date.now() - aLiveStart) / 1000);
+          }
+          const tCnt = Math.max(1, Number(adv.thread_count || (adv.threads || []).length || 1));
+          const metaObj = {
+            adv,
+            accId: aAccId,
+            acc: aAcc,
+            shortModel: aShortModel,
+            effort: aEff || 'medium',
+            hex: aHex,
+            running: aRunning,
+            tokens: aTok,
+            sec: aSec,
+            threadCount: tCnt,
+          };
+          advisorMetaById[adv.id] = metaObj;
+          return `
+            <div class="arch-node arch-compact-card is-advisor ${aRunning ? 'is-running' : ''} ${isSelAdv ? 'is-selected-advisor' : ''}" data-arch-node="advisor-${esc(adv.id)}" data-arch-role="advisor" data-inspect-kind="advisor" data-inspect-id="${esc(adv.id)}" style="--node-hex:${aHex};" title="${esc(`${adv.name} · ${aShortModel} (${effortLabel(aEff || 'medium')}) — detay & sohbetler için tıkla`)}">
+              <div class="arch-c-top">
+                <span class="arch-dot" style="background:${aHex};"></span>
+                <strong class="arch-c-model">${esc(aShortModel)}</strong>
+                <span class="arch-effort-pill">${esc(effortLabel(aEff || 'medium'))}</span>
+                ${aRunning ? `<span class="arch-mini-stat is-running"><i class="arch-pulse-dot"></i></span>` : ''}
+              </div>
+              <div class="arch-c-bot">
+                <span class="arch-c-job">👁 ${esc(adv.name)} · ${tCnt} ${isEn ? 'chats' : 'sohbet'}</span>
+                <span class="arch-c-telem" data-telem-node="advisor-${esc(adv.id)}">${fmtCompactTokens(aTok)} · ${fmtCompactDuration(aSec)}</span>
+              </div>
+            </div>`;
+        })
+        .join('');
 
       state.archWireEdges = edges;
       stage.innerHTML = `
@@ -588,20 +653,14 @@
 
           <div class="arch-zone arch-zone-advisor">
             <div class="arch-col-label arch-adv-col-label">
-              <span>${isEn ? 'ADVISOR' : 'DANIŞMAN'}</span>
-              <span class="arch-adv-pill">${isEn ? 'EXTERNAL' : 'SİSTEM DIŞI'}</span>
+              <span>${isEn ? 'ADVISORS' : 'DANIŞMANLAR'} (${rawAdvisors.length})</span>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <span class="arch-adv-pill">${isEn ? 'EXTERNAL' : 'SİSTEM DIŞI'}</span>
+                <button type="button" id="_archAddAdvisorBtn" class="arch-adv-add-btn" title="${isEn ? 'Add new Advisor model' : 'Yeni Danışman ekle'}">+</button>
+              </div>
             </div>
-            <div class="arch-node arch-compact-card is-advisor ${obsRunning ? 'is-running' : ''}" data-arch-node="advisor" data-arch-role="advisor" data-inspect-kind="advisor" style="--node-hex:${obsHex};" title="${isEn ? 'Click for Advisor details & model config' : 'Danışman detayları ve model ayarı için tıkla'}">
-              <div class="arch-c-top">
-                <span class="arch-dot" style="background:${obsHex};"></span>
-                <strong class="arch-c-model">${esc(obsShortModel)}</strong>
-                <span class="arch-effort-pill">${esc(effortLabel(obsEff || 'medium'))}</span>
-                ${obsRunning ? `<span class="arch-mini-stat is-running"><i class="arch-pulse-dot"></i></span>` : ''}
-              </div>
-              <div class="arch-c-bot">
-                <span class="arch-c-job">👁 ${isEn ? 'Read-only Advisor' : 'Salt-Okunur Gözlemci'}</span>
-                <span class="arch-c-telem" data-telem-node="advisor">${fmtCompactTokens(obsTok)} · ${fmtCompactDuration(obsSec)}</span>
-              </div>
+            <div class="arch-advisor-stack">
+              ${advisorCardsHtml}
             </div>
           </div>
         </div>
@@ -660,16 +719,26 @@
         }
 
         if (kind === 'advisor') {
+          const meta = advisorMetaById[memberId] || Object.values(advisorMetaById)[0];
+          if (!meta) return;
+          const advObj = meta.adv;
+          const advThreads = Array.isArray(advObj.threads) ? advObj.threads : [];
           openDrawer(
-            `👁 ${isEn ? 'Independent Advisor AI' : 'Bağımsız Danışman AI'}`,
-            `${obsShortModel} · ${effortLabel(obsEff || 'medium')} · ${isEn ? 'Outside Pipeline' : 'Sistem Dışı'}`,
+            `👁 ${advObj.name || (isEn ? 'Advisor AI' : 'Danışman AI')}`,
+            `${meta.shortModel} · ${effortLabel(meta.effort)} · ${isEn ? 'Outside Pipeline' : 'Sistem Dışı'}`,
             `
               <div class="arch-insp-section">
                 <div class="arch-insp-label">${isEn ? 'MODEL & STATUS' : 'MODEL & DURUM'}</div>
-                <div class="arch-insp-kv"><span>Model</span><strong>${esc(obsShortModel)} (${esc(effortLabel(obsEff || 'medium'))})</strong></div>
-                <div class="arch-insp-kv"><span>Hesap</span><strong>${esc(obsAcc?.label || obsAccId || '—')}</strong></div>
-                <div class="arch-insp-kv"><span>Durum</span><strong>${obsRunning ? '⚡ Yanıtlıyor…' : '● Hazır (Sistem Dışı)'}</strong></div>
-                <div class="arch-insp-kv"><span>Tüketim</span><strong>${fmtCompactTokens(obsTok)} · ${fmtCompactDuration(obsSec)} · ${(state.observerMessages || []).length} mesaj</strong></div>
+                <div class="arch-insp-kv"><span>Model</span><strong>${esc(meta.shortModel)} (${esc(effortLabel(meta.effort))})</strong></div>
+                <div class="arch-insp-kv"><span>Hesap</span><strong>${esc(meta.acc?.label || meta.accId || '—')}</strong></div>
+                <div class="arch-insp-kv"><span>Durum</span><strong>${meta.running ? '⚡ Yanıtlıyor…' : '● Hazır (Sistem Dışı)'}</strong></div>
+                <div class="arch-insp-kv"><span>Tüketim</span><strong>${fmtCompactTokens(meta.tokens)} · ${fmtCompactDuration(meta.sec)} · ${meta.threadCount} sohbet</strong></div>
+              </div>
+              <div class="arch-insp-section">
+                <div class="arch-insp-label">${isEn ? 'CHATS IN THIS ADVISOR' : 'BU DANIŞMANIN SOHBETLERİ'} (${advThreads.length})</div>
+                <div class="arch-access-row">
+                  ${advThreads.map((th) => `<span class="arch-acc-chip">💬 ${esc(th.title)}${th.total_tokens ? ` · ${fmtCompactTokens(th.total_tokens)}` : ''}</span>`).join('') || '<span class="muted-sm">Sohbet 1</span>'}
+                </div>
               </div>
               <div class="arch-insp-section">
                 <div class="arch-insp-label">${isEn ? 'ACCESS SCOPE' : 'ERİŞİM KAPSAMI'}</div>
@@ -678,29 +747,40 @@
                   <span class="arch-acc-chip is-violet">◈ 2. Beyin</span>
                   <span class="arch-acc-chip">📁 Proje &amp; Akış Özeti</span>
                 </div>
-                <div class="arch-goal-box" style="margin-top:8px;">Ana görev akışının tamamen dışında çalışır; çalışan alt ekipleri bölmeden soru sorabilir, mimariyi ve çıktıları denetletebilirsin.</div>
               </div>
             `,
             `
               <button type="button" class="btn btn-secondary" id="_inspAdvEdit">⚙ Model Değiştir</button>
+              <button type="button" class="btn btn-secondary" id="_inspAdvNewChat">+ Yeni Sohbet</button>
               <button type="button" class="btn btn-primary" id="_inspAdvOpen">Danışmanı Aç →</button>
             `
           );
+          const activateThisAdv = async () => {
+            $('observerPane')?.classList.remove('hidden');
+            $('btnToggleObserver')?.classList.add('active');
+            state.userToggledObserver = true;
+            if (typeof selectObserverAdvisor === 'function' && advObj.id && advObj.id !== state.activeObserverAdvisorId) {
+              await selectObserverAdvisor(advObj.id);
+            }
+          };
           if ($('_inspAdvEdit')) {
-            $('_inspAdvEdit').onclick = () => {
+            $('_inspAdvEdit').onclick = async () => {
               closeDrawer();
-              $('observerPane').classList.remove('hidden');
-              $('btnToggleObserver')?.classList.add('active');
-              state.userToggledObserver = true;
-              setTimeout(() => openModelPicker('observer', $('observerPickerBtn') || $('observerPane')), 40);
+              await activateThisAdv();
+              setTimeout(() => openModelPicker('observer', $('observerPickerBtn') || $('observerPane')), 50);
+            };
+          }
+          if ($('_inspAdvNewChat')) {
+            $('_inspAdvNewChat').onclick = async () => {
+              closeDrawer();
+              await activateThisAdv();
+              if (typeof createObserverThread === 'function') await createObserverThread();
             };
           }
           if ($('_inspAdvOpen')) {
-            $('_inspAdvOpen').onclick = () => {
+            $('_inspAdvOpen').onclick = async () => {
               closeDrawer();
-              $('observerPane').classList.remove('hidden');
-              $('btnToggleObserver')?.classList.add('active');
-              state.userToggledObserver = true;
+              await activateThisAdv();
               $('observerInput')?.focus();
             };
           }
@@ -811,6 +891,16 @@
       if ($('_archQuickPlanBtn')) $('_archQuickPlanBtn').onclick = () => $('btnPlanLocal')?.click();
       if ($('_archAiPlanBtn')) $('_archAiPlanBtn').onclick = () => $('btnPlanAI')?.click();
       if ($('_archAddSpecEmpty')) $('_archAddSpecEmpty').onclick = addDraftMember;
+      if ($('_archAddAdvisorBtn')) {
+        $('_archAddAdvisorBtn').onclick = async (ev) => {
+          ev.stopPropagation();
+          if (typeof createObserverAdvisor === 'function') {
+            await createObserverAdvisor();
+            $('observerPane')?.classList.remove('hidden');
+            $('btnToggleObserver')?.classList.add('active');
+          }
+        };
+      }
 
       stage.querySelectorAll('[data-arch-del]').forEach((b) => {
         b.onclick = (ev) => {
