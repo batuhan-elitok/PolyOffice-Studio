@@ -48,6 +48,23 @@
           </svg>
         </button>
 
+        <div class="topbar-limits-wrap" id="topbarLimitsWrap">
+          <button type="button" id="btnTopbarLimits" class="topbar-limits-btn" title="Anlık Hesap &amp; Kota Limitleri" aria-haspopup="dialog" aria-expanded="false">
+            <span class="limits-btn-dot tone-muted" id="topbarLimitsDot"></span>
+            <span class="limits-btn-lbl" id="topbarLimitsLbl">Limit</span>
+          </button>
+          <div id="topbarLimitsMenu" class="topbar-limits-menu" role="dialog" aria-label="Anlık Kullanım Limitleri" aria-hidden="true">
+            <div class="tlm-head">
+              <div class="tlm-title-wrap">
+                <strong id="tlmTitle">Anlık Limitler</strong>
+                <span id="tlmUpdatedAt" class="tlm-updated">Güncel</span>
+              </div>
+              <button type="button" id="btnRefreshLimitsNow" class="icon-btn-sm" title="Limitleri Şimdi Yenile" aria-label="Limitleri Yenile">↻</button>
+            </div>
+            <div id="topbarLimitsBody" class="tlm-body"></div>
+          </div>
+        </div>
+
         <div class="topbar-more-wrap" id="topbarMoreWrap">
           <button type="button" id="btnTopbarMore" class="icon-btn topbar-more-btn" title="Menü &amp; Ayarlar" aria-label="Menü" aria-haspopup="menu" aria-expanded="false">
             <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
@@ -487,7 +504,12 @@
 
                 <div class="composer-input-row" style="position:relative;">
                   <div id="composerSuggestPopover" class="composer-suggest-pop hidden" role="listbox" aria-label="Dosya ve Komut Önerileri"></div>
-                  <textarea id="goalInput" class="composer-textarea dock-textarea" rows="2" spellcheck="false" autocomplete="off" data-ms-editor="false" placeholder="Bir şey sor…"></textarea>
+                  <div id="composerTextareaWrap" class="composer-textarea-wrap">
+                    <div id="composerGhostOverlay" class="composer-ghost-overlay hidden" aria-hidden="true">
+                      <span id="composerGhostText" class="composer-ghost-text"></span><kbd class="composer-ghost-kbd">Tab</kbd>
+                    </div>
+                    <textarea id="goalInput" class="composer-textarea dock-textarea" rows="2" spellcheck="false" autocomplete="off" data-ms-editor="false" placeholder="Bir şey sor…"></textarea>
+                  </div>
                   <div class="composer-actions dock-actions">
                     <button type="button" id="btnAttachFile" class="btn-attach-icon" title="Dosya, belge veya medya ekle" aria-label="Dosya, belge veya medya ekle">
                       <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
@@ -1072,6 +1094,7 @@
   <script src="/assets/providers_view.js"></script>
   <script src="/assets/agent_view.js"></script>
   <script src="/assets/live_observer_view.js"></script>
+  <script src="/assets/limits_and_ghost.js"></script>
   <script src="/assets/app.js"></script>
 </body>
 </html>

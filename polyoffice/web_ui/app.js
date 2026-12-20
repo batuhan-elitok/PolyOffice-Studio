@@ -74,6 +74,7 @@
     artDiffData: null,
     skills: [],
     sharedCommands: [],
+    liveQuotas: null,
     observerMessages: [],
     observerStreamingId: null,
     observerStreamingText: '',
@@ -588,6 +589,7 @@
     }
     updateModelSelectors();
     updateTopbarQuotaAndCounts();
+    limitsGhostMod().renderLimitsPopover();
     updateBrainCounters();
     updateAgentCounters();
     renderPlannerQuickStats();
@@ -1208,6 +1210,7 @@
     } else {
       $('quotaMiniBtn').classList.add('hidden');
     }
+    if (_limitsGhostMod) _limitsGhostMod.syncTopbarLimitsTrigger();
 
     if (activeJobs.length > 0) {
       $('badgeLive').textContent = String(activeJobs.length);
@@ -1292,6 +1295,13 @@
       $('sseStatus').className = 'sb-item sb-err';
       $('sseStatus').innerHTML = `<span class="sb-dot"></span> ${esc(t('sb.reconnecting'))}`;
     };
+
+    es.addEventListener('quota_updated', (e) => {
+      try {
+        const snap = JSON.parse(e?.data || '{}');
+        limitsGhostMod().applyQuotaSnapshot(snap);
+      } catch {}
+    });
 
     es.addEventListener('providers_updated', async (e) => {
       let evData = {};
@@ -1534,6 +1544,7 @@
       if (d.project === state.project) {
         if (d.chat_id === state.activeChatId) {
           applyIncrementalChatDone(d);
+          limitsGhostMod().refreshGhostPrompt(d.chat_id);
         }
         await loadChats(state.activeChatId);
       }
@@ -1646,6 +1657,7 @@
       if (d.project === state.project) {
         if (d.chat_id === state.activeChatId) {
           applyIncrementalChatDone(d);
+          limitsGhostMod().refreshGhostPrompt(d.chat_id);
         }
         await loadChats(state.activeChatId);
         if ((d.workspace_files || []).length) await loadFiles();
@@ -3629,6 +3641,7 @@
       updateAgentCounters();
       syncStreamingStopButtons(chat.id);
       scrollChatToBottom(true);
+      limitsGhostMod().refreshGhostPrompt(chat.id);
       if (!silent) {
         closeMobileDrawers();
         setView('planner');
@@ -5475,6 +5488,35 @@
   function renderAgentRoots(...args) { return agentViewMod().renderAgentRoots(...args); }
   function renderAgentBackups(...args) { return agentViewMod().renderAgentBackups(...args); }
   function renderAgentAudit(...args) { return agentViewMod().renderAgentAudit(...args); }
+  function closeTopbarMore() {
+    state.topbarMoreOpen = false;
+    if ($('topbarMoreMenu')) {
+      $('topbarMoreMenu').classList.remove('is-open');
+      $('topbarMoreMenu').setAttribute('aria-hidden', 'true');
+    }
+    if ($('btnTopbarMore')) $('btnTopbarMore').setAttribute('aria-expanded', 'false');
+  }
+
+  let _limitsGhostMod = null;
+  function limitsGhostMod() {
+    if (!_limitsGhostMod) {
+      _limitsGhostMod = window.PolyOfficeModules.createLimitsAndGhost({
+        $,
+        esc,
+        curLang,
+        state,
+        api,
+        toast,
+        fmtNum,
+        autoSizeGoalInput,
+        closeTopbarMore,
+        updateTopbarQuotaAndCounts,
+        syncComposerLinkChips,
+      });
+    }
+    return _limitsGhostMod;
+  }
+
   // =========================================================================
   // EVENT BINDINGS & INIT
   // =========================================================================
@@ -5496,6 +5538,9 @@
     };
     const setTopbarMoreOpen = (open) => {
       state.topbarMoreOpen = Boolean(open);
+      if (state.topbarMoreOpen && _limitsGhostMod) {
+        _limitsGhostMod.setLimitsMenuOpen(false);
+      }
       const menu = $('topbarMoreMenu');
       const btn = $('btnTopbarMore');
       if (menu) {
@@ -5789,6 +5834,7 @@
       bindResizer($('resizerRight'), 'right');
     };
     initPaneResizers();
+    limitsGhostMod().bindUI();
 
     // Project picker & new folder/project
     $('projectSelect').onchange = async () => {
@@ -6952,6 +6998,15 @@
       });
     }
     $('goalInput').addEventListener('keydown', (e) => {
+      if (
+        e.key === 'Tab' &&
+        !(suggestItems.length > 0 && !$('composerSuggestPopover')?.classList.contains('hidden')) &&
+        limitsGhostMod().hasActiveGhostPrompt()
+      ) {
+        e.preventDefault();
+        limitsGhostMod().acceptGhostPrompt();
+        return;
+      }
       if (suggestItems.length > 0 && !$('composerSuggestPopover')?.classList.contains('hidden')) {
         if (e.key === 'ArrowDown') {
           e.preventDefault();

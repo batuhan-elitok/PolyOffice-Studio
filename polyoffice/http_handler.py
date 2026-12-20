@@ -792,6 +792,9 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                         backend.unified_search(q_s, project=proj_s, allowed_projects=allowed_s, limit=lim_s)
                     )
                     return
+                if path == "/api/quota/live":
+                    self._send_json(backend.get_live_quotas())
+                    return
                 if path.startswith("/api/chats/") and path.endswith("/active"):
                     cid = urllib.parse.unquote(path[len("/api/chats/") : -len("/active")])
                     proj = (query.get("project") or [None])[0]
@@ -1529,6 +1532,37 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                         self._send_error_json("Bu cihaz oturumu belirtilen projede sohbet oluşturamaz.", 403)
                         return
                     self._send_json({"chat": backend.create_chat(body)})
+                    return
+
+                if path == "/api/quota/refresh":
+                    if lan_mode:
+                        self._send_error_json("Canlı kota yenilemesi yalnızca masaüstünden tetiklenebilir.", 403)
+                        return
+                    acc_ids = body.get("account_ids")
+                    self._send_json(
+                        backend.refresh_live_quotas(
+                            account_ids=acc_ids if isinstance(acc_ids, list) else None,
+                            force=bool(body.get("force", True)),
+                            publish=True,
+                        )
+                    )
+                    return
+
+                if path.startswith("/api/chats/") and path.endswith("/suggest-next"):
+                    cid = urllib.parse.unquote(path[len("/api/chats/") : -len("/suggest-next")])
+                    if self._lan_allowed_projects() is not None:
+                        ch_check = backend.memory.get_chat(cid, limit=1)
+                        if not self._lan_project_ok(ch_check.get("project")):
+                            self._send_error_json("Bu cihaz oturumu bu sohbeti okuyamaz.", 403)
+                            return
+                    self._send_json(
+                        backend.suggest_next_prompt(
+                            cid,
+                            project=str(body.get("project") or ""),
+                            work_mode=str(body.get("work_mode") or "chat"),
+                            language=str(body.get("language") or "tr"),
+                        )
+                    )
                     return
 
                 if path.startswith("/api/chats/") and path.endswith("/send"):

@@ -315,6 +315,23 @@ class AntigravityCliAdapter:
             diagnostics=diag_fail,
         )
 
+    def refresh_usage_only(self, profile: AccountProfile) -> list[dict] | None:
+        """Fast quota-only probe (`agy usage`) without re-running version/models/login checks."""
+        cmd = resolve_cli_command(self.kind, profile.cli_path)
+        if not cmd:
+            return None
+        key = self._cache_key(cmd, profile)
+        rc_u, out_u = self._subcmd_runner(cmd, "usage")
+        if rc_u != 0:
+            return None
+        usage_rows = parse_agy_usage_output(out_u)
+        with self._cache_lock:
+            prev = self._meta_cache.get(key)
+            prev_meta = dict(prev[1]) if prev and isinstance(prev[1], dict) else {}
+            prev_meta["usage"] = list(usage_rows)
+            self._meta_cache[key] = (time.monotonic(), prev_meta)
+        return usage_rows
+
     def list_models(self, profile: AccountProfile, secret: str | None = None, *, force: bool = False) -> list[ModelSpec]:
         cmd = resolve_cli_command(self.kind, profile.cli_path)
         if cmd:

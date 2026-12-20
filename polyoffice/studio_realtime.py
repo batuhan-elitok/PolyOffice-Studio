@@ -432,7 +432,7 @@ def _is_lan_route_allowed(method: str, path: str) -> bool:
         if p.startswith("/api/chats/"):
             rest = p[len("/api/chats/") :]
             parts = rest.split("/")
-            if len(parts) == 2 and parts[0] and parts[1] in ("send", "pause", "stop", "update", "fork", "adopt-compare"):
+            if len(parts) == 2 and parts[0] and parts[1] in ("send", "pause", "stop", "update", "fork", "adopt-compare", "suggest-next"):
                 return True
             return False
         if p.startswith("/api/jobs/"):
@@ -449,3 +449,104 @@ def _is_lan_route_allowed(method: str, path: str) -> bool:
             return False
         return False
     return False
+
+
+def collect_live_quotas(backend, kind_short_map: dict) -> dict:
+    """Return immediate structured per-account quota, daily usage, and reset metadata."""
+    from .budget_guard import ProviderKind
+
+    accounts = [a for a in backend.all_accounts() if a.kind is not ProviderKind.MOCK]
+    rows: list[dict] = []
+    latest_ts = 0
+    for acc in accounts:
+        ser = backend.serialize_account(acc)
+        h = ser.get("health") or {}
+        checked_at = int(h.get("quota_checked_at") or h.get("checked_at") or 0)
+        if checked_at > latest_ts:
+            latest_ts = checked_at
+        rows.append({
+            "account_id": acc.id,
+            "label": ser.get("label") or acc.label,
+            "bound_email": ser.get("bound_email") or "",
+            "kind": acc.kind.value,
+            "kind_short": ser.get("kind_short") or kind_short_map.get(acc.kind, acc.kind.value),
+            "is_paid_api": bool(acc.is_paid_api),
+            "healthy": h.get("ok"),
+            "usage": list(h.get("usage") or []),
+            "limits": dict(h.get("limits") or {}),
+            "daily_calls": int((ser.get("today") or {}).get("calls") or 0),
+            "max_daily_calls": int(acc.max_daily_calls or 0),
+            "daily_tokens": int((ser.get("today") or {}).get("tokens") or 0),
+            "daily_usd": float((ser.get("today") or {}).get("usd") or 0.0),
+            "max_daily_usd": float(acc.max_daily_usd or 0.0),
+            "checked_at": checked_at,
+        })
+    return {
+        "accounts": rows,
+        "checked_at": latest_ts,
+        "server_ts": int(time.time()),
+        "refreshing": bool(backend._quota_refresh_inflight),
+    }
+
+
+def run_live_quota_refresh(
+    backend,
+    kind_short_map: dict,
+    *,
+    account_ids: list[str] | None = None,
+    force: bool = False,
+    publish: bool = True,
+) -> dict:
+    """Fast parallel quota refresh for active subscription CLI providers (zero CMD popups)."""
+    from concurrent.futures import ThreadPoolExecutor
+    from .budget_guard import ProviderKind
+
+    if not backend.enabled or backend._network_mode() == "offline":
+        return collect_live_quotas(backend, kind_short_map)
+    now_m = time.monotonic()
+    with backend._lock:
+        if not force and (backend._quota_refresh_inflight or (now_m - backend._last_quota_refresh_ts) < 3.0):
+            return collect_live_quotas(backend, kind_short_map)
+        backend._quota_refresh_inflight = True
+        backend._last_quota_refresh_ts = now_m
+
+    target_set = set(account_ids) if account_ids else None
+    cli_kinds = (ProviderKind.ANTIGRAVITY_CLI, ProviderKind.CODEX_CLI, ProviderKind.GEMINI_CLI, ProviderKind.CLAUDE_CLI)
+    candidates = [
+        a for a in backend.all_accounts()
+        if a.enabled and a.kind in cli_kinds and (target_set is None or a.id in target_set)
+    ]
+
+    def _probe_one(acc) -> None:
+        try:
+            adapter = backend.registry._adapters.get(acc.kind)
+            if adapter is not None and hasattr(adapter, "refresh_usage_only"):
+                usage_rows = adapter.refresh_usage_only(acc)
+                if usage_rows is not None:
+                    now_ts = int(time.time())
+                    with backend._lock:
+                        prev_h = dict(backend.health_cache.get(acc.id) or {})
+                        prev_h["usage"] = list(usage_rows)
+                        prev_h["quota_checked_at"] = now_ts
+                        prev_h["checked_at"] = now_ts
+                        if "ok" not in prev_h:
+                            prev_h["ok"] = True
+                        backend.health_cache[acc.id] = prev_h
+                    return
+            backend.check_account_health(acc.id, publish=False, force_models=False)
+        except Exception:
+            pass
+
+    try:
+        if candidates:
+            with ThreadPoolExecutor(max_workers=min(4, len(candidates))) as pool:
+                list(pool.map(_probe_one, candidates))
+    finally:
+        with backend._lock:
+            backend._quota_refresh_inflight = False
+            backend._last_quota_refresh_ts = time.monotonic()
+
+    snap = collect_live_quotas(backend, kind_short_map)
+    if publish:
+        backend.sse.publish("quota_updated", snap)
+    return snap

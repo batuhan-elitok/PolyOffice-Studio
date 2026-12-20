@@ -624,6 +624,8 @@ class StudioObserverMixin:
                     "observer_done",
                     {"ask_id": ask_id, "client_request_id": client_req_id, "project": project, "message": msg},
                 )
+                if acc.kind is not ProviderKind.MOCK:
+                    self._schedule_quota_refresh(acc.id)
             except Exception as exc:
                 is_cancelled = cancel_ev.is_set() or isinstance(exc, ProviderCancelledError)
                 err_msg = "Danışman yanıtı iptal edildi." if is_cancelled else str(exc)

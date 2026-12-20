@@ -99,6 +99,7 @@ from .memory_store import (
     MemoryStore,
 )
 from .model_policy import ModelPolicyStore
+from .next_prompt_predictor import predict_next_user_prompt
 from .orchestrator import AgentBinding, MultiAgentOrchestrator
 from .safe_cmd_tool import probe_cmd_isolation
 from .pc_fs_tool import PCFilesystemGuard, UndoConflictError, _path_within
@@ -159,7 +160,9 @@ from .studio_realtime import (
     _SMALL_TALK_PROMPT_RE,
     _is_lan_route_allowed,
     _sanitize_lan_sse_payload,
+    collect_live_quotas,
     resolve_token_profile,
+    run_live_quota_refresh,
 )
 from .team import ROLE_DEPARTMENTS
 from .vault_v2 import ProviderVault, validate_cli_path
@@ -423,6 +426,8 @@ class StudioBackend(StudioObserverMixin):
         self._oauth_procs: dict[str, tuple[subprocess.Popen, ProcessTreeGuard]] = {}
         self._oauth_login_timeout: float = 300.0
         self.model_sync_interval_sec: float = 1800.0
+        self._last_quota_refresh_ts: float = 0.0
+        self._quota_refresh_inflight: bool = False
         self.window_controller: DesktopWindowController | None = None
         self.folder_hierarchy_path = self.base_dir / "folder_hierarchy.json"
         self.closed = False
@@ -1346,6 +1351,45 @@ class StudioBackend(StudioObserverMixin):
             "catalog_diff": catalog_diff,
             "healed_default_model": healed_default,
         }
+
+    # ---- Real-Time Live Quota Snapshot & Fast Refresh ----
+
+    def get_live_quotas(self) -> dict:
+        return collect_live_quotas(self, KIND_SHORT)
+
+    def refresh_live_quotas(
+        self,
+        *,
+        account_ids: list[str] | None = None,
+        force: bool = False,
+        publish: bool = True,
+    ) -> dict:
+        return run_live_quota_refresh(self, KIND_SHORT, account_ids=account_ids, force=force, publish=publish)
+
+    def _schedule_quota_refresh(self, account_id: str = "") -> None:
+        if not self.enabled or self._network_mode() == "offline":
+            return
+        ids = [account_id] if account_id else None
+        threading.Thread(
+            target=lambda: self.refresh_live_quotas(account_ids=ids, force=False, publish=True),
+            daemon=True,
+            name="polyoffice-quota-refresh",
+        ).start()
+
+    def suggest_next_prompt(
+        self,
+        chat_id: str,
+        *,
+        project: str = "",
+        work_mode: str = "chat",
+        language: str = "tr",
+    ) -> dict:
+        ch = self.memory.get_chat(chat_id, project=project or None, limit=12)
+        return predict_next_user_prompt(
+            list(ch.get("messages") or []),
+            work_mode=str(work_mode or ch.get("mode") or "chat"),
+            language=str(language or "tr"),
+        )
 
     # ---- Bootstrap & Projects ----
 
@@ -3519,6 +3563,8 @@ class StudioBackend(StudioObserverMixin):
                         "chat_meta": self._chat_meta_summary(chat["id"], proj),
                     },
                 )
+                if acc.kind is not ProviderKind.MOCK:
+                    self._schedule_quota_refresh(acc.id)
             except Exception as exc:
                 with self._lock:
                     st = self.chat_turn_states.get(chat["id"])
@@ -3928,6 +3974,8 @@ class StudioBackend(StudioObserverMixin):
                         "workspace_files": res.workspace_files,
                     },
                 )
+                if acc.kind is not ProviderKind.MOCK:
+                    self._schedule_quota_refresh(acc.id)
             except Exception as exc:
                 with self._lock:
                     st = self.chat_turn_states.get(chat["id"])
@@ -5420,6 +5468,7 @@ class StudioBackend(StudioObserverMixin):
                     except Exception:
                         pass
                 self.sse.publish("job_done", {"job_id": job_id, "state": state, "job": detail})
+                self._schedule_quota_refresh()
             except Exception as exc:
                 self.sse.publish("job_error", {"job_id": job_id, "error": str(exc)})
             finally:
