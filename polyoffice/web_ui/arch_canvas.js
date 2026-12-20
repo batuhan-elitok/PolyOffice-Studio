@@ -66,6 +66,70 @@
       persistDraftSilently,
     } = ctx;
 
+    function tickArchLiveTelemetry() {
+      const stage = $('archFlowCanvas');
+      if (!stage || stage.classList.contains('hidden')) return;
+      const d = state.draft;
+      const activeJob = state.currentJob && state.currentJob.project === state.project ? state.currentJob : null;
+      const jobNodes = Array.isArray(activeJob?.nodes) ? activeJob.nodes : [];
+      const jobNodeById = {};
+      for (const jn of jobNodes) {
+        if (jn && jn.node_id) jobNodeById[jn.node_id] = jn;
+      }
+      const nodeElapsed = (jn) => {
+        if (!jn) return 0;
+        const st = Number(jn.started_at || 0);
+        const fn = Number(jn.finished_at || 0);
+        if (st > 0 && fn >= st) return Math.max(0.1, fn - st);
+        if (st > 0 && jn.state === 'running') return Math.max(0.1, Date.now() / 1000 - st);
+        return 0;
+      };
+      const nodeTokens = (jn) => {
+        if (!jn) return 0;
+        return Number(jn.input_tokens || 0) + Number(jn.output_tokens || 0);
+      };
+      const setTelem = (nid, txt) => {
+        const el = stage.querySelector(`.arch-c-telem[data-telem-node="${CSS.escape(nid)}"]`);
+        if (el && el.textContent !== txt) el.textContent = txt;
+      };
+
+      // Update Manager telemetry in-place (zero DOM teardown -> smooth glow + intact hover)
+      const mgrPlanning = Boolean(state.activePlanning && state.activePlanning.status === 'running');
+      const mgrTokens = jobNodes.reduce((acc, n) => acc + nodeTokens(n), 0);
+      const mgrSec = mgrPlanning && state.activePlanning?.startedAt
+        ? Math.max(0.1, (Date.now() - state.activePlanning.startedAt) / 1000)
+        : nodeElapsed(jobNodes.find((n) => n.kind === 'final'));
+      setTelem('mgr', `${fmtCompactTokens(mgrTokens)} · ${fmtCompactDuration(mgrSec)}`);
+
+      // Update each Specialist telemetry in-place
+      const members = Array.isArray(d?.members) ? d.members : [];
+      const tasks = Array.isArray(d?.tasks) ? d.tasks : [];
+      for (const m of members) {
+        const mTasks = tasks.filter((tk) => tk.member_id === m.temp_id);
+        let mTok = 0;
+        let mSec = 0;
+        for (const tk of mTasks) {
+          const jn = jobNodeById[tk.id];
+          if (!jn) continue;
+          mTok += nodeTokens(jn);
+          mSec += nodeElapsed(jn);
+        }
+        setTelem(`mem-${m.temp_id}`, `${fmtCompactTokens(mTok)} · ${fmtCompactDuration(mSec)}`);
+      }
+
+      // Update Advisor telemetry in-place
+      if (state.observerStreamingId && state.observerStartedAt) {
+        let obsTok = 0;
+        for (const om of (state.observerMessages || [])) {
+          if (om.role === 'assistant' && om.usage) {
+            obsTok += Number(om.usage.total_tokens || (Number(om.usage.input_tokens || 0) + Number(om.usage.output_tokens || 0)));
+          }
+        }
+        const obsSec = Math.max(0.1, (Date.now() - state.observerStartedAt) / 1000);
+        setTelem('advisor', `${fmtCompactTokens(obsTok)} · ${fmtCompactDuration(obsSec)}`);
+      }
+    }
+
     function ensureArchLiveTicker(shouldRun) {
       if (shouldRun && state.officeSubTab === 'team') {
         if (!state.archLiveTickTimer) {
@@ -75,7 +139,7 @@
               state.archLiveTickTimer = null;
               return;
             }
-            renderArchFlowGraph();
+            tickArchLiveTelemetry();
           }, 1000);
         }
       } else if (state.archLiveTickTimer) {
@@ -415,7 +479,7 @@
                   </div>
                   <div class="arch-c-bot">
                     <span class="arch-c-job">${esc(jobSummary)}</span>
-                    <span class="arch-c-telem">${fmtCompactTokens(mTok)} · ${fmtCompactDuration(mSec)}</span>
+                    <span class="arch-c-telem" data-telem-node="${esc(nid)}">${fmtCompactTokens(mTok)} · ${fmtCompactDuration(mSec)}</span>
                   </div>
                   <span class="arch-port port-r"></span>
                 </div>`;
@@ -504,7 +568,7 @@
               </div>
               <div class="arch-c-bot">
                 <span class="arch-c-job">👑 ${esc(mgrJobSub)}</span>
-                <span class="arch-c-telem">${fmtCompactTokens(mgrTokens)} · ${fmtCompactDuration(mgrSec)}</span>
+                <span class="arch-c-telem" data-telem-node="mgr">${fmtCompactTokens(mgrTokens)} · ${fmtCompactDuration(mgrSec)}</span>
               </div>
               <span class="arch-port port-r"></span>
             </div>
@@ -536,7 +600,7 @@
               </div>
               <div class="arch-c-bot">
                 <span class="arch-c-job">👁 ${isEn ? 'Read-only Advisor' : 'Salt-Okunur Gözlemci'}</span>
-                <span class="arch-c-telem">${fmtCompactTokens(obsTok)} · ${fmtCompactDuration(obsSec)}</span>
+                <span class="arch-c-telem" data-telem-node="advisor">${fmtCompactTokens(obsTok)} · ${fmtCompactDuration(obsSec)}</span>
               </div>
             </div>
           </div>

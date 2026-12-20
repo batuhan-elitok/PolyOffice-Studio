@@ -109,11 +109,73 @@ COMMANDS = {
         'Örnek → `/komut /juri`'
     ),
 }
-_NAME = re.compile(r"[/\$]([a-z]+)(?=\s|$)", re.I | re.ASCII)
+_TR_FOLD = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosucgiosu")
+_NAME = re.compile(r"[/\$]([a-zçğıöşü]+)(?=\s|$)", re.I)
 _NUMBER = re.compile(r"([0-9]{1,2})(?:[ \t]*[-–—][ \t]*([0-9]{1,2}))?(?=\s|$)")
 _NUMERIC = re.compile(r"(?:[+-−–—.,]?\d|[-+−–—]\s*(?:\d|$)|[+-]?[.,]\d)")
-_ROW = re.compile(r"^\|\s*/([a-z]+)\s*\|\s*([0-9]{1,2})\s*\|", re.M)
+_ROW = re.compile(r"^\|\s*/([a-zçğıöşü]+)\s*\|\s*([0-9]{1,2})\s*\|", re.M | re.I)
+_CUSTOM_CMD_ROW = re.compile(r"^\|\s*/([a-zçğıöşü0-9_-]{2,24})\s*\|\s*([^|\n]{3,120})\|", re.M | re.I)
 GIT_CHECK = "Yalnızca salt okunur inceleme yap. Kök, dal, hedef, değişiklikler, riskler ve eşitleme planını ver. Dosya, indeks, repo veya uzak dalı değiştirme."
+
+
+def _fold_cmd_name(raw: str) -> str:
+    return str(raw or "").translate(_TR_FOLD).lower()
+
+
+def list_shared_commands(brain=None) -> list[dict]:
+    """Return built-in shared commands (with live 2nd Brain default counts) plus any custom /commands from 2nd Brain."""
+    defaults = _defaults(brain)
+    items: list[dict] = []
+    seen: set[str] = set()
+    for name, (summary, default, low, high, _) in COMMANDS.items():
+        seen.add(name)
+        eff_def = defaults.get(name, default)
+        items.append({
+            "cmd": f"/{name}",
+            "name": name,
+            "desc_tr": summary,
+            "desc_en": summary,
+            "default_count": eff_def,
+            "min_count": low,
+            "max_count": high,
+            "source": "shared_brain",
+        })
+    if brain is not None:
+        try:
+            notes = brain.list_model_visible_notes(limit=40)
+        except Exception:
+            notes = []
+        for note in notes:
+            tags = {str(t or "").lower() for t in (note.get("tags") or [])}
+            slug = str(note.get("slug") or "").lower()
+            if not (slug == CATALOG or "komut" in tags or "slash-command" in tags or "commands" in tags):
+                continue
+            body = str(note.get("active_content") or note.get("content") or "")
+            if not body and note.get("id"):
+                try:
+                    full = brain.get_note(note["id"], model_visible_only=True)
+                    body = str(full.get("content") or "")
+                except Exception:
+                    body = ""
+            for raw_name, desc in _CUSTOM_CMD_ROW.findall(body):
+                cname = _fold_cmd_name(raw_name)
+                if not cname or cname in seen or cname.isdigit():
+                    continue
+                seen.add(cname)
+                clean_desc = " ".join(desc.strip().split())[:100]
+                if clean_desc.isdigit():
+                    continue
+                items.append({
+                    "cmd": f"/{cname}",
+                    "name": cname,
+                    "desc_tr": clean_desc or f"2. Beyin komutu: /{cname}",
+                    "desc_en": clean_desc or f"Second Brain command: /{cname}",
+                    "default_count": 0,
+                    "min_count": 0,
+                    "max_count": 0,
+                    "source": "second_brain_note",
+                })
+    return items
 
 
 def parse_chain(text: str) -> tuple[dict[str, str], str]:
@@ -122,11 +184,12 @@ def parse_chain(text: str) -> tuple[dict[str, str], str]:
     commands = {}
     while rest:
         match = _NAME.match(rest)
-        if not match or match[1].lower() not in COMMANDS:
+        folded = _fold_cmd_name(match[1]) if match else ""
+        if not match or folded not in COMMANDS:
             if commands and rest.startswith(("/", "$")):
                 raise ValueError("Geçersiz komut zinciri. /komut ile adları kontrol et. Yol veya metin için -- kullan.")
             break
-        name = match[1].lower()
+        name = folded
         if name in commands:
             raise ValueError(f"Geçersiz zincir. /{name} iki kez yazılmış. Her komutu bir kez kullan.")
         rest = rest[match.end():].lstrip()
@@ -177,7 +240,8 @@ def _defaults(brain):
         try:
             note = brain.get_note(CATALOG, model_visible_only=True)
             if note.get("scope") == "global":
-                for name, digits in _ROW.findall(note.get("content") or ""):
+                for raw_name, digits in _ROW.findall(note.get("content") or ""):
+                    name = _fold_cmd_name(raw_name)
                     if name in defaults and COMMANDS[name][2] <= int(digits) <= COMMANDS[name][3]:
                         defaults[name] = int(digits)
         except (LookupError, OSError, ValueError, sqlite3.Error):

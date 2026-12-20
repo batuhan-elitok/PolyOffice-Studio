@@ -381,7 +381,16 @@ class DesktopWindowController:
                     return
             time.sleep(0.18)
 
-    def handle_action(self, action: str, *, dx: int = 0, dy: int = 0, x: int | None = None, y: int | None = None) -> dict:
+    def handle_action(
+        self,
+        action: str,
+        *,
+        dx: int = 0,
+        dy: int = 0,
+        x: int | None = None,
+        y: int | None = None,
+        ratio_x: float | None = None,
+    ) -> dict:
         act = str(action or "").strip().lower()
         if act == "status":
             return self.status()
@@ -405,10 +414,40 @@ class DesktopWindowController:
                     self.maximized = True
                     self._apply_frameless_style(self.hwnd, maximize=True)
                 return {"ok": True, **self.status()}
+            if act == "start_drag":
+                # Native Windows unmaximize-under-cursor + OS caption drag (smooth 60fps + Aero Snap)
+                if self.maximized:
+                    self.maximized = False
+                    self._apply_frameless_style(self.hwnd, maximize=False)
+                    wx, wy, ww, wh = self._get_work_area(self.hwnd)
+                    _, _, rw, rh = self._compute_restored_rect(self.hwnd)
+                    r_x = max(0.12, min(0.88, float(ratio_x if ratio_x is not None else 0.5)))
+                    cx_cur = int(x) if x is not None else (wx + ww // 2)
+                    cy_cur = int(y) if y is not None else (wy + 24)
+                    nx = max(wx, min(wx + ww - rw, int(cx_cur - rw * r_x)))
+                    ny = max(wy, int(cy_cur - 22))
+                    user32.SetWindowPos(self.hwnd, 0, nx, ny, rw, rh, _SWP_NOZORDER | _SWP_FRAMECHANGED)
+                    self._restored_rect = (nx, ny, rw, rh)
+                try:
+                    user32.ReleaseCapture()
+                    # WM_NCLBUTTONDOWN (0x00A1), HTCAPTION (2) hands drag cleanly to Windows DWM
+                    user32.PostMessageW(self.hwnd, 0x00A1, 2, 0)
+                except Exception:
+                    pass
+                return {"ok": True, **self.status()}
             if act in ("move_by", "move_to"):
                 if self.maximized:
                     self.maximized = False
                     self._apply_frameless_style(self.hwnd, maximize=False)
+                    if x is not None and y is not None:
+                        wx, wy, ww, _ = self._get_work_area(self.hwnd)
+                        _, _, rw, rh = self._compute_restored_rect(self.hwnd)
+                        r_x = max(0.12, min(0.88, float(ratio_x if ratio_x is not None else 0.5)))
+                        nx = max(wx, min(wx + ww - rw, int(int(x) - rw * r_x)))
+                        ny = max(wy, int(int(y) - 22))
+                        user32.SetWindowPos(self.hwnd, 0, nx, ny, rw, rh, _SWP_NOZORDER | _SWP_FRAMECHANGED)
+                        self._restored_rect = (nx, ny, rw, rh)
+                        return {"ok": True, **self.status()}
                 cx, cy, cw, ch = self._get_window_rect(self.hwnd)
                 nx = int(x) if (act == "move_to" and x is not None) else (cx + int(dx))
                 ny = int(y) if (act == "move_to" and y is not None) else (cy + int(dy))
@@ -493,6 +532,21 @@ class PyWebViewWindowBridge:
             else:
                 self._window.maximize()
                 self._maximized = True
+        return self.status()
+
+    def start_drag(self, x: int = 0, y: int = 0, ratio_x: float = 0.5) -> dict:
+        if self._window is not None:
+            if self._maximized:
+                self._window.restore()
+                self._maximized = False
+                try:
+                    w = int(getattr(self._window, "width", 1200) or 1200)
+                    r_x = max(0.12, min(0.88, float(ratio_x)))
+                    nx = max(0, int(int(x) - w * r_x))
+                    ny = max(0, int(int(y) - 22))
+                    self._window.move(nx, ny)
+                except Exception:
+                    pass
         return self.status()
 
     def move_by(self, dx: int = 0, dy: int = 0) -> dict:

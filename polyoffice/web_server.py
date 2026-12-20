@@ -113,7 +113,7 @@ from .providers.process_guard import (
 )
 from .remote_access import RemoteAccessController, is_private_lan_host
 from .safe_cmd_tool import run_git_readonly
-from .shared_commands import command_context, validate_shortcuts
+from .shared_commands import command_context, list_shared_commands, validate_shortcuts
 from .second_brain import (
     BRAIN_FENCE_NOTICE,
     BrainLearnStreamFilter,
@@ -1411,6 +1411,7 @@ class StudioBackend(StudioObserverMixin):
             "approved_skills": approved_skills,
             "skill_categories": list(SKILL_CATEGORIES),
             "total_skills": all_skills_count,
+            "shared_commands": list_shared_commands(self.brain),
             "active_jobs": active_jobs,
             "chats": chats,
             "memories": memories,
@@ -5298,6 +5299,8 @@ class StudioBackend(StudioObserverMixin):
                 max_output_tokens=8192,
                 start_step=1,
             )
+            if cancel_event.is_set() or res.stopped_reason == "cancelled":
+                raise ProviderCancelledError("Görev kullanıcı tarafından durduruldu.")
             if res.backups:
                 self.sse.publish("agent_fs_updated", {"run_id": res.run_id, "backups": len(res.backups)})
             if res.workspace_files:

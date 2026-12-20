@@ -73,6 +73,7 @@
     artSelectedPath: null,
     artDiffData: null,
     skills: [],
+    sharedCommands: [],
     observerMessages: [],
     observerStreamingId: null,
     observerStreamingText: '',
@@ -582,6 +583,9 @@
       }
     }
 
+    if (Array.isArray(data.shared_commands) && data.shared_commands.length) {
+      state.sharedCommands = data.shared_commands;
+    }
     updateModelSelectors();
     updateTopbarQuotaAndCounts();
     updateBrainCounters();
@@ -1296,7 +1300,10 @@
       state.bootstrap = data;
       state.remote = data.remote || null;
       syncRemoteAccessPill();
-      updateModelSelectors();
+      if (Array.isArray(data.shared_commands) && data.shared_commands.length) {
+      state.sharedCommands = data.shared_commands;
+    }
+    updateModelSelectors();
       updateTopbarQuotaAndCounts();
       renderPlannerQuickStats();
       if (state.view === 'providers') renderProvidersView();
@@ -1489,7 +1496,10 @@
         state.bootstrap = data;
     state.remote = data.remote || null;
     syncRemoteAccessPill();
-        updateModelSelectors();
+        if (Array.isArray(data.shared_commands) && data.shared_commands.length) {
+      state.sharedCommands = data.shared_commands;
+    }
+    updateModelSelectors();
         renderPlannerQuickStats();
         renderActiveChatSkills();
         if (state.view === 'skills') await loadSkills();
@@ -1763,6 +1773,7 @@
     else active.delete(jobId);
     if (state.bootstrap) state.bootstrap.active_jobs = [...active];
     updateTopbarQuotaAndCounts();
+    syncStreamingStopButtons();
   }
 
   function stripToolCallProtocol(raw) {
@@ -2356,6 +2367,7 @@
     state.pendingAutoLaunchPlanId = null;
     $('aiPlanningBanner').classList.add('hidden');
     $('btnPlanAI').disabled = false;
+    syncStreamingStopButtons();
     state.draft = d.draft;
     state.draftStarted = false;
     renderChatThread();
@@ -2391,6 +2403,7 @@
     state.activePlanning = null;
     $('aiPlanningBanner').classList.add('hidden');
     $('btnPlanAI').disabled = false;
+    syncStreamingStopButtons();
     state.pendingAutoLaunchPlanId = null;
     if (prevGoal && !$('goalInput').value.trim()) {
       $('goalInput').value = prevGoal;
@@ -2430,6 +2443,7 @@
     state.pendingAutoLaunchPlanId = null;
     $('aiPlanningBanner').classList.add('hidden');
     $('btnPlanAI').disabled = false;
+    syncStreamingStopButtons();
     renderChatThread();
     if (fallbackLocal && prevGoal) {
       toast('Hızlı yerel plana geçiliyor…', 'info', 2600);
@@ -2580,6 +2594,7 @@
         if (state.activePlanning && state.activePlanning.reqId === planOp.reqId) {
           state.activePlanning.planId = pid;
         }
+        syncStreamingStopButtons();
         if (wantAutoLaunch) {
           state.pendingAutoLaunchPlanId = pid;
         }
@@ -3373,14 +3388,60 @@
     });
   }
 
+  function activeRunningTeamJobId() {
+    const activeSet = new Set(state.bootstrap?.active_jobs || []);
+    if (state.currentJob && (state.currentJob.state === 'running' || activeSet.has(state.currentJob.id))) {
+      return state.currentJob.id;
+    }
+    const projJobs = Array.isArray(state.jobs) ? state.jobs : [];
+    const running = projJobs.find((j) => j && (j.state === 'running' || activeSet.has(j.id)));
+    if (running) return running.id;
+    const firstActive = [...activeSet][0];
+    return firstActive || null;
+  }
+
   function syncStreamingStopButtons(cid = state.activeChatId) {
     const hasChat = Boolean(cid && state.directChatStreaming[cid]);
     const hasAgent = Boolean(cid && state.agentStreaming[cid]);
+    const hasPlan = Boolean(state.activePlanId || (state.activePlanning && state.activePlanning.status === 'running'));
+    const activeJobId = activeRunningTeamJobId();
+    const hasTeam = Boolean(activeJobId);
+    const isBusy = hasChat || hasAgent || hasPlan || hasTeam;
+    const isEn = curLang() === 'en';
+
+    // Hide primary Send / Plan / Start buttons while any run is active so running state is unmistakable
+    const isChat = state.workMode === 'chat';
+    const isAgent = state.workMode === 'agent';
+    const isTeam = state.workMode === 'team';
+    if ($('btnSendDirectChat')) $('btnSendDirectChat').classList.toggle('hidden', isBusy || !isChat);
+    if ($('btnSendAgent')) $('btnSendAgent').classList.toggle('hidden', isBusy || !isAgent);
+    if ($('btnPlanLocal')) $('btnPlanLocal').classList.toggle('hidden', isBusy || !isTeam);
+    if ($('btnPlanAI')) $('btnPlanAI').classList.toggle('hidden', isBusy || !isTeam);
+    if ($('btnStartPlan')) $('btnStartPlan').classList.toggle('hidden', isBusy || !isTeam);
+
+    if ($('composerRunStatus')) {
+      $('composerRunStatus').classList.toggle('hidden', !isBusy);
+    }
+    if ($('composerRunLabel') && isBusy) {
+      const lbl = hasTeam
+        ? (isEn ? 'Team running…' : 'Ekip çalışıyor…')
+        : hasPlan
+          ? (isEn ? 'Planning…' : 'Planlanıyor…')
+          : hasAgent
+            ? (isEn ? 'Agent running…' : 'Agent çalışıyor…')
+            : (isEn ? 'Answering…' : 'Yanıtlanıyor…');
+      $('composerRunLabel').textContent = lbl;
+    }
+    // Always show BOTH side-by-side buttons when busy: Pause/Suspend + Complete Stop/Close
     if ($('btnPauseDirectChat')) {
-      $('btnPauseDirectChat').classList.toggle('hidden', !hasAgent);
+      $('btnPauseDirectChat').classList.toggle('hidden', !isBusy);
+      $('btnPauseDirectChat').textContent = (hasAgent || hasTeam)
+        ? (isEn ? '⏸ Pause' : '⏸ Duraklat')
+        : (isEn ? '⏸ Stop' : '⏸ Durdur');
     }
     if ($('btnStopDirectChat')) {
-      $('btnStopDirectChat').classList.toggle('hidden', !(hasChat || hasAgent));
+      $('btnStopDirectChat').classList.toggle('hidden', !isBusy);
+      $('btnStopDirectChat').textContent = isEn ? '⏹ Finish' : '⏹ Bitir';
     }
   }
 
@@ -3407,6 +3468,7 @@
     if ($('goalInput')) {
       $('goalInput').placeholder = t(`composer.ph_${state.workMode}`);
     }
+    syncStreamingStopButtons();
   }
 
   function setWorkMode(mode, { persist = true } = {}) {
@@ -5563,7 +5625,7 @@
     window.addEventListener('resize', applyResponsiveSidebars);
     applyResponsiveSidebars();
 
-    // Frameless desktop window controls & topbar drag (Native WebView2 pywebview bridge + Chromium fallback)
+    // Frameless desktop window controls & topbar drag (Native WebView2 pywebview bridge + Chromium Win32 DWM)
     const callWindowAction = async (payload) => {
       try {
         const wvApi = window.pywebview && window.pywebview.api;
@@ -5571,6 +5633,8 @@
         if (wvApi && typeof wvApi[payload.action] === 'function') {
           if (payload.action === 'move_by') {
             res = await wvApi.move_by(Number(payload.dx || 0), Number(payload.dy || 0));
+          } else if (payload.action === 'start_drag') {
+            res = await wvApi.start_drag(Number(payload.x || 0), Number(payload.y || 0), Number(payload.ratio_x ?? 0.5));
           } else {
             res = await wvApi[payload.action]();
           }
@@ -5597,7 +5661,11 @@
         if (e.target.closest('button, input, select, a, .topbar-more-menu')) return;
         callWindowAction({ action: 'toggle_maximize' });
       });
+      let dragArmed = false;
       let dragActive = false;
+      let startSX = 0;
+      let startSY = 0;
+      let startRatioX = 0.5;
       let lastSX = 0;
       let lastSY = 0;
       let pendingDX = 0;
@@ -5617,11 +5685,43 @@
       topbarEl.addEventListener('mousedown', (e) => {
         if (!state.windowFrameless || e.button !== 0) return;
         if (e.target.closest('button, input, select, a, .topbar-more-menu')) return;
-        dragActive = true;
-        lastSX = e.screenX;
-        lastSY = e.screenY;
+        dragArmed = true;
+        dragActive = false;
+        startSX = lastSX = e.screenX;
+        startSY = lastSY = e.screenY;
+        startRatioX = Math.max(0.12, Math.min(0.88, e.clientX / Math.max(1, window.innerWidth)));
       });
       window.addEventListener('mousemove', (e) => {
+        if (!dragArmed && !dragActive) return;
+        if (dragArmed && !dragActive) {
+          const dist = Math.hypot(e.screenX - startSX, e.screenY - startSY);
+          if (dist < 5) return;
+          dragArmed = false;
+          // On Chromium Win32 frameless shell, hand off directly to native DWM drag (instant unmaximize-under-cursor + Aero Snap)
+          const isWv = Boolean(window.pywebview && window.pywebview.api);
+          if (!isWv) {
+            callWindowAction({
+              action: 'start_drag',
+              x: Math.round(e.screenX),
+              y: Math.round(e.screenY),
+              ratio_x: startRatioX,
+            });
+            return;
+          }
+          // WebView2: unmaximize under cursor first, then continue smooth move_by
+          dragActive = true;
+          lastSX = e.screenX;
+          lastSY = e.screenY;
+          if (state.windowMaximized) {
+            callWindowAction({
+              action: 'start_drag',
+              x: Math.round(e.screenX),
+              y: Math.round(e.screenY),
+              ratio_x: startRatioX,
+            });
+            return;
+          }
+        }
         if (!dragActive) return;
         const dx = Math.round(e.screenX - lastSX);
         const dy = Math.round(e.screenY - lastSY);
@@ -5633,9 +5733,62 @@
         flushDrag();
       });
       window.addEventListener('mouseup', () => {
+        dragArmed = false;
         dragActive = false;
       });
     }
+
+    // Draggable Left & Right Pane Resizers (persisted in localStorage)
+    const initPaneResizers = () => {
+      const rootStyle = document.documentElement.style;
+      try {
+        const savedL = Number(localStorage.getItem('po_left_w') || 0);
+        const savedR = Number(localStorage.getItem('po_right_w') || 0);
+        if (savedL >= 180 && savedL <= 460) rootStyle.setProperty('--left-w', `${savedL}px`);
+        if (savedR >= 240 && savedR <= 620) rootStyle.setProperty('--right-w', `${savedR}px`);
+      } catch {}
+
+      const bindResizer = (el, side) => {
+        if (!el) return;
+        el.addEventListener('pointerdown', (e) => {
+          if (e.button !== 0) return;
+          e.preventDefault();
+          el.classList.add('is-dragging');
+          document.body.classList.add('is-resizing-panes');
+          const pane = side === 'left' ? $('explorerPane') : $('observerPane');
+          const startX = e.clientX;
+          const startW = pane ? pane.getBoundingClientRect().width : (side === 'left' ? 250 : 320);
+          const onMove = (ev) => {
+            const delta = ev.clientX - startX;
+            const rawW = side === 'left' ? startW + delta : startW - delta;
+            const minW = side === 'left' ? 185 : 250;
+            const maxW = Math.min(side === 'left' ? 440 : 600, Math.floor(window.innerWidth * 0.45));
+            const nextW = Math.round(Math.max(minW, Math.min(maxW, rawW)));
+            rootStyle.setProperty(side === 'left' ? '--left-w' : '--right-w', `${nextW}px`);
+            try {
+              localStorage.setItem(side === 'left' ? 'po_left_w' : 'po_right_w', String(nextW));
+            } catch {}
+            if (state.officeSubTab === 'team' && state.archViewMode === 'graph') {
+              requestAnimationFrame(() => drawArchFlowWires());
+            }
+          };
+          const onUp = () => {
+            el.classList.remove('is-dragging');
+            document.body.classList.remove('is-resizing-panes');
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', onUp);
+            if (state.officeSubTab === 'team' && state.archViewMode === 'graph') {
+              requestAnimationFrame(() => drawArchFlowWires());
+            }
+          };
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('pointerup', onUp);
+        });
+      };
+      bindResizer($('resizerLeft'), 'left');
+      bindResizer($('resizerRight'), 'right');
+    };
+    initPaneResizers();
 
     // Project picker & new folder/project
     $('projectSelect').onchange = async () => {
@@ -6159,11 +6312,59 @@
       };
     });
 
-    // Direct single-model chat & Agent pause/stop actions
+    // Unified composer Pause/Suspend & Complete Stop/Finish actions (Direct Chat, Agent, AI Plan & Team)
     if ($('btnSendDirectChat')) $('btnSendDirectChat').onclick = sendDirectChat;
-    if ($('btnPauseDirectChat')) $('btnPauseDirectChat').onclick = pauseAgentTurn;
+    if ($('btnPauseDirectChat')) {
+      $('btnPauseDirectChat').onclick = async () => {
+        const activeJobId = activeRunningTeamJobId();
+        if (activeJobId) {
+          try {
+            await api(`/api/jobs/${encodeURIComponent(activeJobId)}/pause`, { method: 'POST', body: {} });
+            toast(curLang() === 'en' ? 'Team job pausing — can be resumed.' : 'Ekip görevi duraklatılıyor — kaldığı yerden devam edilebilir.', 'warn', 3500);
+          } catch (err) {
+            toast(err.message, 'err', 4500);
+          }
+          return;
+        }
+        if (state.activePlanId || state.activePlanning?.status === 'running') {
+          await cancelActiveAIPlan(false);
+          return;
+        }
+        if (state.activeChatId && state.agentStreaming[state.activeChatId]) {
+          await pauseAgentTurn();
+          return;
+        }
+        if (state.activeChatId && state.directChatStreaming[state.activeChatId]) {
+          await api(`/api/chats/${encodeURIComponent(state.activeChatId)}/stop`, { method: 'POST', body: {} });
+          toast(t('turn.closed_toast'), 'warn');
+        }
+      };
+    }
     if ($('btnStopDirectChat')) {
       $('btnStopDirectChat').onclick = async () => {
+        const activeJobId = activeRunningTeamJobId();
+        if (activeJobId) {
+          try {
+            await api(`/api/jobs/${encodeURIComponent(activeJobId)}/terminate`, { method: 'POST', body: {} });
+            if (state.currentJob && state.currentJob.id === activeJobId) {
+              state.currentJob.state = 'cancelled';
+            }
+            if (Array.isArray(state.jobs)) {
+              for (const jb of state.jobs) {
+                if (jb && jb.id === activeJobId) jb.state = 'cancelled';
+              }
+            }
+            updateRunningBadge(activeJobId, false);
+            toast(curLang() === 'en' ? 'Team job terminated and closed.' : 'Ekip görevi tamamen bitirilip kapatıldı.', 'warn', 4000);
+          } catch (err) {
+            toast(err.message, 'err', 4500);
+          }
+          return;
+        }
+        if (state.activePlanId || state.activePlanning?.status === 'running') {
+          await cancelActiveAIPlan(false);
+          return;
+        }
         if (!state.activeChatId) return;
         await api(`/api/chats/${encodeURIComponent(state.activeChatId)}/stop`, { method: 'POST', body: {} });
         toast(t('turn.closed_toast'), 'warn');
@@ -6323,6 +6524,42 @@
       });
     }
 
+    const foldTrCmd = (raw) =>
+      String(raw || '')
+        .replace(/İ/g, 'i')
+        .replace(/I/g, 'i')
+        .replace(/ı/g, 'i')
+        .replace(/ç/gi, 'c')
+        .replace(/ğ/gi, 'g')
+        .replace(/ö/gi, 'o')
+        .replace(/ş/gi, 's')
+        .replace(/ü/gi, 'u')
+        .toLowerCase();
+
+    const getMergedSharedCommands = () => {
+      const merged = [...SHARED_COMMANDS];
+      const seen = new Set(merged.map((c) => c.cmd));
+      for (const sc of (state.sharedCommands || [])) {
+        const cmd = foldTrCmd(sc.cmd || '');
+        if (!cmd || seen.has(cmd)) continue;
+        seen.add(cmd);
+        merged.push({
+          cmd,
+          icon: '◈',
+          desc_tr: sc.desc_tr || `2. Beyin komutu (${cmd})`,
+          desc_en: sc.desc_en || sc.desc_tr || `Second Brain command (${cmd})`,
+        });
+      }
+      return merged;
+    };
+
+    const getMergedSlashCommands = () => {
+      const shared = getMergedSharedCommands();
+      const seen = new Set(shared.map((c) => c.cmd));
+      const extras = SLASH_COMMANDS.filter((c) => !seen.has(c.cmd));
+      return [...shared, ...extras];
+    };
+
     function updateComposerSuggest() {
       const inp = $('goalInput');
       if (!inp) return;
@@ -6330,18 +6567,26 @@
       const pos = typeof inp.selectionStart === 'number' ? inp.selectionStart : val.length;
       const before = val.slice(0, pos);
       const isEn = curLang() === 'en';
+      const dynShared = getMergedSharedCommands();
+      const dynSharedSet = new Set(dynShared.map((c) => c.cmd));
+      const dynAll = getMergedSlashCommands();
 
-      // 1) Slash command palette when prompt starts with `/`
-      const chain = before.match(/^(.*\s)(\/[a-z0-9_-]*)$/is);
+      // 1) Slash command palette when prompt starts with `/` (Turkish-diacritic & case tolerant: /Kisa, /kısa, /jüri)
+      const chain = before.match(/^(.*\s)(\/[a-zçğıöşü0-9_-]*)$/is);
       const prefix = chain?.[1] || '';
-      const tokens = prefix.trim().toLowerCase().split(/\s+/);
-      const inChain = Boolean(chain && sharedNames.has(tokens[0]) &&
-        tokens.every(t => sharedNames.has(t) || /^[0-9–—-]+$/.test(t)));
-      const slashMatch = inChain ? [before, chain[2]] : before.match(/^(\/(?:mode [a-z]*|[a-z0-9_-]*))$/i);
+      const tokens = prefix.trim() ? prefix.trim().split(/\s+/).map((tok) => foldTrCmd(tok)) : [];
+      const inChain = Boolean(
+        chain &&
+          tokens.length &&
+          dynSharedSet.has(tokens[0]) &&
+          tokens.every((tok) => dynSharedSet.has(tok) || /^[0-9–—-]+$/.test(tok))
+      );
+      const slashMatch = inChain ? [before, chain[2]] : before.match(/^(\/(?:mode [a-zçğıöşü]*|[a-zçğıöşü0-9_-]*))$/i);
       if (slashMatch) {
-        const q = slashMatch[1].toLowerCase().trim();
-        const choices = inChain ? SHARED_COMMANDS.filter(c => !tokens.includes(c.cmd)) : SLASH_COMMANDS;
-        suggestItems = choices.filter((c) => c.cmd.includes(q) || (isEn ? c.desc_en : c.desc_tr).toLowerCase().includes(q.slice(1)))
+        const q = foldTrCmd(slashMatch[1]).trim();
+        const choices = inChain ? dynShared.filter((c) => !tokens.includes(c.cmd)) : dynAll;
+        suggestItems = choices
+          .filter((c) => c.cmd.includes(q) || foldTrCmd(isEn ? c.desc_en : c.desc_tr).includes(q.slice(1)))
           .sort((a, b) => Number(b.cmd.startsWith(q)) - Number(a.cmd.startsWith(q)))
           .map((c) => ({ icon: c.icon, label: c.cmd, value: c.cmd, desc: isEn ? c.desc_en : c.desc_tr }));
         suggestKind = 'slash';
@@ -6720,9 +6965,10 @@
           renderComposerSuggest();
           return;
         }
-        const exactShared = suggestKind === 'slash' && suggestIdx === 0 &&
-          sharedNames.has($('goalInput').value.slice(suggestStart).trim().toLowerCase());
-        const exactPrefix = suggestItems[suggestIdx]?.value.startsWith($('goalInput').value.slice(suggestStart).toLowerCase());
+        const curFrag = foldTrCmd($('goalInput').value.slice(suggestStart).trim());
+        const dynSharedSet = new Set(getMergedSharedCommands().map((c) => c.cmd));
+        const exactShared = suggestKind === 'slash' && suggestIdx === 0 && dynSharedSet.has(curFrag);
+        const exactPrefix = suggestItems[suggestIdx]?.value.startsWith(curFrag);
         if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !exactShared &&
             (suggestKind !== 'slash' || exactPrefix || suggestIdx !== 0))) {
           e.preventDefault();
@@ -6736,10 +6982,11 @@
         }
       }
       const rawCmd = $('goalInput').value.trim();
-      const commandName = rawCmd.split(/\s+/, 1)[0].toLowerCase();
-      if (e.key === 'Enter' && !e.shiftKey && rawCmd.startsWith('/') && !sharedNames.has(commandName)) {
+      const commandName = foldTrCmd(rawCmd.split(/\s+/, 1)[0]);
+      const dynSharedSet2 = new Set(getMergedSharedCommands().map((c) => c.cmd));
+      if (e.key === 'Enter' && !e.shiftKey && rawCmd.startsWith('/') && !dynSharedSet2.has(commandName)) {
         e.preventDefault();
-        if (commandName !== '/compare' && !SLASH_COMMANDS.some(c => c.cmd.split(' ')[0] === commandName)) {
+        if (commandName !== '/compare' && !getMergedSlashCommands().some((c) => c.cmd.split(' ')[0] === commandName)) {
           closeComposerSuggest();
           toast(curLang() === 'en' ? 'Unknown command. Try /komut.' : 'Bilinmeyen komut. /komut ile listeyi aç.', 'warn');
           return;
@@ -6905,7 +7152,10 @@
         const res = await api('/api/providers/add-detected', { method: 'POST', body: {} });
         state.bootstrap.accounts = res.accounts;
         state.bootstrap.model_pool = res.model_pool;
-        updateModelSelectors();
+        if (Array.isArray(data.shared_commands) && data.shared_commands.length) {
+      state.sharedCommands = data.shared_commands;
+    }
+    updateModelSelectors();
         updateTopbarQuotaAndCounts();
         renderProvidersView();
         toast(res.added.length ? `${res.added.length} yerel sağlayıcı eklendi!` : 'Kurulu CLI hesapları zaten kayıtlı.', 'ok');
@@ -6919,7 +7169,10 @@
         const res = await api('/api/providers/refresh-all', { method: 'POST', body: {} });
         state.bootstrap.accounts = res.accounts;
         state.bootstrap.model_pool = res.model_pool;
-        updateModelSelectors();
+        if (Array.isArray(data.shared_commands) && data.shared_commands.length) {
+      state.sharedCommands = data.shared_commands;
+    }
+    updateModelSelectors();
         updateTopbarQuotaAndCounts();
         renderProvidersView();
         const diffTxt = formatCatalogDiffText(res.catalog_diff);
@@ -7156,12 +7409,110 @@
       };
     }
 
-    // Observer sidebar
+    // Observer sidebar (with shared 2nd Brain /slash command autocomplete)
+    let obsSugItems = [];
+    let obsSugIdx = 0;
+    const closeObsSuggest = () => {
+      obsSugItems = [];
+      obsSugIdx = 0;
+      if ($('observerSuggestPopover')) $('observerSuggestPopover').classList.add('hidden');
+    };
+    const applyObsSuggest = (idx) => {
+      const it = obsSugItems[idx];
+      const inp = $('observerInput');
+      if (!it || !inp) return;
+      const val = inp.value || '';
+      const pos = typeof inp.selectionStart === 'number' ? inp.selectionStart : val.length;
+      const before = val.slice(0, pos);
+      const after = val.slice(pos);
+      const m = before.match(/^(.*?)(\/[a-zçğıöşü0-9_-]*)$/i);
+      const lead = m ? m[1] : '';
+      const next = `${lead}${it.value} ${after.replace(/^\s+/, '')}`;
+      inp.value = next;
+      const np = (lead + it.value + ' ').length;
+      inp.setSelectionRange(np, np);
+      autoSizeObserverInput();
+      closeObsSuggest();
+      inp.focus();
+    };
+    const updateObsSuggest = () => {
+      const inp = $('observerInput');
+      const pop = $('observerSuggestPopover');
+      if (!inp || !pop) return;
+      const val = inp.value || '';
+      const pos = typeof inp.selectionStart === 'number' ? inp.selectionStart : val.length;
+      const before = val.slice(0, pos);
+      const m = before.match(/(?:^|\s)(\/[a-zçğıöşü0-9_-]*)$/i);
+      if (!m) {
+        closeObsSuggest();
+        return;
+      }
+      const q = foldTrCmd(m[1]).trim();
+      const isEn = curLang() === 'en';
+      const dynShared = getMergedSharedCommands();
+      obsSugItems = dynShared
+        .filter((c) => c.cmd.includes(q) || foldTrCmd(isEn ? c.desc_en : c.desc_tr).includes(q.slice(1)))
+        .sort((a, b) => Number(b.cmd.startsWith(q)) - Number(a.cmd.startsWith(q)))
+        .slice(0, 8)
+        .map((c) => ({ icon: c.icon, label: c.cmd, value: c.cmd, desc: isEn ? c.desc_en : c.desc_tr }));
+      obsSugIdx = 0;
+      if (!obsSugItems.length) {
+        closeObsSuggest();
+        return;
+      }
+      pop.innerHTML =
+        `<div class="suggest-head"><span>◈ ${isEn ? 'Shared 2nd Brain Commands' : 'Ortak 2. Beyin Komutları'}</span><span class="mono">Tab · Enter</span></div>` +
+        obsSugItems
+          .map(
+            (it, idx) => `
+            <button type="button" class="suggest-item ${idx === obsSugIdx ? 'is-active' : ''}" data-osug-idx="${idx}" role="option">
+              <span class="suggest-item-main"><span>${esc(it.icon)}</span><span class="mono">${esc(it.label)}</span></span>
+              <span class="suggest-item-desc">${esc(it.desc || '')}</span>
+            </button>`
+          )
+          .join('');
+      pop.classList.remove('hidden');
+      pop.querySelectorAll('[data-osug-idx]').forEach((btn) => {
+        btn.onmousedown = (ev) => {
+          ev.preventDefault();
+          applyObsSuggest(Number(btn.dataset.osugIdx));
+        };
+      });
+    };
     $('btnObserverSend').onclick = sendObserverPrompt;
-    $('observerInput').addEventListener('input', autoSizeObserverInput);
+    $('observerInput').addEventListener('input', () => {
+      autoSizeObserverInput();
+      updateObsSuggest();
+    });
+    $('observerInput').addEventListener('blur', () => setTimeout(closeObsSuggest, 140));
     $('observerInput').addEventListener('keydown', (e) => {
+      if (obsSugItems.length) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          obsSugIdx = (obsSugIdx + 1) % obsSugItems.length;
+          updateObsSuggest();
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          obsSugIdx = (obsSugIdx - 1 + obsSugItems.length) % obsSugItems.length;
+          updateObsSuggest();
+          return;
+        }
+        if (e.key === 'Tab') {
+          e.preventDefault();
+          applyObsSuggest(obsSugIdx);
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          closeObsSuggest();
+          return;
+        }
+      }
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
+        closeObsSuggest();
         sendObserverPrompt();
       }
     });

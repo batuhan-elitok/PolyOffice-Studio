@@ -6,6 +6,7 @@ visibility-enforced Advisor Q&A streaming, cancellation, and analytics aggregati
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 import threading
 import time
@@ -32,7 +33,7 @@ class StudioObserverMixin:
         include_files: bool = True,
         *,
         use_brain: bool = True,
-        max_bytes: int = 9_500,
+        max_bytes: int = 13_500,
     ) -> str:
         """Build a compact, strictly project-isolated read-only snapshot for the Observer."""
         sections: list[str] = []
@@ -46,6 +47,111 @@ class StudioObserverMixin:
             except ValueError:
                 return "[hassas içerik gizlendi]"
             return txt
+
+        # 0. LIVE REAL-TIME EXECUTION TELEMETRY (Active/recent Team nodes, live tool steps, stream tails, elapsed time)
+        try:
+            proj_jobs = self.list_jobs(project)[:8]
+        except Exception:
+            proj_jobs = []
+        live_lines: list[str] = []
+        with self._lock:
+            active_job_ids = set(self.job_cancels.keys())
+            pausing_job_ids = {jid for jid, pev in self.job_pause_flags.items() if pev.is_set()}
+            active_plans = [
+                st for st in self.plan_states.values()
+                if st.get("status") == "running" and (not project or st.get("project") == project)
+            ]
+        if active_plans:
+            for pl in active_plans[:2]:
+                live_lines.append(
+                    f"- [Yönetici AI Planlıyor] Model: {pl.get('model') or '?'} · Hedef: {_safe_text(pl.get('goal', ''), 90)}"
+                )
+
+        # Inspect any currently running/paused/needs_review job (or the most recent job) in rich per-node detail
+        focus_jobs = [
+            j for j in proj_jobs
+            if j["id"] in active_job_ids or j.get("state") in ("running", "paused", "needs_review", "failed")
+        ]
+        if not focus_jobs and proj_jobs:
+            focus_jobs = proj_jobs[:1]
+        now_ts = int(time.time())
+        for fj in focus_jobs[:2]:
+            jid = fj["id"]
+            is_live = jid in active_job_ids
+            state_lbl = fj.get("state") or "unknown"
+            if is_live and jid in pausing_job_ids:
+                state_lbl = "pausing (duraklatılıyor)"
+            elif is_live:
+                state_lbl = f"{state_lbl} (CANLI AKTİF)"
+            live_lines.append(
+                f"- Ekip Görevi [{state_lbl}] ({fj['completed_nodes']}/{fj['node_count']} adım · {fj.get('total_tokens', 0)} tok) — {_safe_text(fj.get('goal', ''), 120)}"
+            )
+            try:
+                job_row = self.orchestrator.get_job(jid)
+                nodes = self.orchestrator.nodes(jid)
+                agent_names = {
+                    str(a.get("id") or ""): str(a.get("name") or a.get("role") or "")
+                    for a in json.loads(job_row.get("agents") or "[]")
+                    if isinstance(a, dict)
+                }
+            except Exception:
+                nodes = []
+                agent_names = {}
+            with self._lock:
+                steps_map = {k: list(v) for k, v in (self.job_node_steps.get(jid) or {}).items()}
+                raw_buf = list(self.stream_buffers.get(jid) or [])
+            # Latest stream event per node (focus/tool_start/thinking_delta/text_delta)
+            node_last_focus: dict[str, str] = {}
+            node_last_text: dict[str, str] = {}
+            for ev in raw_buf[-160:]:
+                nid_ev = str(ev.get("node_id") or "")
+                if not nid_ev:
+                    continue
+                k_ev = str(ev.get("kind") or "")
+                if k_ev in ("focus", "tool_start"):
+                    det = str(ev.get("detail") or ev.get("text") or "")
+                    if det:
+                        node_last_focus[nid_ev] = det
+                elif k_ev in ("text_delta", "thinking_delta"):
+                    prev_t = node_last_text.get(nid_ev, "")
+                    node_last_text[nid_ev] = (prev_t + str(ev.get("text") or ""))[-240:]
+            for n in nodes[:12]:
+                nid = str(n.get("node_id") or "")
+                nst = str(n.get("state") or "")
+                started_at = int(n.get("started_at") or 0)
+                finished_at = int(n.get("finished_at") or 0)
+                elapsed_s = max(0, (finished_at or now_ts) - started_at) if started_at else 0
+                try:
+                    u_obj = json.loads(n.get("usage") or "{}") if isinstance(n.get("usage"), str) else (n.get("usage") or {})
+                except Exception:
+                    u_obj = {}
+                tok_n = int(u_obj.get("total_tokens") or (int(u_obj.get("input_tokens") or 0) + int(u_obj.get("output_tokens") or 0)))
+                aname = agent_names.get(str(n.get("agent_id") or "")) or n.get("agent_name") or n.get("agent_id") or "?"
+                n_steps = steps_map.get(nid) or []
+                step_info = f" · {len(n_steps)} araç adımı" if n_steps else ""
+                live_lines.append(
+                    f"    · [{nid}] {aname} ({n.get('model') or '?'}/{n.get('effort') or 'default'}) "
+                    f"durum={nst} · süre={elapsed_s}s · {tok_n} tok{step_info}"
+                )
+                if n.get("error"):
+                    live_lines.append(f"        Hata: {_safe_text(n['error'], 180)}")
+                # Show last 4 tool steps for running/failed/paused nodes (or last 2 for completed)
+                tail_steps = n_steps[-4:] if nst in ("running", "failed", "paused", "cancelled") else n_steps[-2:]
+                for st_rec in tail_steps:
+                    ok_ch = "✓" if st_rec.get("ok") else "✕"
+                    ms_txt = f" ({st_rec['duration_ms']}ms)" if st_rec.get("duration_ms") is not None else ""
+                    foc = _safe_text(st_rec.get("focus") or st_rec.get("tool") or "", 100)
+                    summ = _safe_text(st_rec.get("summary") or "", 110)
+                    live_lines.append(f"        Adım #{st_rec.get('step', '?')} {ok_ch} {foc}{ms_txt}: {summ}")
+                if nst == "running":
+                    lf = _safe_text(node_last_focus.get(nid) or "", 140)
+                    lt = _safe_text(node_last_text.get(nid) or "", 160)
+                    if lf:
+                        live_lines.append(f"        Şu anki odak/araç: {lf}")
+                    if lt:
+                        live_lines.append(f"        Son canlı akış: {lt}")
+        if live_lines:
+            sections.append("#### Canlı Çalışan İşlemler & Ajan Adımları (Anlık)\n" + "\n".join(live_lines))
 
         # 1. Project chat threads & recent Q&A history (persisted across restarts)
         try:
@@ -75,10 +181,7 @@ class StudioObserverMixin:
             sections.append("#### Proje Sohbet Geçmişi\nHenüz bu projede kayıtlı sohbet yok.")
 
         # 2. Recent team (DAG) jobs & candidate artifacts
-        try:
-            jobs = self.list_jobs(project)[:8]
-        except Exception:
-            jobs = []
+        jobs = proj_jobs
         if jobs:
             job_lines = []
             for j in jobs:
@@ -257,11 +360,11 @@ class StudioObserverMixin:
         client_req_id = str(body.get("client_request_id") or "").strip()[:64]
         use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(prompt)
         obs_snap_cap = (
-            1_400 if tok_prof["small_talk"]
-            else 2_600 if tok_prof["mode"] == "limit"
-            else 4_800 if tok_prof["mode"] == "saver"
-            else 12_000 if tok_prof["mode"] == "ultra"
-            else 8_500
+            1_600 if tok_prof["small_talk"]
+            else 3_800 if tok_prof["mode"] == "limit"
+            else 6_800 if tok_prof["mode"] == "saver"
+            else 15_000 if tok_prof["mode"] == "ultra"
+            else 11_500
         )
         obs_ref_cap = min(10_000, int(tok_prof["ref_files_cap"] or 0))
         ref = self.collect_reference_context(project, include_files) if (include_files and obs_ref_cap > 0) else ""

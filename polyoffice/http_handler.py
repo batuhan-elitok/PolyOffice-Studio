@@ -1208,6 +1208,7 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                         dy=int(body.get("dy") or 0),
                         x=int(body["x"]) if body.get("x") is not None else None,
                         y=int(body["y"]) if body.get("y") is not None else None,
+                        ratio_x=float(body["ratio_x"]) if body.get("ratio_x") is not None else None,
                     )
                     self._send_json(res)
                     return

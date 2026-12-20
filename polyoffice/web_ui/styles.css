@@ -8051,18 +8051,20 @@ body.is-frameless-desktop .topbar {
   margin-top: 4px;
 }
 
-/* Active Running Glow & Pulse Animations */
+/* Active Running Glow & Pulse Animations (Silky-smooth continuous breathing, zero snap-off) */
 @keyframes archNodeGlow {
   0%, 100% {
-    box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.45), 0 0 22px rgba(52, 211, 153, 0.28);
+    box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.28), 0 0 12px rgba(52, 211, 153, 0.14);
+    border-color: rgba(52, 211, 153, 0.44);
   }
   50% {
-    box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.78), 0 0 34px rgba(52, 211, 153, 0.48);
+    box-shadow: 0 0 0 1.5px rgba(52, 211, 153, 0.72), 0 0 28px rgba(52, 211, 153, 0.36);
+    border-color: rgba(52, 211, 153, 0.82);
   }
 }
 @keyframes archPulseDot {
-  0%, 100% { transform: scale(0.92); opacity: 0.75; }
-  50% { transform: scale(1.25); opacity: 1; }
+  0%, 100% { transform: scale(0.92); opacity: 0.65; }
+  50% { transform: scale(1.18); opacity: 1; }
 }
 @keyframes archWireFlow {
   from { stroke-dashoffset: 36; }
@@ -8070,8 +8072,8 @@ body.is-frameless-desktop .topbar {
 }
 
 .arch-node.is-running {
-  border-color: rgba(52, 211, 153, 0.78) !important;
-  animation: archNodeGlow 1.9s ease-in-out infinite;
+  animation: archNodeGlow 2.8s ease-in-out infinite;
+  will-change: box-shadow, border-color;
 }
 .arch-node.is-done {
   border-color: rgba(52, 211, 153, 0.32);
@@ -8916,6 +8918,116 @@ html[data-theme="light"] .arch-insp-task-card {
 }
 .statusbar:hover {
   opacity: 0.96;
+}
+
+/* ===================================================================== */
+/* v2.37.0: COMPOSER LIVE RUN CONTROLS, PANE RESIZERS & OBSERVER STOP    */
+/* ===================================================================== */
+@keyframes poSpin {
+  to { transform: rotate(360deg); }
+}
+.composer-run-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(52, 211, 153, 0.34);
+  white-space: nowrap;
+}
+html[data-theme="light"] .composer-run-pill {
+  color: #047857;
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(5, 150, 105, 0.34);
+}
+.composer-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid rgba(52, 211, 153, 0.28);
+  border-top-color: #34d399;
+  animation: poSpin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+html[data-theme="light"] .composer-spinner {
+  border-color: rgba(5, 150, 105, 0.24);
+  border-top-color: #059669;
+}
+.obs-stop-btn {
+  background: rgba(239, 68, 68, 0.16) !important;
+  color: #fca5a5 !important;
+  border: 1px solid rgba(248, 113, 113, 0.45) !important;
+}
+.obs-stop-btn:hover {
+  background: rgba(239, 68, 68, 0.28) !important;
+}
+html[data-theme="light"] .obs-stop-btn {
+  color: #b91c1c !important;
+  background: rgba(239, 68, 68, 0.12) !important;
+  border-color: rgba(220, 38, 38, 0.36) !important;
+}
+.obs-suggest-pop {
+  bottom: calc(100% + 6px);
+  left: 0;
+  right: 0;
+}
+
+/* Draggable Vertical Pane Resizers (Left Explorer & Right Advisor) */
+.sidebar-left {
+  width: var(--left-w, 250px);
+  flex: 0 0 var(--left-w, 250px);
+}
+.sidebar-right {
+  width: var(--right-w, 320px);
+  flex: 0 0 var(--right-w, 320px);
+}
+.pane-resizer {
+  width: 5px;
+  flex: 0 0 5px;
+  cursor: col-resize;
+  position: relative;
+  z-index: 15;
+  background: transparent;
+  transition: background 140ms ease;
+  user-select: none;
+  touch-action: none;
+}
+.pane-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 1px;
+  background: transparent;
+  transition: background 140ms ease, width 140ms ease, left 140ms ease;
+}
+.pane-resizer:hover::after,
+.pane-resizer.is-dragging::after {
+  left: 1px;
+  width: 2px;
+  background: rgba(56, 189, 248, 0.65);
+}
+.sidebar-left.hidden + .pane-resizer {
+  display: none;
+}
+.pane-resizer:has(+ .sidebar-right.hidden) {
+  display: none;
+}
+body.is-resizing-panes,
+body.is-resizing-panes * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+@media (max-width: 900px) {
+  .pane-resizer {
+    display: none !important;
+  }
 }
 
 

@@ -235,6 +235,7 @@
           </div>
         </div>
       </aside>
+      <div id="resizerLeft" class="pane-resizer" data-resize="left" role="separator" aria-orientation="vertical" title="Sol panel genişliğini ayarla"></div>
 
       <!-- MAIN CONTENT STAGE (6 CUSTOM SCREENS) -->
       <main class="main-stage">
@@ -507,8 +508,12 @@
                     <button id="btnStartPlan" class="btn btn-sm btn-primary team-only-ctrl">
                       <span>▶</span> <span data-i18n="composer.start">Başlat</span>
                     </button>
-                    <button id="btnPauseDirectChat" class="btn btn-sm btn-amber hidden" data-i18n="composer.pause">Duraklat</button>
-                    <button id="btnStopDirectChat" class="btn btn-sm btn-danger hidden" data-i18n="composer.stop_close">Bitir</button>
+                    <span id="composerRunStatus" class="composer-run-pill hidden" aria-live="polite">
+                      <span class="composer-spinner" aria-hidden="true"></span>
+                      <span id="composerRunLabel">Çalışıyor…</span>
+                    </span>
+                    <button id="btnPauseDirectChat" class="btn btn-sm btn-amber hidden" title="Geçici duraklat (kaldığı yerden devam edilebilir)" data-i18n="composer.pause">⏸ Duraklat</button>
+                    <button id="btnStopDirectChat" class="btn btn-sm btn-danger hidden" title="Görevi tamamen bitir ve kapat" data-i18n="composer.stop_close">⏹ Bitir</button>
                     <button id="btnSendAgent" class="btn btn-sm btn-emerald agent-only-ctrl hidden">
                       <span data-i18n="composer.run_agent">Çalıştır</span> ↵
                     </button>
@@ -926,6 +931,7 @@
         <!-- TOAST NOTIFICATIONS (strictly anchored inside main stage so sidebars are never overlapped) -->
         <div id="toastHost" class="toast-host" aria-live="polite"></div>
       </main>
+      <div id="resizerRight" class="pane-resizer" data-resize="right" role="separator" aria-orientation="vertical" title="Danışman paneli genişliğini ayarla"></div>
 
       <!-- COLLAPSIBLE RIGHT OBSERVER (DANIŞMAN) PANEL (Open by default on desktop) -->
       <aside id="observerPane" class="sidebar-right">
@@ -963,9 +969,11 @@
           </div>
         </div>
 
-        <div class="obs-composer">
+        <div class="obs-composer" style="position:relative;">
+          <div id="observerSuggestPopover" class="composer-suggest-pop obs-suggest-pop hidden" role="listbox" aria-label="Danışman Komutları"></div>
           <textarea id="observerInput" class="obs-textarea" rows="2" spellcheck="false" autocomplete="off" data-ms-editor="false" placeholder="Danışmana sor…" data-i18n-placeholder="obs.ph"></textarea>
           <button id="btnObserverSend" class="obs-send-btn" title="Gönder">↑</button>
+          <button type="button" id="btnObserverStop" class="obs-send-btn obs-stop-btn hidden" title="Danışman yanıtını durdur">■</button>
         </div>
       </aside>
     </div>

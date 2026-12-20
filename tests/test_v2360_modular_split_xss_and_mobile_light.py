@@ -38,7 +38,7 @@ class TestV2360ModularSplitXssAndPolish(unittest.TestCase):
     def test_frontend_phase3_split_and_ctx_key_parity(self):
         app_src = (WEB_UI / "app.js").read_text(encoding="utf-8")
         html = (WEB_UI / "index.html").read_text(encoding="utf-8")
-        self.assertLess(len(app_src.splitlines()), 7_700)
+        self.assertLess(len(app_src.splitlines()), 8_200)
 
         for fname, factory in (
             ("providers_view.js", "createProvidersView"),

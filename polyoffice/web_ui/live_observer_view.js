@@ -535,6 +535,12 @@
 
     function renderObserverMessages() {
       const box = $('observerMessages');
+      const obsBusy = Boolean(state.observerStreamingId);
+      if ($('btnObserverSend')) $('btnObserverSend').classList.toggle('hidden', obsBusy);
+      if ($('btnObserverStop')) {
+        $('btnObserverStop').classList.toggle('hidden', !obsBusy);
+        $('btnObserverStop').onclick = cancelActiveObserver;
+      }
       if (!state.observerMessages.length && !state.observerStreamingId) {
         box.innerHTML = `
           <div class="obs-welcome">
