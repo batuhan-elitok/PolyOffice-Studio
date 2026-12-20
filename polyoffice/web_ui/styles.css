@@ -9229,9 +9229,10 @@ html[data-theme="light"] .tlm-bar-val.tone-danger { color: #be123c; }
 /* Composer Inline Ghost Next-Prompt Overlay (Grayed, Tab to accept, disappears on typing) */
 .composer-textarea-wrap {
   position: relative;
-  flex: 1;
+  flex: 1 1 auto;
+  width: 100%;
   min-width: 0;
-  display: flex;
+  display: block;
 }
 .composer-textarea-wrap .composer-textarea {
   width: 100%;
@@ -9247,10 +9248,11 @@ html[data-theme="light"] .tlm-bar-val.tone-danger { color: #be123c; }
   inset: 0;
   z-index: 1;
   pointer-events: none;
-  padding: 6px 4px;
+  padding: 8px 10px;
   font-family: inherit;
   font-size: 13.5px;
-  line-height: 1.5;
+  line-height: 1.55;
+  text-align: left;
   color: var(--text-muted);
   opacity: 0.56;
   overflow: hidden;
