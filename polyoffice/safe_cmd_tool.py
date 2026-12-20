@@ -18,6 +18,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import sys
 import tempfile
 import threading
 import time
@@ -819,6 +820,73 @@ _CATASTROPHIC_DEV_CMD_PATTERNS = (
 )
 
 
+def _try_direct_windows_dev_argv(raw_str: str) -> list[str] | None:
+    """Bypass slow PowerShell 5.1 startup & quote-mangling for direct python/node/git commands.
+
+    On Windows, passing `python -c "..."` or `python -c '...'` through `powershell.exe -Command`
+    adds ~900ms startup latency AND strips inner quotes / expands `$vars`, breaking multi-line
+    inline Python snippets. Running direct executables with `shell=False` is ~10x faster and
+    100% faithful to the model's exact code string.
+    """
+    s = raw_str.strip()
+    if not s:
+        return None
+
+    # 1. Direct `python [-B] [-u] -c "..."` or `'...'` (single- or multi-line)
+    m_pyc = re.match(
+        r"^(?:python3?(?:\.exe)?|py(?:\.exe)?(?:\s+-3(?:\.\d+)?)?)"
+        r"((?:\s+(?:-B|-u|-I|-s|-S|-O))*)\s+-c\s+(?P<q>['\"])(?P<body>[\s\S]*)(?P=q)\s*$",
+        s,
+        re.I,
+    )
+    if m_pyc:
+        quote = m_pyc.group("q")
+        body = m_pyc.group("body")
+        # Ensure there is no unescaped closing quote followed by shell chaining (e.g. `python -c "x" && echo y`)
+        has_unescaped_inner_same_q = False
+        if quote == '"':
+            i = 0
+            while i < len(body):
+                ch = body[i]
+                if ch == "\\" and i + 1 < len(body):
+                    i += 2
+                    continue
+                if ch == '"':
+                    has_unescaped_inner_same_q = True
+                    break
+                i += 1
+            if not has_unescaped_inner_same_q:
+                code = body.replace('\\"', '"').replace("\\\\", "\\")
+                flags = [f for f in m_pyc.group(1).split() if f]
+                if "-B" not in flags:
+                    flags.insert(0, "-B")
+                return [sys.executable, *flags, "-c", code]
+        else:
+            if "'" not in body:
+                flags = [f for f in m_pyc.group(1).split() if f]
+                if "-B" not in flags:
+                    flags.insert(0, "-B")
+                return [sys.executable, *flags, "-c", body]
+
+    # 2. Direct single-line `python -m ...`, `pytest ...`, `node ...`, `git ...` with zero shell metachars
+    if "\n" not in s and not re.search(r"[|&;><`$]", s):
+        try:
+            toks = shlex.split(s, posix=False)
+        except ValueError:
+            return None
+        if not toks:
+            return None
+        toks = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ('"', "'") else t for t in toks]
+        exe_low = _norm_exe_name(toks[0])
+        if exe_low in ("python", "python3", "py"):
+            return [sys.executable, *toks[1:]]
+        if exe_low in ("node", "git", "pytest", "ruff", "mypy", "flake8"):
+            resolved = shutil.which(toks[0]) or shutil.which(f"{exe_low}.exe")
+            if resolved:
+                return [resolved, *toks[1:]]
+    return None
+
+
 def validate_developer_command(command: str | list[str]) -> list[str]:
     """Validate a desktop Full Dev Mode command (blocks catastrophic OS/vault destruction)."""
     if isinstance(command, list):
@@ -841,6 +909,9 @@ def validate_developer_command(command: str | list[str]) -> list[str]:
             raise PermissionError("Güvenlik engeli: Yıkıcı işletim sistemi veya kasa komutu Tam Yetki modunda bile engellidir.")
 
     if os.name == "nt":
+        direct = _try_direct_windows_dev_argv(raw_str)
+        if direct is not None:
+            return direct
         ps_exe = shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
         return [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", raw_str]
     sh_exe = shutil.which("bash") or "/bin/sh"

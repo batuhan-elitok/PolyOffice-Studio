@@ -2340,7 +2340,7 @@ class StudioBackend(StudioObserverMixin):
             allow_paid_api=bool(paid_accounts and allow_paid_api),
             allow_native_cli_tools=False,
             max_calls=max(10, min(160, int(max_calls or 40))),
-            expires_at=time.time() + 1800,
+            expires_at=time.time() + 7200,
             confirmed_by_user=True,
         )
 
@@ -3773,8 +3773,8 @@ class StudioBackend(StudioObserverMixin):
             allowed_accounts=frozenset({acc.id}),
             allow_paid_api=bool(acc.is_paid_api and allow_paid),
             allow_native_cli_tools=False,
-            max_calls=max_steps + 2,
-            expires_at=time.time() + 900,
+            max_calls=max_steps + 4,
+            expires_at=time.time() + 7200,
             confirmed_by_user=True,
         )
         language = str(body.get("language") or "tr").strip().lower()
@@ -4201,8 +4201,8 @@ class StudioBackend(StudioObserverMixin):
                 allowed_accounts=frozenset({acc.id}),
                 allow_paid_api=bool(acc.is_paid_api and allow_paid),
                 allow_native_cli_tools=False,
-                max_calls=step_allowance + 2,
-                expires_at=time.time() + 900,
+                max_calls=step_allowance + 4,
+                expires_at=time.time() + 7200,
                 confirmed_by_user=True,
             )
             run_id = "agent-" + str(uuid4())[:8]

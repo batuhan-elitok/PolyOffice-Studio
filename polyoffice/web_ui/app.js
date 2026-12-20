@@ -82,7 +82,10 @@
     activeObserverThreadId: '',
     observerMessagesByThread: {},
     observerStreams: {},
+    observerPendingAttachments: [],
     observerMessages: [],
+    composerRunStartedAt: 0,
+    composerRunTimer: null,
     observerStreamingId: null,
     observerStreamingText: '',
     observerStartedAt: 0,
@@ -3449,18 +3452,34 @@
     if ($('btnPlanAI')) $('btnPlanAI').classList.toggle('hidden', isBusy || !isTeam);
     if ($('btnStartPlan')) $('btnStartPlan').classList.toggle('hidden', isBusy || !isTeam);
 
-    if ($('composerRunStatus')) {
-      $('composerRunStatus').classList.toggle('hidden', !isBusy);
-    }
-    if ($('composerRunLabel') && isBusy) {
-      const lbl = hasTeam
-        ? (isEn ? 'Team running…' : 'Ekip çalışıyor…')
-        : hasPlan
-          ? (isEn ? 'Planning…' : 'Planlanıyor…')
-          : hasAgent
-            ? (isEn ? 'Agent running…' : 'Agent çalışıyor…')
-            : (isEn ? 'Answering…' : 'Yanıtlanıyor…');
-      $('composerRunLabel').textContent = lbl;
+    if ($('composerRunStatus')) $('composerRunStatus').classList.toggle('hidden', !isBusy);
+    const fmtRunSec = (ms) => {
+      const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+      return s < 60 ? `${s}s` : (isEn ? `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s` : `${Math.floor(s / 60)}dk ${String(s % 60).padStart(2, '0')}s`);
+    };
+    const paintRunLabel = () => {
+      const c = state.activeChatId;
+      const bChat = Boolean(c && state.directChatStreaming[c]);
+      const bAgent = Boolean(c && state.agentStreaming[c]);
+      const bPlan = Boolean(state.activePlanId || (state.activePlanning && state.activePlanning.status === 'running'));
+      const bTeam = Boolean(activeRunningTeamJobId());
+      if (!(bChat || bAgent || bPlan || bTeam)) {
+        if (state.composerRunTimer) { clearInterval(state.composerRunTimer); state.composerRunTimer = null; }
+        state.composerRunStartedAt = 0;
+        return;
+      }
+      const lbl = bTeam ? (isEn ? 'Team running…' : 'Ekip çalışıyor…') : bPlan ? (isEn ? 'Planning…' : 'Planlanıyor…') : bAgent ? (isEn ? 'Agent running…' : 'Agent çalışıyor…') : (isEn ? 'Answering…' : 'Yanıtlanıyor…');
+      if ($('composerRunLabel')) $('composerRunLabel').textContent = `${lbl} · ${fmtRunSec(state.composerRunStartedAt || Date.now())}`;
+    };
+    if (isBusy) {
+      if (!state.composerRunStartedAt) {
+        state.composerRunStartedAt = Number((hasAgent && state.agentStreaming[cid]?.startedAt) || (hasChat && state.directChatStreaming[cid]?.startedAt) || (hasPlan && state.activePlanning?.startedAt) || Date.now()) || Date.now();
+      }
+      paintRunLabel();
+      if (!state.composerRunTimer) state.composerRunTimer = setInterval(paintRunLabel, 1000);
+    } else {
+      state.composerRunStartedAt = 0;
+      if (state.composerRunTimer) { clearInterval(state.composerRunTimer); state.composerRunTimer = null; }
     }
     // Always show BOTH side-by-side buttons when busy: Pause/Suspend + Complete Stop/Close
     if ($('btnPauseDirectChat')) {
@@ -7072,6 +7091,27 @@
         if (e.target.files?.length) handleAttachFiles(e.target.files);
         e.target.value = '';
       };
+    }
+    const mainChatStage = $('view-planner');
+    if (mainChatStage) {
+      mainChatStage.addEventListener('dragover', (e) => {
+        if (e.target.closest('#observerPane')) return;
+        if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
+          e.preventDefault();
+          mainChatStage.classList.add('chat-drop-active');
+        }
+      });
+      mainChatStage.addEventListener('dragleave', (e) => {
+        if (!mainChatStage.contains(e.relatedTarget)) mainChatStage.classList.remove('chat-drop-active');
+      });
+      mainChatStage.addEventListener('drop', (e) => {
+        mainChatStage.classList.remove('chat-drop-active');
+        if (e.target.closest('#observerPane')) return;
+        if (e.dataTransfer?.files?.length) {
+          e.preventDefault();
+          handleAttachFiles(e.dataTransfer.files);
+        }
+      });
     }
     const compDock = document.querySelector('.chat-composer-dock');
     if (compDock) {

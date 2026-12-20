@@ -1506,9 +1506,17 @@ class MemoryStore:
                 ).fetchone()
                 if row:
                     return self._serialize_observer_thread(conn, row)
-        return self.create_observer_thread(
+        adv = self.ensure_observer_advisor(
             proj,
             advisor_id=aid or None,
+            model_choice=model_choice,
+            include_files=include_files,
+        )
+        if adv.get("threads"):
+            return adv["threads"][0]
+        return self.create_observer_thread(
+            proj,
+            advisor_id=adv["id"],
             title="Sohbet 1",
             model_choice=model_choice,
             include_files=include_files,

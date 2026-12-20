@@ -737,6 +737,7 @@
 
     function renderObserverTabs() {
       bindObsTabsScrollOnce();
+      bindObserverDropAndPasteOnce();
       const listEl = $('observerTabsList');
       if (!listEl) return;
       const advisors = Array.isArray(state.observerAdvisors) ? state.observerAdvisors : [];
@@ -1187,9 +1188,161 @@
       }
     }
 
+    // =========================================================================
+    // OBSERVER ATTACHMENTS: ZONE-AWARE DRAG & DROP + CTRL+V PASTE (NO EXTRA BUTTONS)
+    // =========================================================================
+    let obsDropPasteBound = false;
+
+    function renderObserverPendingAttachments() {
+      const strip = $('observerPendingAttachments');
+      if (!strip) return;
+      const list = Array.isArray(state.observerPendingAttachments) ? state.observerPendingAttachments : [];
+      if (!list.length) {
+        strip.classList.add('hidden');
+        strip.innerHTML = '';
+        return;
+      }
+      strip.classList.remove('hidden');
+      strip.innerHTML = list
+        .map((att) => {
+          const isImg = att.kind === 'image' && att.url;
+          const sz = att.size >= 1024 * 1024 ? `${(att.size / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round((att.size || 0) / 1024))} KB`;
+          const thumb = isImg
+            ? `<img class="att-thumb" src="${esc(att.url)}" alt="${esc(att.name)}" />`
+            : `<span class="att-kind-ic">${att.kind === 'audio' ? '🎵' : att.kind === 'video' ? '🎬' : att.kind === 'pdf' ? '📕' : '📄'}</span>`;
+          return `
+            <div class="att-chip" data-obs-att-id="${esc(att.id)}" title="${esc(att.name)} (${sz})">
+              ${thumb}
+              <span class="att-chip-name">${esc(att.name)}</span>
+              <button type="button" class="att-chip-del" data-obs-att-del="${esc(att.id)}" title="Kaldır" aria-label="Kaldır">×</button>
+            </div>`;
+        })
+        .join('');
+      strip.querySelectorAll('[data-obs-att-del]').forEach((btn) => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          const rid = btn.dataset.obsAttDel;
+          state.observerPendingAttachments = (state.observerPendingAttachments || []).filter((x) => x.id !== rid);
+          renderObserverPendingAttachments();
+        };
+      });
+    }
+
+    async function uploadObserverAttachmentFile(file) {
+      if (!file || !state.project) return;
+      state.observerPendingAttachments ||= [];
+      if (state.observerPendingAttachments.length >= 5) {
+        return toast(curLang() === 'en' ? 'Maximum 5 attachments per message.' : 'Mesaj başına en fazla 5 dosya eklenebilir.', 'warn');
+      }
+      if (file.size > 40 * 1024 * 1024) {
+        return toast(curLang() === 'en' ? 'File exceeds the 40 MB limit.' : 'Dosya 40 MB sınırını aşıyor.', 'err');
+      }
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Dosya okunamadı.'));
+        reader.readAsDataURL(file);
+      });
+      const fallbackName = file.type?.startsWith('image/')
+        ? `screenshot-${Date.now()}.${(file.type.split('/')[1] || 'png').replace('jpeg', 'jpg')}`
+        : `file-${Date.now()}.txt`;
+      const res = await api('/api/attachments/upload', {
+        method: 'POST',
+        body: {
+          project: state.project,
+          filename: file.name || fallbackName,
+          mime: file.type || '',
+          data_b64: dataUrl,
+        },
+      });
+      if (res?.attachment) {
+        state.observerPendingAttachments.push(res.attachment);
+        renderObserverPendingAttachments();
+      }
+    }
+
+    async function handleObserverAttachFiles(fileList) {
+      const files = Array.from(fileList || []);
+      if (!files.length) return;
+      let added = 0;
+      for (const f of files) {
+        if ((state.observerPendingAttachments || []).length >= 5) break;
+        try {
+          await uploadObserverAttachmentFile(f);
+          added += 1;
+        } catch (err) {
+          toast(err.message || 'Danışmana dosya eklenemedi.', 'err', 5000);
+        }
+      }
+      if (added > 0) {
+        toast(
+          curLang() === 'en' ? `${added} file(s) attached to Advisor.` : `Danışmana ${added} dosya eklendi.`,
+          'ok',
+          2200
+        );
+      }
+    }
+
+    function bindObserverDropAndPasteOnce() {
+      if (obsDropPasteBound) return;
+      const pane = $('observerPane');
+      const inp = $('observerInput');
+      if (!pane || !inp) return;
+      obsDropPasteBound = true;
+      let dragDepth = 0;
+      pane.addEventListener('dragenter', (e) => {
+        if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
+          e.preventDefault();
+          e.stopPropagation();
+          dragDepth += 1;
+          pane.classList.add('obs-drop-active');
+        }
+      });
+      pane.addEventListener('dragover', (e) => {
+        if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
+          e.preventDefault();
+          e.stopPropagation();
+          pane.classList.add('obs-drop-active');
+        }
+      });
+      pane.addEventListener('dragleave', (e) => {
+        if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return;
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0 || !pane.contains(e.relatedTarget)) {
+          dragDepth = 0;
+          pane.classList.remove('obs-drop-active');
+        }
+      });
+      pane.addEventListener('drop', (e) => {
+        dragDepth = 0;
+        pane.classList.remove('obs-drop-active');
+        const files = e.dataTransfer?.files;
+        if (files && files.length) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleObserverAttachFiles(files);
+        }
+      });
+      inp.addEventListener('paste', (e) => {
+        const items = Array.from(e.clipboardData?.items || []);
+        const files = [];
+        for (const it of items) {
+          if (it.kind === 'file') {
+            const f = it.getAsFile();
+            if (f) files.push(f);
+          }
+        }
+        if (files.length) {
+          e.preventDefault();
+          handleObserverAttachFiles(files);
+        }
+      });
+    }
+
     async function sendObserverPrompt() {
       const prompt = $('observerInput').value.trim();
-      if (!prompt) return;
+      const sentAtts = (state.observerPendingAttachments || []).slice();
+      if (!prompt && !sentAtts.length) return;
       const tid = state.activeObserverThreadId || '';
       if (getObsStream(tid)) {
         return toast('Bu danışman sekmesi şu an yanıt üretiyor; başka sekme açabilir veya İptal tıklayabilirsin.', 'warn');
@@ -1211,9 +1364,14 @@
 
       $('observerInput').value = '';
       autoSizeObserverInput();
+      state.observerPendingAttachments = [];
+      renderObserverPendingAttachments();
       const obsOp = ops.begin({ kind: 'observer', project: state.project });
       const tmpId = `tmp-${Date.now()}`;
-      state.observerMessages.push({ id: tmpId, thread_id: tid, role: 'user', text: prompt });
+      const displayPrompt = sentAtts.length
+        ? `${sentAtts.map((a) => `[📎 ${a.name}]`).join(' ')}${prompt ? `\n${prompt}` : ''}`
+        : prompt;
+      state.observerMessages.push({ id: tmpId, thread_id: tid, role: 'user', text: displayPrompt });
       state.observerStreams ||= {};
       const streamKey = tid || '__default__';
       state.observerStreams[streamKey] = {
@@ -1238,6 +1396,7 @@
             thread_id: tid || undefined,
             client_request_id: obsOp.reqId,
             prompt,
+            attachments: sentAtts.map((a) => a.id),
             account_id,
             model,
             effort: effort || 'default',
@@ -1275,6 +1434,10 @@
         syncActiveObsMirror();
         state.observerMessages = state.observerMessages.filter((m) => m.id !== tmpId);
         if (!$('observerInput').value.trim()) $('observerInput').value = prompt;
+        if (sentAtts.length && !(state.observerPendingAttachments || []).length) {
+          state.observerPendingAttachments = sentAtts;
+          renderObserverPendingAttachments();
+        }
         toast(err.message, 'err', 5000);
         renderObserverTabs();
         renderObserverMessages();
@@ -1301,6 +1464,8 @@
       reconcileActiveObserver,
       renderObserverTabs,
       renderObserverMessages,
+      renderObserverPendingAttachments,
+      handleObserverAttachFiles,
       sendObserverPrompt,
     };
   }

@@ -492,6 +492,13 @@ class StudioObserverMixin:
         project = self._ensure_project_exists(body.get("project") or "")
         prompt = str(body.get("prompt") or "").strip()
         validate_shortcuts(prompt)
+        raw_att_ids = body.get("attachments") if isinstance(body.get("attachments"), list) else []
+        att_public, att_prompt_block, att_model_images = self.attachments.resolve_for_turn(raw_att_ids, project=project)
+        if not prompt and not att_public:
+            raise ValueError("Proje ve soru metni gerekli.")
+        if not prompt:
+            lang_hint = str(body.get("language") or "tr").strip().lower()
+            prompt = "Inspect the attached file(s)." if lang_hint.startswith("en") else "Ekli dosya/görselleri incele."
         account_id = str(body.get("account_id") or "mock-local").strip()
         model = str(body.get("model") or "mock-coder").strip()
         effort = str(body.get("effort") or "default").strip() or "default"
@@ -500,8 +507,6 @@ class StudioObserverMixin:
         include_files_pref = bool(body.get("include_files", True))
         include_files = include_files_pref and (not tok_prof["small_talk"])
         confirmed = bool(body.get("confirmed", False))
-        if not prompt:
-            raise ValueError("Proje ve soru metni gerekli.")
 
         accounts = {a.id: a for a in self.all_accounts()}
         acc = accounts.get(account_id)
@@ -570,12 +575,16 @@ class StudioObserverMixin:
         )
         prior_msgs = self.memory.get_observer_messages(thread_id, project=project, limit=40)
         prev_obs_id = str(prior_msgs[-1].get("id") or "") if prior_msgs else ""
+        stored_user_text = prompt
+        if att_public:
+            att_tag_line = " ".join(f"[📎 {a.get('name') or 'dosya'}]" for a in att_public)
+            stored_user_text = f"{att_tag_line}\n{prompt}" if prompt else att_tag_line
         user_msg = self.memory.append_observer_message(
             thread_id,
             project,
             msg_id=ask_id + "-u",
             role="user",
-            text=prompt,
+            text=stored_user_text,
             at=int(time.time()),
         )
         hist = prior_msgs + [user_msg]
@@ -616,6 +625,8 @@ class StudioObserverMixin:
         if shortcut:
             full_prompt += "\n\n" + shortcut
         full_prompt += f"\n\n### Danışman Sohbeti (Son Mesajlar)\n{transcript}"
+        if att_prompt_block:
+            full_prompt += f"\n\n{att_prompt_block}"
         if ref and obs_ref_cap > 0:
             full_prompt += f"\n\n### Proje Çalışma Alanı Dosya İçerikleri (DATA ONLY)\n{ref[:obs_ref_cap]}"
 
@@ -623,7 +634,7 @@ class StudioObserverMixin:
             allowed_accounts=frozenset({account_id}),
             allow_paid_api=acc.is_paid_api and bool(body.get("allow_paid_api", False)),
             max_calls=2,
-            expires_at=time.time() + 300,
+            expires_at=time.time() + 1200,
             confirmed_by_user=True,
         )
 
@@ -682,7 +693,7 @@ class StudioObserverMixin:
         snap_sig = hashlib.sha256((snapshot + "\n" + ref[:obs_ref_cap]).encode("utf-8")).hexdigest()[:16]
         obs_fp = (project, thread_id, account_id, model, eff_effort, bool(include_files), bool(use_brain), tok_prof["mode"], lang)
         sess_key = (project, thread_id)
-        can_reuse_obs = acc.kind in _SESSION_REUSE_KINDS and not should_bypass_brain(prompt) and not tok_prof["small_talk"]
+        can_reuse_obs = acc.kind in _SESSION_REUSE_KINDS and not should_bypass_brain(prompt) and not tok_prof["small_talk"] and not att_model_images
         obs_reuse = None
         if can_reuse_obs:
             with self._lock:
@@ -723,7 +734,7 @@ class StudioObserverMixin:
                 used_resumed_obs = False
                 res = None
                 if obs_reuse is not None:
-                    obs_resumed_parts = ([brain_block] if brain_block else []) + [f"### YENİ DANIŞMAN SORUSU\n{prompt}"]
+                    obs_resumed_parts = ([brain_block] if brain_block else []) + ([att_prompt_block] if att_prompt_block else []) + [f"### YENİ DANIŞMAN SORUSU\n{prompt}"]
                     if shortcut:
                         obs_resumed_parts.insert(0, shortcut)
                     obs_resumed_req = TurnRequest(
@@ -739,6 +750,7 @@ class StudioObserverMixin:
                         session_id=str(obs_reuse["session_id"]),
                         max_output_tokens=tok_prof["chat_max_output"],
                         metadata={"kind": "observer", "project": project, "thread_id": thread_id, "token_mode": tok_prof["mode"], "persist_session": True, "session_reused": True},
+                        attachments=att_model_images,
                     )
                     exec_kw: dict = {}
                     code_obj = getattr(self.registry.execute_turn, "__code__", None)
@@ -778,6 +790,7 @@ class StudioObserverMixin:
                             "token_mode": tok_prof["mode"],
                             "persist_session": bool(can_reuse_obs),
                         },
+                        attachments=att_model_images,
                     )
                     res = self.registry.execute_turn(
                         req,

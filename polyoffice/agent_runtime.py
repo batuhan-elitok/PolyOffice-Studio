@@ -853,7 +853,8 @@ class AgentToolRegistry:
                 + "Engineering & Evidence Rules:\n"
                 f"- BATCH independent read/search/web calls (up to {MAX_TOOLS_PER_TURN} `<<<TOOL_CALL>>>` blocks in one turn) instead of burning one turn per item!\n"
                 + ("- For web research: start with 1–2 `web_search` calls, then `web_fetch` ONLY the 3–6 most relevant verified URLs in parallel (do NOT crawl 15–30 speculative URLs; report unreachable/timed-out sites concisely).\n" if allow_web else "")
-                + "- Prefer `ws_list`/`ws_search`/`ws_read` and `fs_list`/`fs_search`/`fs_read` for inspection; use `cmd_run` for tests, builds, or syntax checks.\n"
+                + "- Prefer `ws_list`/`ws_search`/`ws_read` and `fs_list`/`fs_search`/`fs_read` for inspection; use `cmd_run` for targeted tests, builds, or syntax checks.\n"
+                "- SPEED RULE: NEVER run full `unittest discover` across 100+ test files in one `cmd_run` (it will time out). Run ONLY 2–6 targeted test files (`python -B -m unittest tests/test_a.py tests/test_b.py`) with `timeout: 30–45`, and never launch >2 heavy `cmd_run` calls in parallel.\n"
                 "- NEVER report a bug or security issue (`shell=True`, `0.0.0.0`, XSS, SQLi) from a raw keyword count alone; read exact surrounding lines first.\n"
                 "- After editing code, run `cmd_run` (if enabled) to verify changes actually pass. Always read existing files before editing.\n"
                 "- When finished, reply WITHOUT `<<<TOOL_CALL>>>` in crisp, verified English Markdown citing exact `file:line` evidence."
@@ -950,6 +951,7 @@ class AgentToolRegistry:
             f"- Bağımsız okuma/arama/web çağrılarını tek seferde TOPLU gönder (en fazla {MAX_TOOLS_PER_TURN} `<<<TOOL_CALL>>>` bloğu).\n"
             + ("- Web araştırmasında önce 1–2 `web_search` çağrısıyla güncel sonuç ve gerçek URL'leri bul; ardından YALNIZCA en ilgili 3–6 sayfayı paralel `web_fetch` ile oku (15–30 tahminî site gezme; açılmayan/zaman aşımına uğrayan siteleri kısa erişim notuyla geç).\n" if allow_web else "")
             + "- Kod incelemede `ws_list`/`ws_search`/`ws_read` (veya `fs_*`) kullan; test/derleme/sözdizimi için `cmd_run` çalıştır.\n"
+            "- HIZ KURALI: 100+ dosyalık tüm test paketini tek `cmd_run` içinde `unittest discover` ile çalıştırma (zaman aşımına uğrar). Yalnızca ilgili 2–6 hedef test dosyasını (`python -B -m unittest tests/test_a.py tests/test_b.py`) `timeout: 30–45` ile çalıştır; tek turda 2'den fazla ağır `cmd_run` paralel başlatma.\n"
             "- Ham anahtar kelime sayısıyla (`shell=True`, `0.0.0.0`, XSS, SQL enjeksiyonu) hata raporlama; önce ilgili satırları okuyup doğrula.\n"
             "- Kod düzenledikten sonra izinliyse `cmd_run` ile test et. Mevcut dosyayı düzenlemeden önce mutlaka oku.\n"
             "- Görev tamamlandığında `<<<TOOL_CALL>>>` OLMADAN, `dosya:satır` kanıtlarıyla net Türkçe Markdown yanıt ver."
@@ -1305,12 +1307,19 @@ class AgentToolRegistry:
                 )
                 use_dev_unisolated = bool(full_access and not read_only_tools and not no_net_tools)
                 if use_dev_unisolated:
+                    req_t = int(a.get("timeout") or 45)
+                    eff_dev_t = max(5, min(75, req_t))
                     res = run_developer_command(
                         cmd_raw,
                         cwd=cwd_dir,
-                        timeout=int(a.get("timeout") or 60),
+                        timeout=eff_dev_t,
                         cancel_event=cancel_event,
                     )
+                    if res.get("timed_out"):
+                        res["hint"] = (
+                            "Komut süre aşımına uğradı. Tüm test paketini tek seferde (`unittest discover`) çalıştırma; "
+                            "yalnızca ilgili 2-5 test dosyasını seçip hedef odaklı çalıştır veya elindeki bulgularla sonuca geç."
+                        )
                 else:
                     try:
                         argv = validate_safe_command(cmd_raw)
