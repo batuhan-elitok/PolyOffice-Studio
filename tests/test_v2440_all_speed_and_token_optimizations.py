@@ -366,6 +366,59 @@ class TestV2440AllSixOptimizations(unittest.TestCase):
             finally:
                 orch.close()
 
+    def test_07_naber_exact_small_talk_brain_rule_and_agent_fast_path(self):
+        """Explicit tag-matched 2nd Brain rule ('naber') reaches Chat & Agent while skipping heavy tool catalog."""
+        with tempfile.TemporaryDirectory(prefix="po_v244_naber_") as td:
+            base = Path(td)
+            srv = StudioServer(base / "data", port=0, enabled=False, vault_dir=base / "vault")
+            srv.start(background_discovery=False)
+            try:
+                b = srv.backend
+                proj = b.bootstrap()["projects"][0]["name"]
+                b.brain.create_note(
+                    title="Naber 5 Saatlik Sayaç Kuralı",
+                    content="Kullanıcı sadece naber yazınca 5 saatlik sayaç başlasın ister; en kısa şekilde 'İyidir, sayaç başladı!' yaz.",
+                    scope="global",
+                    para="areas",
+                    tags=["naber", "quota-timer"],
+                )
+                b.brain.create_note(
+                    title="Alakasız Proje Notu",
+                    content="UNRELATED_BIG_BRAIN_NOTE " * 20,
+                    scope="global",
+                    para="projects",
+                    tags=["architecture"],
+                )
+                chat = b.memory.create_chat(proj, title="Naber Test")
+                seen: list[TurnRequest] = []
+
+                def cap_exec(req: TurnRequest, consent, **kw):
+                    seen.append(req)
+                    return TurnResult(
+                        text="İyidir, 5 saatlik sayaç başladı!",
+                        usage={"input_tokens": 20, "output_tokens": 8, "total_tokens": 28},
+                        session_id="",
+                        model=req.model,
+                        provider_kind=ProviderKind.MOCK,
+                    )
+
+                b.registry.execute_turn = cap_exec
+                b.run_agent_message(
+                    chat["id"],
+                    {"project": proj, "content": "naber", "account_id": "mock-local", "model": "mock-coder", "effort": "high"},
+                )
+                deadline = time.monotonic() + 5.0
+                while len(seen) < 1 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertEqual(len(seen), 1)
+                self.assertIn("sayaç", seen[0].instruction.lower())
+                self.assertNotIn("<<<TOOL_CALL>>>", seen[0].instruction)
+                self.assertNotIn("UNRELATED_BIG_BRAIN_NOTE", seen[0].instruction + seen[0].prompt)
+                self.assertEqual(seen[0].effort, "low")
+                self.assertLessEqual(seen[0].max_output_tokens, 192)
+            finally:
+                srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

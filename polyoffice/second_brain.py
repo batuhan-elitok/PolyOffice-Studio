@@ -2441,6 +2441,31 @@ class SecondBrain:
             n["excerpt"] = _truncate_utf8(active_body, 140)
         return notes
 
+    def match_exact_small_talk_rule(
+        self,
+        prompt: str,
+        *,
+        project: str | None = None,
+        max_bytes: int = 360,
+    ) -> str:
+        """Return a tiny user-defined 2nd Brain rule ONLY if an active note explicitly targets
+        this exact small-talk keyword via tag or slug (e.g. tag 'naber' -> 5h quota timer reply)."""
+        kw = re.sub(r"[\s!?.,;:]+", "", str(prompt or "").strip().lower())
+        if not kw or len(kw) > 24:
+            return ""
+        try:
+            notes = self.list_model_visible_notes(project=project, limit=40)
+        except Exception:
+            return ""
+        for n in notes:
+            tags_low = {str(tg).strip().lower() for tg in (n.get("tags") or [])}
+            slug_low = str(n.get("slug") or "").strip().lower()
+            if kw in tags_low or slug_low == kw or slug_low.startswith(kw + "-"):
+                body = " ".join(str(n.get("active_content") or n.get("content") or "").split())
+                if body:
+                    return f"Kullanıcı 2. Beyin Kuralı ({n.get('title') or kw}): {_truncate_utf8(body, max_bytes)}"
+        return ""
+
     def stats(self, *, project: str | None = None) -> dict:
         with self._lock:
             if project:

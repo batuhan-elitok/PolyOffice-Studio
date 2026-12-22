@@ -1888,10 +1888,11 @@ class UniversalAgentRunner:
         start_step: int | None = None,
         attachments: tuple[dict, ...] = (),
         synthesize_on_max_steps: bool = False,
+        small_talk_fast_path: bool = False,
     ) -> AgentRunResult:
         limit = max(1, min(HARD_MAX_STEPS, int(max_steps or DEFAULT_MAX_STEPS)))
         with ExitStack() as session_stack:
-            if account.kind in _SESSION_REUSE_KINDS and limit > 1 and hasattr(self.registry, "adapter_for"):
+            if not small_talk_fast_path and account.kind in _SESSION_REUSE_KINDS and limit > 1 and hasattr(self.registry, "adapter_for"):
                 try:
                     _ad = self.registry.adapter_for(account.kind)
                     if hasattr(_ad, "persistent_session"):
@@ -1935,6 +1936,7 @@ class UniversalAgentRunner:
                 start_step=start_step,
                 attachments=attachments,
                 synthesize_on_max_steps=synthesize_on_max_steps,
+                small_talk_fast_path=small_talk_fast_path,
             )
 
     def _run_impl(
@@ -1976,6 +1978,7 @@ class UniversalAgentRunner:
         start_step: int | None = None,
         attachments: tuple[dict, ...] = (),
         synthesize_on_max_steps: bool = False,
+        small_talk_fast_path: bool = False,
     ) -> AgentRunResult:
         rid = run_id or ("agent-" + str(uuid4())[:8])
         limit = max(1, min(HARD_MAX_STEPS, int(max_steps or DEFAULT_MAX_STEPS)))
@@ -1990,39 +1993,43 @@ class UniversalAgentRunner:
                 except Exception:
                     pass
 
-        if is_en:
-            lead_inst = (
-                "You are PolyOffice Studio's autonomous Universal Agent. "
-                "Analyze the task step-by-step, develop files directly inside the active project workspace (`ws_*`) "
-                + ("or allowlisted PC folders (`fs_*`) and use Second Brain (`brain_*`) as needed. " if use_brain else "or allowlisted PC folders (`fs_*`). ")
-                + "Verify every step and reply with clear English Markdown.\n\n"
-            )
+        if small_talk_fast_path:
+            base_st = "Reply in 1 short sentence without calling any tools." if is_en else "Araç çağırmadan tek çok kısa cümleyle Türkçe yanıt ver."
+            instruction = f"{base_st} {role_instruction.strip()}".strip() if role_instruction else base_st
         else:
-            lead_inst = (
-                "Sen PolyOffice Studio'nun otonom Evrensel Agent'ısın. "
-                "Verilen görevi adım adım analiz et, gerektiğinde aktif proje çalışma alanında (`ws_*`) doğrudan dosya "
-                + ("oluşturup düzenle, izinli harici PC klasörlerini (`fs_*`) veya 2. Beyin'i (`brain_*`) kullan ve " if use_brain else "oluşturup düzenle, izinli harici PC klasörlerini (`fs_*`) kullan ve ")
-                + "her işlemin sonucunu doğrulayarak net Türkçe Markdown yanıt ver.\n\n"
+            if is_en:
+                lead_inst = (
+                    "You are PolyOffice Studio's autonomous Universal Agent. "
+                    "Analyze the task step-by-step, develop files directly inside the active project workspace (`ws_*`) "
+                    + ("or allowlisted PC folders (`fs_*`) and use Second Brain (`brain_*`) as needed. " if use_brain else "or allowlisted PC folders (`fs_*`). ")
+                    + "Verify every step and reply with clear English Markdown.\n\n"
+                )
+            else:
+                lead_inst = (
+                    "Sen PolyOffice Studio'nun otonom Evrensel Agent'ısın. "
+                    "Verilen görevi adım adım analiz et, gerektiğinde aktif proje çalışma alanında (`ws_*`) doğrudan dosya "
+                    + ("oluşturup düzenle, izinli harici PC klasörlerini (`fs_*`) veya 2. Beyin'i (`brain_*`) kullan ve " if use_brain else "oluşturup düzenle, izinli harici PC klasörlerini (`fs_*`) kullan ve ")
+                    + "her işlemin sonucunu doğrulayarak net Türkçe Markdown yanıt ver.\n\n"
+                )
+            instruction = (
+                (f"{role_instruction.strip()}\n\n" if role_instruction and role_instruction.strip() else "")
+                + lead_inst
+                + self.tools.catalog_prompt(
+                    project=project,
+                    language=language,
+                    use_brain=use_brain,
+                    allow_brain_write=allow_brain_write,
+                    allow_web=allow_web,
+                    allow_cmd=allow_cmd,
+                    allowed_root_ids=allowed_root_ids,
+                    full_access=full_access,
+                    read_only_tools=read_only_tools,
+                )
+                + (f"\n\n{skills_notice}" if skills_notice else "")
+                + "\n\n"
+                + MEMORY_FENCE_NOTICE
+                + (f"\n{BRAIN_FENCE_NOTICE}" if use_brain else "")
             )
-        instruction = (
-            (f"{role_instruction.strip()}\n\n" if role_instruction and role_instruction.strip() else "")
-            + lead_inst
-            + self.tools.catalog_prompt(
-                project=project,
-                language=language,
-                use_brain=use_brain,
-                allow_brain_write=allow_brain_write,
-                allow_web=allow_web,
-                allow_cmd=allow_cmd,
-                allowed_root_ids=allowed_root_ids,
-                full_access=full_access,
-                read_only_tools=read_only_tools,
-            )
-            + (f"\n\n{skills_notice}" if skills_notice else "")
-            + "\n\n"
-            + MEMORY_FENCE_NOTICE
-            + (f"\n{BRAIN_FENCE_NOTICE}" if use_brain else "")
-        )
 
         scratchpad: list[str] = list(initial_scratchpad or [])
         steps_trace: list[dict] = list(initial_steps or [])
@@ -2222,7 +2229,7 @@ class UniversalAgentRunner:
                 return sf, _on_ev
 
             stream_filter, on_turn_ev = _make_turn_hooks()
-            out_cap = max(512, min(16384, int(max_output_tokens or 8192)))
+            out_cap = max(128 if small_talk_fast_path else 512, min(16384, int(max_output_tokens or 8192)))
             used_session_id = req_session_id or ""
             req = TurnRequest(
                 account_id=account.id,

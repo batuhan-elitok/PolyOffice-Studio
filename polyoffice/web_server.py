@@ -3241,7 +3241,9 @@ class StudioBackend(StudioObserverMixin):
             else ""
         )
         if tok_prof["small_talk"]:
-            instruction = "Reply naturally in 1–2 short sentences." if lang.startswith("en") else "1–2 kısa ve samimi cümleyle Türkçe yanıt ver."
+            st_rule = self.brain.match_exact_small_talk_rule(content, project=proj) if use_brain else ""
+            base_st = "Reply naturally in 1–2 short sentences." if lang.startswith("en") else "1–2 kısa ve samimi cümleyle Türkçe yanıt ver."
+            instruction = f"{base_st} {st_rule}".strip() if st_rule else base_st
         elif tok_prof["mode"] == "limit":
             instruction = (
                 ("Be maximally concise and token-frugal in English. Zero filler." if lang.startswith("en") else "En az tokenle, çok kısa, net ve gereksiz giriş olmadan Türkçe yanıt ver.")
@@ -3852,6 +3854,8 @@ class StudioBackend(StudioObserverMixin):
             else None
         )
 
+        ag_small_talk = bool(tok_prof["small_talk"] and not att_public and not mention_block)
+        ag_st_rule = self.brain.match_exact_small_talk_rule(content, project=proj) if (ag_small_talk and use_brain) else ""
         def worker():
             try:
                 res = self.agent_runner.run(
@@ -3861,9 +3865,10 @@ class StudioBackend(StudioObserverMixin):
                     project=proj,
                     user_prompt=content,
                     consent=consent,
-                    base_context=base_context,
-                    skills_notice=skills_notice,
-                    max_steps=max_steps,
+                    base_context="" if ag_small_talk else base_context,
+                    skills_notice="" if ag_small_talk else skills_notice,
+                    role_instruction=ag_st_rule,
+                    max_steps=1 if ag_small_talk else max_steps,
                     run_id=run_id,
                     on_event=on_agent_ev,
                     cancel_event=cancel_ev,
@@ -3879,10 +3884,11 @@ class StudioBackend(StudioObserverMixin):
                     network_mode=net_mode_ag,
                     policy_resolver=self._live_policy_snapshot,
                     approval_gate=approval_gate,
-                    max_output_tokens=tok_prof["agent_max_output"],
+                    max_output_tokens=192 if ag_small_talk else tok_prof["agent_max_output"],
                     start_step=1,
                     attachments=att_model_images,
-                    synthesize_on_max_steps=True,
+                    synthesize_on_max_steps=not ag_small_talk,
+                    small_talk_fast_path=ag_small_talk,
                 )
                 is_paused = res.stopped_reason == "paused"
                 clean_ag_text, ag_learned_items = extract_brain_learn_blocks(res.text)
