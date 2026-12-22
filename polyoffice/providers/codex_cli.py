@@ -265,7 +265,12 @@ class CodexAppServerSession:
             cancel_event=cancel_event,
         )
         self._send_rpc({"method": "initialized", "params": {}})
-        th_params: dict = {"cwd": self._cwd, "approvalPolicy": "never", "sandbox": "read-only"}
+        th_params: dict = {
+            "cwd": self._cwd,
+            "approvalPolicy": "never",
+            "sandbox": "read-only",
+            "ephemeral": True,
+        }
         if self._model and self._model != "default":
             th_params["model"] = self._model
         if developer_instructions:
@@ -291,7 +296,7 @@ class CodexAppServerSession:
             raise ProviderCancelledError("İşlem başlatılmadan iptal edildi.", reason="cancelled_before_start")
 
         with self._lock:
-            has_po_tools = "<<<TOOL_CALL>>>" in (request.instruction or "")
+            has_po_tools = ("<<<TOOL_CALL>>>" in (request.instruction or "")) or ("<<<TOOL_CALL>>>" in (request.prompt or ""))
             guard_prefix = (
                 ""
                 if (request.allow_native_tools or self.turn_count > 0)
@@ -456,6 +461,7 @@ class CodexAppServerSession:
                 diagnostics={
                     "engine": "codex_app_server_stream",
                     "persistent_session": True,
+                    "ephemeral": True,
                     "turn_index": self.turn_count,
                     "job_object_active": bool(self._job_protected),
                     "reported_model": self.reported_model,
@@ -521,6 +527,7 @@ class CodexCliAdapter:
         self._warm_lock = threading.Lock()
         self._warm_entries: dict[str, dict] = {}
         self._warm_reaper: threading.Timer | None = None
+        self._ephemeral_thread_ids: set[str] = set()
 
     def close_warm_sessions(self, pool_key: str | None = None, *, only_idle: bool = False) -> None:
         to_close = []
@@ -868,10 +875,37 @@ class CodexCliAdapter:
                 and act_sess.is_usable()
                 and (not request.session_id or not act_sess.thread_id or request.session_id == act_sess.thread_id)
             ):
-                return act_sess.send_turn(request, on_event=on_event, cancel_event=cancel_event)
+                res = act_sess.send_turn(request, on_event=on_event, cancel_event=cancel_event)
+                if res.session_id:
+                    with self._warm_lock:
+                        if len(self._ephemeral_thread_ids) > 256:
+                            self._ephemeral_thread_ids.clear()
+                        self._ephemeral_thread_ids.add(res.session_id)
+                return res
+
+        # If a previous warm CodexAppServerSession closed, never pass its in-memory ephemeral thread_id
+        # to disk-backed `codex exec resume` (which would fail with thread-not-found).
+        if request.session_id:
+            with self._warm_lock:
+                is_eph = request.session_id in self._ephemeral_thread_ids
+            if is_eph:
+                request = TurnRequest(
+                    account_id=request.account_id,
+                    model=request.model,
+                    effort=request.effort,
+                    instruction=request.instruction,
+                    prompt=request.prompt,
+                    workdir=request.workdir,
+                    session_id=None,
+                    allow_native_tools=request.allow_native_tools,
+                    timeout_seconds=request.timeout_seconds,
+                    max_output_tokens=request.max_output_tokens,
+                    attachments=request.attachments,
+                    metadata={k: v for k, v in (request.metadata or {}).items() if k != "persist_session"},
+                )
 
         cmd_prefix = self._command(profile)
-        has_po_tools = "<<<TOOL_CALL>>>" in (request.instruction or "")
+        has_po_tools = ("<<<TOOL_CALL>>>" in (request.instruction or "")) or ("<<<TOOL_CALL>>>" in (request.prompt or ""))
         guard_prefix = (
             ""
             if request.allow_native_tools

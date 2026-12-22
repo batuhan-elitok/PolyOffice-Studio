@@ -233,6 +233,110 @@ class TestV2450TraySilentCodexAndBgWork(unittest.TestCase):
         self.assertEqual(__version__, "2.45.0-dev.1")
         self.assertTrue(default_icon_path().is_file())
 
+    def test_codex_app_server_uses_ephemeral_threads_and_clean_tool_prompt(self):
+        from polyoffice.providers.base import TurnRequest
+        from polyoffice.providers.codex_cli import CodexAppServerSession
+        import sys
+
+        mock_rpc = r"""
+import json, sys
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    if meth == "initialize":
+        print(json.dumps({"id": mid, "result": {"serverInfo": {"name": "mock"}}}), flush=True)
+    elif meth == "thread/start":
+        params = msg.get("params") or {}
+        assert params.get("ephemeral") is True, f"thread/start must pass ephemeral=True, got {params}"
+        dev = str(params.get("developerInstructions") or "")
+        assert "Respond only with text/JSON" not in dev, f"Contradictory text/JSON guard in tool turn: {dev}"
+        assert "<<<TOOL_CALL>>>" in dev
+        print(json.dumps({"id": mid, "result": {"thread": {"id": "01999999-9999-7999-8999-999999999999", "ephemeral": True, "path": None}, "model": "gpt-6-luna"}}), flush=True)
+    elif meth == "turn/start":
+        print(json.dumps({"id": mid, "result": {"turn": {"id": "t-1"}}}), flush=True)
+        print(json.dumps({"method": "item/completed", "params": {"item": {"type": "agentMessage", "text": "EPHEMERAL_OK"}}}), flush=True)
+        print(json.dumps({"method": "turn/completed", "params": {"turn": {"id": "t-1", "status": "completed"}}}), flush=True)
+"""
+        acc = AccountProfile(id="cx-eph", kind=ProviderKind.CODEX_CLI, label="Codex", billing_mode=BillingMode.SUBSCRIPTION_CLI)
+
+        class _MockEphemeralSession(CodexAppServerSession):
+            def _ensure_started(self, *, allow_native_tools: bool = False, developer_instructions: str = "", cancel_event=None):
+                import subprocess as _sp
+                if self._started:
+                    return
+                self._cwd = str(Path.cwd())
+                self._proc = _sp.Popen([sys.executable, "-u", "-c", mock_rpc], stdin=_sp.PIPE, stdout=_sp.PIPE, stderr=_sp.PIPE, bufsize=0)
+                self._started = True
+
+                def _ro():
+                    for ln in iter(self._proc.stdout.readline, b""):
+                        self._lines.put(ln)
+                    self._lines.put(None)
+
+                self._t_out = threading.Thread(target=_ro, daemon=True)
+                self._t_out.start()
+                self._rpc_call("initialize", {"clientInfo": {"name": "test", "version": "1"}}, timeout=5.0)
+                self._send_rpc({"method": "initialized", "params": {}})
+                th_params = {"cwd": self._cwd, "approvalPolicy": "never", "sandbox": "read-only", "ephemeral": True}
+                if developer_instructions:
+                    th_params["developerInstructions"] = developer_instructions
+                res = self._rpc_call("thread/start", th_params, timeout=5.0)
+                self.thread_id = res["thread"]["id"]
+
+        sess = _MockEphemeralSession("codex.exe", profile=acc, model="gpt-6-luna")
+        try:
+            r = sess.send_turn(
+                TurnRequest(
+                    account_id="cx-eph",
+                    model="gpt-6-luna",
+                    effort="low",
+                    instruction="Use <<<TOOL_CALL>>> to inspect math_ops.py",
+                    prompt="Check math_ops.py",
+                )
+            )
+            self.assertEqual(r.text, "EPHEMERAL_OK")
+            self.assertTrue(r.diagnostics.get("ephemeral"))
+        finally:
+            sess.close()
+
+        # Verify real CodexAppServerSession source passes `"ephemeral": True`
+        src = (Path(__file__).resolve().parents[1] / "polyoffice" / "providers" / "codex_cli.py").read_text(encoding="utf-8")
+        self.assertIn('"ephemeral": True', src)
+
+        # Verify fallback codex exec strips expired ephemeral thread_id so it never fails on `resume`
+        seen_argv: list[list[str]] = []
+
+        def _fake_runner(argv, combined, **kw):
+            seen_argv.append(list(argv))
+            on_line = kw.get("on_line")
+            if on_line:
+                on_line(b'{"type":"item.completed","item":{"type":"agent_message","text":"FALLBACK_OK"}}\n')
+                on_line(b'{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}\n')
+            return 0, "", True
+
+        adapter = CodexCliAdapter(runner=_fake_runner)
+        adapter._command = lambda _p: ["codex.exe"]
+        adapter._ephemeral_thread_ids.add("01999999-9999-7999-8999-999999999999")
+        r2 = adapter.run_turn(
+            acc,
+            TurnRequest(
+                account_id="cx-eph",
+                model="gpt-6-luna",
+                effort="low",
+                instruction="sys",
+                prompt="hi",
+                session_id="01999999-9999-7999-8999-999999999999",
+                metadata={"persist_session": True},
+            ),
+        )
+        self.assertEqual(r2.text, "FALLBACK_OK")
+        self.assertIn("--ephemeral", seen_argv[0])
+        self.assertNotIn("resume", seen_argv[0])
+
 
 if __name__ == "__main__":
     unittest.main()
