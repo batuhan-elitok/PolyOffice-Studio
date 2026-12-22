@@ -1794,6 +1794,7 @@ class UniversalAgentRunner:
         failed_sig_counts: dict[tuple[str, str], int] = {}
         cmd_timeout_count = 0
         read_cache_sigs: set[tuple[str, str]] = set()
+        last_policy_sig: tuple | None = None
         protocol_err_count = 0
         eff_start_step = max(1, int(start_step)) if start_step is not None else (len(steps_trace) + 1)
         end_step = eff_start_step + limit - 1
@@ -2239,6 +2240,18 @@ class UniversalAgentRunner:
                         step_roots = [r for r in step_roots if r in live_set]
                 except Exception:
                     pass
+
+            cur_policy_sig = (
+                bool(step_full),
+                bool(step_allow_cmd),
+                bool(step_allow_web),
+                step_net,
+                tuple(step_roots) if step_roots is not None else None,
+            )
+            if last_policy_sig is not None and cur_policy_sig != last_policy_sig:
+                # Policy narrowed/changed mid-run: drop read dedup cache so live access guards always re-run!
+                read_cache_sigs.clear()
+            last_policy_sig = cur_policy_sig
 
             prepared_calls: list[dict] = []
             for call in calls:
