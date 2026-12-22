@@ -445,7 +445,11 @@ class WindowsSystemTray:
         own_icon = False
         if self.icon_path.is_file():
             try:
-                loaded = user32.LoadImageW(None, str(self.icon_path), _IMAGE_ICON, 16, 16, _LR_LOADFROMFILE)
+                user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+                user32.GetSystemMetrics.restype = ctypes.c_int
+                sm_w = max(16, int(user32.GetSystemMetrics(49) or 16))
+                sm_h = max(16, int(user32.GetSystemMetrics(50) or 16))
+                loaded = user32.LoadImageW(None, str(self.icon_path), _IMAGE_ICON, sm_w, sm_h, _LR_LOADFROMFILE)
                 if loaded:
                     hicon = int(loaded)
                     own_icon = True

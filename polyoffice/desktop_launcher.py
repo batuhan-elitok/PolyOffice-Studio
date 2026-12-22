@@ -151,6 +151,15 @@ _SWP_NOZORDER = 0x0004
 _SWP_NOACTIVATE = 0x0010
 _SWP_FRAMECHANGED = 0x0020
 _WM_CLOSE = 0x0010
+_WM_SETICON = 0x0080
+_ICON_SMALL = 0
+_ICON_BIG = 1
+_IMAGE_ICON = 1
+_LR_LOADFROMFILE = 0x0010
+_SM_CXICON = 11
+_SM_CYICON = 12
+_SM_CXSMICON = 49
+_SM_CYSMICON = 50
 _WM_SYSCOMMAND = 0x0112
 _SC_MOVE_CAPTION = 0xF012
 _MONITOR_DEFAULTTONEAREST = 2
@@ -188,6 +197,7 @@ class DesktopWindowController:
         self.maximized: bool = True
         self._restored_rect: tuple[int, int, int, int] | None = None
         self._thread: threading.Thread | None = None
+        self._hicons: list[int] = []
 
     def status(self) -> dict:
         with self._lock:
@@ -214,6 +224,64 @@ class DesktopWindowController:
 
     def stop(self) -> None:
         self._stop.set()
+        if os.name == "nt" and self._hicons:
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                user32 = ctypes.windll.user32
+                user32.DestroyIcon.argtypes = [wintypes.HICON]
+                for hi in list(self._hicons):
+                    if hi:
+                        try:
+                            user32.DestroyIcon(hi)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            self._hicons.clear()
+
+    def _apply_window_icon(self, hwnd: int) -> None:
+        """Apply transparent `favicon.ico` directly to the Win32 window (taskbar & titlebar)."""
+        if os.name != "nt" or not hwnd or self._hicons:
+            return
+        ico_path = Path(__file__).resolve().parent / "web_ui" / "favicon.ico"
+        if not ico_path.is_file():
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            user32.LoadImageW.argtypes = [
+                wintypes.HINSTANCE,
+                wintypes.LPCWSTR,
+                wintypes.UINT,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+            ]
+            user32.LoadImageW.restype = wintypes.HANDLE
+            user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.SendMessageW.restype = ctypes.c_ssize_t
+            user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+            user32.GetSystemMetrics.restype = ctypes.c_int
+
+            sm_w = max(16, int(user32.GetSystemMetrics(_SM_CXSMICON) or 16))
+            sm_h = max(16, int(user32.GetSystemMetrics(_SM_CYSMICON) or 16))
+            big_w = max(32, int(user32.GetSystemMetrics(_SM_CXICON) or 32))
+            big_h = max(32, int(user32.GetSystemMetrics(_SM_CYICON) or 32))
+
+            h_small = int(user32.LoadImageW(None, str(ico_path), _IMAGE_ICON, sm_w, sm_h, _LR_LOADFROMFILE) or 0)
+            h_big = int(user32.LoadImageW(None, str(ico_path), _IMAGE_ICON, big_w, big_h, _LR_LOADFROMFILE) or 0)
+            if h_small:
+                user32.SendMessageW(hwnd, _WM_SETICON, _ICON_SMALL, h_small)
+                self._hicons.append(h_small)
+            if h_big:
+                user32.SendMessageW(hwnd, _WM_SETICON, _ICON_BIG, h_big)
+                self._hicons.append(h_big)
+        except Exception:
+            pass
 
     def attach_async(self, *, timeout_s: float = 12.0) -> bool:
         if os.name != "nt":
@@ -323,6 +391,9 @@ class DesktopWindowController:
 
         user32 = ctypes.windll.user32
         dwmapi = getattr(ctypes.windll, "dwmapi", None)
+
+        # Apply transparent PolyOffice icon to both Win32 titlebar and Windows taskbar
+        self._apply_window_icon(hwnd)
 
         # Apply Windows 11 dark titlebar color (#06080d) + rounded corners cleanly
         if dwmapi is not None:
