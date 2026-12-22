@@ -363,56 +363,730 @@ def build_tray_menu_items(settings: dict | None = None, active_work: dict | None
     }
 
 
-class _DarkTrayPopupMenu:
-    """Custom dark-glass Win32 popup window replacing the legacy white Windows HMENU.
+_WIN32_API_CACHE: dict | None = None
+_DPI_ENABLED = False
 
-    Created on demand on right-click and destroyed immediately on dismiss (0 bytes idle RAM).
+
+def _enable_dpi_awareness() -> None:
+    """Enable Per-Monitor V2 DPI awareness once so custom Win32 popups & tray icons render razor-sharp."""
+    global _DPI_ENABLED
+    if os.name != "nt" or _DPI_ENABLED:
+        return
+    _DPI_ENABLED = True
+    try:
+        import ctypes
+
+        u32 = ctypes.windll.user32
+        fn = getattr(u32, "SetProcessDpiAwarenessContext", None)
+        if fn is not None:
+            fn.argtypes = [ctypes.c_void_p]
+            fn.restype = ctypes.c_int
+            # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4
+            if fn(ctypes.c_void_p(-4)):
+                return
+    except Exception:
+        pass
+    try:
+        import ctypes
+
+        shcore = getattr(ctypes.windll, "shcore", None)
+        if shcore is not None:
+            shcore.SetProcessDpiAwareness.argtypes = [ctypes.c_int]
+            shcore.SetProcessDpiAwareness.restype = ctypes.c_long
+            if shcore.SetProcessDpiAwareness(2) == 0:
+                return
+    except Exception:
+        pass
+    try:
+        import ctypes
+
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def _get_win32_tray_api() -> dict:
+    """Lazily initialize & cache all Win32/GDI/GDI+ struct classes and 64-bit ctypes bindings ONCE.
+
+    CRITICAL: Struct classes (`_WNDCLASSEXW`, `_PAINTSTRUCT`, `_TRACKMOUSEEVENT`, `_MONITORINFO`,
+    `_NOTIFYICONDATAW`) MUST be created once globally — redefining them on repeated popup opens
+    breaks `argtypes` on already-registered `WNDPROC` callbacks and causes blank/hollow windows.
+    """
+    global _WIN32_API_CACHE
+    if _WIN32_API_CACHE is not None:
+        return _WIN32_API_CACHE
+
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    shell32 = ctypes.windll.shell32
+    kernel32 = ctypes.windll.kernel32
+    dwmapi = getattr(ctypes.windll, "dwmapi", None)
+    shcore = getattr(ctypes.windll, "shcore", None)
+    gdiplus = None
+    gdip_token = ctypes.c_void_p(0)
+
+    LRESULT = ctypes.c_ssize_t
+    WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+    class _WNDCLASSEXW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.UINT),
+            ("style", wintypes.UINT),
+            ("lpfnWndProc", WNDPROC),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wintypes.HINSTANCE),
+            ("hIcon", wintypes.HICON),
+            ("hCursor", wintypes.HANDLE),
+            ("hbrBackground", wintypes.HANDLE),
+            ("lpszMenuName", wintypes.LPCWSTR),
+            ("lpszClassName", wintypes.LPCWSTR),
+            ("hIconSm", wintypes.HICON),
+        ]
+
+    class _NOTIFYICONDATAW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("hWnd", wintypes.HWND),
+            ("uID", wintypes.UINT),
+            ("uFlags", wintypes.UINT),
+            ("uCallbackMessage", wintypes.UINT),
+            ("hIcon", wintypes.HICON),
+            ("szTip", ctypes.c_wchar * 128),
+            ("dwState", wintypes.DWORD),
+            ("dwStateMask", wintypes.DWORD),
+            ("szInfo", ctypes.c_wchar * 256),
+            ("uTimeoutOrVersion", wintypes.UINT),
+            ("szInfoTitle", ctypes.c_wchar * 64),
+            ("dwInfoFlags", wintypes.DWORD),
+            ("guidItem", ctypes.c_byte * 16),
+            ("hBalloonIcon", wintypes.HICON),
+        ]
+
+    class _PAINTSTRUCT(ctypes.Structure):
+        _fields_ = [
+            ("hdc", wintypes.HDC),
+            ("fErase", wintypes.BOOL),
+            ("rcPaint", wintypes.RECT),
+            ("fRestore", wintypes.BOOL),
+            ("fIncUpdate", wintypes.BOOL),
+            ("rgbReserved", ctypes.c_byte * 32),
+        ]
+
+    class _TRACKMOUSEEVENT(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("hwndTrack", wintypes.HWND),
+            ("dwHoverTime", wintypes.DWORD),
+        ]
+
+    class _MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    class _GDIP_STARTUP_INPUT(ctypes.Structure):
+        _fields_ = [
+            ("GdiplusVersion", wintypes.UINT),
+            ("DebugEventCallback", ctypes.c_void_p),
+            ("SuppressBackgroundThread", wintypes.BOOL),
+            ("SuppressExternalCodecs", wintypes.BOOL),
+        ]
+
+    # Explicit 64-bit Win32 signatures (bound ONCE)
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.DefWindowProcW.restype = LRESULT
+    user32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+    user32.RegisterClassExW.restype = wintypes.ATOM
+    user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+    user32.UnregisterClassW.restype = wintypes.BOOL
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
+    user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    user32.GetMessageW.restype = wintypes.BOOL
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.DispatchMessageW.restype = LRESULT
+    user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+    user32.LoadIconW.restype = wintypes.HICON
+    user32.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    user32.LoadImageW.restype = wintypes.HANDLE
+    user32.CreatePopupMenu.restype = wintypes.HMENU
+    user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+    user32.SetMenuDefaultItem.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT]
+    user32.TrackPopupMenuEx.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.HWND, ctypes.c_void_p]
+    user32.TrackPopupMenuEx.restype = wintypes.BOOL
+    user32.DestroyMenu.argtypes = [wintypes.HMENU]
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.DestroyIcon.argtypes = [wintypes.HICON]
+    user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.UpdateWindow.argtypes = [wintypes.HWND]
+    user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    user32.RedrawWindow.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT), wintypes.HRGN, wintypes.UINT]
+    user32.InvalidateRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT), wintypes.BOOL]
+    user32.BeginPaint.argtypes = [wintypes.HWND, ctypes.POINTER(_PAINTSTRUCT)]
+    user32.BeginPaint.restype = wintypes.HDC
+    user32.EndPaint.argtypes = [wintypes.HWND, ctypes.POINTER(_PAINTSTRUCT)]
+    user32.FillRect.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.HBRUSH]
+    user32.DrawTextW.argtypes = [wintypes.HDC, wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(wintypes.RECT), wintypes.UINT]
+    user32.DrawIconEx.argtypes = [
+        wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.HICON,
+        ctypes.c_int, ctypes.c_int, wintypes.UINT, wintypes.HBRUSH, wintypes.UINT,
+    ]
+    user32.TrackMouseEvent.argtypes = [ctypes.POINTER(_TRACKMOUSEEVENT)]
+    user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+    user32.LoadCursorW.restype = wintypes.HANDLE
+    user32.SetCursor.argtypes = [wintypes.HANDLE]
+    user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+    user32.MonitorFromPoint.restype = wintypes.HMONITOR
+    user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
+    user32.GetMonitorInfoW.restype = wintypes.BOOL
+    user32.GetDC.argtypes = [wintypes.HWND]
+    user32.GetDC.restype = wintypes.HDC
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+    user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+    user32.RegisterWindowMessageW.restype = wintypes.UINT
+    shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(_NOTIFYICONDATAW)]
+    shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+
+    gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+    gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    gdi32.DeleteDC.argtypes = [wintypes.HDC]
+    gdi32.BitBlt.argtypes = [
+        wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD,
+    ]
+    gdi32.CreateSolidBrush.argtypes = [wintypes.COLORREF]
+    gdi32.CreateSolidBrush.restype = wintypes.HBRUSH
+    gdi32.CreatePen.argtypes = [ctypes.c_int, ctypes.c_int, wintypes.COLORREF]
+    gdi32.CreatePen.restype = wintypes.HPEN
+    gdi32.GetStockObject.argtypes = [ctypes.c_int]
+    gdi32.GetStockObject.restype = wintypes.HGDIOBJ
+    gdi32.RoundRect.argtypes = [
+        wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ]
+    gdi32.Ellipse.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    gdi32.SetBkMode.argtypes = [wintypes.HDC, ctypes.c_int]
+    gdi32.SetTextColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
+    gdi32.GetDeviceCaps.argtypes = [wintypes.HDC, ctypes.c_int]
+    gdi32.GetDeviceCaps.restype = ctypes.c_int
+    gdi32.CreateFontW.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.LPCWSTR,
+    ]
+    gdi32.CreateFontW.restype = wintypes.HFONT
+
+    if shcore is not None:
+        try:
+            shcore.GetDpiForMonitor.argtypes = [wintypes.HMONITOR, ctypes.c_int, ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.UINT)]
+            shcore.GetDpiForMonitor.restype = ctypes.c_long
+        except Exception:
+            pass
+
+    # Optional built-in Windows GDI+ for silky-smooth anti-aliased pills, dots & toggle switches
+    try:
+        gp = ctypes.windll.gdiplus
+        gp.GdiplusStartup.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(_GDIP_STARTUP_INPUT), ctypes.c_void_p]
+        gp.GdiplusStartup.restype = ctypes.c_int
+        gp.GdipCreateFromHDC.argtypes = [wintypes.HDC, ctypes.POINTER(ctypes.c_void_p)]
+        gp.GdipCreateFromHDC.restype = ctypes.c_int
+        gp.GdipDeleteGraphics.argtypes = [ctypes.c_void_p]
+        gp.GdipSetSmoothingMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        gp.GdipCreateSolidFill.argtypes = [wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+        gp.GdipDeleteBrush.argtypes = [ctypes.c_void_p]
+        gp.GdipFillEllipse.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float]
+        gp.GdipCreatePath.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+        gp.GdipDeletePath.argtypes = [ctypes.c_void_p]
+        gp.GdipAddPathArc.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float]
+        gp.GdipClosePathFigure.argtypes = [ctypes.c_void_p]
+        gp.GdipFillPath.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        inp = _GDIP_STARTUP_INPUT(1, None, 0, 0)
+        if gp.GdiplusStartup(ctypes.byref(gdip_token), ctypes.byref(inp), None) == 0:
+            gdiplus = gp
+    except Exception:
+        gdiplus = None
+
+    _WIN32_API_CACHE = {
+        "user32": user32,
+        "gdi32": gdi32,
+        "shell32": shell32,
+        "kernel32": kernel32,
+        "dwmapi": dwmapi,
+        "shcore": shcore,
+        "gdiplus": gdiplus,
+        "gdip_token": gdip_token,
+        "WNDPROC": WNDPROC,
+        "WNDCLASSEXW": _WNDCLASSEXW,
+        "NOTIFYICONDATAW": _NOTIFYICONDATAW,
+        "PAINTSTRUCT": _PAINTSTRUCT,
+        "TRACKMOUSEEVENT": _TRACKMOUSEEVENT,
+        "MONITORINFO": _MONITORINFO,
+    }
+    return _WIN32_API_CACHE
+
+
+def _argb(a: int, r: int, g: int, b: int) -> int:
+    return ((int(a) & 0xFF) << 24) | ((int(r) & 0xFF) << 16) | ((int(g) & 0xFF) << 8) | (int(b) & 0xFF)
+
+
+class _DarkTrayPopupMenu:
+    """Custom Per-Monitor-V2 DPI-sharp dark-glass Win32 popup window replacing legacy white HMENU.
+
+    - Zero external dependencies; uses Windows 11 DWM rounded corners + built-in GDI+ anti-aliasing.
+    - Created on demand on right-click and destroyed immediately on dismiss (0 bytes idle RAM).
+    - Reuses global cached Win32 struct bindings so repeated opens never fail or render hollow.
     """
 
-    def __init__(self, *, hinstance, hicon: int, on_command: Callable[[int], None]) -> None:
+    def __init__(
+        self,
+        *,
+        hinstance,
+        hicon: int,
+        icon_path: Path | None = None,
+        owner_hwnd: int = 0,
+        on_command: Callable[[int], None],
+    ) -> None:
         self._hinstance = hinstance
         self._hicon = int(hicon or 0)
+        self._icon_path = Path(icon_path) if icon_path else default_icon_path()
+        self._hdr_hicon: int = 0
+        self._hdr_hicon_sz: int = 0
+        self._bg_brush: int = 0
+        self._owner_hwnd: int = int(owner_hwnd or 0)
         self._on_command = on_command
         self._hwnd: int = 0
         self._class_name = f"PolyOfficeTrayPopup_{os.getpid()}_{secrets.token_hex(4)}"
         self._registered = False
         self._wndproc_ref = None
         self._model: dict = build_tray_menu_items()
-        self._row_rects: list[tuple[int, int, int, int, int]] = []  # (id, left, top, right, bottom)
+        self._row_rects: list[tuple[int, int, int, int, int]] = []
         self._hover_id: int = 0
         self._tracking_leave = False
         self._scale = 1.0
-        self._width = 272
-        self._height = 236
+        self._width = 274
+        self._height = 228
+        self._pad_x = 8
+        self._header_h = 54
+        self._row_h = 36
+        self._div_h = 11
+        self._shown_at = 0.0
+        self._refocused_once = False
+
+    def _px(self, v: float) -> int:
+        return max(1, int(round(v * self._scale)))
+
+    def _ensure_header_icon(self, desired_sz: int) -> int:
+        if os.name != "nt":
+            return 0
+        if self._hdr_hicon and self._hdr_hicon_sz == desired_sz:
+            return self._hdr_hicon
+        api = _get_win32_tray_api()
+        u32 = api["user32"]
+        if self._hdr_hicon:
+            try:
+                u32.DestroyIcon(self._hdr_hicon)
+            except Exception:
+                pass
+            self._hdr_hicon = 0
+            self._hdr_hicon_sz = 0
+        if self._icon_path and self._icon_path.is_file():
+            try:
+                loaded = int(u32.LoadImageW(None, str(self._icon_path), _IMAGE_ICON, desired_sz, desired_sz, _LR_LOADFROMFILE) or 0)
+                if loaded:
+                    self._hdr_hicon = loaded
+                    self._hdr_hicon_sz = desired_sz
+                    return loaded
+            except Exception:
+                pass
+        return self._hicon
 
     def close(self) -> None:
         if os.name != "nt" or not self._hwnd:
             return
         try:
-            import ctypes
-            from ctypes import wintypes
-
-            u32 = ctypes.windll.user32
-            u32.DestroyWindow.argtypes = [wintypes.HWND]
-            u32.DestroyWindow(self._hwnd)
+            api = _get_win32_tray_api()
+            api["user32"].DestroyWindow(self._hwnd)
         except Exception:
             pass
         self._hwnd = 0
 
     def cleanup_class(self) -> None:
         self.close()
-        if os.name != "nt" or not self._registered:
+        if os.name != "nt":
             return
-        try:
-            import ctypes
-            from ctypes import wintypes
+        api = _get_win32_tray_api()
+        if self._hdr_hicon:
+            try:
+                api["user32"].DestroyIcon(self._hdr_hicon)
+            except Exception:
+                pass
+            self._hdr_hicon = 0
+        if self._registered:
+            try:
+                api["user32"].UnregisterClassW(self._class_name, self._hinstance)
+            except Exception:
+                pass
+            self._registered = False
+        if self._bg_brush:
+            try:
+                api["gdi32"].DeleteObject(self._bg_brush)
+            except Exception:
+                pass
+            self._bg_brush = 0
 
-            u32 = ctypes.windll.user32
-            u32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
-            u32.UnregisterClassW(self._class_name, self._hinstance)
-        except Exception:
-            pass
-        self._registered = False
+    def _hit_test(self, mx: int, my: int) -> int:
+        for cid, l, t, r, b in self._row_rects:
+            if l <= mx <= r and t <= my <= b:
+                return cid
+        return 0
+
+    def _selectable_ids(self) -> list[int]:
+        return [cid for cid, *_ in self._row_rects]
+
+    def _paint(self, hwnd_val: int) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        api = _get_win32_tray_api()
+        user32 = api["user32"]
+        gdi32 = api["gdi32"]
+        gp = api["gdiplus"]
+        px = self._px
+        width, height = self._width, self._height
+        pad_x, header_h, row_h, div_h = self._pad_x, self._header_h, self._row_h, self._div_h
+
+        ps = api["PAINTSTRUCT"]()
+        hdc = user32.BeginPaint(hwnd_val, ctypes.byref(ps))
+        if not hdc:
+            return
+        mem_dc = gdi32.CreateCompatibleDC(hdc)
+        bmp = gdi32.CreateCompatibleBitmap(hdc, width, height)
+        old_bmp = gdi32.SelectObject(mem_dc, bmp)
+        try:
+            c_bg = _rgb(11, 17, 30)
+            c_hdr_bg = _rgb(15, 23, 40)
+            c_div = _rgb(28, 40, 62)
+            c_hover = _rgb(24, 37, 59)
+            c_dhover = _rgb(48, 20, 32)
+            c_text_hi = _rgb(241, 245, 249)
+            c_text = _rgb(203, 213, 225)
+            c_muted = _rgb(138, 156, 184)
+            c_danger = _rgb(251, 113, 133)
+            is_busy = bool(self._model.get("busy"))
+            c_dot = _rgb(56, 189, 248) if is_busy else _rgb(52, 211, 153)
+
+            br_bg = gdi32.CreateSolidBrush(c_bg)
+            br_hdr = gdi32.CreateSolidBrush(c_hdr_bg)
+            br_div = gdi32.CreateSolidBrush(c_div)
+            br_hover = gdi32.CreateSolidBrush(c_hover)
+            br_dhover = gdi32.CreateSolidBrush(c_dhover)
+            br_dot = gdi32.CreateSolidBrush(c_dot)
+            br_ton = gdi32.CreateSolidBrush(_rgb(16, 185, 129))
+            br_toff = gdi32.CreateSolidBrush(_rgb(51, 65, 85))
+            br_kon = gdi32.CreateSolidBrush(_rgb(255, 255, 255))
+            br_koff = gdi32.CreateSolidBrush(_rgb(186, 198, 216))
+            null_pen = gdi32.GetStockObject(_NULL_PEN)
+
+            f_title = gdi32.CreateFontW(-px(13.5), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, _CLEARTYPE_QUALITY, 0, "Segoe UI")
+            f_sub = gdi32.CreateFontW(-px(11), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, _CLEARTYPE_QUALITY, 0, "Segoe UI")
+            f_primary = gdi32.CreateFontW(-px(13), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, _CLEARTYPE_QUALITY, 0, "Segoe UI")
+            f_item = gdi32.CreateFontW(-px(12.5), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, _CLEARTYPE_QUALITY, 0, "Segoe UI")
+
+            gp_gfx = ctypes.c_void_p(0)
+            if gp is not None:
+                try:
+                    if gp.GdipCreateFromHDC(mem_dc, ctypes.byref(gp_gfx)) == 0 and gp_gfx.value:
+                        gp.GdipSetSmoothingMode(gp_gfx, 4)  # SmoothingModeAntiAlias
+                except Exception:
+                    gp_gfx = ctypes.c_void_p(0)
+
+            def _aa_round_rect(l: int, t: int, r: int, b: int, rad: int, argb_col: int, fallback_br) -> None:
+                if gp is not None and gp_gfx.value:
+                    path = ctypes.c_void_p(0)
+                    br = ctypes.c_void_p(0)
+                    try:
+                        d = float(max(2, min(rad * 2, r - l, b - t)))
+                        if gp.GdipCreatePath(0, ctypes.byref(path)) == 0 and gp.GdipCreateSolidFill(argb_col, ctypes.byref(br)) == 0:
+                            gp.GdipAddPathArc(path, float(l), float(t), d, d, 180.0, 90.0)
+                            gp.GdipAddPathArc(path, float(r) - d, float(t), d, d, 270.0, 90.0)
+                            gp.GdipAddPathArc(path, float(r) - d, float(b) - d, d, d, 0.0, 90.0)
+                            gp.GdipAddPathArc(path, float(l), float(b) - d, d, d, 90.0, 90.0)
+                            gp.GdipClosePathFigure(path)
+                            gp.GdipFillPath(gp_gfx, br, path)
+                            return
+                    except Exception:
+                        pass
+                    finally:
+                        if path.value:
+                            gp.GdipDeletePath(path)
+                        if br.value:
+                            gp.GdipDeleteBrush(br)
+                old_p = gdi32.SelectObject(mem_dc, null_pen)
+                old_b = gdi32.SelectObject(mem_dc, fallback_br)
+                gdi32.RoundRect(mem_dc, l, t, r, b, rad * 2, rad * 2)
+                gdi32.SelectObject(mem_dc, old_b)
+                gdi32.SelectObject(mem_dc, old_p)
+
+            def _aa_circle(cx: float, cy: float, diam: float, argb_col: int, fallback_br) -> None:
+                if gp is not None and gp_gfx.value:
+                    br = ctypes.c_void_p(0)
+                    try:
+                        if gp.GdipCreateSolidFill(argb_col, ctypes.byref(br)) == 0:
+                            gp.GdipFillEllipse(gp_gfx, br, float(cx), float(cy), float(diam), float(diam))
+                            return
+                    except Exception:
+                        pass
+                    finally:
+                        if br.value:
+                            gp.GdipDeleteBrush(br)
+                old_p = gdi32.SelectObject(mem_dc, null_pen)
+                old_b = gdi32.SelectObject(mem_dc, fallback_br)
+                gdi32.Ellipse(mem_dc, int(round(cx)), int(round(cy)), int(round(cx + diam)), int(round(cy + diam)))
+                gdi32.SelectObject(mem_dc, old_b)
+                gdi32.SelectObject(mem_dc, old_p)
+
+            try:
+                rc_all = wintypes.RECT(0, 0, width, height)
+                user32.FillRect(mem_dc, ctypes.byref(rc_all), br_bg)
+
+                # Elevated header band
+                rc_hdr = wintypes.RECT(0, 0, width, header_h - px(1))
+                user32.FillRect(mem_dc, ctypes.byref(rc_hdr), br_hdr)
+                rc_hdr_sep = wintypes.RECT(0, header_h - px(1), width, header_h)
+                user32.FillRect(mem_dc, ctypes.byref(rc_hdr_sep), br_div)
+
+                # Razor-sharp DPI-matched transparent PolyOffice icon inside header
+                ico_sz = px(24)
+                ico_x = px(14)
+                ico_y = (header_h - ico_sz) // 2
+                hdr_ico = self._ensure_header_icon(ico_sz)
+                if hdr_ico:
+                    user32.DrawIconEx(mem_dc, ico_x, ico_y, hdr_ico, ico_sz, ico_sz, 0, None, _DI_NORMAL)
+
+                gdi32.SetBkMode(mem_dc, _TRANSPARENT)
+                text_x = ico_x + ico_sz + px(11)
+
+                old_f = gdi32.SelectObject(mem_dc, f_title)
+                gdi32.SetTextColor(mem_dc, c_text_hi)
+                rc_t = wintypes.RECT(text_x, px(10), width - px(12), px(29))
+                user32.DrawTextW(mem_dc, self._model["title"], -1, ctypes.byref(rc_t), _DT_LEFT | _DT_VCENTER | _DT_SINGLELINE)
+
+                # Smooth anti-aliased status dot + subtitle
+                dot_sz = float(px(7))
+                dot_y = float(px(33.5))
+                _aa_circle(float(text_x), dot_y, dot_sz, _argb(255, 56, 189, 248) if is_busy else _argb(255, 52, 211, 153), br_dot)
+
+                gdi32.SelectObject(mem_dc, f_sub)
+                gdi32.SetTextColor(mem_dc, c_muted)
+                rc_s = wintypes.RECT(text_x + px(13), px(28), width - px(12), px(46))
+                user32.DrawTextW(mem_dc, self._model["subtitle"], -1, ctypes.byref(rc_s), _DT_LEFT | _DT_VCENTER | _DT_SINGLELINE | _DT_END_ELLIPSIS)
+
+                # Rows & dividers
+                cur_y = header_h
+                rad = px(7)
+                for item in self._model["items"]:
+                    kind = item["kind"]
+                    if kind == "divider":
+                        dy = cur_y + (div_h // 2)
+                        rc_d = wintypes.RECT(px(12), dy, width - px(12), dy + 1)
+                        user32.FillRect(mem_dc, ctypes.byref(rc_d), br_div)
+                        cur_y += div_h
+                        continue
+
+                    cid = int(item["id"])
+                    hovered = cid == self._hover_id
+                    rl, rt, rr, rb = pad_x, cur_y + px(2), width - pad_x, cur_y + row_h - px(2)
+                    if hovered:
+                        _aa_round_rect(
+                            rl, rt, rr, rb, rad,
+                            _argb(255, 48, 20, 32) if kind == "danger" else _argb(255, 24, 37, 59),
+                            br_dhover if kind == "danger" else br_hover,
+                        )
+
+                    if kind == "primary":
+                        gdi32.SelectObject(mem_dc, f_primary)
+                        gdi32.SetTextColor(mem_dc, c_text_hi)
+                    elif kind == "danger":
+                        gdi32.SelectObject(mem_dc, f_item)
+                        gdi32.SetTextColor(mem_dc, c_danger)
+                    else:
+                        gdi32.SelectObject(mem_dc, f_item)
+                        gdi32.SetTextColor(mem_dc, c_text_hi if hovered else c_text)
+
+                    right_pad = px(54) if kind == "toggle" else px(14)
+                    rc_lbl = wintypes.RECT(rl + px(10), rt, rr - right_pad, rb)
+                    user32.DrawTextW(mem_dc, item["label"], -1, ctypes.byref(rc_lbl), _DT_LEFT | _DT_VCENTER | _DT_SINGLELINE | _DT_END_ELLIPSIS)
+
+                    if kind == "primary":
+                        gdi32.SelectObject(mem_dc, f_sub)
+                        gdi32.SetTextColor(mem_dc, c_dot if hovered else c_muted)
+                        rc_arr = wintypes.RECT(rr - px(28), rt, rr - px(10), rb)
+                        user32.DrawTextW(mem_dc, "↗", -1, ctypes.byref(rc_arr), _DT_RIGHT | _DT_VCENTER | _DT_SINGLELINE)
+                    elif kind == "toggle":
+                        checked = bool(item.get("checked"))
+                        sw_w, sw_h = px(34), px(18)
+                        sw_r = rr - px(10)
+                        sw_l = sw_r - sw_w
+                        sw_t = rt + ((rb - rt) - sw_h) // 2
+                        sw_b = sw_t + sw_h
+                        _aa_round_rect(
+                            sw_l, sw_t, sw_r, sw_b, sw_h // 2,
+                            _argb(255, 16, 185, 129) if checked else _argb(255, 51, 65, 85),
+                            br_ton if checked else br_toff,
+                        )
+                        knob_pad = max(2.0, 2.5 * self._scale)
+                        knob_d = float(sw_h) - (knob_pad * 2.0)
+                        kx = (float(sw_r) - knob_pad - knob_d) if checked else (float(sw_l) + knob_pad)
+                        ky = float(sw_t) + knob_pad
+                        _aa_circle(
+                            kx, ky, knob_d,
+                            _argb(255, 255, 255, 255) if checked else _argb(255, 196, 208, 224),
+                            br_kon if checked else br_koff,
+                        )
+
+                    cur_y += row_h
+
+                gdi32.SelectObject(mem_dc, old_f)
+                gdi32.BitBlt(hdc, 0, 0, width, height, mem_dc, 0, 0, 0x00CC0020)  # SRCCOPY
+            finally:
+                if gp is not None and gp_gfx.value:
+                    gp.GdipDeleteGraphics(gp_gfx)
+                for obj in (br_bg, br_hdr, br_div, br_hover, br_dhover, br_dot, br_ton, br_toff, br_kon, br_koff, f_title, f_sub, f_primary, f_item):
+                    if obj:
+                        gdi32.DeleteObject(obj)
+        finally:
+            gdi32.SelectObject(mem_dc, old_bmp)
+            gdi32.DeleteObject(bmp)
+            gdi32.DeleteDC(mem_dc)
+            user32.EndPaint(hwnd_val, ctypes.byref(ps))
+
+    def _ensure_registered(self) -> bool:
+        if self._registered:
+            return True
+        import ctypes
+        from ctypes import wintypes
+
+        api = _get_win32_tray_api()
+        user32 = api["user32"]
+        gdi32 = api["gdi32"]
+        WNDPROC = api["WNDPROC"]
+        WNDCLASSEXW = api["WNDCLASSEXW"]
+        TRACKMOUSEEVENT = api["TRACKMOUSEEVENT"]
+
+        def _popup_wndproc(hwnd_val, msg, wparam, lparam):
+            try:
+                if msg == _WM_ERASEBKGND:
+                    return 1
+                if msg == _WM_PAINT:
+                    self._paint(hwnd_val)
+                    return 0
+                if msg == _WM_SETCURSOR:
+                    cur = _IDC_HAND if self._hover_id else _IDC_ARROW
+                    hcur = user32.LoadCursorW(None, ctypes.cast(cur, wintypes.LPCWSTR))
+                    if hcur:
+                        user32.SetCursor(hcur)
+                        return 1
+                if msg == _WM_MOUSEMOVE:
+                    mx = ctypes.c_short(int(lparam) & 0xFFFF).value
+                    my = ctypes.c_short((int(lparam) >> 16) & 0xFFFF).value
+                    if not self._tracking_leave:
+                        tme = TRACKMOUSEEVENT(ctypes.sizeof(TRACKMOUSEEVENT), _TME_LEAVE, hwnd_val, 0)
+                        user32.TrackMouseEvent(ctypes.byref(tme))
+                        self._tracking_leave = True
+                    nh = self._hit_test(mx, my)
+                    if nh != self._hover_id:
+                        self._hover_id = nh
+                        user32.InvalidateRect(hwnd_val, None, False)
+                    return 0
+                if msg == _WM_MOUSELEAVE:
+                    self._tracking_leave = False
+                    if self._hover_id != 0:
+                        self._hover_id = 0
+                        user32.InvalidateRect(hwnd_val, None, False)
+                    return 0
+                if msg == _WM_LBUTTONUP:
+                    mx = ctypes.c_short(int(lparam) & 0xFFFF).value
+                    my = ctypes.c_short((int(lparam) >> 16) & 0xFFFF).value
+                    cid = self._hit_test(mx, my)
+                    user32.DestroyWindow(hwnd_val)
+                    if cid:
+                        self._on_command(cid)
+                    return 0
+                if msg == _WM_KEYDOWN:
+                    vk = int(wparam) & 0xFFFF
+                    if vk == _VK_ESCAPE:
+                        user32.DestroyWindow(hwnd_val)
+                        return 0
+                    ids = self._selectable_ids()
+                    if vk in (_VK_UP, _VK_DOWN) and ids:
+                        if self._hover_id not in ids:
+                            self._hover_id = ids[0] if vk == _VK_DOWN else ids[-1]
+                        else:
+                            idx = ids.index(self._hover_id)
+                            self._hover_id = ids[(idx + (1 if vk == _VK_DOWN else -1)) % len(ids)]
+                        user32.InvalidateRect(hwnd_val, None, False)
+                        return 0
+                    if vk == _VK_RETURN and self._hover_id:
+                        cid = self._hover_id
+                        user32.DestroyWindow(hwnd_val)
+                        self._on_command(cid)
+                        return 0
+                if msg == _WM_ACTIVATE:
+                    if (int(wparam) & 0xFFFF) == 0:
+                        # Guard against Windows 11 NotifyIconOverflowWindow focus bounce on initial open
+                        if not self._refocused_once and (time.monotonic() - self._shown_at) < 0.18:
+                            self._refocused_once = True
+                            user32.SetForegroundWindow(hwnd_val)
+                            return 0
+                        user32.DestroyWindow(hwnd_val)
+                    return 0
+                if msg == _WM_DESTROY:
+                    if self._hwnd == hwnd_val:
+                        self._hwnd = 0
+                    return 0
+            except Exception:
+                pass
+            return user32.DefWindowProcW(hwnd_val, msg, wparam, lparam)
+
+        self._wndproc_ref = WNDPROC(_popup_wndproc)
+        self._bg_brush = int(gdi32.CreateSolidBrush(_rgb(11, 17, 30)) or 0)
+        wc = WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        wc.style = _CS_DROPSHADOW
+        wc.lpfnWndProc = self._wndproc_ref
+        wc.hInstance = self._hinstance
+        wc.hbrBackground = self._bg_brush
+        wc.lpszClassName = self._class_name
+        if not user32.RegisterClassExW(ctypes.byref(wc)):
+            return False
+        self._registered = True
+        return True
 
     def show(self, cursor_x: int, cursor_y: int, *, settings: dict | None = None, active_work: dict | None = None) -> int:
         if os.name != "nt":
@@ -420,436 +1094,84 @@ class _DarkTrayPopupMenu:
         import ctypes
         from ctypes import wintypes
 
+        _enable_dpi_awareness()
+        api = _get_win32_tray_api()
+        user32 = api["user32"]
+        gdi32 = api["gdi32"]
+        dwmapi = api["dwmapi"]
+        shcore = api["shcore"]
+
         self.close()
+        if not self._ensure_registered():
+            return 0
+
         self._model = build_tray_menu_items(settings, active_work)
         self._hover_id = 0
         self._tracking_leave = False
+        self._refocused_once = False
 
-        user32 = ctypes.windll.user32
-        gdi32 = ctypes.windll.gdi32
-        dwmapi = getattr(ctypes.windll, "dwmapi", None)
-        LRESULT = ctypes.c_ssize_t
-        WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-
-        class _PAINTSTRUCT(ctypes.Structure):
-            _fields_ = [
-                ("hdc", wintypes.HDC),
-                ("fErase", wintypes.BOOL),
-                ("rcPaint", wintypes.RECT),
-                ("fRestore", wintypes.BOOL),
-                ("fIncUpdate", wintypes.BOOL),
-                ("rgbReserved", ctypes.c_byte * 32),
-            ]
-
-        class _TRACKMOUSEEVENT(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", wintypes.DWORD),
-                ("dwFlags", wintypes.DWORD),
-                ("hwndTrack", wintypes.HWND),
-                ("dwHoverTime", wintypes.DWORD),
-            ]
-
-        class _MONITORINFO(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", wintypes.DWORD),
-                ("rcMonitor", wintypes.RECT),
-                ("rcWork", wintypes.RECT),
-                ("dwFlags", wintypes.DWORD),
-            ]
-
-        class _WNDCLASSEXW(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", wintypes.UINT),
-                ("style", wintypes.UINT),
-                ("lpfnWndProc", WNDPROC),
-                ("cbClsExtra", ctypes.c_int),
-                ("cbWndExtra", ctypes.c_int),
-                ("hInstance", wintypes.HINSTANCE),
-                ("hIcon", wintypes.HICON),
-                ("hCursor", wintypes.HANDLE),
-                ("hbrBackground", wintypes.HANDLE),
-                ("lpszMenuName", wintypes.LPCWSTR),
-                ("lpszClassName", wintypes.LPCWSTR),
-                ("hIconSm", wintypes.HICON),
-            ]
-
-        # Explicit 64-bit Win32 signatures
-        user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-        user32.DefWindowProcW.restype = LRESULT
-        user32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
-        user32.RegisterClassExW.restype = wintypes.ATOM
-        user32.CreateWindowExW.argtypes = [
-            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
-            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
-        ]
-        user32.CreateWindowExW.restype = wintypes.HWND
-        user32.DestroyWindow.argtypes = [wintypes.HWND]
-        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-        user32.UpdateWindow.argtypes = [wintypes.HWND]
-        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-        user32.InvalidateRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT), wintypes.BOOL]
-        user32.BeginPaint.argtypes = [wintypes.HWND, ctypes.POINTER(_PAINTSTRUCT)]
-        user32.BeginPaint.restype = wintypes.HDC
-        user32.EndPaint.argtypes = [wintypes.HWND, ctypes.POINTER(_PAINTSTRUCT)]
-        user32.FillRect.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.HBRUSH]
-        user32.DrawTextW.argtypes = [wintypes.HDC, wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(wintypes.RECT), wintypes.UINT]
-        user32.DrawIconEx.argtypes = [
-            wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.HICON,
-            ctypes.c_int, ctypes.c_int, wintypes.UINT, wintypes.HBRUSH, wintypes.UINT,
-        ]
-        user32.TrackMouseEvent.argtypes = [ctypes.POINTER(_TRACKMOUSEEVENT)]
-        user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
-        user32.LoadCursorW.restype = wintypes.HANDLE
-        user32.SetCursor.argtypes = [wintypes.HANDLE]
-        user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
-        user32.MonitorFromPoint.restype = wintypes.HMONITOR
-        user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
-        user32.GetMonitorInfoW.restype = wintypes.BOOL
-        user32.GetDC.argtypes = [wintypes.HWND]
-        user32.GetDC.restype = wintypes.HDC
-        user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
-
-        gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
-        gdi32.CreateCompatibleDC.restype = wintypes.HDC
-        gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
-        gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
-        gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
-        gdi32.SelectObject.restype = wintypes.HGDIOBJ
-        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
-        gdi32.DeleteDC.argtypes = [wintypes.HDC]
-        gdi32.BitBlt.argtypes = [
-            wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD,
-        ]
-        gdi32.CreateSolidBrush.argtypes = [wintypes.COLORREF]
-        gdi32.CreateSolidBrush.restype = wintypes.HBRUSH
-        gdi32.CreatePen.argtypes = [ctypes.c_int, ctypes.c_int, wintypes.COLORREF]
-        gdi32.CreatePen.restype = wintypes.HPEN
-        gdi32.GetStockObject.argtypes = [ctypes.c_int]
-        gdi32.GetStockObject.restype = wintypes.HGDIOBJ
-        gdi32.RoundRect.argtypes = [
-            wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        ]
-        gdi32.Ellipse.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
-        gdi32.SetBkMode.argtypes = [wintypes.HDC, ctypes.c_int]
-        gdi32.SetTextColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
-        gdi32.GetDeviceCaps.argtypes = [wintypes.HDC, ctypes.c_int]
-        gdi32.GetDeviceCaps.restype = ctypes.c_int
-        gdi32.CreateFontW.argtypes = [
-            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
-            wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.LPCWSTR,
-        ]
-        gdi32.CreateFontW.restype = wintypes.HFONT
-
-        # Detect DPI scale cleanly
+        # Detect true Per-Monitor DPI at cursor location
+        pt = wintypes.POINT(int(cursor_x), int(cursor_y))
+        hmon = user32.MonitorFromPoint(pt, _MONITOR_DEFAULTTONEAREST)
         dpi = 96
-        try:
-            hdc_scr = user32.GetDC(None)
-            if hdc_scr:
-                dpi = max(96, int(gdi32.GetDeviceCaps(hdc_scr, 88) or 96))
-                user32.ReleaseDC(None, hdc_scr)
-        except Exception:
-            dpi = 96
-        s = dpi / 96.0
-        self._scale = s
+        if shcore is not None and hmon:
+            try:
+                dx = wintypes.UINT(0)
+                dy = wintypes.UINT(0)
+                if shcore.GetDpiForMonitor(hmon, 0, ctypes.byref(dx), ctypes.byref(dy)) == 0 and dx.value >= 96:
+                    dpi = int(dx.value)
+            except Exception:
+                dpi = 96
+        if dpi <= 96:
+            try:
+                hdc_scr = user32.GetDC(None)
+                if hdc_scr:
+                    dpi = max(96, int(gdi32.GetDeviceCaps(hdc_scr, 88) or 96))
+                    user32.ReleaseDC(None, hdc_scr)
+            except Exception:
+                dpi = 96
+        self._scale = dpi / 96.0
+        px = self._px
 
-        def px(v: float) -> int:
-            return max(1, int(round(v * s)))
-
-        # Compute exact layout geometry
-        pad_x = px(8)
-        width = px(274)
-        header_h = px(54)
-        row_h = px(36)
-        div_h = px(11)
+        # Compute exact DPI-scaled layout geometry on `self` (read directly by `_paint`)
+        self._pad_x = px(8)
+        self._width = px(274)
+        self._header_h = px(56)
+        self._row_h = px(36)
+        self._div_h = px(11)
         pad_b = px(8)
-        y = header_h
+        y = self._header_h
         row_rects: list[tuple[int, int, int, int, int]] = []
         for item in self._model["items"]:
             if item["kind"] == "divider":
-                y += div_h
+                y += self._div_h
             else:
-                row_rects.append((int(item["id"]), pad_x, y, width - pad_x, y + row_h))
-                y += row_h
-        height = y + pad_b
-        self._width = width
-        self._height = height
+                row_rects.append((int(item["id"]), self._pad_x, y, self._width - self._pad_x, y + self._row_h))
+                y += self._row_h
+        self._height = y + pad_b
         self._row_rects = row_rects
 
-        def _hit_test(mx: int, my: int) -> int:
-            for cid, l, t, r, b in self._row_rects:
-                if l <= mx <= r and t <= my <= b:
-                    return cid
-            return 0
-
-        def _selectable_ids() -> list[int]:
-            return [cid for cid, *_ in self._row_rects]
-
-        def _paint(hwnd_val: int) -> None:
-            ps = _PAINTSTRUCT()
-            hdc = user32.BeginPaint(hwnd_val, ctypes.byref(ps))
-            if not hdc:
-                return
-            mem_dc = gdi32.CreateCompatibleDC(hdc)
-            bmp = gdi32.CreateCompatibleBitmap(hdc, width, height)
-            old_bmp = gdi32.SelectObject(mem_dc, bmp)
-            try:
-                # Palette matching PolyOffice Studio dark UI
-                c_bg = _rgb(11, 17, 30)
-                c_hdr_bg = _rgb(15, 23, 40)
-                c_border = _rgb(34, 48, 72)
-                c_div = _rgb(28, 40, 62)
-                c_hover = _rgb(24, 37, 59)
-                c_danger_hover = _rgb(48, 20, 32)
-                c_text_hi = _rgb(241, 245, 249)
-                c_text = _rgb(203, 213, 225)
-                c_muted = _rgb(130, 148, 176)
-                c_danger = _rgb(251, 113, 133)
-                c_dot = _rgb(56, 189, 248) if self._model.get("busy") else _rgb(52, 211, 153)
-                c_tog_on = _rgb(16, 185, 129)
-                c_tog_off = _rgb(51, 65, 85)
-                c_knob_on = _rgb(255, 255, 255)
-                c_knob_off = _rgb(186, 198, 216)
-
-                br_bg = gdi32.CreateSolidBrush(c_bg)
-                br_hdr = gdi32.CreateSolidBrush(c_hdr_bg)
-                br_div = gdi32.CreateSolidBrush(c_div)
-                br_hover = gdi32.CreateSolidBrush(c_hover)
-                br_dhover = gdi32.CreateSolidBrush(c_danger_hover)
-                br_dot = gdi32.CreateSolidBrush(c_dot)
-                br_ton = gdi32.CreateSolidBrush(c_tog_on)
-                br_toff = gdi32.CreateSolidBrush(c_tog_off)
-                br_kon = gdi32.CreateSolidBrush(c_knob_on)
-                br_koff = gdi32.CreateSolidBrush(c_knob_off)
-                pen_border = gdi32.CreatePen(0, 1, c_border)
-                null_pen = gdi32.GetStockObject(_NULL_PEN)
-
-                f_title = gdi32.CreateFontW(-px(13), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, _CLEARTYPE_QUALITY, 0, "Segoe UI")
-                f_sub = gdi32.CreateFontW(-px(11), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, _CLEARTYPE_QUALITY, 0, "Segoe UI")
-                f_primary = gdi32.CreateFontW(-px(13), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, _CLEARTYPE_QUALITY, 0, "Segoe UI")
-                f_item = gdi32.CreateFontW(-px(12.5), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, _CLEARTYPE_QUALITY, 0, "Segoe UI")
-
-                try:
-                    rc_all = wintypes.RECT(0, 0, width, height)
-                    user32.FillRect(mem_dc, ctypes.byref(rc_all), br_bg)
-
-                    # Subtle elevated header band
-                    rc_hdr = wintypes.RECT(0, 0, width, header_h - px(1))
-                    user32.FillRect(mem_dc, ctypes.byref(rc_hdr), br_hdr)
-                    rc_hdr_sep = wintypes.RECT(0, header_h - px(1), width, header_h)
-                    user32.FillRect(mem_dc, ctypes.byref(rc_hdr_sep), br_div)
-
-                    # Transparent PolyOffice icon inside header
-                    ico_sz = px(22)
-                    ico_x = px(14)
-                    ico_y = (header_h - ico_sz) // 2
-                    if self._hicon:
-                        user32.DrawIconEx(mem_dc, ico_x, ico_y, self._hicon, ico_sz, ico_sz, 0, None, _DI_NORMAL)
-
-                    gdi32.SetBkMode(mem_dc, _TRANSPARENT)
-                    text_x = ico_x + ico_sz + px(10)
-
-                    old_f = gdi32.SelectObject(mem_dc, f_title)
-                    gdi32.SetTextColor(mem_dc, c_text_hi)
-                    rc_t = wintypes.RECT(text_x, px(10), width - px(12), px(28))
-                    user32.DrawTextW(mem_dc, self._model["title"], -1, ctypes.byref(rc_t), _DT_LEFT | _DT_VCENTER | _DT_SINGLELINE)
-
-                    # Status dot + subtitle
-                    dot_sz = px(7)
-                    dot_y = px(33)
-                    old_p = gdi32.SelectObject(mem_dc, null_pen)
-                    old_b = gdi32.SelectObject(mem_dc, br_dot)
-                    gdi32.Ellipse(mem_dc, text_x, dot_y, text_x + dot_sz, dot_y + dot_sz)
-                    gdi32.SelectObject(mem_dc, old_b)
-                    gdi32.SelectObject(mem_dc, old_p)
-
-                    gdi32.SelectObject(mem_dc, f_sub)
-                    gdi32.SetTextColor(mem_dc, c_muted)
-                    rc_s = wintypes.RECT(text_x + dot_sz + px(6), px(27), width - px(12), px(45))
-                    user32.DrawTextW(mem_dc, self._model["subtitle"], -1, ctypes.byref(rc_s), _DT_LEFT | _DT_VCENTER | _DT_SINGLELINE | _DT_END_ELLIPSIS)
-
-                    # Rows & dividers
-                    cur_y = header_h
-                    rad = px(8)
-                    for item in self._model["items"]:
-                        kind = item["kind"]
-                        if kind == "divider":
-                            dy = cur_y + (div_h // 2)
-                            rc_d = wintypes.RECT(px(12), dy, width - px(12), dy + 1)
-                            user32.FillRect(mem_dc, ctypes.byref(rc_d), br_div)
-                            cur_y += div_h
-                            continue
-
-                        cid = int(item["id"])
-                        hovered = cid == self._hover_id
-                        rl, rt, rr, rb = pad_x, cur_y + px(2), width - pad_x, cur_y + row_h - px(2)
-                        if hovered:
-                            old_p = gdi32.SelectObject(mem_dc, null_pen)
-                            old_b = gdi32.SelectObject(mem_dc, br_dhover if kind == "danger" else br_hover)
-                            gdi32.RoundRect(mem_dc, rl, rt, rr, rb, rad, rad)
-                            gdi32.SelectObject(mem_dc, old_b)
-                            gdi32.SelectObject(mem_dc, old_p)
-
-                        if kind == "primary":
-                            gdi32.SelectObject(mem_dc, f_primary)
-                            gdi32.SetTextColor(mem_dc, c_text_hi)
-                        elif kind == "danger":
-                            gdi32.SelectObject(mem_dc, f_item)
-                            gdi32.SetTextColor(mem_dc, c_danger)
-                        else:
-                            gdi32.SelectObject(mem_dc, f_item)
-                            gdi32.SetTextColor(mem_dc, c_text_hi if hovered else c_text)
-
-                        right_pad = px(52) if kind == "toggle" else px(14)
-                        rc_lbl = wintypes.RECT(rl + px(10), rt, rr - right_pad, rb)
-                        user32.DrawTextW(mem_dc, item["label"], -1, ctypes.byref(rc_lbl), _DT_LEFT | _DT_VCENTER | _DT_SINGLELINE | _DT_END_ELLIPSIS)
-
-                        if kind == "primary":
-                            gdi32.SelectObject(mem_dc, f_sub)
-                            gdi32.SetTextColor(mem_dc, c_dot if hovered else c_muted)
-                            rc_arr = wintypes.RECT(rr - px(28), rt, rr - px(10), rb)
-                            user32.DrawTextW(mem_dc, "↗", -1, ctypes.byref(rc_arr), _DT_RIGHT | _DT_VCENTER | _DT_SINGLELINE)
-                        elif kind == "toggle":
-                            checked = bool(item.get("checked"))
-                            sw_w, sw_h = px(32), px(18)
-                            sw_r = rr - px(10)
-                            sw_l = sw_r - sw_w
-                            sw_t = rt + ((rb - rt) - sw_h) // 2
-                            sw_b = sw_t + sw_h
-                            old_p = gdi32.SelectObject(mem_dc, null_pen)
-                            old_b = gdi32.SelectObject(mem_dc, br_ton if checked else br_toff)
-                            gdi32.RoundRect(mem_dc, sw_l, sw_t, sw_r, sw_b, sw_h, sw_h)
-                            knob_pad = px(2.5)
-                            knob_d = sw_h - (knob_pad * 2)
-                            kx = (sw_r - knob_pad - knob_d) if checked else (sw_l + knob_pad)
-                            ky = sw_t + knob_pad
-                            gdi32.SelectObject(mem_dc, br_kon if checked else br_koff)
-                            gdi32.Ellipse(mem_dc, kx, ky, kx + knob_d, ky + knob_d)
-                            gdi32.SelectObject(mem_dc, old_b)
-                            gdi32.SelectObject(mem_dc, old_p)
-
-                        cur_y += row_h
-
-                    # Subtle 1px outer border fallback (for Windows 10 or non-DWM surfaces)
-                    old_p = gdi32.SelectObject(mem_dc, pen_border)
-                    old_b = gdi32.SelectObject(mem_dc, gdi32.GetStockObject(5))  # HOLLOW_BRUSH
-                    gdi32.RoundRect(mem_dc, 0, 0, width, height, px(10), px(10))
-                    gdi32.SelectObject(mem_dc, old_b)
-                    gdi32.SelectObject(mem_dc, old_p)
-                    gdi32.SelectObject(mem_dc, old_f)
-
-                    gdi32.BitBlt(hdc, 0, 0, width, height, mem_dc, 0, 0, 0x00CC0020)  # SRCCOPY
-                finally:
-                    for obj in (br_bg, br_hdr, br_div, br_hover, br_dhover, br_dot, br_ton, br_toff, br_kon, br_koff, pen_border, f_title, f_sub, f_primary, f_item):
-                        if obj:
-                            gdi32.DeleteObject(obj)
-            finally:
-                gdi32.SelectObject(mem_dc, old_bmp)
-                gdi32.DeleteObject(bmp)
-                gdi32.DeleteDC(mem_dc)
-                user32.EndPaint(hwnd_val, ctypes.byref(ps))
-
-        if not self._registered:
-            def _popup_wndproc(hwnd_val, msg, wparam, lparam):
-                try:
-                    if msg == _WM_ERASEBKGND:
-                        return 1
-                    if msg == _WM_PAINT:
-                        _paint(hwnd_val)
-                        return 0
-                    if msg == _WM_SETCURSOR:
-                        cur = _IDC_HAND if self._hover_id else _IDC_ARROW
-                        hcur = user32.LoadCursorW(None, ctypes.cast(cur, wintypes.LPCWSTR))
-                        if hcur:
-                            user32.SetCursor(hcur)
-                            return 1
-                    if msg == _WM_MOUSEMOVE:
-                        mx = ctypes.c_short(int(lparam) & 0xFFFF).value
-                        my = ctypes.c_short((int(lparam) >> 16) & 0xFFFF).value
-                        if not self._tracking_leave:
-                            tme = _TRACKMOUSEEVENT(ctypes.sizeof(_TRACKMOUSEEVENT), _TME_LEAVE, hwnd_val, 0)
-                            user32.TrackMouseEvent(ctypes.byref(tme))
-                            self._tracking_leave = True
-                        nh = _hit_test(mx, my)
-                        if nh != self._hover_id:
-                            self._hover_id = nh
-                            user32.InvalidateRect(hwnd_val, None, False)
-                        return 0
-                    if msg == _WM_MOUSELEAVE:
-                        self._tracking_leave = False
-                        if self._hover_id != 0:
-                            self._hover_id = 0
-                            user32.InvalidateRect(hwnd_val, None, False)
-                        return 0
-                    if msg == _WM_LBUTTONUP:
-                        mx = ctypes.c_short(int(lparam) & 0xFFFF).value
-                        my = ctypes.c_short((int(lparam) >> 16) & 0xFFFF).value
-                        cid = _hit_test(mx, my)
-                        user32.DestroyWindow(hwnd_val)
-                        if cid:
-                            self._on_command(cid)
-                        return 0
-                    if msg == _WM_KEYDOWN:
-                        vk = int(wparam) & 0xFFFF
-                        if vk == _VK_ESCAPE:
-                            user32.DestroyWindow(hwnd_val)
-                            return 0
-                        ids = _selectable_ids()
-                        if vk in (_VK_UP, _VK_DOWN) and ids:
-                            if self._hover_id not in ids:
-                                self._hover_id = ids[0] if vk == _VK_DOWN else ids[-1]
-                            else:
-                                idx = ids.index(self._hover_id)
-                                self._hover_id = ids[(idx + (1 if vk == _VK_DOWN else -1)) % len(ids)]
-                            user32.InvalidateRect(hwnd_val, None, False)
-                            return 0
-                        if vk == _VK_RETURN and self._hover_id:
-                            cid = self._hover_id
-                            user32.DestroyWindow(hwnd_val)
-                            self._on_command(cid)
-                            return 0
-                    if msg == _WM_ACTIVATE:
-                        if (int(wparam) & 0xFFFF) == 0:
-                            user32.DestroyWindow(hwnd_val)
-                        return 0
-                    if msg == _WM_DESTROY:
-                        if self._hwnd == hwnd_val:
-                            self._hwnd = 0
-                        return 0
-                except Exception:
-                    pass
-                return user32.DefWindowProcW(hwnd_val, msg, wparam, lparam)
-
-            self._wndproc_ref = WNDPROC(_popup_wndproc)
-            wc = _WNDCLASSEXW()
-            wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
-            wc.style = _CS_DROPSHADOW
-            wc.lpfnWndProc = self._wndproc_ref
-            wc.hInstance = self._hinstance
-            wc.lpszClassName = self._class_name
-            if not user32.RegisterClassExW(ctypes.byref(wc)):
-                return 0
-            self._registered = True
-
-        # Smart monitor work-area positioning (never clips off-screen or behind taskbar)
-        pt = wintypes.POINT(int(cursor_x), int(cursor_y))
-        hmon = user32.MonitorFromPoint(pt, _MONITOR_DEFAULTTONEAREST)
-        mi = _MONITORINFO()
-        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        mi = api["MONITORINFO"]()
+        mi.cbSize = ctypes.sizeof(mi)
         if hmon and user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
             wl, wt, wr, wb = int(mi.rcWork.left), int(mi.rcWork.top), int(mi.rcWork.right), int(mi.rcWork.bottom)
         else:
             wl, wt, wr, wb = 0, 0, 1920, 1040
 
         margin = px(10)
-        x = int(cursor_x) - (width // 2)
-        y = int(cursor_y) - height - px(10)
-        if y < wt + margin:
-            y = int(cursor_y) + px(12)
-        x = max(wl + margin, min(wr - width - margin, x))
-        y = max(wt + margin, min(wb - height - margin, y))
+        x = int(cursor_x) - (self._width // 2)
+        py = int(cursor_y) - self._height - px(10)
+        if py < wt + margin:
+            py = int(cursor_y) + px(12)
+        x = max(wl + margin, min(wr - self._width - margin, x))
+        py = max(wt + margin, min(wb - self._height - margin, py))
+
+        # KB135788: foreground owner tray window before showing popup so focus transfers reliably
+        if self._owner_hwnd:
+            try:
+                user32.SetForegroundWindow(self._owner_hwnd)
+            except Exception:
+                pass
 
         hwnd = int(
             user32.CreateWindowExW(
@@ -858,9 +1180,9 @@ class _DarkTrayPopupMenu:
                 "PolyOfficeMenu",
                 _WS_POPUP | _WS_CLIPSIBLINGS,
                 x,
-                y,
-                width,
-                height,
+                py,
+                self._width,
+                self._height,
                 None,
                 None,
                 self._hinstance,
@@ -871,8 +1193,9 @@ class _DarkTrayPopupMenu:
         if not hwnd:
             return 0
         self._hwnd = hwnd
+        self._shown_at = time.monotonic()
 
-        # Windows 11 native rounded corners + dark hairline border
+        # Windows 11 native rounded corners + crisp dark border
         if dwmapi is not None:
             try:
                 v_dark = ctypes.c_int(1)
@@ -884,9 +1207,10 @@ class _DarkTrayPopupMenu:
             except Exception:
                 pass
 
+        user32.SetWindowPos(hwnd, ctypes.c_void_p(-1), x, py, self._width, self._height, 0x0040)  # HWND_TOPMOST | SWP_SHOWWINDOW
         user32.ShowWindow(hwnd, _SW_SHOW)
-        user32.UpdateWindow(hwnd)
         user32.SetForegroundWindow(hwnd)
+        user32.RedrawWindow(hwnd, None, None, 0x0001 | 0x0100 | 0x0400)  # RDW_INVALIDATE | RDW_UPDATENOW | RDW_FRAME
         return hwnd
 
 
@@ -957,88 +1281,14 @@ class WindowsSystemTray:
         import ctypes
         from ctypes import wintypes
 
-        user32 = ctypes.windll.user32
-        shell32 = ctypes.windll.shell32
-        kernel32 = ctypes.windll.kernel32
-
-        LRESULT = ctypes.c_ssize_t
-        WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-
-        class _WNDCLASSEXW(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", wintypes.UINT),
-                ("style", wintypes.UINT),
-                ("lpfnWndProc", WNDPROC),
-                ("cbClsExtra", ctypes.c_int),
-                ("cbWndExtra", ctypes.c_int),
-                ("hInstance", wintypes.HINSTANCE),
-                ("hIcon", wintypes.HICON),
-                ("hCursor", wintypes.HANDLE),
-                ("hbrBackground", wintypes.HANDLE),
-                ("lpszMenuName", wintypes.LPCWSTR),
-                ("lpszClassName", wintypes.LPCWSTR),
-                ("hIconSm", wintypes.HICON),
-            ]
-
-        class _NOTIFYICONDATAW(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", wintypes.DWORD),
-                ("hWnd", wintypes.HWND),
-                ("uID", wintypes.UINT),
-                ("uFlags", wintypes.UINT),
-                ("uCallbackMessage", wintypes.UINT),
-                ("hIcon", wintypes.HICON),
-                ("szTip", ctypes.c_wchar * 128),
-                ("dwState", wintypes.DWORD),
-                ("dwStateMask", wintypes.DWORD),
-                ("szInfo", ctypes.c_wchar * 256),
-                ("uTimeoutOrVersion", wintypes.UINT),
-                ("szInfoTitle", ctypes.c_wchar * 64),
-                ("dwInfoFlags", wintypes.DWORD),
-                ("guidItem", ctypes.c_byte * 16),
-                ("hBalloonIcon", wintypes.HICON),
-            ]
-
-        user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-        user32.DefWindowProcW.restype = LRESULT
-        user32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
-        user32.RegisterClassExW.restype = wintypes.ATOM
-        user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
-        user32.UnregisterClassW.restype = wintypes.BOOL
-        user32.CreateWindowExW.argtypes = [
-            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
-            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
-        ]
-        user32.CreateWindowExW.restype = wintypes.HWND
-        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-        user32.PostMessageW.restype = wintypes.BOOL
-        user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
-        user32.GetMessageW.restype = wintypes.BOOL
-        user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
-        user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
-        user32.DispatchMessageW.restype = LRESULT
-        user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
-        user32.LoadIconW.restype = wintypes.HICON
-        shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(_NOTIFYICONDATAW)]
-        shell32.Shell_NotifyIconW.restype = wintypes.BOOL
-        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
-        kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
-        user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
-        user32.RegisterWindowMessageW.restype = wintypes.UINT
-        user32.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT]
-        user32.LoadImageW.restype = wintypes.HANDLE
-        user32.CreatePopupMenu.restype = wintypes.HMENU
-        user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
-        user32.SetMenuDefaultItem.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT]
-        user32.TrackPopupMenuEx.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.HWND, ctypes.c_void_p]
-        user32.TrackPopupMenuEx.restype = wintypes.BOOL
-        user32.DestroyMenu.argtypes = [wintypes.HMENU]
-        user32.DestroyWindow.argtypes = [wintypes.HWND]
-        user32.DestroyIcon.argtypes = [wintypes.HICON]
-        user32.PostQuitMessage.argtypes = [ctypes.c_int]
-        user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
-        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        _enable_dpi_awareness()
+        api = _get_win32_tray_api()
+        user32 = api["user32"]
+        shell32 = api["shell32"]
+        kernel32 = api["kernel32"]
+        WNDPROC = api["WNDPROC"]
+        _WNDCLASSEXW = api["WNDCLASSEXW"]
+        _NOTIFYICONDATAW = api["NOTIFYICONDATAW"]
 
         wm_taskbar_created = int(user32.RegisterWindowMessageW("TaskbarCreated"))
         hinstance = kernel32.GetModuleHandleW(None)
@@ -1048,8 +1298,6 @@ class WindowsSystemTray:
         own_icon = False
         if self.icon_path.is_file():
             try:
-                user32.GetSystemMetrics.argtypes = [ctypes.c_int]
-                user32.GetSystemMetrics.restype = ctypes.c_int
                 sm_w = max(16, int(user32.GetSystemMetrics(49) or 16))
                 sm_h = max(16, int(user32.GetSystemMetrics(50) or 16))
                 loaded = user32.LoadImageW(None, str(self.icon_path), _IMAGE_ICON, sm_w, sm_h, _LR_LOADFROMFILE)
@@ -1087,9 +1335,20 @@ class WindowsSystemTray:
             elif cmd == _CMD_QUIT:
                 _fire_async(self.on_quit)
 
-        popup_menu = _DarkTrayPopupMenu(hinstance=hinstance, hicon=hicon, on_command=_dispatch_cmd)
+        popup_menu = _DarkTrayPopupMenu(
+            hinstance=hinstance,
+            hicon=hicon,
+            icon_path=self.icon_path,
+            on_command=_dispatch_cmd,
+        )
+        last_menu_ts = [0.0]
 
         def _show_menu(hwnd_val: int) -> None:
+            now_m = time.monotonic()
+            if (now_m - last_menu_ts[0]) < 0.08:
+                return
+            last_menu_ts[0] = now_m
+            popup_menu._owner_hwnd = hwnd_val
             st = {}
             if self.get_settings is not None:
                 try:
@@ -1144,7 +1403,7 @@ class WindowsSystemTray:
                         popup_menu.close()
                         _fire_async(self.on_open)
                         return 0
-                    if ev_code in (_WM_RBUTTONUP, _WM_CONTEXTMENU):
+                    if ev_code == _WM_RBUTTONUP:
                         _show_menu(hwnd_val)
                         return 0
                 elif wm_taskbar_created and msg == wm_taskbar_created:

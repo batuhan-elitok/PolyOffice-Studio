@@ -28,13 +28,18 @@ _RECOMMENDED_OPT_RE = re.compile(r"\*{0,2}([1-9][A-D])\s*\((?:Önerilen|Recommen
 _PHASE_RE = re.compile(r"\b(Faz\s*[0-9]+|Phase\s*[0-9]+|Adım\s*[0-9]+|Step\s*[0-9]+|Aşama\s*[0-9]+)\b", re.I)
 _FILE_RE = re.compile(r"(?<![A-Za-z0-9_/.-])([A-Za-z0-9_.-]+\.(?:py|js|ts|tsx|css|html|v|sv|c|cpp|h|rs|go|lua|cs|json|yml|yaml|md|sql))\b")
 _CONFIRM_HOOK_TR_RE = re.compile(
-    r"(onayını\s+aldığım|onay\s+verirsen|istersen\s+[^\n.!?]{4,60}|devam\s+edeyim\s+mi|başlayayım\s+mı|uygulayayım\s+mı|geçelim\s+mi|yapayım\s+mı|hazır\s+mısın)",
+    r"(onayını\s+aldığım|onay\s+verirsen|devam\s+edeyim\s+mi|başlayayım\s+mı|uygulayayım\s+mı|geçelim\s+mi|yapayım\s+mı|hazır\s+mısın)",
     re.I,
 )
 _CONFIRM_HOOK_EN_RE = re.compile(
-    r"(shall\s+i\s+proceed|would\s+you\s+like\s+me\s+to|ready\s+to\s+start|should\s+i\s+apply|want\s+me\s+to)",
+    r"(shall\s+i\s+proceed|would\s+you\s+like\s+me\s+to\s+(?:apply|implement|start|run|fix|create|update)|ready\s+to\s+start|should\s+i\s+apply)",
     re.I,
 )
+_OPEN_ENDED_CLOSE_RE = re.compile(
+    r"(söylemen\s+yeterli|belirtmen\s+yeterli|yazman\s+yeterli|hangisini\s+istersen|detayına\s+inmemi\s+istersen|başka\s+bir\s+konuda\s+yardımcı|let\s+me\s+know\s+which|tell\s+me\s+which|feel\s+free\s+to\s+ask)",
+    re.I,
+)
+MIN_USER_MESSAGES_FOR_GHOST = 5
 _ERROR_SIGNAL_RE = re.compile(
     r"\b(hata|fail(?:ed|ure)?|error|bug|eksik|bozuk|kırık|başarısız|reddedildi|uyuşmuyor|çalışmıyor|sorun)\b",
     re.I,
@@ -107,14 +112,23 @@ def predict_next_user_prompt(
     work_mode: str = "chat",
     language: str = "tr",
     brain_hints: str = "",
+    min_user_messages: int = MIN_USER_MESSAGES_FOR_GHOST,
 ) -> dict:
     """Predict a single concise, style-matched, context-grounded next prompt for the user.
 
     Returns `{"suggestion": str, "reason": str, "confidence": float}`.
-    `suggestion` is empty when there is no reliable contextual continuation.
+    Stays silent during the first `min_user_messages` (default 5) user turns so the system
+    learns real conversation context first, and returns "" whenever there is no high-confidence
+    concrete continuation (zero generic nonsense).
     """
     if not messages:
         return {"suggestion": "", "reason": "empty_chat", "confidence": 0.0}
+
+    user_msg_count = sum(
+        1 for m in messages if m.get("role") == "user" and str(m.get("content") or "").strip()
+    )
+    if user_msg_count < max(0, int(min_user_messages)):
+        return {"suggestion": "", "reason": "warmup_first_5_messages", "confidence": 0.0}
 
     # Find the most recent assistant message and the user message right before it
     last_msg = messages[-1]
@@ -136,6 +150,14 @@ def predict_next_user_prompt(
     style = _analyze_user_style(messages, fallback_lang=language)
     is_en = style["lang"] == "en"
     tail = last_assistant[-1400:]
+    last_lines = [ln.strip() for ln in last_assistant.splitlines() if ln.strip()][-3:]
+    joined_end = " ".join(last_lines)
+
+    # Open-ended exploratory endings ("detayına inmemi istersen klasör adını söylemen yeterli")
+    # must stay silent instead of emitting generic "apply and verify" filler.
+    if _OPEN_ENDED_CLOSE_RE.search(joined_end):
+        return {"suggestion": "", "reason": "open_ended_reply", "confidence": 0.0}
+
     phase_m = _PHASE_RE.search(tail)
     phase = phase_m.group(1) if phase_m else ""
     primary_file = _extract_primary_file(tail)
@@ -161,15 +183,14 @@ def predict_next_user_prompt(
             raw = f"{chosen_codes} ile devam et, {phase} başlasın" if phase else f"{chosen_codes} ile devam et"
         return {"suggestion": _apply_style(raw, style), "reason": "recommended_choices", "confidence": 0.94}
 
-    # 2) Explicit confirmation / approval hook ("Onayını aldığım anda...", "istersen ...", "devam edeyim mi?")
+    # 2) Explicit concrete confirmation / approval hook — requires concrete phase/git/file anchor
     if (not is_en and _CONFIRM_HOOK_TR_RE.search(tail)) or (is_en and _CONFIRM_HOOK_EN_RE.search(tail)):
+        raw = ""
         if is_en:
             if phase:
                 raw = f"yes, start {phase} and verify with tests"
             elif primary_file:
                 raw = f"yes, go ahead and update {primary_file} then test"
-            else:
-                raw = "yes, go ahead and apply these changes"
         else:
             if phase:
                 raw = f"tamam {phase} ile başla ve test ederek ilerle"
@@ -177,33 +198,28 @@ def predict_next_user_prompt(
                 raw = "tamam commit atıp GitHub'a pushla ve kontrol et"
             elif primary_file:
                 raw = f"tamam {primary_file} üzerinde uygula ve test et"
-            else:
-                raw = "tamam önerdiğin gibi uygula ve doğrula"
-        return {"suggestion": _apply_style(raw, style), "reason": "confirmation_hook", "confidence": 0.9}
+        if raw:
+            return {"suggestion": _apply_style(raw, style), "reason": "confirmation_hook", "confidence": 0.9}
 
     # 3) Errors / bugs / failing tests reported
     err_hits = len(_ERROR_SIGNAL_RE.findall(tail))
-    if err_hits >= 2:
+    if err_hits >= 2 and primary_file:
         if is_en:
-            raw = f"fix these issues in {primary_file} and re-run tests" if primary_file else "fix these issues by priority and verify with tests"
+            raw = f"fix these issues in {primary_file} and re-run tests"
         else:
-            raw = (
-                f"{primary_file} içindeki bu hataları düzeltip tekrar test et"
-                if primary_file
-                else "bu tespit ettiğin hataları öncelik sırasıyla düzelt ve test et"
-            )
+            raw = f"{primary_file} içindeki bu hataları düzeltip tekrar test et"
         return {"suggestion": _apply_style(raw, style), "reason": "error_followup", "confidence": 0.85}
 
     # 4) Structured audit / analysis / numbered plan completed
     has_numbered = bool(re.search(r"(?m)^\s*1\.\s+.+\n[\s\S]{0,600}^\s*2\.\s+", last_assistant))
-    if has_numbered and _AUDIT_SIGNAL_RE.search(last_assistant):
+    if has_numbered and _AUDIT_SIGNAL_RE.search(last_assistant) and (phase or primary_file or work_mode != "chat"):
         if is_en:
-            raw = "start implementing the top priority items and test them" if work_mode != "chat" else "break down the first item and show the exact plan"
+            raw = f"start implementing {phase} and test it" if phase else "start implementing the top priority items and test them"
         else:
             raw = (
-                "ilk öncelikli maddelerden başlayıp bunları uygula ve test et"
-                if work_mode != "chat"
-                else "ilk öncelikli maddeleri uygulamaya geçelim, adım adım ilerle"
+                f"{phase} ile uygulamaya geç ve test et"
+                if phase
+                else "ilk öncelikli maddelerden başlayıp bunları uygula ve test et"
             )
         return {"suggestion": _apply_style(raw, style), "reason": "audit_action", "confidence": 0.82}
 
@@ -217,19 +233,14 @@ def predict_next_user_prompt(
             raw = f"{primary_file} için test çalıştırıp sorun kalmadığından emin ol"
         return {"suggestion": _apply_style(raw, style), "reason": "code_verification", "confidence": 0.78}
 
-    # 6) Direct closing question in last 2 lines
-    last_lines = [ln.strip() for ln in last_assistant.splitlines() if ln.strip()][-3:]
-    joined_end = " ".join(last_lines)
+    # 6) Direct closing question in last 3 lines with concrete action
     if "?" in joined_end:
         if _GIT_SIGNAL_RE.search(joined_end):
             raw = "yes, commit and push it cleanly" if is_en else "evet commit atıp gönder"
             return {"suggestion": _apply_style(raw, style), "reason": "closing_git_question", "confidence": 0.8}
-        if re.search(r"(test|doğrula|verify|çalıştır|run)", joined_end, re.I):
-            raw = "yes, run the tests and verify" if is_en else "evet testleri çalıştırıp doğrula"
+        if re.search(r"(test|doğrula|verify|çalıştır|run)", joined_end, re.I) and (primary_file or phase):
+            raw = f"yes, run tests for {primary_file or phase}" if is_en else f"evet {primary_file or phase} için testleri çalıştır"
             return {"suggestion": _apply_style(raw, style), "reason": "closing_test_question", "confidence": 0.8}
-        if re.search(r"(devam|geçelim|başla|uygula|proceed|continue|start|apply)", joined_end, re.I):
-            raw = "yes, go ahead and continue" if is_en else "evet devam et"
-            return {"suggestion": _apply_style(raw, style), "reason": "closing_continue_question", "confidence": 0.78}
 
     # No high-confidence contextual next step -> stay completely silent (zero nonsense!)
     return {"suggestion": "", "reason": "no_clear_continuation", "confidence": 0.0}

@@ -151,7 +151,11 @@ class TestV2370LiveUxAdvisorCommandsAndControls(unittest.TestCase):
         self.assertEqual(win.y, 6)    # 28 - 22
 
     def test_team_node_runner_raises_cancelled_when_cancel_event_set(self) -> None:
-        ws_src = (REPO_ROOT / "polyoffice" / "web_server.py").read_text(encoding="utf-8")
+        ws_src = (
+            (REPO_ROOT / "polyoffice" / "web_server.py").read_text(encoding="utf-8")
+            + "\n"
+            + (REPO_ROOT / "polyoffice" / "studio_brain_ops.py").read_text(encoding="utf-8")
+        )
         self.assertIn('if cancel_event.is_set() or res.stopped_reason == "cancelled":', ws_src)
         self.assertIn('raise ProviderCancelledError("Görev kullanıcı tarafından durduruldu.")', ws_src)
 

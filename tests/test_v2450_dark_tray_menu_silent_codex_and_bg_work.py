@@ -69,8 +69,15 @@ class TestV2450TraySilentCodexAndBgWork(unittest.TestCase):
             hinst = k32.GetModuleHandleW(None)
             popup = _DarkTrayPopupMenu(hinstance=hinst, hicon=0, on_command=lambda _c: None)
             try:
-                hwnd = popup.show(300, 300, settings={"close_to_tray": True, "start_with_windows": False}, active_work={"active_count": 1})
-                self.assertGreater(hwnd, 0)
+                # Repeated consecutive opens MUST never break cached Win32 struct bindings or render hollow
+                for n in (1, 2, 3):
+                    hwnd = popup.show(
+                        300,
+                        300,
+                        settings={"close_to_tray": True, "start_with_windows": n == 3},
+                        active_work={"active_count": n - 1},
+                    )
+                    self.assertGreater(hwnd, 0)
             finally:
                 popup.cleanup_class()
 

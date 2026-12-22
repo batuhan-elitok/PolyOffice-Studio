@@ -338,6 +338,15 @@
         clearGhostPrompt();
         return;
       }
+      // Stay completely silent for the first 5 user turns while learning real conversation context
+      const activeMsgs = Array.isArray(state.activeChat?.messages) ? state.activeChat.messages : [];
+      if (state.activeChat?.id === cid) {
+        const userTurns = activeMsgs.filter((m) => m && m.role === 'user' && String(m.content || '').trim()).length;
+        if (userTurns < 5) {
+          clearGhostPrompt();
+          return;
+        }
+      }
       ghostDismissedForChat = '';
       const seq = ++ghostReqSeq;
       try {
