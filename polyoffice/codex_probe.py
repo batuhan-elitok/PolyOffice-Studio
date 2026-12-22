@@ -116,7 +116,22 @@ def child_environment(home, codex_home=None):
 
 @contextmanager
 def server(exe, cwd, home, codex_home=None):
-    args = [exe, "app-server", "--listen", "stdio://", "-c", "analytics.enabled=false"]
+    args = [
+        exe,
+        "app-server",
+        "--listen",
+        "stdio://",
+        "-c",
+        "analytics.enabled=false",
+        "-c",
+        "features.plugins=false",
+        "-c",
+        "features.apps=false",
+        "-c",
+        "mcp_servers={}",
+        "-c",
+        "notify=[]",
+    ]
     if home:
         args.extend(["-c", 'cli_auth_credentials_store="file"'])
     with stdio_server(args, cwd, child_environment(home, codex_home=codex_home), Client) as client:

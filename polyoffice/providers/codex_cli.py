@@ -522,13 +522,20 @@ class CodexCliAdapter:
         self._warm_entries: dict[str, dict] = {}
         self._warm_reaper: threading.Timer | None = None
 
-    def close_warm_sessions(self, pool_key: str | None = None) -> None:
+    def close_warm_sessions(self, pool_key: str | None = None, *, only_idle: bool = False) -> None:
         to_close = []
         with self._warm_lock:
             if pool_key is not None:
                 ent = self._warm_entries.pop(pool_key, None)
                 if ent is not None:
                     to_close.append(ent["session"])
+            elif only_idle:
+                for k in list(self._warm_entries.keys()):
+                    if not self._warm_entries[k]["in_use"]:
+                        to_close.append(self._warm_entries.pop(k)["session"])
+                if not self._warm_entries and self._warm_reaper is not None:
+                    self._warm_reaper.cancel()
+                    self._warm_reaper = None
             else:
                 if self._warm_reaper is not None:
                     self._warm_reaper.cancel()
@@ -744,6 +751,28 @@ class CodexCliAdapter:
                 models_count=0,
                 diagnostics={"stages": diag, "meta_error": type(exc).__name__},
             )
+
+    def refresh_usage_only(self, profile: AccountProfile) -> list[dict] | None:
+        """Fast silent quota-only read via Codex app-server (zero MCP spawns, zero CMD flash)."""
+        cmd = resolve_cli_command(self.kind, profile.cli_path)
+        if not cmd:
+            return None
+        if self._metadata_fn is not codex_metadata:
+            try:
+                meta = self._call_metadata(cmd[0], profile, use_cache=False)
+                return _format_codex_limits_as_usage(meta.get("limits") or {})
+            except Exception:
+                return None
+        from ..codex_probe import read_limits, server as codex_probe_server
+
+        codex_home = str(getattr(profile, "profile_dir", "") or "").strip() or None
+        try:
+            with tempfile.TemporaryDirectory(prefix="polyoffice-quota-") as cwd:
+                with codex_probe_server(cmd[0], cwd, None, codex_home=codex_home) as client:
+                    limits = read_limits(client)
+            return _format_codex_limits_as_usage(limits)
+        except Exception:
+            return None
 
     def list_models(self, profile: AccountProfile, secret: str | None = None, *, force: bool = False) -> list[ModelSpec]:
         cmd = resolve_cli_command(self.kind, profile.cli_path)

@@ -165,6 +165,10 @@ class GeminiCliAdapter:
             for key in [k for k in self._models_cache if k[1] == pdir]:
                 self._models_cache.pop(key, None)
 
+    def refresh_usage_only(self, profile: AccountProfile) -> list[dict]:
+        """Gemini CLI does not expose live quota windows; avoid unnecessary periodic subprocess spawns."""
+        return []
+
     def _query_live_models(self, cmd: list[str], profile: AccountProfile, *, force: bool = False) -> list[ModelSpec]:
         key = self._cache_key(cmd, profile)
         if not force:

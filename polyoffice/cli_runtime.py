@@ -25,7 +25,8 @@ CONFIG = ('forced_login_method="chatgpt"', 'model_provider="openai"',
           'features.apps=false', 'features.plugins=false', 'features.hooks=false',
           'features.multi_agent=false', 'features.goals=false', 'features.shell_tool=false',
           'features.view_image=false', 'features.memories=false', 'features.fast_mode=false',
-          'features.skill_mcp_dependency_install=false', 'analytics.enabled=false')
+          'features.skill_mcp_dependency_install=false', 'analytics.enabled=false',
+          'mcp_servers={}', 'notify=[]')
 MAX_OUTPUT=4_000_000
 MAX_CALLS=6
 LIVE_DISPATCH_BLOCK = "Canlı gönderim kapalı: hesap bağlama ve işletim sistemi dosya izolasyonu doğrulanmadı (v0.9.9.7)."

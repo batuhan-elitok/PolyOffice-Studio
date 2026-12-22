@@ -1,2 +1,2 @@
 """PolyOffice v1.0 multi-provider AI office."""
-__version__ = '2.44.0-dev.1'
+__version__ = '2.45.0-dev.1'

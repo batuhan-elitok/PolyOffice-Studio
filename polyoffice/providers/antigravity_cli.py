@@ -731,13 +731,22 @@ class WarmAntigravitySessionPool:
             except Exception:
                 pass
 
-    def close_all(self) -> None:
+    def close_all(self, *, only_idle: bool = False) -> None:
         with self._lock:
-            if self._reaper is not None:
-                self._reaper.cancel()
-                self._reaper = None
-            sessions = [e["session"] for e in self._entries.values()]
-            self._entries.clear()
+            if only_idle:
+                sessions = []
+                for k in list(self._entries.keys()):
+                    if not self._entries[k]["in_use"]:
+                        sessions.append(self._entries.pop(k)["session"])
+                if not self._entries and self._reaper is not None:
+                    self._reaper.cancel()
+                    self._reaper = None
+            else:
+                if self._reaper is not None:
+                    self._reaper.cancel()
+                    self._reaper = None
+                sessions = [e["session"] for e in self._entries.values()]
+                self._entries.clear()
         for s in sessions:
             try:
                 s.close()
@@ -760,11 +769,11 @@ class AntigravityCliAdapter:
         self._tls = threading.local()
         self.warm_pool = WarmAntigravitySessionPool()
 
-    def close_warm_sessions(self, pool_key: str | None = None) -> None:
+    def close_warm_sessions(self, pool_key: str | None = None, *, only_idle: bool = False) -> None:
         if pool_key is not None:
             self.warm_pool.close_key(pool_key)
         else:
-            self.warm_pool.close_all()
+            self.warm_pool.close_all(only_idle=only_idle)
 
     @contextmanager
     def warm_session(

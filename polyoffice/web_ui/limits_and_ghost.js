@@ -281,7 +281,7 @@
         if (net === 'offline' || net === 'limit') return;
         if (!state.bootstrap?.enabled) return;
         refreshLiveQuotasNow({ force: false, silent: true });
-      }, 45000);
+      }, 60000);
     }
 
     // =========================================================================

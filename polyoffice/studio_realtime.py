@@ -545,30 +545,42 @@ def run_live_quota_refresh(
         if a.enabled and a.kind in cli_kinds and (target_set is None or a.id in target_set)
     ]
 
-    def _probe_one(acc) -> None:
+    # Deduplicate identical CLI profiles (e.g. 2 Antigravity accounts sharing the same active `agy` CLI)
+    grouped: dict[tuple[str, str], list] = {}
+    for acc in candidates:
+        gkey = (acc.kind.value, str(getattr(acc, "profile_dir", "") or "").strip().lower())
+        grouped.setdefault(gkey, []).append(acc)
+
+    def _probe_group(accs: list) -> None:
+        lead = accs[0]
         try:
-            adapter = backend.registry._adapters.get(acc.kind)
+            adapter = backend.registry._adapters.get(lead.kind)
             if adapter is not None and hasattr(adapter, "refresh_usage_only"):
-                usage_rows = adapter.refresh_usage_only(acc)
+                usage_rows = adapter.refresh_usage_only(lead)
                 if usage_rows is not None:
+                    if not usage_rows and not force:
+                        return
                     now_ts = int(time.time())
                     with backend._lock:
-                        prev_h = dict(backend.health_cache.get(acc.id) or {})
-                        prev_h["usage"] = list(usage_rows)
-                        prev_h["quota_checked_at"] = now_ts
-                        prev_h["checked_at"] = now_ts
-                        if "ok" not in prev_h:
-                            prev_h["ok"] = True
-                        backend.health_cache[acc.id] = prev_h
+                        for a in accs:
+                            prev_h = dict(backend.health_cache.get(a.id) or {})
+                            if usage_rows:
+                                prev_h["usage"] = list(usage_rows)
+                            prev_h["quota_checked_at"] = now_ts
+                            prev_h["checked_at"] = now_ts
+                            if "ok" not in prev_h:
+                                prev_h["ok"] = True
+                            backend.health_cache[a.id] = prev_h
                     return
-            backend.check_account_health(acc.id, publish=False, force_models=False)
+            backend.check_account_health(lead.id, publish=False, force_models=False)
         except Exception:
             pass
 
     try:
-        if candidates:
-            with ThreadPoolExecutor(max_workers=min(4, len(candidates))) as pool:
-                list(pool.map(_probe_one, candidates))
+        groups = list(grouped.values())
+        if groups:
+            with ThreadPoolExecutor(max_workers=min(4, len(groups))) as pool:
+                list(pool.map(_probe_group, groups))
     finally:
         with backend._lock:
             backend._quota_refresh_inflight = False
