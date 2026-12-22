@@ -16,6 +16,7 @@ import queue
 import re
 import secrets
 import shutil
+import threading
 from typing import TYPE_CHECKING
 import urllib.parse
 
@@ -661,6 +662,18 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                 if path == "/api/policy":
                     self._send_json({"policy": backend.policy_store.load().to_dict()})
                     return
+                if path == "/api/desktop/settings":
+                    if lan_mode:
+                        self._send_error_json("Masaüstü ayarları yalnız bilgisayardan görüntülenebilir.", 403)
+                        return
+                    st = backend.desktop_settings.load()
+                    st["tray_active"] = bool(
+                        getattr(backend, "desktop_host", None)
+                        and getattr(backend.desktop_host, "_tray", None)
+                        and backend.desktop_host._tray.active
+                    )
+                    self._send_json(st)
+                    return
                 if path == "/api/skills":
                     self._send_json({"skills": backend.list_skills()})
                     return
@@ -1076,6 +1089,15 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                 self.end_headers()
                 self.wfile.write(payload)
                 return
+
+            if path == "/api/desktop/show" and not lan_mode:
+                wake_hdr = str(self.headers.get("X-PolyOffice-Wake") or "").strip()
+                wake_expected = str(getattr(backend, "wake_token", "") or "")
+                if wake_hdr and wake_expected and secrets.compare_digest(wake_hdr, wake_expected):
+                    self._drain_small_body()
+                    host = getattr(backend, "desktop_host", None)
+                    self._send_json(host.show_window() if host is not None else {"ok": False, "reason": "no_host"})
+                    return
 
             if self._lan_rate_limited():
                 self._drain_small_body()
@@ -1862,6 +1884,32 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                         self._send_error_json("Masaüstü kısayolu yalnızca bilgisayardan oluşturulabilir.", 403)
                         return
                     self._send_json(backend.create_desktop_shortcut())
+                    return
+
+                if path == "/api/desktop/settings":
+                    if lan_mode:
+                        self._send_error_json("Masaüstü ayarları yalnızca bilgisayardan değiştirilebilir.", 403)
+                        return
+                    updated = backend.desktop_settings.update(body)
+                    updated["tray_active"] = bool(
+                        getattr(backend, "desktop_host", None)
+                        and getattr(backend.desktop_host, "_tray", None)
+                        and backend.desktop_host._tray.active
+                    )
+                    backend.sse.publish("desktop_settings_updated", updated)
+                    self._send_json(updated)
+                    return
+
+                if path == "/api/desktop/quit":
+                    if lan_mode:
+                        self._send_error_json("Uygulamayı kapatma yalnızca bilgisayardan yapılabilir.", 403)
+                        return
+                    host = getattr(backend, "desktop_host", None)
+                    if host is not None:
+                        threading.Thread(target=host.request_quit, daemon=True, name="po-desktop-quit").start()
+                    else:
+                        backend.closed = True
+                    self._send_json({"ok": True, "quitting": True})
                     return
 
                 if path.startswith("/api/agent/approvals/") and path.endswith("/decide"):

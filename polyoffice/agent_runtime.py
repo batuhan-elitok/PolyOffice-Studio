@@ -12,6 +12,7 @@ Why model-agnostic:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 import fnmatch
 import json
@@ -1688,6 +1689,94 @@ class UniversalAgentRunner:
         self.tools = tools
 
     def run(
+        self,
+        *,
+        account: AccountProfile,
+        model: str,
+        effort: str,
+        project: str,
+        user_prompt: str,
+        consent: ExecutionConsent,
+        base_context: str = "",
+        skills_notice: str = "",
+        max_steps: int = DEFAULT_MAX_STEPS,
+        run_id: str | None = None,
+        on_event: Callable[[dict], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        pause_event: threading.Event | None = None,
+        initial_steps: list[dict] | None = None,
+        initial_scratchpad: list[str] | None = None,
+        initial_backups: list[dict] | None = None,
+        initial_workspace_files: list[str] | None = None,
+        language: str = "tr",
+        use_brain: bool = True,
+        allow_brain_write: bool | None = None,
+        allow_web: bool = False,
+        allow_cmd: bool = False,
+        allowed_root_ids: list[str] | None = None,
+        full_access: bool = False,
+        read_only_tools: bool = False,
+        offline_mode: bool = False,
+        network_mode: str = "default",
+        role_instruction: str = "",
+        budget_job_id: str | None = None,
+        step_prefix: str = "",
+        policy_resolver: Callable[[], dict] | None = None,
+        approval_gate: Callable[..., tuple[bool, bool, str]] | None = None,
+        max_output_tokens: int = 4096,
+        start_step: int | None = None,
+        attachments: tuple[dict, ...] = (),
+        synthesize_on_max_steps: bool = False,
+    ) -> AgentRunResult:
+        limit = max(1, min(HARD_MAX_STEPS, int(max_steps or DEFAULT_MAX_STEPS)))
+        with ExitStack() as session_stack:
+            if account.kind in _SESSION_REUSE_KINDS and limit > 1 and hasattr(self.registry, "adapter_for"):
+                try:
+                    _ad = self.registry.adapter_for(account.kind)
+                    if hasattr(_ad, "persistent_session"):
+                        session_stack.enter_context(_ad.persistent_session(account, model=model, effort=effort))
+                except Exception:
+                    pass
+            return self._run_impl(
+                account=account,
+                model=model,
+                effort=effort,
+                project=project,
+                user_prompt=user_prompt,
+                consent=consent,
+                base_context=base_context,
+                skills_notice=skills_notice,
+                max_steps=limit,
+                run_id=run_id,
+                on_event=on_event,
+                cancel_event=cancel_event,
+                pause_event=pause_event,
+                initial_steps=initial_steps,
+                initial_scratchpad=initial_scratchpad,
+                initial_backups=initial_backups,
+                initial_workspace_files=initial_workspace_files,
+                language=language,
+                use_brain=use_brain,
+                allow_brain_write=allow_brain_write,
+                allow_web=allow_web,
+                allow_cmd=allow_cmd,
+                allowed_root_ids=allowed_root_ids,
+                full_access=full_access,
+                read_only_tools=read_only_tools,
+                offline_mode=offline_mode,
+                network_mode=network_mode,
+                role_instruction=role_instruction,
+                budget_job_id=budget_job_id,
+                step_prefix=step_prefix,
+                policy_resolver=policy_resolver,
+                approval_gate=approval_gate,
+                max_output_tokens=max_output_tokens,
+                start_step=start_step,
+                attachments=attachments,
+                synthesize_on_max_steps=synthesize_on_max_steps,
+            )
+
+    def _run_impl(
         self,
         *,
         account: AccountProfile,

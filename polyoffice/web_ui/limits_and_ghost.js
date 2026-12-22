@@ -357,7 +357,87 @@
       }
     }
 
+    let desktopSettings = { close_to_tray: true, start_with_windows: false, supported: true };
+
+    function renderDesktopSettingsUI() {
+      const btnTray = $('btnToggleCloseToTray');
+      const stTray = $('tmmCloseTrayState');
+      const btnStart = $('btnToggleStartWithWindows');
+      const stStart = $('tmmStartupState');
+      const onLbl = curLang() === 'en' ? 'On' : 'Açık';
+      const offLbl = curLang() === 'en' ? 'Off' : 'Kapalı';
+      if (btnTray && stTray) {
+        const on = Boolean(desktopSettings.close_to_tray);
+        btnTray.classList.toggle('active', on);
+        stTray.textContent = on ? onLbl : offLbl;
+      }
+      if (btnStart && stStart) {
+        const on = Boolean(desktopSettings.start_with_windows);
+        btnStart.classList.toggle('active', on);
+        stStart.textContent = on ? onLbl : offLbl;
+      }
+    }
+
+    async function loadDesktopSettings() {
+      try {
+        const res = await api('/api/desktop/settings');
+        if (res && typeof res === 'object') {
+          desktopSettings = { ...desktopSettings, ...res };
+          renderDesktopSettingsUI();
+        }
+      } catch {}
+    }
+
+    async function saveDesktopSetting(patch, okMsg) {
+      try {
+        const res = await api('/api/desktop/settings', { method: 'POST', body: patch });
+        if (res && typeof res === 'object') {
+          desktopSettings = { ...desktopSettings, ...res };
+          renderDesktopSettingsUI();
+          if (okMsg) toast(okMsg, 'ok', 2800);
+        }
+      } catch (err) {
+        toast(err.message || 'Masaüstü ayarı güncellenemedi.', 'err', 4000);
+      }
+    }
+
     function bindUI() {
+      if ($('btnToggleCloseToTray')) {
+        $('btnToggleCloseToTray').onclick = (e) => {
+          e.stopPropagation();
+          const next = !desktopSettings.close_to_tray;
+          saveDesktopSetting(
+            { close_to_tray: next },
+            next ? 'Kapatınca sağ alt sistem tepsisinde açık kalacak.' : 'Pencere kapatıldığında uygulama tamamen kapanacak.'
+          );
+        };
+      }
+      if ($('btnToggleStartWithWindows')) {
+        $('btnToggleStartWithWindows').onclick = (e) => {
+          e.stopPropagation();
+          const next = !desktopSettings.start_with_windows;
+          saveDesktopSetting(
+            { start_with_windows: next },
+            next ? 'Windows açılışında sistem tepsisinde otomatik başlayacak.' : 'Windows ile otomatik başlatma kapatıldı.'
+          );
+        };
+      }
+      if ($('btnDesktopQuit')) {
+        $('btnDesktopQuit').onclick = async (e) => {
+          e.stopPropagation();
+          try {
+            await api('/api/desktop/quit', { method: 'POST', body: {} });
+            toast('PolyOffice tamamen kapatılıyor…', 'ok', 2000);
+            setTimeout(() => { try { window.close(); } catch {} }, 250);
+          } catch (err) {
+            toast(err.message || 'Kapatma başarısız.', 'err', 3500);
+          }
+        };
+      }
+      if ($('btnTopbarMore')) {
+        $('btnTopbarMore').addEventListener('click', () => loadDesktopSettings());
+      }
+      loadDesktopSettings();
       if ($('btnTopbarLimits')) {
         $('btnTopbarLimits').onclick = (e) => {
           e.stopPropagation();

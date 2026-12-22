@@ -148,6 +148,13 @@ from .profile_backup import (
 )
 from .http_handler import _TUNNEL_LOGIN_HTML, make_handler
 from .studio_observer_ops import StudioObserverMixin
+from .windows_tray import (
+    DesktopSettingsStore,
+    DesktopTrayHost,
+    remove_instance_meta,
+    try_wake_existing_instance,
+    write_instance_meta,
+)
 from .studio_realtime import (
     SSEHub,
     TOKEN_MODES,
@@ -430,6 +437,9 @@ class StudioBackend(StudioObserverMixin):
         self._last_quota_refresh_ts: float = 0.0
         self._quota_refresh_inflight: bool = False
         self.window_controller: DesktopWindowController | None = None
+        self.desktop_settings = DesktopSettingsStore(self.base_dir / "desktop_settings.json")
+        self.desktop_host: DesktopTrayHost | None = None
+        self.wake_token = secrets.token_urlsafe(24)
         self.folder_hierarchy_path = self.base_dir / "folder_hierarchy.json"
         self.closed = False
         self.office_actor.call(self._ensure_global_project)
@@ -5881,6 +5891,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-dir", type=Path, help="İzole veri klasörü (test modu)")
     parser.add_argument("--port", type=int, default=-1, help="Yerel 127.0.0.1 portu (varsayılan: 18765, meşgulse otomatik)")
     parser.add_argument("--no-browser", action="store_true", help="Tarayıcı penceresi açmadan yalnız sunucuyu başlat")
+    parser.add_argument("--tray", action="store_true", help="Pencere açmadan doğrudan sağ alt sistem tepsisinde (düşük RAM) başlat")
     parser.add_argument("--lan", action="store_true", help="Aynı Wi-Fi/LAN üzerinden güvenli HTTPS (TLS 1.2+) telefon erişimini aç")
     parser.add_argument("--lan-insecure-http", action="store_true", help="LAN erişiminde açıkça şifresiz HTTP kullan (yalnızca güvenilir yerel ağda)")
     parser.add_argument("--disable-gpu", action="store_true", help="PolyOffice masaüstü penceresinde GPU donanım hızlandırmasını kapat (siyah ekran/TDR tanısı için)")
@@ -5901,11 +5912,13 @@ def main(argv: list[str] | None = None) -> int:
         lock_ctx = maintenance_lock(base)
         lock_ctx.__enter__()
     except Exception as exc:
+        if not args.tray and try_wake_existing_instance(base):
+            return 0
         _report_startup_error(
             base,
             "Uygulama Zaten Açık",
             f"PolyOffice Studio bu veri klasöründe zaten açık görünüyor ({exc}).\n"
-            "Açık olan PolyOffice Studio penceresini kullanın veya kapatıp yeniden başlatın.",
+            "Sağ alt sistem tepsisindeki PolyOffice simgesine tıklayıp pencereyi açabilirsiniz.",
         )
         return 1
 
@@ -5923,43 +5936,29 @@ def main(argv: list[str] | None = None) -> int:
             rst = server.remote.enable_with_default_policy(insecure_http=bool(args.lan_insecure_http))
             proto_tag = f"HTTPS TLS 1.2+ · SHA-256: {rst.get('tls_fingerprint', '')}" if rst.get("tls_enabled") else "ŞİFRESİZ HTTP (açık seçim)"
             print(f"[Telefon / LAN Erişimi AÇIK · {proto_tag}] {rst['pairing_url']}", flush=True)
-        proc = None
-        win_ctrl = None
-        t0 = time.monotonic()
-        ran_native_wv2 = False
-        if not args.no_browser:
-            use_wv2 = str(os.environ.get("POLYOFFICE_USE_WEBVIEW2", "")).strip().lower() in ("1", "true", "yes", "on")
-            if use_wv2 and os.name == "nt":
-                ran_native_wv2 = launch_native_webview2(
-                    server.launch_url(),
-                    data_dir=base,
-                    on_closed=lambda: setattr(server.backend, "closed", True),
-                )
-            if not ran_native_wv2:
-                proc = launch_desktop_window(server.launch_url(), base, disable_gpu=bool(args.disable_gpu))
-                if proc is not None and os.name == "nt":
-                    win_ctrl = DesktopWindowController(
-                        proc,
-                        on_attached=lambda st: server.backend.sse.publish("window_state", st),
-                    )
-                    server.backend.window_controller = win_ctrl
-                    win_ctrl.attach_async(timeout_s=12.0)
+        write_instance_meta(base, server.port, server.backend.wake_token)
         try:
-            if ran_native_wv2:
-                pass
-            elif proc is not None:
-                proc.wait()
-                if time.monotonic() - t0 < 3.0:
-                    while not server.backend.closed:
-                        time.sleep(0.5)
-            else:
+            use_wv2 = str(os.environ.get("POLYOFFICE_USE_WEBVIEW2", "")).strip().lower() in ("1", "true", "yes", "on")
+            if args.no_browser:
                 while not server.backend.closed:
                     time.sleep(0.5)
+            elif use_wv2 and os.name == "nt" and not args.tray and launch_native_webview2(
+                server.launch_url(), data_dir=base, on_closed=lambda: setattr(server.backend, "closed", True)
+            ):
+                pass
+            else:
+                DesktopTrayHost(
+                    server,
+                    base,
+                    disable_gpu=bool(args.disable_gpu),
+                    start_hidden=bool(args.tray),
+                    launch_fn=launch_desktop_window,
+                    window_ctrl_cls=DesktopWindowController,
+                ).run_until_quit()
         except KeyboardInterrupt:
             pass
         finally:
-            if win_ctrl is not None:
-                win_ctrl.stop()
+            remove_instance_meta(base)
             server.stop()
     except Exception as exc:
         _report_startup_error(base, "Başlatma Hatası", f"PolyOffice Studio başlatılamadı: {exc}")
