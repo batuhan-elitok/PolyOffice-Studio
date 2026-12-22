@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import hashlib
 from http import HTTPStatus
 from http.cookies import SimpleCookie
@@ -988,6 +989,12 @@ class StudioBackend(StudioObserverMixin):
                 guard.close()
             except Exception:
                 pass
+        for _ad in getattr(self.registry, "adapters", {}).values():
+            if hasattr(_ad, "close_warm_sessions"):
+                try:
+                    _ad.close_warm_sessions()
+                except Exception:
+                    pass
         self.orchestrator.close()
         self.pc_fs.close()
         self.brain.close()
@@ -1378,7 +1385,7 @@ class StudioBackend(StudioObserverMixin):
         return run_live_quota_refresh(self, KIND_SHORT, account_ids=account_ids, force=force, publish=publish)
 
     def _schedule_quota_refresh(self, account_id: str = "") -> None:
-        if not self.enabled or self._network_mode() == "offline":
+        if self.closed or self._stop_event.is_set() or not self.enabled or self._network_mode() == "offline":
             return
         ids = [account_id] if account_id else None
         threading.Thread(
@@ -3384,89 +3391,99 @@ class StudioBackend(StudioObserverMixin):
                 persist_flag = bool(can_reuse_cli)
                 used_resumed_session = False
                 res = None
-                if reuse_entry is not None:
-                    resumed_parts: list[str] = []
-                    if brain_block and brain_sig != reuse_entry.get("brain_sig"):
-                        resumed_parts.append(brain_block)
-                    if mention_block:
-                        resumed_parts.append(mention_block)
-                    if att_prompt_block:
-                        resumed_parts.append(att_prompt_block)
-                    if shortcut:
-                        resumed_parts.append(shortcut)
-                    resumed_parts.append(f"### KULLANICI MESAJI\n{content}")
-                    resumed_inst = (
-                        "Continue this PolyOffice Studio chat naturally and concisely in English Markdown."
-                        if lang.startswith("en")
-                        else "Bu PolyOffice Studio sohbetini aynı bağlamda, kısa ve net Türkçe Markdown ile sürdür."
-                    ) + brain_learn_notice
-                    resumed_req = TurnRequest(
-                        account_id=acc.id,
-                        model=model,
-                        effort=eff_effort,
-                        instruction=resumed_inst,
-                        prompt="\n\n".join(resumed_parts),
-                        session_id=str(reuse_entry["session_id"]),
-                        max_output_tokens=tok_prof["chat_max_output"],
-                        metadata={
-                            "kind": "direct_chat",
-                            "project": proj,
-                            "chat_id": chat["id"],
-                            "token_mode": tok_prof["mode"],
-                            "persist_session": True,
-                            "session_reused": True,
-                        },
-                        attachments=att_model_images,
-                    )
-                    exec_kw: dict = {}
-                    code_obj = getattr(self.registry.execute_turn, "__code__", None)
-                    if code_obj is None or "auto_failover" in code_obj.co_varnames:
-                        exec_kw["auto_failover"] = False
-                    try:
+                with ExitStack() as warm_stack:
+                    if can_reuse_cli and hasattr(self.registry, "adapter_for"):
+                        try:
+                            _ad = self.registry.adapter_for(acc.kind)
+                            if hasattr(_ad, "warm_session"):
+                                warm_stack.enter_context(
+                                    _ad.warm_session(f"chat:{chat['id']}", acc, model=model, effort=eff_effort)
+                                )
+                        except Exception:
+                            pass
+                    if reuse_entry is not None:
+                        resumed_parts: list[str] = []
+                        if brain_block and brain_sig != reuse_entry.get("brain_sig"):
+                            resumed_parts.append(brain_block)
+                        if mention_block:
+                            resumed_parts.append(mention_block)
+                        if att_prompt_block:
+                            resumed_parts.append(att_prompt_block)
+                        if shortcut:
+                            resumed_parts.append(shortcut)
+                        resumed_parts.append(f"### KULLANICI MESAJI\n{content}")
+                        resumed_inst = (
+                            "Continue this PolyOffice Studio chat naturally and concisely in English Markdown."
+                            if lang.startswith("en")
+                            else "Bu PolyOffice Studio sohbetini aynı bağlamda, kısa ve net Türkçe Markdown ile sürdür."
+                        ) + brain_learn_notice
+                        resumed_req = TurnRequest(
+                            account_id=acc.id,
+                            model=model,
+                            effort=eff_effort,
+                            instruction=resumed_inst,
+                            prompt="\n\n".join(resumed_parts),
+                            session_id=str(reuse_entry["session_id"]),
+                            max_output_tokens=tok_prof["chat_max_output"],
+                            metadata={
+                                "kind": "direct_chat",
+                                "project": proj,
+                                "chat_id": chat["id"],
+                                "token_mode": tok_prof["mode"],
+                                "persist_session": True,
+                                "session_reused": True,
+                            },
+                            attachments=att_model_images,
+                        )
+                        exec_kw: dict = {}
+                        code_obj = getattr(self.registry.execute_turn, "__code__", None)
+                        if code_obj is None or "auto_failover" in code_obj.co_varnames:
+                            exec_kw["auto_failover"] = False
+                        try:
+                            res = self.registry.execute_turn(
+                                resumed_req,
+                                consent,
+                                job_id=ask_id,
+                                step_id="chat",
+                                on_event=on_event,
+                                cancel_event=cancel_ev,
+                                **exec_kw,
+                            )
+                            used_resumed_session = True
+                        except ProviderError as sess_exc:
+                            if isinstance(sess_exc, (ProviderAuthError, ProviderCancelledError)):
+                                raise
+                            # Cleanly fall back ONCE to full stateless turn with complete history & 2nd Brain
+                            with self._lock:
+                                self.chat_provider_sessions.pop(chat["id"], None)
+                            on_event(TurnEvent("attempt_reset", detail="session_fallback"))
+                            res = None
+
+                    if res is None:
+                        req = TurnRequest(
+                            account_id=acc.id,
+                            model=model,
+                            effort=eff_effort,
+                            instruction=instruction,
+                            prompt=full_prompt,
+                            max_output_tokens=tok_prof["chat_max_output"],
+                            metadata={
+                                "kind": "direct_chat",
+                                "project": proj,
+                                "chat_id": chat["id"],
+                                "token_mode": tok_prof["mode"],
+                                "persist_session": persist_flag,
+                            },
+                            attachments=att_model_images,
+                        )
                         res = self.registry.execute_turn(
-                            resumed_req,
+                            req,
                             consent,
                             job_id=ask_id,
                             step_id="chat",
                             on_event=on_event,
                             cancel_event=cancel_ev,
-                            **exec_kw,
                         )
-                        used_resumed_session = True
-                    except ProviderError as sess_exc:
-                        if isinstance(sess_exc, (ProviderAuthError, ProviderCancelledError)):
-                            raise
-                        # Cleanly fall back ONCE to full stateless turn with complete history & 2nd Brain
-                        with self._lock:
-                            self.chat_provider_sessions.pop(chat["id"], None)
-                        on_event(TurnEvent("attempt_reset", detail="session_fallback"))
-                        res = None
-
-                if res is None:
-                    req = TurnRequest(
-                        account_id=acc.id,
-                        model=model,
-                        effort=eff_effort,
-                        instruction=instruction,
-                        prompt=full_prompt,
-                        max_output_tokens=tok_prof["chat_max_output"],
-                        metadata={
-                            "kind": "direct_chat",
-                            "project": proj,
-                            "chat_id": chat["id"],
-                            "token_mode": tok_prof["mode"],
-                            "persist_session": persist_flag,
-                        },
-                        attachments=att_model_images,
-                    )
-                    res = self.registry.execute_turn(
-                        req,
-                        consent,
-                        job_id=ask_id,
-                        step_id="chat",
-                        on_event=on_event,
-                        cancel_event=cancel_ev,
-                    )
 
                 tail_vis = stream_filter.flush()
                 if tail_vis:

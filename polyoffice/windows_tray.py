@@ -738,6 +738,13 @@ class DesktopTrayHost:
                         if not (cfg.get("close_to_tray", True) and tray_ok):
                             break
                         if not self._trimmed_idle:
+                            # Release any warm CLI workers when hiding to tray so idle RAM stays minimal
+                            for _ad in getattr(self.server.backend.registry, "adapters", {}).values():
+                                if hasattr(_ad, "close_warm_sessions"):
+                                    try:
+                                        _ad.close_warm_sessions()
+                                    except Exception:
+                                        pass
                             trim_process_working_set()
                             self._trimmed_idle = True
                 self._quit_ev.wait(0.45)

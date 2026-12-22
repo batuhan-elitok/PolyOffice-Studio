@@ -11,6 +11,7 @@ Why model-agnostic:
 """
 from __future__ import annotations
 
+import ast
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -56,7 +57,7 @@ _MUTATING_TOOLS = frozenset({
     "fs_write", "fs_edit", "fs_mkdir", "web_download",
 })
 _READ_ONLY_BATCH_TOOLS = frozenset({
-    "ws_list", "ws_search", "ws_read",
+    "ws_list", "ws_search", "ws_read", "ws_outline",
     "fs_roots", "fs_list", "fs_search", "fs_read",
     "git_status", "git_diff", "git_log",
     "brain_search", "brain_read",
@@ -126,6 +127,8 @@ def format_tool_focus(tool_name: str, tool_args: dict | None = None, *, is_en: b
         if is_en:
             return f"Listing files in {p_arg}" if p_arg else "Listing project files"
         return f"Klasör içeriğini listeliyor: {p_arg}" if p_arg else "Proje dosyalarını listeliyor"
+    if name == "ws_outline":
+        return (f"Outlining symbols in {p_arg}" if p_arg else "Outlining project symbols") if is_en else (f"Kod iskeletini çıkarıyor: {p_arg}" if p_arg else "Proje kod iskeletini çıkarıyor")
     if name in ("fs_read", "ws_read"):
         if is_en:
             return f"Reading {p_arg or 'file'}"
@@ -259,6 +262,101 @@ def _utf8_len(text: str) -> int:
     return len((text or "").encode("utf-8"))
 
 
+_TEST_PASS_LINE_RE = re.compile(
+    r"(?:\.\.\.\s+(?:ok|skipped\b)|^ok\s+\d+\b|\bPASSED\b|^---\s+PASS:|^\s*[✓✔]\s)",
+    re.IGNORECASE,
+)
+_TEST_CMD_HINT_RE = re.compile(r"\b(?:unittest|pytest|node\s+--test|npm\s+test|cargo\s+test|go\s+test|vitest|jest)\b", re.IGNORECASE)
+
+
+def _compact_test_runner_stream(text: str) -> tuple[str, int]:
+    """Collapse verbose passing test lines into a single summary while preserving 100% of failures/tracebacks."""
+    raw = str(text or "")
+    if len(raw) < 1500:
+        return raw, 0
+    lines = raw.splitlines()
+    kept: list[str] = []
+    passed_count = 0
+    in_traceback = False
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith(("======", "------", "Traceback ", "FAIL:", "ERROR:", "FAILED", "AssertionError")):
+            in_traceback = True
+            kept.append(ln)
+            continue
+        if in_traceback:
+            kept.append(ln)
+            if not s:
+                in_traceback = False
+            continue
+        if _TEST_PASS_LINE_RE.search(ln) and not any(k in ln for k in ("FAIL", "ERROR", "Traceback")):
+            passed_count += 1
+            continue
+        kept.append(ln)
+    if passed_count < 4:
+        return raw, 0
+    header = f"[Test çıktısı sıkıştırıldı: {passed_count} geçen/atlanan test satırı özetlendi; tüm hata/özet satırları korundu]"
+    return header + "\n" + "\n".join(kept), passed_count
+
+
+_OUTLINE_PATTERNS: tuple[tuple[tuple[str, ...], re.Pattern[str]], ...] = (
+    (
+        (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"),
+        re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:class\s+[A-Za-z_$]\w*|function\s+[A-Za-z_$]\w*|(?:const|let|var)\s+[A-Za-z_$]\w*\s*=\s*(?:async\s*)?\([^)]*\)\s*=>)"),
+    ),
+    (
+        (".v", ".sv", ".vh"),
+        re.compile(r"^\s*(?:module|interface|package|function|task)\s+[A-Za-z_]\w*"),
+    ),
+    (
+        (".go", ".rs", ".c", ".h", ".cpp", ".hpp", ".cs", ".java", ".lua"),
+        re.compile(r"^\s*(?:pub\s+)?(?:async\s+)?(?:func|fn|struct|enum|trait|impl|class|interface|local\s+function|function)\s+[A-Za-z_][\w.:]*"),
+    ),
+    (
+        (".md", ".markdown"),
+        re.compile(r"^\s*#{1,3}\s+\S"),
+    ),
+)
+
+
+def _outline_source_file(rel_path: str, text: str, *, max_symbols: int = 45) -> list[str]:
+    """Zero-token local AST/regex code skeleton with exact line numbers."""
+    ext = Path(rel_path).suffix.lower()
+    symbols: list[str] = []
+    if ext == ".py":
+        try:
+            tree = ast.parse(text)
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef):
+                    end_ln = getattr(node, "end_lineno", node.lineno)
+                    methods = [
+                        f"{m.name}(L{m.lineno})"
+                        for m in node.body
+                        if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    ][:12]
+                    m_tail = (": " + ", ".join(methods)) if methods else ""
+                    symbols.append(f"L{node.lineno}-{end_ln} class {node.name}{m_tail}")
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    end_ln = getattr(node, "end_lineno", node.lineno)
+                    prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+                    symbols.append(f"L{node.lineno}-{end_ln} {prefix} {node.name}()")
+                if len(symbols) >= max_symbols:
+                    break
+            return symbols
+        except SyntaxError:
+            pass
+    for exts, pat in _OUTLINE_PATTERNS:
+        if ext in exts:
+            for idx, ln in enumerate(text.splitlines(), 1):
+                if pat.match(ln):
+                    symbols.append(f"L{idx} {ln.strip()[:96]}")
+                    if len(symbols) >= max_symbols:
+                        break
+            return symbols
+    # Fallback for unknown text files: line count only
+    return [f"({len(text.splitlines())} satır)"]
+
+
 def _compact_tool_result_for_llm(tool_name: str, tool_res: dict) -> dict:
     """Strip repetitive path prefixes & verbose entry boilerplate before feeding results back to the LLM.
 
@@ -297,6 +395,18 @@ def _compact_tool_result_for_llm(tool_name: str, tool_res: dict) -> dict:
             compact_hits.append({"file": hp, "line": h.get("line", 0), "match": h.get("match", "")})
         out = {k: v for k, v in tool_res.items() if k != "hits"}
         out["hits"] = compact_hits
+        return out
+    if t == "cmd_run":
+        out = dict(tool_res)
+        cmd_str = str(out.get("command") or "")
+        is_test_cmd = bool(_TEST_CMD_HINT_RE.search(cmd_str))
+        for stream_key in ("stdout", "stderr"):
+            raw_s = out.get(stream_key)
+            if isinstance(raw_s, str) and len(raw_s) >= 1500 and (is_test_cmd or "... ok" in raw_s or "PASSED" in raw_s):
+                comp_s, saved_n = _compact_test_runner_stream(raw_s)
+                if saved_n > 0:
+                    out[stream_key] = comp_s
+                    out["test_output_compacted"] = True
         return out
     if t == "web_fetch" and isinstance(tool_res.get("text"), str):
         compact_web = {
@@ -719,30 +829,32 @@ class AgentToolRegistry:
                 )
                 ws_block = (
                     f"\nProject Workspace Tools{linked_note_en}:\n"
-                    '1. `ws_list` — args: `{"path":"","max_entries":120}` — List files & folders inside the active project workspace (or a subfolder).\n'
-                    '2. `ws_search` — args: `{"query":"<text>","glob":"*","max_hits":35}` — Search filenames and text across the active project workspace.\n'
-                    '3. `ws_read` — args: `{"path":"src/main.py","start_line":1,"end_line":220}` — Read a project file.\n'
+                    '1. `ws_list` — args: `{"path":"","max_entries":120}` — List workspace files.\n'
+                    '2. `ws_search` — args: `{"query":"<text>","glob":"*","max_hits":35}` — Search files & text.\n'
+                    '3. `ws_read` — args: `{"path":"src/main.py","start_line":1,"end_line":220}` — Read file lines.\n'
+                    '3b. `ws_outline` — args: `{"path":"src/main.py|<dir>"}` — Fast class/function line-number map.\n'
                     + ws_mut_en
-                    + f"Active Project Workspace Preview: {ws_preview}\n"
+                    + f"Workspace Preview: {ws_preview}\n"
                 )
             else:
                 ws_mut_tr = (
                     ""
                     if read_only_tools
                     else (
-                        '4. `ws_write` — args: `{"path":"src/main.py","content":"<tam içerik>"}` — Proje içinde yeni dosya oluştur veya üzerine yaz (üst klasörleri otomatik açar ve Geri Al yedeği alır).\n'
-                        '5. `ws_edit` — args: `{"path":"src/main.py","target":"<eski metin>","replacement":"<yeni metin>","replace_all":false}` — Proje dosyasında hedefli düzenleme yap (Geri Al yedeği alır).\n'
-                        '6. `ws_mkdir` — args: `{"path":"src/utils"}` — Proje içinde klasör oluştur.\n'
-                        '7. `ws_delete` — args: `{"path":"old.py"}` — Proje dosyasını yedekleyip sil.\n'
+                        '4. `ws_write` — args: `{"path":"src/main.py","content":"<tam içerik>"}` — Dosya oluştur/yaz (otomatik yedek).\n'
+                        '5. `ws_edit` — args: `{"path":"src/main.py","target":"<eski>","replacement":"<yeni>","replace_all":false}` — Hedefli düzenle (yedekli).\n'
+                        '6. `ws_mkdir` — args: `{"path":"src/utils"}` — Klasör oluştur.\n'
+                        '7. `ws_delete` — args: `{"path":"old.py"}` — Yedekleyip sil.\n'
                     )
                 )
                 ws_block = (
-                    f"\nProje İçi Geliştirme Araçları{linked_note_tr}:\n"
-                    '1. `ws_list` — args: `{"path":"","max_entries":120}` — Aktif projedeki (veya alt klasördeki) dosya ve klasörleri listele.\n'
-                    '2. `ws_search` — args: `{"query":"<metin>","glob":"*","max_hits":35}` — Aktif proje dosyalarında dosya adı ve içerik ara.\n'
-                    '3. `ws_read` — args: `{"path":"src/main.py","start_line":1,"end_line":220}` — Proje dosyasından satır oku.\n'
+                    f"\nProje İçi Araçlar{linked_note_tr}:\n"
+                    '1. `ws_list` — args: `{"path":"","max_entries":120}` — Proje dosyalarını listele.\n'
+                    '2. `ws_search` — args: `{"query":"<metin>","glob":"*","max_hits":35}` — Dosya adı ve içerik ara.\n'
+                    '3. `ws_read` — args: `{"path":"src/main.py","start_line":1,"end_line":220}` — Dosya satırlarını oku.\n'
+                    '3b. `ws_outline` — args: `{"path":"src/main.py|<klasör>"}` — Hızlı sınıf/fonksiyon satır haritası (token tasarrufu).\n'
                     + ws_mut_tr
-                    + f"Aktif Proje Çalışma Alanı Önizlemesi: {ws_preview}\n"
+                    + f"Çalışma Alanı Önizleme: {ws_preview}\n"
                 )
 
         has_external_fs = bool(full_access or roots)
@@ -1126,6 +1238,55 @@ class AgentToolRegistry:
                     True,
                     {"project": project, "query": q, "scanned_files": scanned, "hits": hits},
                     f"Proje içi '{q}' araması: {len(hits)} eşleşme ({scanned} dosya)",
+                )
+
+            if t == "ws_outline":
+                if self.workspace is None:
+                    raise ValueError("Proje çalışma alanı etkin değil.")
+                raw_p = str(a.get("path") or "").strip()
+                max_files = max(1, min(40, int(a.get("max_files") or 20)))
+                ws_root = self.workspace.root(project).resolve()
+                target = ws_root
+                if raw_p:
+                    _, target = self._ws_prepare_target(project, raw_p, create_parents=False)
+                outlines: list[dict] = []
+                if target.is_file():
+                    rel_f = str(target.relative_to(ws_root)).replace("\\", "/")
+                    txt_f, _ = self.workspace.read(project, rel_f)
+                    syms = _outline_source_file(rel_f, txt_f, max_symbols=80)
+                    outlines.append({"path": rel_f, "lines": len(txt_f.splitlines()), "symbols": syms})
+                elif target.is_dir():
+                    for cur_root, dirs, files in os.walk(target):
+                        dirs[:] = sorted(d for d in dirs if d not in _SKIP_WALK_DIRS and not d.startswith("."))
+                        for fname in sorted(files):
+                            if _is_sensitive_name(fname):
+                                continue
+                            fpath = Path(cur_root) / fname
+                            if _is_reparse_or_symlink(fpath):
+                                continue
+                            try:
+                                if fpath.stat().st_size > MAX_READ_BYTES:
+                                    continue
+                                raw_b = fpath.read_bytes()
+                                if b"\x00" in raw_b[:2048]:
+                                    continue
+                                txt_f = raw_b.decode("utf-8", errors="ignore")
+                            except OSError:
+                                continue
+                            rel_f = str(fpath.relative_to(ws_root)).replace("\\", "/")
+                            syms = _outline_source_file(rel_f, txt_f, max_symbols=20)
+                            outlines.append({"path": rel_f, "lines": len(txt_f.splitlines()), "symbols": syms})
+                            if len(outlines) >= max_files:
+                                break
+                        if len(outlines) >= max_files:
+                            break
+                else:
+                    raise ValueError(f"Hedef bulunamadı: {raw_p}")
+                self.pc_fs._log_audit("ws_outline", str(target), "ok", f"files={len(outlines)}", run_id=run_id, model=model)
+                return (
+                    True,
+                    {"project": project, "path": raw_p or ".", "files": outlines},
+                    f"Kod iskeleti çıkarıldı: {len(outlines)} dosya",
                 )
 
             if t == "ws_read":

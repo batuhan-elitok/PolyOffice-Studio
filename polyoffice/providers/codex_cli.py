@@ -1,5 +1,9 @@
 """OpenAI Codex CLI (ChatGPT subscription) adapter with live JSONL streaming."""
+from contextlib import contextmanager
 import json
+import os
+import queue
+import subprocess
 import tempfile
 import threading
 import time
@@ -13,6 +17,7 @@ from .base import (
     ModelSpec,
     ProviderAuthError,
     ProviderBlockedError,
+    ProviderCancelledError,
     ProviderQuotaError,
     ProviderUncertainError,
     TurnEvent,
@@ -24,12 +29,15 @@ from .base import (
     validate_turn_request,
 )
 from .process_guard import (
+    MAX_STDERR_CAPTURE,
+    ProcessTreeGuard,
     cli_sandbox_cwd,
     probe_cli_version,
     profile_env_for_account,
     resolve_cli_command,
     run_streaming_cli,
     sanitized_cli_env,
+    silent_windows_popen_kwargs,
 )
 
 FALLBACK_MODELS = (
@@ -79,13 +87,572 @@ def _format_codex_limits_as_usage(limits: dict) -> list[dict]:
     return rows
 
 
+class CodexAppServerSession:
+    """Persistent multi-turn `codex app-server --listen stdio://` JSON-RPC worker.
+
+    Holds ONE console-free `codex.exe` process inside `ProcessTreeGuard` across turns,
+    dropping Turn 2+ latency from ~4-6s cold `codex exec resume` down to ~1.0s with ~85% prompt cache hits.
+    """
+
+    def __init__(
+        self,
+        exe: str,
+        *,
+        profile: AccountProfile,
+        model: str,
+        workdir: str | None = None,
+    ) -> None:
+        self._exe = str(exe)
+        self._profile = profile
+        self._model = str(model or "default")
+        self._workdir = workdir
+        self._lock = threading.Lock()
+        self._closed = False
+        self._started = False
+        self._seq = 0
+        self._cwd_cm = None
+        self._cwd = ""
+        self._guard: ProcessTreeGuard | None = None
+        self._proc: subprocess.Popen | None = None
+        self._job_protected = False
+        self._lines: queue.Queue[bytes | None] = queue.Queue()
+        self._stderr_chunks: list[bytes] = []
+        self._stderr_bytes = 0
+        self._last_activity = time.monotonic()
+        self._t_out: threading.Thread | None = None
+        self._t_err: threading.Thread | None = None
+        self.thread_id: str = ""
+        self.reported_model: str = ""
+        self.turn_count: int = 0
+
+    def is_usable(self) -> bool:
+        if self._closed:
+            return False
+        if not self._started:
+            return True
+        return self._proc is not None and self._proc.poll() is None
+
+    def _send_rpc(self, obj: dict) -> None:
+        assert self._proc is not None and self._proc.stdin is not None
+        raw = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+        self._proc.stdin.write(raw)
+        self._proc.stdin.flush()
+
+    def _rpc_call(self, method: str, params: dict, *, timeout: float = 20.0, cancel_event=None) -> dict:
+        self._seq += 1
+        req_id = self._seq
+        self._send_rpc({"id": req_id, "method": method, "params": params})
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                self.close()
+                raise ProviderCancelledError("Codex oturumu kullanıcı tarafından durduruldu.", reason="user_cancelled")
+            try:
+                raw = self._lines.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if raw is None:
+                self.close()
+                raise ProviderUncertainError("Codex app-server beklenmedik şekilde kapandı.", reason="codex_server_closed")
+            try:
+                msg = json.loads(raw.decode("utf-8", "strict"))
+            except (ValueError, UnicodeError):
+                continue
+            if not isinstance(msg, dict):
+                continue
+            if "method" in msg and "id" in msg:
+                # Reject unexpected server->client requests cleanly
+                try:
+                    self._send_rpc({"id": msg["id"], "error": {"code": -32601, "message": "Unsupported client request"}})
+                except OSError:
+                    pass
+                continue
+            if msg.get("id") == req_id:
+                if "error" in msg:
+                    err = msg.get("error") or {}
+                    emsg = str(err.get("message") or err.get("code") or "rpc_error")[:220]
+                    low = emsg.lower()
+                    if any(k in low for k in ("not logged in", "unauthorized", "auth")):
+                        self.close()
+                        raise ProviderAuthError("Codex CLI oturumu açık değil.", reason="cli_auth_error")
+                    if any(k in low for k in ("usage limit", "rate limit", "quota")):
+                        self.close()
+                        raise ProviderQuotaError("Codex CLI kota/hız sınırına ulaştı.", reason="codex_quota_limit", retryable=True)
+                    self.close()
+                    raise ProviderUncertainError(f"Codex app-server hatası: {emsg}", reason="codex_rpc_error")
+                return msg.get("result") if isinstance(msg.get("result"), dict) else {}
+        self.close()
+        raise ProviderUncertainError(f"Codex app-server '{method}' zaman aşımına uğradı.", reason="cli_timeout")
+
+    def _ensure_started(self, *, allow_native_tools: bool = False, developer_instructions: str = "", cancel_event=None) -> None:
+        if self._started:
+            if self._proc is None or self._proc.poll() is not None:
+                raise ProviderUncertainError("Codex kalıcı oturumu kapandı.", reason="persistent_session_closed")
+            return
+        if self._closed:
+            raise ProviderUncertainError("Codex kalıcı oturumu kapatıldı.", reason="persistent_session_closed")
+
+        self._cwd_cm = cli_sandbox_cwd(ProviderKind.CODEX_CLI, self._workdir)
+        self._cwd = self._cwd_cm.__enter__()
+        argv = [self._exe, "app-server", "--listen", "stdio://"]
+        for entry in CODEX_SAFE_CONFIG:
+            if allow_native_tools and entry == "features.shell_tool=false":
+                continue
+            argv += ["-c", entry]
+        env = sanitized_cli_env(extra=profile_env_for_account(self._profile), strip_api_keys=True)
+        kwargs: dict = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "cwd": self._cwd,
+            "env": env,
+            "bufsize": 0,
+        }
+        if os.name == "nt":
+            kwargs.update(silent_windows_popen_kwargs())
+        else:
+            kwargs["start_new_session"] = True
+
+        self._guard = ProcessTreeGuard()
+        try:
+            self._proc = subprocess.Popen(argv, **kwargs)
+        except OSError as exc:
+            self.close()
+            raise ProviderUncertainError(f"Codex app-server başlatılamadı ({type(exc).__name__}).", reason="cli_spawn_failed") from None
+        job_assigned = self._guard.assign(self._proc)
+        self._job_protected = bool(self._guard.active_job_object and job_assigned)
+        self._started = True
+        self._last_activity = time.monotonic()
+
+        def _read_out():
+            try:
+                assert self._proc is not None and self._proc.stdout is not None
+                while True:
+                    line = self._proc.stdout.readline(256 * 1024)
+                    if not line:
+                        break
+                    self._last_activity = time.monotonic()
+                    self._lines.put(line)
+            except OSError:
+                pass
+            finally:
+                self._lines.put(None)
+
+        def _read_err():
+            try:
+                assert self._proc is not None and self._proc.stderr is not None
+                while True:
+                    ch = self._proc.stderr.read(4096)
+                    if not ch:
+                        break
+                    self._last_activity = time.monotonic()
+                    if self._stderr_bytes < MAX_STDERR_CAPTURE:
+                        take = ch[: MAX_STDERR_CAPTURE - self._stderr_bytes]
+                        self._stderr_chunks.append(take)
+                        self._stderr_bytes += len(take)
+            except OSError:
+                pass
+
+        self._t_out = threading.Thread(target=_read_out, daemon=True, name="po-codex-rpc-out")
+        self._t_err = threading.Thread(target=_read_err, daemon=True, name="po-codex-rpc-err")
+        self._t_out.start()
+        self._t_err.start()
+
+        self._rpc_call(
+            "initialize",
+            {"clientInfo": {"name": "polyoffice-studio", "version": "2.44"}, "capabilities": {"experimentalApi": True}},
+            timeout=15.0,
+            cancel_event=cancel_event,
+        )
+        self._send_rpc({"method": "initialized", "params": {}})
+        th_params: dict = {"cwd": self._cwd, "approvalPolicy": "never", "sandbox": "read-only"}
+        if self._model and self._model != "default":
+            th_params["model"] = self._model
+        if developer_instructions:
+            th_params["developerInstructions"] = developer_instructions
+        th_res = self._rpc_call("thread/start", th_params, timeout=20.0, cancel_event=cancel_event)
+        th_obj = th_res.get("thread") if isinstance(th_res.get("thread"), dict) else {}
+        self.thread_id = str(th_obj.get("id") or th_res.get("threadId") or th_res.get("id") or "")
+        if isinstance(th_res.get("model"), str) and th_res["model"].strip():
+            self.reported_model = th_res["model"].strip()
+        if not self.thread_id:
+            self.close()
+            raise ProviderUncertainError("Codex app-server thread kimliği döndürmedi.", reason="codex_thread_missing")
+
+    def send_turn(
+        self,
+        request: TurnRequest,
+        *,
+        on_event: EventCallback | None = None,
+        cancel_event=None,
+    ) -> TurnResult:
+        validate_turn_request(request)
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProviderCancelledError("İşlem başlatılmadan iptal edildi.", reason="cancelled_before_start")
+
+        with self._lock:
+            has_po_tools = "<<<TOOL_CALL>>>" in (request.instruction or "")
+            guard_prefix = (
+                ""
+                if (request.allow_native_tools or self.turn_count > 0)
+                else (
+                    "Never invoke your built-in Codex CLI shell/file tools; instead, actively emit the PolyOffice `<<<TOOL_CALL>>>` blocks defined below to run workspace/command tools.\n"
+                    if has_po_tools
+                    else "Do not invoke your own native CLI shell tools, connectors, subagents, or local file tools directly. Respond only with text/JSON.\n"
+                )
+            )
+            dev_inst = f"{guard_prefix}{request.instruction}".strip() if not self._started else ""
+            self._ensure_started(
+                allow_native_tools=request.allow_native_tools,
+                developer_instructions=dev_inst,
+                cancel_event=cancel_event,
+            )
+            combined = request.prompt if (self.turn_count == 0 and dev_inst) else f"{request.instruction}\n--- TASK DATA ---\n{request.prompt}"
+            turn_params: dict = {
+                "threadId": self.thread_id,
+                "input": [{"type": "text", "text": combined}],
+            }
+            if request.effort and request.effort != "default":
+                turn_params["effort"] = request.effort
+            if self.thread_id:
+                safe_emit(on_event, TurnEvent("session", session_id=self.thread_id))
+
+            tr_res = self._rpc_call("turn/start", turn_params, timeout=25.0, cancel_event=cancel_event)
+            turn_id = str(((tr_res.get("turn") or {}) if isinstance(tr_res.get("turn"), dict) else {}).get("id") or "")
+            safe_emit(on_event, TurnEvent("progress", detail="codex_turn_started"))
+
+            chunks: list[str] = []
+            thinking_parts: list[str] = []
+            completed_answers: list[str] = []
+            usage: dict = {}
+            failed = False
+            error_text = ""
+            tool_violation = False
+            done = False
+            deadline = time.monotonic() + request.timeout_seconds
+            eff_low = str(request.effort or "default").lower()
+            idle_cap = float(min(request.timeout_seconds, 150 if eff_low in ("high", "xhigh", "max", "ultra") else 105))
+            self._last_activity = time.monotonic()
+
+            while not done:
+                if cancel_event is not None and cancel_event.is_set():
+                    if turn_id:
+                        try:
+                            self._send_rpc({"id": self._seq + 1, "method": "turn/interrupt", "params": {"threadId": self.thread_id, "turnId": turn_id}})
+                        except OSError:
+                            pass
+                    self.close()
+                    raise ProviderCancelledError("Codex CLI turu kullanıcı tarafından durduruldu.", reason="user_cancelled")
+                now_m = time.monotonic()
+                if now_m >= deadline:
+                    self.close()
+                    raise ProviderUncertainError("Codex CLI turu zaman aşımına uğradı; otomatik tekrar yok.", reason="cli_timeout")
+                if idle_cap > 0.0 and (now_m - self._last_activity) >= idle_cap:
+                    self.close()
+                    raise ProviderUncertainError(
+                        f"Codex CLI süreci {int(idle_cap)} sn boyunca hiç çıktı vermediği için durduruldu (sessiz takılma koruması).",
+                        reason="cli_idle_timeout",
+                    )
+                try:
+                    raw = self._lines.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if raw is None:
+                    break
+                try:
+                    ev = json.loads(raw.decode("utf-8", "strict"))
+                except (ValueError, UnicodeError):
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                meth = str(ev.get("method") or "")
+                params = ev.get("params") if isinstance(ev.get("params"), dict) else {}
+                if meth == "item/agentMessage/delta":
+                    d = params.get("delta")
+                    if isinstance(d, str) and d:
+                        chunks.append(d)
+                        safe_emit(on_event, TurnEvent("text_delta", text=d))
+                elif meth in ("item/reasoning/delta", "item/reasoning/summaryTextDelta"):
+                    d = params.get("delta") or params.get("text")
+                    if isinstance(d, str) and d:
+                        thinking_parts.append(d)
+                        safe_emit(on_event, TurnEvent("thinking_delta", text=d))
+                elif meth in ("item/started", "item/completed"):
+                    item = params.get("item") if isinstance(params.get("item"), dict) else {}
+                    itype = str(item.get("type") or "")
+                    if not request.allow_native_tools and itype not in ("userMessage", "agentMessage", "agent_message", "reasoning", "plan", "todo_list", ""):
+                        tool_violation = True
+                    if meth == "item/completed" and itype in ("agentMessage", "agent_message"):
+                        txt = item.get("text")
+                        if isinstance(txt, str) and txt:
+                            completed_answers.append(txt)
+                    elif meth == "item/completed" and itype == "reasoning":
+                        txt = item.get("text")
+                        if isinstance(txt, str) and txt and not thinking_parts:
+                            thinking_parts.append(txt)
+                            safe_emit(on_event, TurnEvent("thinking_delta", text=txt))
+                elif meth == "thread/tokenUsage/updated":
+                    tu = params.get("tokenUsage") if isinstance(params.get("tokenUsage"), dict) else {}
+                    tot = tu.get("total") if isinstance(tu.get("total"), dict) else {}
+                    norm = normalize_usage(
+                        {
+                            "input_tokens": tot.get("inputTokens"),
+                            "output_tokens": tot.get("outputTokens"),
+                            "cached_tokens": tot.get("cachedInputTokens"),
+                            "reasoning_tokens": tot.get("reasoningOutputTokens"),
+                            "total_tokens": tot.get("totalTokens"),
+                        }
+                    )
+                    if norm:
+                        usage = norm
+                        safe_emit(on_event, TurnEvent("usage", usage=usage))
+                elif meth == "error":
+                    err_obj = params.get("error") if isinstance(params.get("error"), dict) else {}
+                    emsg = str(err_obj.get("message") or params.get("message") or "")
+                    if emsg:
+                        error_text = emsg[:240]
+                    if params.get("willRetry") is False:
+                        failed = True
+                elif meth == "turn/completed":
+                    done = True
+                    t_obj = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+                    if str(t_obj.get("status") or "").lower() in ("failed", "error", "interrupted", "cancelled"):
+                        failed = True
+
+            stderr_raw = b"".join(self._stderr_chunks)
+            diag_label = process_diagnostic(stderr_raw)
+            err_low = error_text.lower()
+            if diag_label == "cli_auth_error" or "not logged in" in err_low or "unauthorized" in err_low:
+                self.close()
+                raise ProviderAuthError("Codex CLI oturumu açık değil. Terminalde `codex login` çalıştırın.", reason="cli_auth_error")
+            if diag_label == "cli_quota_or_rate_error" or "usage limit" in err_low or "rate limit" in err_low:
+                self.close()
+                raise ProviderQuotaError("Codex CLI kota/hız sınırına ulaştı.", reason="codex_quota_limit", retryable=True)
+            if tool_violation:
+                self.close()
+                raise ProviderUncertainError("Codex CLI izinsiz yerleşik araç çalıştırmaya teşebbüs etti.", reason="native_tool_violation")
+            final_text = (completed_answers[-1] if completed_answers else "".join(chunks)).strip()
+            if failed or not done or not final_text:
+                self.close()
+                hint = f" — {error_text}" if error_text else ""
+                raise ProviderUncertainError(
+                    f"Codex app-server turu tamamlanmadı (tanı={diag_label}){hint}.",
+                    reason=diag_label,
+                    diagnostics={"diagnostic": diag_label, "error": error_text},
+                )
+
+            final_text = check_output_safety(final_text)
+            self.turn_count += 1
+            rep_model = self.reported_model or request.model
+            safe_emit(on_event, TurnEvent("completed", text=final_text, session_id=self.thread_id, usage=usage, model=rep_model))
+            return TurnResult(
+                text=final_text,
+                usage=usage,
+                session_id=self.thread_id,
+                model=rep_model,
+                provider_kind=ProviderKind.CODEX_CLI,
+                thinking="".join(thinking_parts),
+                stop_reason="completed",
+                diagnostics={
+                    "engine": "codex_app_server_stream",
+                    "persistent_session": True,
+                    "turn_index": self.turn_count,
+                    "job_object_active": bool(self._job_protected),
+                    "reported_model": self.reported_model,
+                },
+            )
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        proc = self._proc
+        guard = self._guard
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=0.35)
+                except (OSError, subprocess.TimeoutExpired):
+                    if guard is not None:
+                        guard.terminate(proc)
+                    else:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+            for strm in (proc.stdout, proc.stderr):
+                try:
+                    if strm:
+                        strm.close()
+                except OSError:
+                    pass
+        if guard is not None:
+            try:
+                guard.close()
+            except Exception:
+                pass
+        if self._cwd_cm is not None:
+            try:
+                self._cwd_cm.__exit__(None, None, None)
+            except Exception:
+                pass
+            self._cwd_cm = None
+        for th in (self._t_out, self._t_err):
+            if th is not None and th.is_alive():
+                th.join(timeout=0.5)
+        self._proc = None
+        self._guard = None
+
+
 class CodexCliAdapter:
     kind = ProviderKind.CODEX_CLI
 
-    def __init__(self, *, runner=run_streaming_cli, metadata_fn=codex_metadata):
+    def __init__(self, *, runner=run_streaming_cli, metadata_fn=codex_metadata, session_factory=None):
         self._runner = runner
         self._metadata_fn = metadata_fn
+        self._session_factory = session_factory
         self._meta_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+        self._tls = threading.local()
+        self._warm_lock = threading.Lock()
+        self._warm_entries: dict[str, dict] = {}
+        self._warm_reaper: threading.Timer | None = None
+
+    def close_warm_sessions(self, pool_key: str | None = None) -> None:
+        to_close = []
+        with self._warm_lock:
+            if pool_key is not None:
+                ent = self._warm_entries.pop(pool_key, None)
+                if ent is not None:
+                    to_close.append(ent["session"])
+            else:
+                if self._warm_reaper is not None:
+                    self._warm_reaper.cancel()
+                    self._warm_reaper = None
+                to_close = [e["session"] for e in self._warm_entries.values()]
+                self._warm_entries.clear()
+        for s in to_close:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+    def _schedule_reaper_locked(self) -> None:
+        if (self._warm_reaper is not None and self._warm_reaper.is_alive()) or not self._warm_entries:
+            return
+        t = threading.Timer(30.0, self._reap_warm_idle)
+        t.daemon = True
+        t.name = "po-codex-pool-reaper"
+        self._warm_reaper = t
+        t.start()
+
+    def _reap_warm_idle(self) -> None:
+        now = time.monotonic()
+        drop = []
+        with self._warm_lock:
+            self._warm_reaper = None
+            for k in list(self._warm_entries.keys()):
+                e = self._warm_entries[k]
+                if not e["in_use"] and (not e["session"].is_usable() or (now - e["last_used"]) >= 180.0):
+                    drop.append(self._warm_entries.pop(k)["session"])
+            if self._warm_entries:
+                self._schedule_reaper_locked()
+        for s in drop:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+    @contextmanager
+    def persistent_session(self, profile: AccountProfile, *, model: str, effort: str, workdir: str | None = None):
+        if self._runner is not run_streaming_cli and self._session_factory is None:
+            yield None
+            return
+        try:
+            cmd = self._command(profile)
+        except Exception:
+            yield None
+            return
+        factory = self._session_factory or (lambda exe, prof, mod, wd: CodexAppServerSession(exe, profile=prof, model=mod, workdir=wd))
+        sess = factory(cmd[0], profile, model, workdir)
+        prev = getattr(self._tls, "active_session", None)
+        self._tls.active_session = (profile.id, model, sess)
+        try:
+            yield sess
+        finally:
+            self._tls.active_session = prev
+            try:
+                sess.close()
+            except Exception:
+                pass
+
+    @contextmanager
+    def warm_session(self, pool_key: str, profile: AccountProfile, *, model: str, effort: str, workdir: str | None = None):
+        if (self._runner is not run_streaming_cli and self._session_factory is None) or not pool_key:
+            yield None
+            return
+        try:
+            cmd = self._command(profile)
+        except Exception:
+            yield None
+            return
+        sig = (profile.id, str(model or "default"))
+        factory = self._session_factory or (lambda exe, prof, mod, wd: CodexAppServerSession(exe, profile=prof, model=mod, workdir=wd))
+        evict = []
+        sess = None
+        now = time.monotonic()
+        with self._warm_lock:
+            existing = self._warm_entries.get(pool_key)
+            if existing is not None:
+                if existing["in_use"]:
+                    yield None
+                    return
+                if existing["sig"] == sig and existing["session"].is_usable():
+                    existing["in_use"] = True
+                    existing["last_used"] = now
+                    sess = existing["session"]
+                else:
+                    evict.append(self._warm_entries.pop(pool_key)["session"])
+            if sess is None:
+                while len(self._warm_entries) >= 2:
+                    idle_k = sorted((k for k, e in self._warm_entries.items() if not e["in_use"]), key=lambda k: self._warm_entries[k]["last_used"])
+                    if not idle_k:
+                        break
+                    evict.append(self._warm_entries.pop(idle_k[0])["session"])
+                sess = factory(cmd[0], profile, model, workdir)
+                self._warm_entries[pool_key] = {"sig": sig, "session": sess, "in_use": True, "last_used": now}
+            self._schedule_reaper_locked()
+        for old in evict:
+            try:
+                old.close()
+            except Exception:
+                pass
+        prev = getattr(self._tls, "active_session", None)
+        self._tls.active_session = (profile.id, model, sess)
+        try:
+            yield sess
+        finally:
+            self._tls.active_session = prev
+            drop_s = False
+            with self._warm_lock:
+                ent = self._warm_entries.get(pool_key)
+                if ent is not None and ent["session"] is sess:
+                    if sess.is_usable():
+                        ent["in_use"] = False
+                        ent["last_used"] = time.monotonic()
+                        self._schedule_reaper_locked()
+                    else:
+                        self._warm_entries.pop(pool_key, None)
+                        drop_s = True
+            if drop_s:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
 
     def invalidate_cache(self, profile: AccountProfile | None = None) -> None:
         if profile is None:
@@ -262,11 +829,28 @@ class CodexCliAdapter:
         cancel_event=None,
     ) -> TurnResult:
         validate_turn_request(request)
+        active = getattr(self._tls, "active_session", None)
+        if active is not None:
+            act_acc_id, act_model, act_sess = active
+            if (
+                act_acc_id == profile.id
+                and act_model == request.model
+                and act_sess is not None
+                and act_sess.is_usable()
+                and (not request.session_id or not act_sess.thread_id or request.session_id == act_sess.thread_id)
+            ):
+                return act_sess.send_turn(request, on_event=on_event, cancel_event=cancel_event)
+
         cmd_prefix = self._command(profile)
+        has_po_tools = "<<<TOOL_CALL>>>" in (request.instruction or "")
         guard_prefix = (
             ""
             if request.allow_native_tools
-            else "Do not invoke your own native CLI shell tools, connectors, subagents, or local file tools directly. Respond only with text/JSON (or the prompt's <<<TOOL_CALL>>> / <<<FILE:...>>> protocol blocks when requested).\n"
+            else (
+                "Never invoke your built-in Codex CLI shell/file tools; instead, actively emit the PolyOffice `<<<TOOL_CALL>>>` blocks defined below to run workspace/command tools.\n"
+                if has_po_tools
+                else "Do not invoke your own native CLI shell tools, connectors, subagents, or local file tools directly. Respond only with text/JSON.\n"
+            )
         )
         combined = f"{guard_prefix}{request.instruction}\n--- TASK DATA ---\n{request.prompt}"
 

@@ -1265,6 +1265,31 @@ class MultiAgentOrchestrator:
                                 "needs_review",
                                 f"QA yapısal onay/red kararı üretemedi (karar: {verdict_obj['decision']}); kullanıcı incelemesi gerekli.",
                             )
+                        else:
+                            # Fast-path synthesis skip in saver/limit token mode when QA cleanly approves on Round 0
+                            try:
+                                j_now = self.get_job(job_id)
+                                tcfg = json.loads(j_now.get("tool_config") or "{}")
+                                tmode = str(tcfg.get("token_mode") or "default").strip().lower()
+                            except Exception:
+                                tmode = "default"
+                            if (
+                                tmode in ("limit", "saver")
+                                and int(node.get("round") or 0) == 0
+                                and not (verdict_obj.get("findings") or [])
+                            ):
+                                with self.tx():
+                                    cur_f = self.db.execute(
+                                        "UPDATE dag_node SET state='skipped', finished_at=? WHERE job_id=? AND node_id='final' AND state='ready'",
+                                        (int(time.time()), job_id),
+                                    )
+                                    if cur_f.rowcount > 0:
+                                        self._event(
+                                            job_id,
+                                            "final_skipped_fastpath",
+                                            f"Tasarruf modu ({tmode}): QA ilk turda onayladı; ekstra Yönetici sentez turu atlandı.",
+                                            "final",
+                                        )
                     return nid, "completed", ""
 
             pool_size = max(1, min(max_workers, len(team)))

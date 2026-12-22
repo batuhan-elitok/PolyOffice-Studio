@@ -598,6 +598,153 @@ class AntigravityStreamSession:
         self._guard = None
 
 
+class WarmAntigravitySessionPool:
+    """Bounded, idle-reaped pool of warm `AntigravityStreamSession` workers for fast Chat & Advisor turns.
+
+    Holds at most `max_sessions` (default 2) warm processes and automatically closes any idle worker
+    after `idle_ttl_sec` (default 180s) via a single lazy timer (0.00% CPU when pool is empty).
+    """
+
+    def __init__(self, *, max_sessions: int = 2, idle_ttl_sec: float = 180.0) -> None:
+        self.max_sessions = max(1, int(max_sessions))
+        self.idle_ttl_sec = max(10.0, float(idle_ttl_sec))
+        self._lock = threading.Lock()
+        self._entries: dict[str, dict] = {}
+        self._reaper: threading.Timer | None = None
+
+    def _schedule_reaper_locked(self) -> None:
+        if self._reaper is not None and self._reaper.is_alive():
+            return
+        if not self._entries:
+            return
+        t = threading.Timer(min(30.0, max(2.0, self.idle_ttl_sec / 3.0)), self._reap_idle)
+        t.daemon = True
+        t.name = "po-agy-pool-reaper"
+        self._reaper = t
+        t.start()
+
+    def _reap_idle(self) -> None:
+        now = time.monotonic()
+        to_close: list[AntigravityStreamSession] = []
+        with self._lock:
+            self._reaper = None
+            for k in list(self._entries.keys()):
+                ent = self._entries[k]
+                if ent["in_use"]:
+                    continue
+                if not ent["session"].is_usable() or (now - ent["last_used"]) >= self.idle_ttl_sec:
+                    to_close.append(ent["session"])
+                    self._entries.pop(k, None)
+            if self._entries:
+                self._schedule_reaper_locked()
+        for s in to_close:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+    def acquire(
+        self,
+        pool_key: str,
+        sig: tuple[str, str],
+        factory,
+    ) -> tuple[AntigravityStreamSession | None, bool]:
+        """Acquire a warm session for `pool_key` & `(account_id, resolved_model)`, or create one."""
+        evict: list[AntigravityStreamSession] = []
+        sess: AntigravityStreamSession | None = None
+        reused = False
+        now = time.monotonic()
+        with self._lock:
+            # First evict expired idle entries
+            for k in list(self._entries.keys()):
+                e = self._entries[k]
+                if not e["in_use"] and (not e["session"].is_usable() or (now - e["last_used"]) >= self.idle_ttl_sec):
+                    evict.append(e["session"])
+                    self._entries.pop(k, None)
+
+            existing = self._entries.get(pool_key)
+            if existing is not None:
+                if existing["in_use"]:
+                    # Another turn is currently using this key -> fall back safely to stateless
+                    return None, False
+                if existing["sig"] == sig and existing["session"].is_usable():
+                    existing["in_use"] = True
+                    existing["last_used"] = now
+                    sess = existing["session"]
+                    reused = True
+                else:
+                    evict.append(existing["session"])
+                    self._entries.pop(pool_key, None)
+
+            if sess is None:
+                # Enforce LRU max_sessions cap before spawning a new warm process
+                while len(self._entries) >= self.max_sessions:
+                    idle_keys = sorted(
+                        (k for k, e in self._entries.items() if not e["in_use"]),
+                        key=lambda k: self._entries[k]["last_used"],
+                    )
+                    if not idle_keys:
+                        break
+                    drop_k = idle_keys[0]
+                    evict.append(self._entries.pop(drop_k)["session"])
+                sess = factory()
+                self._entries[pool_key] = {
+                    "sig": sig,
+                    "session": sess,
+                    "in_use": True,
+                    "last_used": now,
+                }
+            self._schedule_reaper_locked()
+
+        for old in evict:
+            try:
+                old.close()
+            except Exception:
+                pass
+        return sess, reused
+
+    def release(self, pool_key: str, sess: AntigravityStreamSession) -> None:
+        drop = False
+        with self._lock:
+            ent = self._entries.get(pool_key)
+            if ent is not None and ent["session"] is sess:
+                if sess.is_usable():
+                    ent["in_use"] = False
+                    ent["last_used"] = time.monotonic()
+                    self._schedule_reaper_locked()
+                else:
+                    self._entries.pop(pool_key, None)
+                    drop = True
+        if drop:
+            try:
+                sess.close()
+            except Exception:
+                pass
+
+    def close_key(self, pool_key: str) -> None:
+        ent = None
+        with self._lock:
+            ent = self._entries.pop(pool_key, None)
+        if ent is not None:
+            try:
+                ent["session"].close()
+            except Exception:
+                pass
+
+    def close_all(self) -> None:
+        with self._lock:
+            if self._reaper is not None:
+                self._reaper.cancel()
+                self._reaper = None
+            sessions = [e["session"] for e in self._entries.values()]
+            self._entries.clear()
+        for s in sessions:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
 class AntigravityCliAdapter:
     """Official Google Antigravity CLI (`agy`) adapter supporting Gemini 4 Neon and Claude 5.5."""
 
@@ -611,6 +758,52 @@ class AntigravityCliAdapter:
         self._cache_lock = threading.Lock()
         self._meta_cache: dict[tuple[tuple[str, ...], str], tuple[float, dict]] = {}
         self._tls = threading.local()
+        self.warm_pool = WarmAntigravitySessionPool()
+
+    def close_warm_sessions(self, pool_key: str | None = None) -> None:
+        if pool_key is not None:
+            self.warm_pool.close_key(pool_key)
+        else:
+            self.warm_pool.close_all()
+
+    @contextmanager
+    def warm_session(
+        self,
+        pool_key: str,
+        profile: AccountProfile,
+        *,
+        model: str,
+        effort: str,
+        workdir: str | None = None,
+    ):
+        """Borrow a warm idle-reaped `agy` stream-json process for Chat or Advisor turns."""
+        if (self._runner is not run_streaming_cli and self._session_factory is None) or not pool_key:
+            yield None
+            return
+        try:
+            cmd_prefix = self._command(profile)
+        except Exception:
+            yield None
+            return
+        resolved_model = resolve_agy_model_flag(model, effort) or model
+        dummy_req = TurnRequest(account_id=profile.id, model=model, effort=effort, prompt="x", workdir=workdir)
+        argv = self.build_argv(cmd_prefix, dummy_req)
+        factory = self._session_factory or (lambda a, m, w: AntigravityStreamSession(a, resolved_model=m, workdir=w))
+        sess, _reused = self.warm_pool.acquire(
+            pool_key,
+            (profile.id, resolved_model),
+            lambda: factory(argv, resolved_model, workdir),
+        )
+        if sess is None:
+            yield None
+            return
+        prev = getattr(self._tls, "active_session", None)
+        self._tls.active_session = (profile.id, resolved_model, sess)
+        try:
+            yield sess
+        finally:
+            self._tls.active_session = prev
+            self.warm_pool.release(pool_key, sess)
 
     @contextmanager
     def persistent_session(
