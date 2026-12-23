@@ -135,7 +135,7 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
         def _host_ok(self) -> bool:
             hostname, hport = self._host_parts()
             if not hostname:
-                return not tunnel_mode
+                return False
             srv_port = self._server_port()
             if tunnel_mode:
                 thost = self._active_tunnel_host()
@@ -230,9 +230,12 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
             if hdr:
                 return hdr
             if not tunnel_mode:
-                qtok = (query.get("token") or [""])[0].strip()
-                if qtok:
-                    return qtok
+                req_path = urllib.parse.urlparse(self.path).path
+                allow_query_tok = (not lan_mode) or req_path in ("/", "/index.html", "/api/events")
+                if allow_query_tok:
+                    qtok = (query.get("token") or [""])[0].strip()
+                    if qtok:
+                        return qtok
             raw_cookie = self.headers.get("Cookie", "")
             cookie_name = "po_remote_session" if lan_mode else "po_session"
             if raw_cookie:
@@ -419,6 +422,18 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                         extra.append(("Set-Cookie", f"po_remote_session={ck_val}; HttpOnly; SameSite=Strict{sec_attr}; Path=/"))
                 else:
                     extra.append(("Set-Cookie", f"po_session={backend.token}; HttpOnly; SameSite=Strict; Path=/"))
+            elif not clean.endswith(".html"):
+                import hashlib as _hl
+
+                etag = f'"{_hl.sha256(data).hexdigest()[:16]}"'
+                inm = (self.headers.get("If-None-Match") or "").strip()
+                if inm == etag:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    return
+                extra.append(("ETag", etag))
             self.send_response(200)
             self._send_common_headers(ctype, len(data), extra_headers=extra)
             self.end_headers()

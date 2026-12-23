@@ -13,14 +13,23 @@
       .replace(/'/g, '&#39;');
   }
 
+  function activeLocale() {
+    try {
+      const lang = root.PO_I18N && typeof root.PO_I18N.getLang === 'function' ? root.PO_I18N.getLang() : '';
+      return String(lang || '').toLowerCase().startsWith('en') ? 'en-US' : 'tr-TR';
+    } catch {
+      return 'tr-TR';
+    }
+  }
+
   function fmtNum(n) {
-    return Number(n || 0).toLocaleString('tr-TR');
+    return Number(n || 0).toLocaleString(activeLocale());
   }
 
   function fmtTime(ts) {
     if (!ts) return '—';
     const d = new Date(ts * 1000);
-    return d.toLocaleString('tr-TR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+    return d.toLocaleString(activeLocale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
   }
 
   function inferModelFamily(modelId, fallbackFamily) {

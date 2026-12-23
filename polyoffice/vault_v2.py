@@ -80,6 +80,23 @@ def validate_openai_compat_url(url: str, *, allow_private_lan: bool = False) -> 
                 raise ValueError("Bu sunucu adresi güvenlik politikası gereği engellendi.")
             if ip_obj.is_private and not allow_private_lan:
                 raise ValueError("Özel yerel ağ (RFC 1918 / LAN) IP adresleri uzak OpenAI-uyumlu uç nokta olarak engellendi.")
+        else:
+            # DNS SSRF defense: if hostname resolves to loopback/metadata/private IP, reject it!
+            import socket
+
+            try:
+                infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            except OSError:
+                infos = []
+            for _fam, _st, _pr, _cn, sockaddr in infos:
+                try:
+                    rip = ipaddress.ip_address(str(sockaddr[0]).split("%", 1)[0])
+                except ValueError:
+                    continue
+                if rip.is_loopback or rip.is_link_local or rip.is_multicast or rip.is_unspecified or rip.is_reserved:
+                    raise ValueError("Bu alan adı dahili/metadata IP adresine çözümlendiği için güvenlik politikası gereği engellendi.")
+                if rip.is_private and not allow_private_lan:
+                    raise ValueError("Bu alan adı özel yerel ağ (RFC 1918 / LAN) IP adresine çözümlendiği için engellendi.")
     if is_loopback:
         if parsed.scheme not in ("http", "https"):
             raise ValueError("Yerel sunucu adresi http:// veya https:// ile başlamalı.")

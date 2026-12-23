@@ -396,6 +396,49 @@ for raw in sys.stdin:
         guard.record_failure("10.0.1.1", now=200.0)  # triggers prune of expired entries from t=100
         self.assertLessEqual(len(guard._failures), 2)
 
+    def test_antigravity_dedup_dns_ssrf_and_static_etag(self):
+        import socket
+        from urllib.error import HTTPError
+        from urllib.request import Request, urlopen
+        from polyoffice.vault_v2 import validate_openai_compat_url
+
+        # 1) DNS SSRF check blocks hostname resolving to private/metadata IP
+        with patch.object(socket, "getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 0))]):
+            with self.assertRaises(ValueError):
+                validate_openai_compat_url("https://metadata.evil.example/v1")
+        with patch.object(socket, "getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0))]):
+            with self.assertRaises(ValueError):
+                validate_openai_compat_url("https://internal.evil.example/v1")
+        # Offline / unresolvable synthetic host still passes cleanly
+        with patch.object(socket, "getaddrinfo", side_effect=socket.gaierror("offline")):
+            norm, is_lb = validate_openai_compat_url("https://api.deepseek.com/v1")
+            self.assertEqual(norm, "https://api.deepseek.com/v1")
+            self.assertFalse(is_lb)
+
+        # 2) Duplicate unisolated Antigravity CLI accounts are deduplicated cleanly + static ETag returns 304
+        with tempfile.TemporaryDirectory(prefix="po_v245_dedup_") as td:
+            srv = StudioServer(Path(td), port=0, enabled=False)
+            srv.start(background_discovery=False)
+            try:
+                b = srv.backend
+                a1 = b.vault.add_account(label="AGY 1", kind=ProviderKind.ANTIGRAVITY_CLI, billing_mode=BillingMode.SUBSCRIPTION_CLI)
+                a2 = b.vault.add_account(label="AGY 2", kind=ProviderKind.ANTIGRAVITY_CLI, billing_mode=BillingMode.SUBSCRIPTION_CLI)
+                removed = b.deduplicate_global_cli_accounts()
+                self.assertEqual(removed, [a2.id])
+                rem_agy = [a for a in b.vault.list_accounts() if a.kind is ProviderKind.ANTIGRAVITY_CLI]
+                self.assertEqual([a.id for a in rem_agy], [a1.id])
+
+                # Static asset returns ETag and respects If-None-Match -> 304 Not Modified
+                with urlopen(f"{srv.base_url}/assets/icon-256.png", timeout=5) as r1:
+                    etag = r1.headers.get("ETag")
+                    self.assertTrue(etag)
+                req304 = Request(f"{srv.base_url}/assets/icon-256.png", headers={"If-None-Match": etag})
+                with self.assertRaises(HTTPError) as ctx:
+                    urlopen(req304, timeout=5)
+                self.assertEqual(ctx.exception.code, 304)
+            finally:
+                srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

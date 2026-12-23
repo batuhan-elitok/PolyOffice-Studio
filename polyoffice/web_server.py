@@ -795,6 +795,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                     pass
                 net_mode = self._network_mode()
                 if net_mode not in ("limit", "offline"):
+                    self.deduplicate_global_cli_accounts()
                     self.scan_local()
                     if net_mode == "saver":
                         # Internet Saver mode: skip automatic background quota/health polling on startup
@@ -1164,7 +1165,26 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
             self.detected_cache = serialized
         return serialized
 
+    def deduplicate_global_cli_accounts(self) -> list[str]:
+        """Remove duplicate unisolated Antigravity CLI cards sharing the same single global `agy` session."""
+        removed: list[str] = []
+        agy_accs = [
+            a for a in self.vault.list_accounts()
+            if a.kind is ProviderKind.ANTIGRAVITY_CLI and not str(a.profile_dir or "").strip() and not str(a.cli_path or "").strip()
+        ]
+        if len(agy_accs) <= 1:
+            return removed
+        for dup in agy_accs[1:]:
+            try:
+                if self.vault.delete_account(dup.id):
+                    removed.append(dup.id)
+            except Exception:
+                pass
+        return removed
+
     def add_detected_accounts(self) -> dict:
+        if self.enabled:
+            self.deduplicate_global_cli_accounts()
         found = self.registry.detect_local()
         to_add = {kind: info.get("display_path", "") for kind, info in found.items() if info.get("installed")}
         added = self.vault.ensure_detected_accounts(to_add)
@@ -1840,6 +1860,21 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
             }
 
         existing = [a for a in self.vault.list_accounts() if a.kind is kind]
+        # Antigravity CLI (`agy`) maintains a single global login session (no isolated profile_dir).
+        # Reuse the existing card & re-run `agy login` instead of spawning duplicate identical cards!
+        if kind is ProviderKind.ANTIGRAVITY_CLI and existing:
+            acc = existing[0]
+            launched = self._spawn_cli_login(acc, login_cmd)
+            self.sse.publish("providers_updated", {"account_id": acc.id})
+            return {
+                "installed": True,
+                "launched": launched,
+                "reused": True,
+                "account": self.serialize_account(acc),
+                "accounts": [self.serialize_account(a) for a in self.all_accounts()],
+                "model_pool": self.serialize_model_pool(),
+            }
+
         nth = len(existing) + 1
         default_models = {
             ProviderKind.CODEX_CLI: "",
