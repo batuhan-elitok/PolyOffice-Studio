@@ -101,6 +101,7 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
 
     class StudioHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 30.0  # Bound idle/Slowloris sockets on regular REST calls (cleared inside _handle_sse)
 
         def log_message(self, fmt, *args):
             # Quiet local desktop server logs
@@ -425,6 +426,11 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
 
         def _handle_sse(self):
             self.close_connection = True
+            try:
+                if getattr(self, "connection", None) is not None:
+                    self.connection.settimeout(None)
+            except Exception:
+                pass
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -1898,6 +1904,19 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                     )
                     backend.sse.publish("desktop_settings_updated", updated)
                     self._send_json(updated)
+                    return
+
+                if path == "/api/desktop/notify":
+                    if lan_mode:
+                        self._send_error_json("Masaüstü bildirimleri yalnızca bilgisayardan tetiklenebilir.", 403)
+                        return
+                    host = getattr(backend, "desktop_host", None)
+                    title = str(body.get("title") or "PolyOffice Studio")[:63]
+                    msg = str(body.get("body") or body.get("message") or "")[:255]
+                    if host is not None and hasattr(host, "notify"):
+                        self._send_json(host.notify(title, msg))
+                    else:
+                        self._send_json({"ok": True, "shown": False})
                     return
 
                 if path == "/api/desktop/quit":

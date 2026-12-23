@@ -719,7 +719,8 @@ class StudioBrainAndSkillsMixin:
             pev.set()
         if ev:
             ev.set()
-            self.sse.publish("job_pausing", {"job_id": job_id})
+            jrow = self.orchestrator.get_job(job_id) or {}
+            self.sse.publish("job_pausing", {"job_id": job_id, "project": str(jrow.get("project") or "")})
             return {"paused": True, "job_id": job_id}
         return {"paused": False, "job_id": job_id}
 
@@ -731,7 +732,8 @@ class StudioBrainAndSkillsMixin:
             if pev:
                 pev.clear()
             ev.set()
-            self.sse.publish("job_stopping", {"job_id": job_id})
+            jrow = self.orchestrator.get_job(job_id) or {}
+            self.sse.publish("job_stopping", {"job_id": job_id, "project": str(jrow.get("project") or "")})
             return {"terminated": True, "was_active": True, "job_id": job_id}
         state = self.orchestrator.terminate_job(job_id)
         detail = self.serialize_job_detail(job_id, include_buffers=False)
@@ -752,7 +754,7 @@ class StudioBrainAndSkillsMixin:
                 self.sse.publish("chats_updated", {"project": detail.get("project", ""), "chat_id": linked_chat_id, "job_id": job_id})
             except Exception:
                 pass
-        self.sse.publish("job_done", {"job_id": job_id, "state": state, "job": detail})
+        self.sse.publish("job_done", {"job_id": job_id, "project": str(detail.get("project") or ""), "state": state, "job": detail})
         return {"terminated": True, "was_active": False, "job_id": job_id, "job": detail}
 
     def stop_job(self, job_id: str) -> dict:
@@ -969,13 +971,17 @@ class StudioBrainAndSkillsMixin:
             if ev.kind in ("completed", "usage", "session") or (now - last_snapshot_push["t"] > 1.2):
                 last_snapshot_push["t"] = now
                 try:
-                    self.sse.publish("job_update", {"job_id": jid, "job": self.serialize_job_detail(jid, include_buffers=False)})
+                    jdet = self.serialize_job_detail(jid, include_buffers=False)
+                    self.sse.publish("job_update", {"job_id": jid, "project": str(jdet.get("project") or ""), "job": jdet})
                 except Exception:
                     pass
 
         def worker():
+            job_proj_hint = ""
             try:
-                self.sse.publish("job_update", {"job_id": job_id, "job": self.serialize_job_detail(job_id, include_buffers=False)})
+                j0 = self.serialize_job_detail(job_id, include_buffers=False)
+                job_proj_hint = str(j0.get("project") or "")
+                self.sse.publish("job_update", {"job_id": job_id, "project": job_proj_hint, "job": j0})
                 state = self.orchestrator.run(
                     job_id,
                     consent,
@@ -1018,10 +1024,10 @@ class StudioBrainAndSkillsMixin:
                         self.sse.publish("chats_updated", {"project": detail.get("project", ""), "chat_id": linked_chat_id, "job_id": job_id})
                     except Exception:
                         pass
-                self.sse.publish("job_done", {"job_id": job_id, "state": state, "job": detail})
+                self.sse.publish("job_done", {"job_id": job_id, "project": str(detail.get("project") or job_proj_hint), "state": state, "job": detail})
                 self._schedule_quota_refresh()
             except Exception as exc:
-                self.sse.publish("job_error", {"job_id": job_id, "error": str(exc)})
+                self.sse.publish("job_error", {"job_id": job_id, "project": job_proj_hint, "error": str(exc)})
             finally:
                 with self._lock:
                     self.job_cancels.pop(job_id, None)

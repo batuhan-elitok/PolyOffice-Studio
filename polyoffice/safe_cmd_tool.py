@@ -18,13 +18,69 @@ import shlex
 import shutil
 import subprocess
 import sys
-import sys
 import tempfile
 import threading
 import time
 
 from .providers.process_guard import ProcessTreeGuard, sanitized_cli_env, silent_windows_popen_kwargs
 from .data_guard import reject_credentials
+
+_SILENT_PY_SITE_LOCK = threading.Lock()
+_SILENT_PY_SITE_DIR: str = ""
+_SILENT_PY_SITECUSTOMIZE = """\
+import os, subprocess
+if os.name == "nt" and os.environ.get("POLYOFFICE_SILENT_SUBPROCESS") == "1":
+    _orig_popen_init = subprocess.Popen.__init__
+    _NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    _NEW_CON = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+    def _po_silent_popen_init(self, args, *a, **kw):
+        cf = int(kw.get("creationflags", 0) or 0)
+        if not (cf & _NEW_CON):
+            kw["creationflags"] = cf | _NO_WIN
+        if kw.get("startupinfo") is None:
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0
+            kw["startupinfo"] = si
+        return _orig_popen_init(self, args, *a, **kw)
+    subprocess.Popen.__init__ = _po_silent_popen_init
+"""
+
+
+def _ensure_silent_python_site_dir() -> str:
+    """Create a tiny cached `sitecustomize.py` dir so nested Python subprocesses never flash Windows Terminal/CMD."""
+    global _SILENT_PY_SITE_DIR
+    if os.name != "nt":
+        return ""
+    with _SILENT_PY_SITE_LOCK:
+        if _SILENT_PY_SITE_DIR and (Path(_SILENT_PY_SITE_DIR) / "sitecustomize.py").is_file():
+            return _SILENT_PY_SITE_DIR
+        try:
+            d = Path(tempfile.gettempdir()) / "polyoffice_silent_py"
+            d.mkdir(parents=True, exist_ok=True)
+            sc = d / "sitecustomize.py"
+            if not sc.is_file() or sc.read_text(encoding="utf-8", errors="ignore") != _SILENT_PY_SITECUSTOMIZE:
+                sc.write_text(_SILENT_PY_SITECUSTOMIZE, encoding="utf-8")
+            _SILENT_PY_SITE_DIR = str(d)
+            return _SILENT_PY_SITE_DIR
+        except OSError:
+            return ""
+
+
+def _inject_silent_windows_py_env(env: dict[str, str]) -> dict[str, str]:
+    """Ensure nested `subprocess.run/Popen` inside Agent Python commands stay 100% console-free on Windows."""
+    if os.name != "nt":
+        return env
+    site_dir = _ensure_silent_python_site_dir()
+    if not site_dir:
+        return env
+    env["POLYOFFICE_SILENT_SUBPROCESS"] = "1"
+    cur_pp = env.get("PYTHONPATH", "")
+    parts = [p for p in cur_pp.split(os.pathsep) if p] if cur_pp else []
+    if site_dir not in parts:
+        env["PYTHONPATH"] = os.pathsep.join([site_dir, *parts]) if parts else site_dir
+    return env
+
 
 MAX_CMD_TIMEOUT = 45
 DEFAULT_CMD_TIMEOUT = 25
@@ -677,7 +733,7 @@ def run_bounded_argv(
                 "error": f"OS süreç yalıtımı başlatılamadı ({exc}). Agent dosya araçları çalışmaya devam eder.",
             }
     else:
-        env = sanitized_cli_env(strip_api_keys=True)
+        env = _inject_silent_windows_py_env(sanitized_cli_env(strip_api_keys=True))
 
     kwargs: dict = {
         "stdin": subprocess.DEVNULL,
@@ -934,7 +990,7 @@ def run_developer_command(
     argv = validate_developer_command(command)
     eff_t = max(2, min(MAX_DEV_CMD_TIMEOUT, int(timeout or 60)))
     if os.name == "nt" and use_restricted_token:
-        env = sanitized_cli_env(strip_api_keys=True)
+        env = _inject_silent_windows_py_env(sanitized_cli_env(strip_api_keys=True))
         restr_res = _run_windows_restricted_token_argv(
             argv,
             cwd=cwd,

@@ -453,6 +453,33 @@ class StudioObserverMixin:
 
     # ---- Persistent Multi-Advisor & Inner-Chat Observer (Danışman) ----
 
+    def _resolve_observer_root_project(self, project: str) -> str:
+        """Resolve any subfolder/project to its top-level root folder (e.g. Deneme, PolyOffice, SUBÜ ASIC, Global).
+
+        Advisors (Danışmanlar) belong strictly to each top-level project folder so subfolders share their
+        parent project's Advisor while distinct top-level projects never cross-pollinate Advisor history.
+        """
+        proj = self._ensure_project_exists(project)
+        parents_fn = getattr(self, "load_folder_parents", None)
+        if not callable(parents_fn):
+            return proj
+        try:
+            parents = parents_fn() or {}
+        except Exception:
+            return proj
+        cur = proj
+        seen = {cur}
+        while isinstance(parents, dict) and cur in parents:
+            nxt = str(parents.get(cur) or "").strip()
+            if not nxt or nxt in seen:
+                break
+            seen.add(nxt)
+            cur = nxt
+        try:
+            return self._ensure_project_exists(cur)
+        except Exception:
+            return proj
+
     def get_observer_state(
         self,
         project: str,
@@ -460,7 +487,7 @@ class StudioObserverMixin:
         *,
         advisor_id: str | None = None,
     ) -> dict:
-        proj = self._ensure_project_exists(project)
+        proj = self._resolve_observer_root_project(project)
         advisors = self.memory.list_observer_advisors(proj)
         if not advisors:
             advisors = [self.memory.ensure_observer_advisor(proj)]
@@ -498,6 +525,7 @@ class StudioObserverMixin:
             self.observer_history[proj] = list(msgs)
         return {
             "project": proj,
+            "observer_project": proj,
             "advisors": advisors,
             "active_advisor_id": active_adv["id"],
             "threads": adv_threads,
@@ -506,7 +534,7 @@ class StudioObserverMixin:
         }
 
     def create_observer_advisor(self, body: dict) -> dict:
-        proj = self._ensure_project_exists(body.get("project") or "")
+        proj = self._resolve_observer_root_project(body.get("project") or "")
         adv = self.memory.create_observer_advisor(
             proj,
             name=str(body.get("name") or "").strip(),
@@ -517,7 +545,8 @@ class StudioObserverMixin:
         return {"advisor": adv, **state}
 
     def update_observer_advisor(self, advisor_id: str, body: dict) -> dict:
-        proj = str(body.get("project") or "").strip() or None
+        raw_proj = str(body.get("project") or "").strip()
+        proj = self._resolve_observer_root_project(raw_proj) if raw_proj else None
         adv = self.memory.update_observer_advisor(
             advisor_id,
             project=proj,
@@ -528,7 +557,7 @@ class StudioObserverMixin:
         return {"advisor": adv, "advisors": self.memory.list_observer_advisors(adv["project"])}
 
     def delete_observer_advisor(self, advisor_id: str, project: str | None = None) -> dict:
-        proj = self._ensure_project_exists(project or "") if project else None
+        proj = self._resolve_observer_root_project(project or "") if project else None
         aid = str(advisor_id or "").strip()
         deleted = self.memory.delete_observer_advisor(aid, project=proj)
         if proj:
@@ -537,7 +566,7 @@ class StudioObserverMixin:
         return {"deleted": deleted}
 
     def create_observer_thread(self, body: dict) -> dict:
-        proj = self._ensure_project_exists(body.get("project") or "")
+        proj = self._resolve_observer_root_project(body.get("project") or "")
         aid = str(body.get("advisor_id") or "").strip() or None
         th = self.memory.create_observer_thread(
             proj,
@@ -551,6 +580,7 @@ class StudioObserverMixin:
         adv_threads = self.memory.list_observer_threads(proj, advisor_id=eff_aid) if eff_aid else self.memory.list_observer_threads(proj)
         return {
             "project": proj,
+            "observer_project": proj,
             "advisor_id": eff_aid,
             "active_advisor_id": eff_aid,
             "advisors": advisors,
@@ -561,7 +591,8 @@ class StudioObserverMixin:
         }
 
     def update_observer_thread(self, thread_id: str, body: dict) -> dict:
-        proj = str(body.get("project") or "").strip() or None
+        raw_proj = str(body.get("project") or "").strip()
+        proj = self._resolve_observer_root_project(raw_proj) if raw_proj else None
         th = self.memory.update_observer_thread(
             thread_id,
             project=proj,
@@ -587,7 +618,7 @@ class StudioObserverMixin:
         }
 
     def delete_observer_thread(self, thread_id: str, project: str | None = None, advisor_id: str | None = None) -> dict:
-        proj = self._ensure_project_exists(project or "") if project else None
+        proj = self._resolve_observer_root_project(project or "") if project else None
         tid = str(thread_id or "").strip()
         deleted = self.memory.delete_observer_thread(tid, project=proj)
         with self._lock:
@@ -599,7 +630,7 @@ class StudioObserverMixin:
         return {"deleted": deleted}
 
     def clear_observer_history(self, project: str, thread_id: str | None = None) -> dict:
-        proj = self._ensure_project_exists(project)
+        proj = self._resolve_observer_root_project(project)
         th = self.memory.ensure_observer_thread(proj, thread_id=thread_id)
         self.memory.clear_observer_thread(th["id"], project=proj)
         with self._lock:
@@ -610,6 +641,7 @@ class StudioObserverMixin:
         return {
             "cleared": True,
             "project": proj,
+            "observer_project": proj,
             "advisor_id": aid or "",
             "thread_id": th["id"],
             "threads": self.memory.list_observer_threads(proj, advisor_id=aid),
@@ -617,7 +649,8 @@ class StudioObserverMixin:
         }
 
     def ask_observer(self, body: dict) -> dict:
-        project = self._ensure_project_exists(body.get("project") or "")
+        active_project = self._ensure_project_exists(body.get("project") or "")
+        project = self._resolve_observer_root_project(active_project)
         prompt = str(body.get("prompt") or "").strip()
         validate_shortcuts(prompt)
         raw_att_ids = body.get("attachments") if isinstance(body.get("attachments"), list) else []

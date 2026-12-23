@@ -131,11 +131,13 @@ _LAN_ALLOWED_SSE_EVENTS = frozenset(
         "job_started",
         "job_step",
         "job_done",
+        "job_update",
         "job_updated",
         "job_error",
         "remote_updated",
     }
 )
+_LAN_PROJECT_SCOPED_PREFIXES = ("chat_", "observer_", "job_", "plan_", "agent_")
 _LAN_STRIPPED_EVENT_KEYS = frozenset(
     {"path", "paths", "backups", "diff", "args_summary", "workspace_files", "root_id", "roots", "steps"}
 )
@@ -206,6 +208,11 @@ class SSEHub:
         etype = str(event_type or "message")
         payload = {"type": etype, "at": time.time(), **data}
         ev_project = str(data.get("project") or "").strip() if isinstance(data, dict) else ""
+        if not ev_project and isinstance(data, dict):
+            job_obj = data.get("job")
+            if isinstance(job_obj, dict):
+                ev_project = str(job_obj.get("project") or "").strip()
+        is_proj_scoped = etype.startswith(_LAN_PROJECT_SCOPED_PREFIXES) or etype in ("chats_updated", "memory_updated", "files_updated")
         lan_payload: dict | None = None
         with self._lock:
             subs = list(self._clients.items())
@@ -217,8 +224,13 @@ class SSEHub:
                 if etype not in _LAN_ALLOWED_SSE_EVENTS:
                     if not (allow_ag and etype in ("agent_step", "agent_done", "agent_error")):
                         continue
-                if allowed_projs is not None and ev_project and ev_project not in allowed_projs:
-                    continue
+                if allowed_projs is not None:
+                    if ev_project:
+                        if ev_project not in allowed_projs:
+                            continue
+                    elif is_proj_scoped:
+                        # Fail-closed: project-restricted remote sessions NEVER receive unscoped project events
+                        continue
                 if lan_payload is None:
                     lan_payload = _sanitize_lan_sse_payload(payload)
                 item = lan_payload

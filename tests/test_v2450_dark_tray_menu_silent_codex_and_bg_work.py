@@ -337,6 +337,65 @@ for raw in sys.stdin:
         self.assertIn("--ephemeral", seen_argv[0])
         self.assertNotIn("resume", seen_argv[0])
 
+    def test_silent_nested_python_subprocess_and_advisor_root_project_scoping(self):
+        from polyoffice.remote_access import LanAuthGuard
+        from polyoffice.safe_cmd_tool import run_developer_command
+        from polyoffice.studio_realtime import SSEHub, _LAN_ALLOWED_SSE_EVENTS
+
+        # 1) Nested python subprocess inside cmd_run inherits CREATE_NO_WINDOW via sitecustomize.py
+        if os.name == "nt":
+            with tempfile.TemporaryDirectory(prefix="po_v245_cmd_") as td:
+                res = run_developer_command(
+                    'python -c "import os, subprocess; p = subprocess.Popen([\'cmd\', \'/c\', \'echo\', \'SILENT_OK\'], stdout=subprocess.PIPE); out, _ = p.communicate(timeout=5); print(out.decode().strip(), os.environ.get(\'POLYOFFICE_SILENT_SUBPROCESS\'))"',
+                    cwd=Path(td),
+                    timeout=15,
+                    use_restricted_token=False,
+                )
+                self.assertTrue(res["ok"], f"cmd_run failed: {res}")
+                self.assertIn("SILENT_OK 1", res["stdout"])
+
+        # 2) Advisor strictly scoped to top-level project folder (subfolder shares root; distinct roots isolated)
+        with tempfile.TemporaryDirectory(prefix="po_v245_adv_") as td:
+            srv = StudioServer(Path(td), port=0, enabled=False)
+            try:
+                b = srv.backend
+                b.office_actor.call(lambda o: o.create_project("Deneme", 2))
+                b.office_actor.call(lambda o: o.create_project("PolyOffice", 2))
+                b.office_actor.call(lambda o: o.create_project("PolySub", 2))
+                b.set_folder_parent("PolySub", "PolyOffice")
+
+                st_den = b.get_observer_state("Deneme")
+                st_po = b.get_observer_state("PolyOffice")
+                st_sub = b.get_observer_state("PolySub")
+
+                self.assertEqual(st_den["observer_project"], "Deneme")
+                self.assertEqual(st_po["observer_project"], "PolyOffice")
+                self.assertEqual(st_sub["observer_project"], "PolyOffice")
+                self.assertEqual(st_sub["active_advisor_id"], st_po["active_advisor_id"])
+                self.assertNotEqual(st_den["active_advisor_id"], st_po["active_advisor_id"])
+            finally:
+                srv.stop()
+
+        # 3) LAN SSE allows `job_update` AND enforces fail-closed project isolation on job_* events
+        self.assertIn("job_update", _LAN_ALLOWED_SSE_EVENTS)
+        hub = SSEHub()
+        q_den = hub.subscribe(is_lan=True, session_token="dev-1", allowed_projects=["Deneme"])
+        hub.publish("job_update", {"job_id": "j1", "project": "Deneme", "job": {"id": "j1", "project": "Deneme"}})
+        hub.publish("job_done", {"job_id": "j2", "project": "PolyOffice", "state": "completed"})
+        hub.publish("job_error", {"job_id": "j3", "error": "unscoped"})  # missing project -> MUST NOT leak!
+        got = []
+        while not q_den.empty():
+            got.append(q_den.get_nowait())
+        self.assertEqual([e["type"] for e in got], ["job_update"])
+        self.assertEqual(got[0]["job_id"], "j1")
+
+        # 4) LanAuthGuard prunes expired IPs and stays bounded under brute-force scan
+        guard = LanAuthGuard(max_failures=3, window_sec=10.0, lockout_sec=20.0)
+        for i in range(120):
+            guard.record_failure(f"10.0.0.{i}", now=100.0)
+        guard.record_failure("10.0.1.1", now=200.0)  # triggers prune of expired entries from t=100
+        self.assertLessEqual(len(guard._failures), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

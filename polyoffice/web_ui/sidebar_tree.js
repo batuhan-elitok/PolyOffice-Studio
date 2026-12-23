@@ -63,6 +63,12 @@
       state.activeChatId = preferredChatId || null;
       state.activeChat = null;
       state.pendingAttachments = [];
+      // Clear stale Advisor state immediately on top-level folder switch so another project's Advisor never lingers
+      state.observerAdvisors = [];
+      state.observerThreads = [];
+      state.observerMessages = [];
+      state.activeObserverAdvisorId = '';
+      state.activeObserverThreadId = '';
       state.collapsedFolders[targetProj] = false;
       renderPendingAttachments();
       await loadBootstrap(targetProj);

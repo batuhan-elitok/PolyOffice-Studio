@@ -784,32 +784,64 @@
       requestAnimationFrame(syncObsTabsScrollArrows);
     }
 
+    let obsLoadSeq = 0;
+
+    function resolveObserverRootProject(projName) {
+      let cur = String(projName || '').trim();
+      if (!cur) return '';
+      const parents = state.projectParents || {};
+      const seen = new Set([cur]);
+      while (parents[cur]) {
+        const nxt = String(parents[cur] || '').trim();
+        if (!nxt || seen.has(nxt)) break;
+        seen.add(nxt);
+        cur = nxt;
+      }
+      return cur;
+    }
+
+    function syncObserverScopeBadge(scopeProj) {
+      const el = $('observerScopeBadge');
+      if (!el) return;
+      const p = String(scopeProj || resolveObserverRootProject(state.project) || '').trim();
+      if (p) {
+        el.textContent = p;
+        el.title = `Salt Okunur Danışman · ${p} klasörüne özgü`;
+      }
+    }
+
     async function loadObserverHistory(requestedThreadId = null, requestedAdvisorId = null) {
       if (!state.project) return;
+      const seq = ++obsLoadSeq;
+      const rootProj = resolveObserverRootProject(state.project);
+      syncObserverScopeBadge(rootProj);
       let aid = requestedAdvisorId;
       let tid = requestedThreadId;
       if (!aid && !tid) {
         try {
-          aid = localStorage.getItem(`po_obs_adv::${state.project}`) || '';
-          tid = localStorage.getItem(`po_obs_tab::${state.project}`) || '';
+          aid = localStorage.getItem(`po_obs_adv::${rootProj}`) || '';
+          tid = localStorage.getItem(`po_obs_tab::${rootProj}`) || '';
         } catch {}
       }
       const qp = [];
       if (aid) qp.push(`advisor_id=${encodeURIComponent(aid)}`);
       if (tid) qp.push(`thread_id=${encodeURIComponent(tid)}`);
       const q = qp.length ? `&${qp.join('&')}` : '';
-      const res = await api(`/api/observer?project=${encodeURIComponent(state.project)}${q}`);
+      const res = await api(`/api/observer?project=${encodeURIComponent(rootProj)}${q}`);
+      if (seq !== obsLoadSeq) return;
+      const effProj = String(res.observer_project || res.project || rootProj);
+      syncObserverScopeBadge(effProj);
       state.observerAdvisors = Array.isArray(res.advisors) ? res.advisors : [];
       state.activeObserverAdvisorId = res.active_advisor_id || state.observerAdvisors[0]?.id || '';
       state.observerThreads = Array.isArray(res.threads) ? res.threads : [];
       state.activeObserverThreadId = res.active_thread_id || state.observerThreads[0]?.id || '';
       state.observerMessagesByThread ||= {};
       if (state.activeObserverAdvisorId) {
-        try { localStorage.setItem(`po_obs_adv::${state.project}`, state.activeObserverAdvisorId); } catch {}
+        try { localStorage.setItem(`po_obs_adv::${effProj}`, state.activeObserverAdvisorId); } catch {}
       }
       if (state.activeObserverThreadId) {
         state.observerMessagesByThread[state.activeObserverThreadId] = res.messages || [];
-        try { localStorage.setItem(`po_obs_tab::${state.project}`, state.activeObserverThreadId); } catch {}
+        try { localStorage.setItem(`po_obs_tab::${effProj}`, state.activeObserverThreadId); } catch {}
       }
       state.observerMessages = res.messages || [];
       const activeAdv = state.observerAdvisors.find((x) => x.id === state.activeObserverAdvisorId);

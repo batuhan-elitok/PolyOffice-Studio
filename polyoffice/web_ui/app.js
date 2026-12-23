@@ -244,11 +244,14 @@
   function notifyTaskEvent(title, body, tone = 'ok') {
     if (!isNotifyEnabled()) return;
     playTaskChime(tone);
-    try {
-      if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
-        new Notification(`PolyOffice · ${title}`, { body: String(body || '').slice(0, 140), silent: true });
-      }
-    } catch {}
+    if (document.hidden && !state.bootstrap?.client_is_remote) {
+      // Native PolyOffice tray toast (shows PolyOffice icon & actually focuses/opens the app on click;
+      // avoids broken "Google Chrome · 127.0.0.1" browser popups).
+      api('/api/desktop/notify', {
+        method: 'POST',
+        body: { title: `PolyOffice · ${String(title || '').slice(0, 48)}`, body: String(body || '').slice(0, 180) },
+      }).catch(() => {});
+    }
   }
   function syncUseBrainUI() {
     const on = isBrainEnabled();
@@ -6448,9 +6451,6 @@
       $('chkNotifyDone').onchange = () => {
         const on = Boolean($('chkNotifyDone').checked);
         localStorage.setItem('po_notify_done', on ? '1' : '0');
-        if (on && 'Notification' in window && Notification.permission === 'default') {
-          try { Notification.requestPermission(); } catch {}
-        }
         if (on) playTaskChime('ok');
       };
     }

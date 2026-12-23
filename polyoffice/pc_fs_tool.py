@@ -331,8 +331,10 @@ class PCFilesystemGuard:
         self.db_path = self.base_dir / "agent-fs.sqlite"
         self._lock = threading.RLock()
         self._path_locks: dict[str, threading.RLock] = {}
-        self.db = sqlite3.connect(self.db_path, check_same_thread=False)
+        self.db = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        with self._lock:
+            self.db.execute("PRAGMA busy_timeout=5000")
 
         # Permanently protected directories that must NEVER be exposed to any AI agent
         protected: list[Path] = [self.base_dir]

@@ -470,6 +470,29 @@ class LanAuthGuard:
         self._failures: dict[str, list[float]] = {}
         self._locked_until: dict[str, float] = {}
         self._clients: dict[str, dict] = {}
+        self._max_tracked_ips = 4096
+
+    def _prune_locked(self, now: float) -> None:
+        """Evict expired IP records so random tunnel probes cannot grow memory unboundedly."""
+        if len(self._locked_until) > 64:
+            for ip_k in [k for k, u in self._locked_until.items() if u <= now]:
+                self._locked_until.pop(ip_k, None)
+        if len(self._failures) > 64:
+            win = self._window_sec
+            for ip_k in list(self._failures.keys()):
+                fresh = [ts for ts in self._failures[ip_k] if (now - ts) <= win]
+                if fresh:
+                    self._failures[ip_k] = fresh
+                else:
+                    self._failures.pop(ip_k, None)
+        if len(self._failures) > self._max_tracked_ips:
+            drop_n = len(self._failures) - (self._max_tracked_ips // 2)
+            for ip_k in list(self._failures.keys())[:drop_n]:
+                self._failures.pop(ip_k, None)
+        if len(self._locked_until) > self._max_tracked_ips:
+            drop_n = len(self._locked_until) - (self._max_tracked_ips // 2)
+            for ip_k in list(self._locked_until.keys())[:drop_n]:
+                self._locked_until.pop(ip_k, None)
 
     def is_locked(self, ip: str, *, now: float | None = None) -> tuple[bool, int]:
         t = time.monotonic() if now is None else float(now)
@@ -486,6 +509,7 @@ class LanAuthGuard:
         t = time.monotonic() if now is None else float(now)
         key = str(ip or "unknown")
         with self._lock:
+            self._prune_locked(t)
             hist = [ts for ts in self._failures.get(key, []) if (t - ts) <= self._window_sec]
             hist.append(t)
             self._failures[key] = hist

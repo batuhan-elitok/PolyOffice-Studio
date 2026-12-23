@@ -81,6 +81,10 @@ _NIM_DELETE = 0x00000002
 _NIF_MESSAGE = 0x00000001
 _NIF_ICON = 0x00000002
 _NIF_TIP = 0x00000004
+_NIF_INFO = 0x00000010
+_NIIF_USER = 0x00000004
+_NIIF_NOSOUND = 0x00000010
+_NIN_BALLOONUSERCLICK = _WM_USER + 5
 
 _IMAGE_ICON = 1
 _LR_LOADFROMFILE = 0x0010
@@ -133,18 +137,31 @@ def trim_process_working_set() -> bool:
 
 
 def build_startup_command(repo_root: Path | None = None, *, pythonw_exe: str | None = None) -> str:
-    """Build a console-free Windows login startup command launching PolyOffice in background `--tray` mode."""
+    """Build a WSH-free, console-free Windows login startup command launching PolyOffice in `--tray` mode."""
     root = Path(repo_root or repo_root_dir()).resolve()
+    pyw = pythonw_exe
+    if not pyw:
+        venv_pyw = root / ".venv" / "Scripts" / "pythonw.exe"
+        sib_pyw = Path(sys.executable).with_name("pythonw.exe")
+        if venv_pyw.is_file():
+            pyw = str(venv_pyw)
+        elif sib_pyw.is_file():
+            pyw = str(sib_pyw)
+        else:
+            pyw = shutil.which("pythonw.exe") or ""
+    if pyw:
+        root_lit = json.dumps(str(root), ensure_ascii=False)
+        bootstrap_code = (
+            f"import os,sys;p={root_lit};os.chdir(p);sys.path.insert(0,p);"
+            "from polyoffice.web_server import main;raise SystemExit(main(['--tray']))"
+        )
+        return f'"{pyw}" -B -c "{bootstrap_code}"'
     vbs = root / "BASLAT.vbs"
     if vbs.is_file():
         wscript = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "wscript.exe"
         wexe = str(wscript) if wscript.is_file() else "wscript.exe"
         return f'"{wexe}" //B "{vbs}" --tray'
-    pyw = pythonw_exe
-    if not pyw:
-        cand = Path(sys.executable).with_name("pythonw.exe")
-        pyw = str(cand) if cand.is_file() else (shutil.which("pythonw.exe") or sys.executable)
-    return f'"{pyw}" -B -m polyoffice.web_server --tray'
+    return f'"{sys.executable}" -B -m polyoffice.web_server --tray'
 
 
 def get_start_with_windows(*, registry_subkey: str = STARTUP_REG_PATH, value_name: str = STARTUP_VALUE_NAME) -> bool:
@@ -1261,6 +1278,28 @@ class WindowsSystemTray:
         self._ready.wait(timeout=max(0.5, float(timeout)))
         return self._active
 
+    def show_notification(self, title: str, message: str) -> bool:
+        """Show a native Windows PolyOffice Studio tray notification (clicking opens & focuses PolyOffice)."""
+        if os.name != "nt" or not self._active or not self._hwnd:
+            return False
+        try:
+            import ctypes
+
+            api = _get_win32_tray_api()
+            nid = api["NOTIFYICONDATAW"]()
+            nid.cbSize = ctypes.sizeof(nid)
+            nid.hWnd = self._hwnd
+            nid.uID = 1
+            nid.uFlags = _NIF_INFO | _NIF_ICON
+            nid.hIcon = self._hicon
+            nid.hBalloonIcon = self._hicon
+            nid.szInfoTitle = (str(title or "PolyOffice Studio").strip() or "PolyOffice Studio")[:63]
+            nid.szInfo = (str(message or "").strip() or "Görev tamamlandı.")[:255]
+            nid.dwInfoFlags = _NIIF_USER | _NIIF_NOSOUND
+            return bool(api["shell32"].Shell_NotifyIconW(_NIM_MODIFY, ctypes.byref(nid)))
+        except Exception:
+            return False
+
     def stop(self) -> None:
         self._stopped.set()
         if os.name == "nt" and self._hwnd:
@@ -1399,7 +1438,7 @@ class WindowsSystemTray:
             try:
                 if msg == _WM_TRAYICON:
                     ev_code = int(lparam) & 0xFFFF
-                    if ev_code in (_WM_LBUTTONUP, _WM_LBUTTONDBLCLK):
+                    if ev_code in (_WM_LBUTTONUP, _WM_LBUTTONDBLCLK, _NIN_BALLOONUSERCLICK):
                         popup_menu.close()
                         _fire_async(self.on_open)
                         return 0
@@ -1549,6 +1588,11 @@ class DesktopTrayHost:
                 self.server.backend.window_controller = wc
                 wc.attach_async(timeout_s=12.0)
             return {"ok": True, "action": "launched"}
+
+    def notify(self, title: str, message: str) -> dict:
+        """Show a native PolyOffice Studio tray notification that opens & focuses the app on click."""
+        shown = bool(self._tray is not None and self._tray.active and self._tray.show_notification(title, message))
+        return {"ok": True, "shown": shown}
 
     def request_quit(self) -> dict:
         """Fully shut down PolyOffice (close window, remove tray icon, stop server)."""
