@@ -7,6 +7,8 @@ Reuses the exact same `DemoOffice`, `Workspace`, `ProviderVault` (Windows DPAPI)
 """
 from __future__ import annotations
 
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
@@ -299,8 +301,7 @@ class _OfficeActor:
         self._closed = True
         try:
             self._pool.submit(lambda: self._office.close() if self._office else None).result(timeout=5)
-        except Exception:
-            pass
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         self._pool.shutdown(wait=False)
 
 
@@ -772,8 +773,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                 for m in diff.get("removed") or []:
                     if m not in removed_all:
                         removed_all.append(m)
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         return {"added": added_all, "removed": removed_all}
 
     def start_background_discovery(self) -> None:
@@ -791,8 +791,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                         first_p = projs[0]["name"] if projs else "SUBÜ ASIC"
                         self.office_actor.call(lambda o: ensure_sample_skills_approved(o, first_p))
                         self.sse.publish("skills_updated", {"reason": "auto_seed_bundled"})
-                except Exception:
-                    pass
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
                 net_mode = self._network_mode()
                 if net_mode not in ("limit", "offline"):
                     self.deduplicate_global_cli_accounts()
@@ -821,8 +820,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                             "providers_updated",
                             {"reason": "periodic_model_sync", "catalog_diff": diff},
                         )
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
         threading.Thread(target=worker, daemon=True, name="polyoffice-discovery").start()
 
@@ -954,18 +952,15 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
         for proc, guard in oauth_active:
             try:
                 guard.terminate(proc)
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
             try:
                 guard.close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         for _ad in getattr(self.registry, "adapters", {}).values():
             if hasattr(_ad, "close_warm_sessions"):
                 try:
                     _ad.close_warm_sessions()
-                except Exception:
-                    pass
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         self.orchestrator.close()
         self.pc_fs.close()
         self.brain.close()
@@ -1178,8 +1173,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
             try:
                 if self.vault.delete_account(dup.id):
                     removed.append(dup.id)
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         return removed
 
     def add_detected_accounts(self) -> dict:
@@ -1193,8 +1187,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
             if self.enabled:
                 try:
                     self.check_account_health(acc.id, publish=False)
-                except Exception:
-                    pass
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         self.sse.publish("providers_updated", {"reason": "add_detected"})
         return {
             "added": [self.serialize_account(a) for a in added],
@@ -1335,8 +1328,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                     try:
                         self.vault.update_account(acc.id, default_model=best_spec.id)
                         healed_default = best_spec.id
-                    except Exception:
-                        pass
+                    except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         if publish:
             ev_payload: dict = {"account_id": acc_id}
             if catalog_diff["added"] or catalog_diff["removed"]:
@@ -2006,8 +1998,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                     # because interactive CLIs like `gemini` persist OAuth tokens before exit.
                     res = self.check_account_health(acc.id, publish=False)
                     health_ok = bool((res.get("health") or {}).get("authenticated") is True)
-                except Exception:
-                    pass
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
             self.sse.publish(
                 "oauth_login_done",
                 {"account_id": acc.id, "label": acc.label, "ok": (not timed_out) and (rc == 0 or health_ok), "timed_out": timed_out},
@@ -2063,8 +2054,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                     for m in diff.get("removed") or []:
                         if m not in removed_all:
                             removed_all.append(m)
-                except Exception:
-                    pass
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         ev_payload: dict = {"installed_cli": kind.value}
         if added_all or removed_all:
             ev_payload["catalog_diff"] = {"added": added_all, "removed": removed_all}
@@ -2306,8 +2296,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                 if local_office is not None:
                     try:
                         local_office.close()
-                    except Exception:
-                        pass
+                    except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
                 with self._lock:
                     self.plan_cancels.pop(plan_id, None)
 
@@ -2589,8 +2578,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
             ends = [int(n["finished_at"]) for n in nodes if n.get("finished_at")]
             if starts and ends and max(ends) >= min(starts):
                 meta["duration_ms"] = max(100, (max(ends) - min(starts)) * 1000)
-        except Exception:
-            pass
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         if primary is not None:
             meta["planned_model"] = str(primary.get("planned_model") or primary.get("model") or "")
             meta["reported_model"] = str(primary.get("reported_model") or "")
@@ -2826,8 +2814,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                         file_hits.append({"project": proj_clean, "path": str(rel_p)})
                         if len(file_hits) >= 8:
                             break
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
         return {
             "query": q,
@@ -3406,8 +3393,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                                 warm_stack.enter_context(
                                     _ad.warm_session(f"chat:{chat['id']}", acc, model=model, effort=eff_effort)
                                 )
-                        except Exception:
-                            pass
+                        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
                     if reuse_entry is not None:
                         resumed_parts: list[str] = []
                         if brain_block and brain_sig != reuse_entry.get("brain_sig"):
@@ -4422,8 +4408,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                     # Preserve checkpoint so the user can retry resuming if the resumed attempt failed before saving
                     try:
                         self.memory.update_message_meta(target_id, {"agent_paused": True})
-                    except Exception:
-                        pass
+                    except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
                     self.sse.publish("agent_error", {"chat_id": chat["id"], "project": proj, "run_id": run_id, "error": str(exc)})
                 finally:
                     with self._lock:
@@ -4626,14 +4611,12 @@ class StudioServer:
     def stop(self) -> None:
         try:
             self.remote.disable()
-        except Exception:
-            pass
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         try:
             if self._thread is not None and self._thread.is_alive():
                 self.httpd.shutdown()
             self.httpd.server_close()
-        except Exception:
-            pass
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         self.backend.close()
 
 

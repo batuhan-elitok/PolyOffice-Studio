@@ -14,6 +14,8 @@ Environment:
 """
 from __future__ import annotations
 
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 import argparse
 from copy import deepcopy
 import json
@@ -190,8 +192,7 @@ class BrainMcpServer:
         if (now - self._last_sync) >= _SYNC_INTERVAL_SEC:
             try:
                 self.brain.sync_from_vault()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
             self._last_sync = now
 
     def _call_tool(self, name: str, args: dict | None) -> tuple[bool, dict]:

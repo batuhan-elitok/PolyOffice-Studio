@@ -5,6 +5,8 @@ visibility-enforced Advisor Q&A streaming, cancellation, and analytics aggregati
 """
 from __future__ import annotations
 
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 from contextlib import ExitStack
 import hashlib
 import json
@@ -302,8 +304,7 @@ class StudioObserverMixin:
                             excerpt = _safe_text(m.get("content", ""), 200 if m.get("role") == "user" else 240)
                             if excerpt:
                                 chat_lines.append(f"    · {who}: {excerpt}")
-                    except Exception:
-                        pass
+                    except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
             sections.append("#### Proje Sohbet Geçmişi\n" + "\n".join(chat_lines))
         else:
             sections.append("#### Proje Sohbet Geçmişi\nHenüz bu projede kayıtlı sohbet yok.")
@@ -373,8 +374,7 @@ class StudioObserverMixin:
                             ]
                             if items:
                                 root_lines.append("    İçerik: " + ", ".join(items))
-                        except Exception:
-                            pass
+                        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
                 sections.append("#### İzinli PC Klasörleri (Agent)\n" + "\n".join(root_lines))
 
             # Compact read-only Git awareness for project workspace & allowlisted git repos
@@ -398,8 +398,7 @@ class StudioObserverMixin:
                         git_lines.append(f"- {lbl}: `{branch_hdr}` ({state_txt})")
                 if git_lines:
                     sections.append("#### Git Durumu (Salt Okunur)\n" + "\n".join(git_lines))
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
             # Only include Agent backups belonging strictly to the active project (using real hashed Workspace.root!)
             try:
@@ -609,8 +608,7 @@ class StudioObserverMixin:
                     model_choice=body.get("model_choice") if "model_choice" in body else None,
                     include_files=bool(body.get("include_files")) if "include_files" in body else None,
                 )
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         return {
             "thread": th,
             "threads": self.memory.list_observer_threads(th["project"], advisor_id=aid or None),
@@ -713,8 +711,7 @@ class StudioObserverMixin:
                     model_choice=model_choice_str,
                     include_files=include_files_pref,
                 )
-        except Exception:
-            pass
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
         ask_id = "obs-" + str(uuid4())[:8]
         client_req_id = str(body.get("client_request_id") or "").strip()[:64]
@@ -924,8 +921,7 @@ class StudioObserverMixin:
                                 warm_stack.enter_context(
                                     _ad.warm_session(f"obs:{project}:{thread_id}", acc, model=model, effort=eff_effort)
                                 )
-                        except Exception:
-                            pass
+                        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
                     if obs_reuse is not None:
                         prev_sec_hashes = obs_reuse.get("section_hashes") or {}

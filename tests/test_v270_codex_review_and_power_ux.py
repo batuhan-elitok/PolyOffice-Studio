@@ -243,7 +243,7 @@ class TestV270CodexReviewAndPowerUX(unittest.TestCase):
         self.assertGreaterEqual(tuple(int(x) for x in __version__.split("-")[0].split(".")), (2, 7, 0))
         ui_dir = Path(__file__).resolve().parents[1] / "polyoffice" / "web_ui"
         html = (ui_dir / "index.html").read_text(encoding="utf-8")
-        app_js = (ui_dir / "app.js").read_text(encoding="utf-8")
+        app_js = "\n".join((ui_dir / f).read_text(encoding="utf-8") for f in ("app.js", "model_picker.js", "live_stream_cards.js"))
         self.assertIn('id="composerSuggestPopover"', html)
         self.assertIn("rem.tls_available ? 'checked' : 'disabled'", app_js)
         self.assertIn("openExportProfileModal", app_js)

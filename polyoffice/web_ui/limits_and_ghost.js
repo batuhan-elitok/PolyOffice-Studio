@@ -321,7 +321,7 @@
       inp.focus();
       try {
         inp.setSelectionRange(accepted.length, accepted.length);
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('limits_and_ghost', _e); }
       if (typeof autoSizeGoalInput === 'function') autoSizeGoalInput();
       if (typeof syncComposerLinkChips === 'function') syncComposerLinkChips();
       return true;
@@ -394,7 +394,7 @@
           desktopSettings = { ...desktopSettings, ...res };
           renderDesktopSettingsUI();
         }
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('limits_and_ghost', _e); }
     }
 
     async function saveDesktopSetting(patch, okMsg) {
@@ -437,7 +437,7 @@
           try {
             await api('/api/desktop/quit', { method: 'POST', body: {} });
             toast('PolyOffice tamamen kapatılıyor…', 'ok', 2000);
-            setTimeout(() => { try { window.close(); } catch {} }, 250);
+            setTimeout(() => { try { window.close(); } catch (_e) { if (window.poDiag) window.poDiag('limits_and_ghost', _e); } }, 250);
           } catch (err) {
             toast(err.message || 'Kapatma başarısız.', 'err', 3500);
           }

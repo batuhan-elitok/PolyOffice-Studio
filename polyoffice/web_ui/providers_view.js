@@ -842,7 +842,7 @@
         try {
           const sc = await api('/api/providers/scan', { method: 'POST', body: {} });
           if (state.bootstrap) state.bootstrap.detected = sc.detected || {};
-        } catch {}
+        } catch (_e) { if (window.poDiag) window.poDiag('providers_view', _e); }
       }
 
       const specs = {

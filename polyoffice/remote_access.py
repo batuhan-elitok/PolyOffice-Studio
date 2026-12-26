@@ -8,6 +8,8 @@ Security invariants:
 """
 from __future__ import annotations
 
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 import hashlib
 import ipaddress
 import json
@@ -1029,22 +1031,18 @@ class RemoteAccessController:
             if proc is not None and guard is not None:
                 try:
                     guard.terminate(proc)
-                except Exception:
-                    pass
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
                 try:
                     guard.close()
-                except Exception:
-                    pass
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
             elif proc is not None:
                 try:
                     proc.terminate()
-                except Exception:
-                    pass
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
             try:
                 t_httpd.shutdown()
                 t_httpd.server_close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
         try:
             if tunnel_runner is not None:
@@ -1091,8 +1089,7 @@ class RemoteAccessController:
                                     if h:
                                         found_url, found_host = u, h
                                         ready_ev.set()
-                    except Exception:
-                        pass
+                    except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
                     finally:
                         ready_ev.set()
 
@@ -1159,28 +1156,23 @@ class RemoteAccessController:
         if proc is not None and guard is not None:
             try:
                 guard.terminate(proc)
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
             try:
                 guard.close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         elif proc is not None:
             try:
                 proc.terminate()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         elif guard is not None:
             try:
                 guard.close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         if t_httpd is not None:
             try:
                 t_httpd.shutdown()
                 t_httpd.server_close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         return self.status()
 
     def rotate_token(self) -> dict:
@@ -1231,8 +1223,7 @@ class RemoteAccessController:
             try:
                 httpd.shutdown()
                 httpd.server_close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         return self.status()
 
     def disable(self) -> dict:
@@ -1257,8 +1248,7 @@ class RemoteAccessController:
             try:
                 httpd.shutdown()
                 httpd.server_close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         return self.status()
 
     def status(self) -> dict:

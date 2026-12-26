@@ -926,7 +926,7 @@
             ev.dataTransfer.effectAllowed = 'link';
             ev.dataTransfer.setData('application/x-po-specialist', mid);
             ev.dataTransfer.setData('text/plain', mid);
-          } catch {}
+          } catch (_e) { if (window.poDiag) window.poDiag('arch_canvas', _e); }
         });
         card.addEventListener('dragend', () => {
           draggedMemberId = '';
@@ -938,7 +938,7 @@
           const src = draggedMemberId || ev.dataTransfer?.getData('application/x-po-specialist') || '';
           if (!src || src === mid) return;
           ev.preventDefault();
-          try { ev.dataTransfer.dropEffect = 'link'; } catch {}
+          try { ev.dataTransfer.dropEffect = 'link'; } catch (_e) { if (window.poDiag) window.poDiag('arch_canvas', _e); }
           card.classList.add('is-drag-over');
         });
         card.addEventListener('dragleave', () => {

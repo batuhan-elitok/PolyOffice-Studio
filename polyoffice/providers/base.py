@@ -1,4 +1,6 @@
 """Unified ProviderAdapter v2 contract for CLI, local, API, and mock providers."""
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 from dataclasses import dataclass, field
 import re
 from typing import Callable, Protocol
@@ -182,8 +184,7 @@ def safe_emit(on_event: EventCallback | None, event: TurnEvent) -> None:
         return
     try:
         on_event(event)
-    except Exception:
-        pass
+    except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
 
 def check_output_safety(text: str) -> str:

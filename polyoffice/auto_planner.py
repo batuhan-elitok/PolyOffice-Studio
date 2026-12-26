@@ -9,6 +9,8 @@ Codex/GPT, Gemini, Claude, Ollama, APIs, Mock) plus approved Skills, this engine
   3) Lets the user manually edit EVERY agent, account, model, effort, Skill,
      subtask, and dependency before execution — or launch automatically in 1 click.
 """
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -840,8 +842,7 @@ def ensure_sample_skills_approved(office, project: str) -> int:
         for f in sorted(base.glob("*/SKILL.md")):
             try:
                 office.import_text(f.read_text(encoding="utf-8"), f"SUBU v0.1 / {f.parent.name}")
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
     approved_count = 0
     for s in office.skills():
         if s["state"] == "lab" and not s.get("archived"):

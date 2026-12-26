@@ -726,7 +726,8 @@ class TestV2121AuditReliabilityFixes(unittest.TestCase):
             td.cleanup()
 
     def test_frontend_app_js_wires_qa_unverified_team_summary_and_model_labels(self):
-        app_js = (Path(__file__).resolve().parent.parent / "polyoffice" / "web_ui" / "app.js").read_text(encoding="utf-8")
+        ui = Path(__file__).resolve().parent.parent / "polyoffice" / "web_ui"
+        app_js = "\n".join((ui / f).read_text(encoding="utf-8") for f in ("app.js", "model_picker.js", "live_stream_cards.js"))
         for marker in (
             "function formatQaVerdictPill(",
             "QA BELİRSİZ",

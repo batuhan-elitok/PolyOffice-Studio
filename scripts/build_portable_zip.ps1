@@ -38,11 +38,27 @@ try {
         }
     }
 
-    # Copy polyoffice package excluding __pycache__ & *.pyc
+    # Copy polyoffice package excluding __pycache__, *.pyc & deprecated legacy Tkinter GUI modules
     $PkgDst = Join-Path $StageRoot "polyoffice"
     Copy-Item -Path (Join-Path $RepoRoot "polyoffice") -Destination $PkgDst -Recurse -Force
     Get-ChildItem -Path $PkgDst -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
     Get-ChildItem -Path $PkgDst -Recurse -File -Filter "*.pyc" | Remove-Item -Force
+    $LegacyTkFiles = @(
+        "appearance.py",
+        "desktop.py",
+        "live_panel.py",
+        "maintenance_ui.py",
+        "mission_panel.py",
+        "multimodel_panel.py",
+        "provider_panel.py",
+        "skill_panel.py",
+        "tabs.py",
+        "ui_widgets.py"
+    )
+    foreach ($tkf in $LegacyTkFiles) {
+        $tkPath = Join-Path $PkgDst $tkf
+        if (Test-Path $tkPath) { Remove-Item -Force $tkPath }
+    }
 
     # Copy bundled skills (samples/skills) so fresh portable installs have all 29 skills ready offline
     $SamplesSrc = Join-Path $RepoRoot "samples"

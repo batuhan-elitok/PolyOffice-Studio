@@ -10,6 +10,8 @@ Security invariants:
 """
 from __future__ import annotations
 
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 from contextlib import contextmanager
 import json
 from pathlib import Path
@@ -228,8 +230,7 @@ class MemoryStore:
         with self._lock:
             try:
                 self.db.close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     @contextmanager
     def _tx(self):
@@ -1259,8 +1260,7 @@ class MemoryStore:
             try:
                 u = json.loads(tr["usage_json"] or "{}")
                 total_tok += int(u.get("total_tokens") or (int(u.get("input_tokens") or 0) + int(u.get("output_tokens") or 0)))
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         return {
             "id": tid,
             "project": row["project"],

@@ -374,7 +374,7 @@
         scope = localStorage.getItem('po_analytics_scope') || '__all__';
         range = localStorage.getItem('po_analytics_range') || '7d';
         mode = localStorage.getItem('po_analytics_mode') || 'all';
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('live_observer_view', _e); }
       return { scope, range, mode };
     }
 
@@ -385,7 +385,7 @@
         localStorage.setItem('po_analytics_scope', next.scope);
         localStorage.setItem('po_analytics_range', next.range);
         localStorage.setItem('po_analytics_mode', next.mode);
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('live_observer_view', _e); }
       return next;
     }
 
@@ -646,7 +646,7 @@
       const sel = $('observerModelSelect');
       let savedModel = String(threadObj.model_choice || '').trim();
       if (!savedModel) {
-        try { savedModel = localStorage.getItem('po_observer_model') || ''; } catch {}
+        try { savedModel = localStorage.getItem('po_observer_model') || ''; } catch (_e) { if (window.poDiag) window.poDiag('live_observer_view', _e); }
       }
       if (sel && savedModel && [...sel.options].some((o) => o.value === savedModel)) {
         if (typeof setHiddenSelectValue === 'function') setHiddenSelectValue(sel, savedModel);
@@ -700,7 +700,7 @@
       if (typeof ResizeObserver !== 'undefined') {
         try {
           new ResizeObserver(syncObsTabsScrollArrows).observe(listEl);
-        } catch {}
+        } catch (_e) { if (window.poDiag) window.poDiag('live_observer_view', _e); }
       }
     }
 
@@ -778,7 +778,7 @@
       });
       const actEl = listEl.querySelector('.obs-tab-chip.active');
       if (actEl && typeof actEl.scrollIntoView === 'function') {
-        try { actEl.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch {}
+        try { actEl.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (_e) { if (window.poDiag) window.poDiag('live_observer_view', _e); }
       }
       renderObserverInnerChats();
       requestAnimationFrame(syncObsTabsScrollArrows);
@@ -821,7 +821,7 @@
         try {
           aid = localStorage.getItem(`po_obs_adv::${rootProj}`) || '';
           tid = localStorage.getItem(`po_obs_tab::${rootProj}`) || '';
-        } catch {}
+        } catch (_e) { if (window.poDiag) window.poDiag('live_observer_view', _e); }
       }
       const qp = [];
       if (aid) qp.push(`advisor_id=${encodeURIComponent(aid)}`);
@@ -837,11 +837,11 @@
       state.activeObserverThreadId = res.active_thread_id || state.observerThreads[0]?.id || '';
       state.observerMessagesByThread ||= {};
       if (state.activeObserverAdvisorId) {
-        try { localStorage.setItem(`po_obs_adv::${effProj}`, state.activeObserverAdvisorId); } catch {}
+        try { localStorage.setItem(`po_obs_adv::${effProj}`, state.activeObserverAdvisorId); } catch (_e) { if (window.poDiag) window.poDiag('live_observer_view', _e); }
       }
       if (state.activeObserverThreadId) {
         state.observerMessagesByThread[state.activeObserverThreadId] = res.messages || [];
-        try { localStorage.setItem(`po_obs_tab::${effProj}`, state.activeObserverThreadId); } catch {}
+        try { localStorage.setItem(`po_obs_tab::${effProj}`, state.activeObserverThreadId); } catch (_e) { if (window.poDiag) window.poDiag('live_observer_view', _e); }
       }
       state.observerMessages = res.messages || [];
       const activeAdv = state.observerAdvisors.find((x) => x.id === state.activeObserverAdvisorId);
@@ -856,7 +856,7 @@
     async function selectObserverAdvisor(advisorId) {
       if (!advisorId || !state.project) return;
       state.activeObserverAdvisorId = advisorId;
-      try { localStorage.setItem(`po_obs_adv::${state.project}`, advisorId); } catch {}
+      try { localStorage.setItem(`po_obs_adv::${state.project}`, advisorId); } catch (_e) { if (window.poDiag) window.poDiag('live_observer_view', _e); }
       const adv = (state.observerAdvisors || []).find((x) => x.id === advisorId);
       applyObserverThreadModel(adv);
       await loadObserverHistory(null, advisorId);
@@ -880,10 +880,10 @@
       state.activeObserverThreadId = res.active_thread_id || state.observerThreads[0]?.id || '';
       state.observerMessages = res.messages || [];
       if (state.activeObserverAdvisorId) {
-        try { localStorage.setItem(`po_obs_adv::${state.project}`, state.activeObserverAdvisorId); } catch {}
+        try { localStorage.setItem(`po_obs_adv::${state.project}`, state.activeObserverAdvisorId); } catch (_e) { if (window.poDiag) window.poDiag('live_observer_view', _e); }
       }
       if (state.activeObserverThreadId) {
-        try { localStorage.setItem(`po_obs_tab::${state.project}`, state.activeObserverThreadId); } catch {}
+        try { localStorage.setItem(`po_obs_tab::${state.project}`, state.activeObserverThreadId); } catch (_e) { if (window.poDiag) window.poDiag('live_observer_view', _e); }
       }
       syncActiveObsMirror();
       renderObserverTabs();
@@ -904,7 +904,7 @@
       state.activeObserverThreadId = res.active_thread_id || state.observerThreads[0]?.id || '';
       state.observerMessages = res.messages || [];
       if (state.activeObserverAdvisorId) {
-        try { localStorage.setItem(`po_obs_adv::${state.project}`, state.activeObserverAdvisorId); } catch {}
+        try { localStorage.setItem(`po_obs_adv::${state.project}`, state.activeObserverAdvisorId); } catch (_e) { if (window.poDiag) window.poDiag('live_observer_view', _e); }
       }
       const activeAdv = state.observerAdvisors.find((x) => x.id === state.activeObserverAdvisorId);
       applyObserverThreadModel(activeAdv);
@@ -917,7 +917,7 @@
     async function selectObserverThread(threadId) {
       if (!threadId || !state.project) return;
       state.activeObserverThreadId = threadId;
-      try { localStorage.setItem(`po_obs_tab::${state.project}`, threadId); } catch {}
+      try { localStorage.setItem(`po_obs_tab::${state.project}`, threadId); } catch (_e) { if (window.poDiag) window.poDiag('live_observer_view', _e); }
       await loadObserverHistory(threadId, state.activeObserverAdvisorId || null);
     }
 
@@ -942,7 +942,7 @@
       state.observerMessagesByThread ||= {};
       if (state.activeObserverThreadId) {
         state.observerMessagesByThread[state.activeObserverThreadId] = [];
-        try { localStorage.setItem(`po_obs_tab::${state.project}`, state.activeObserverThreadId); } catch {}
+        try { localStorage.setItem(`po_obs_tab::${state.project}`, state.activeObserverThreadId); } catch (_e) { if (window.poDiag) window.poDiag('live_observer_view', _e); }
       }
       syncActiveObsMirror();
       renderObserverTabs();
@@ -965,7 +965,7 @@
       state.activeObserverThreadId = res.active_thread_id || state.observerThreads[0]?.id || '';
       state.observerMessages = res.messages || [];
       if (state.activeObserverThreadId) {
-        try { localStorage.setItem(`po_obs_tab::${state.project}`, state.activeObserverThreadId); } catch {}
+        try { localStorage.setItem(`po_obs_tab::${state.project}`, state.activeObserverThreadId); } catch (_e) { if (window.poDiag) window.poDiag('live_observer_view', _e); }
       }
       syncActiveObsMirror();
       renderObserverTabs();
@@ -981,7 +981,7 @@
       try {
         if (mc) localStorage.setItem('po_observer_model', mc);
         localStorage.setItem('po_observer_files', inc ? '1' : '0');
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('live_observer_view', _e); }
       const adv = (state.observerAdvisors || []).find((x) => x.id === aid);
       if (adv) {
         adv.model_choice = mc;
@@ -1008,7 +1008,7 @@
           });
           if (Array.isArray(res?.advisors)) state.observerAdvisors = res.advisors;
         }
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('live_observer_view', _e); }
       renderObserverTabs();
     }
 
@@ -1151,7 +1151,7 @@
       if (aid && aid !== 'pending') {
         try {
           await api(`/api/observer/${encodeURIComponent(aid)}/cancel`, { method: 'POST', body: {} });
-        } catch {}
+        } catch (_e) { if (window.poDiag) window.poDiag('live_observer_view', _e); }
       }
       if (state.observerStreams && tid) delete state.observerStreams[tid];
       if (!hasAnyActiveObserverStream()) stopObserverTimer();

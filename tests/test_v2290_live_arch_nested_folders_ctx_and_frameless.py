@@ -126,7 +126,7 @@ class TestV2290Upgrades(unittest.TestCase):
         self.assertNotIn("📎", attach_slice)
         self.assertIn("<svg", voice_slice)
         self.assertNotIn("🎙", voice_slice)
-        css = (ui_dir / "styles.css").read_text(encoding="utf-8")
+        css = "\n".join((ui_dir / f).read_text(encoding="utf-8") for f in ("styles.css", "styles_views.css", "styles_enhancements.css"))
         self.assertIn("resize: none !important;", css)
 
 

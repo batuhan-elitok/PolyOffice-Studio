@@ -11,6 +11,8 @@ Why model-agnostic:
 """
 from __future__ import annotations
 
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 import ast
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -863,8 +865,7 @@ class AgentToolRegistry:
             try:
                 if self.workspace is not None and (self.workspace.root(project).resolve() / ".git").exists():
                     has_git_repo = True
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         if not has_git_repo and roots:
             for r in roots[:6]:
                 try:
@@ -1897,8 +1898,7 @@ class UniversalAgentRunner:
                     _ad = self.registry.adapter_for(account.kind)
                     if hasattr(_ad, "persistent_session"):
                         session_stack.enter_context(_ad.persistent_session(account, model=model, effort=effort))
-                except Exception:
-                    pass
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
             return self._run_impl(
                 account=account,
                 model=model,
@@ -1990,8 +1990,7 @@ class UniversalAgentRunner:
             if on_event is not None:
                 try:
                     on_event({"run_id": rid, **payload})
-                except Exception:
-                    pass
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
         if small_talk_fast_path:
             base_st = "Reply in 1 short sentence without calling any tools." if is_en else "Araç çağırmadan tek çok kısa cümleyle Türkçe yanıt ver."
@@ -2495,8 +2494,7 @@ class UniversalAgentRunner:
                     if "live_root_ids" in live_pol and step_roots is not None:
                         live_set = set(live_pol["live_root_ids"])
                         step_roots = [r for r in step_roots if r in live_set]
-                except Exception:
-                    pass
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
             cur_policy_sig = (
                 bool(step_full),

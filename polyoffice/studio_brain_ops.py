@@ -5,6 +5,8 @@ Extracted cleanly from `polyoffice.web_server` to keep `web_server.py` modular w
 """
 from __future__ import annotations
 
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 import json
 import re
 import threading
@@ -103,8 +105,7 @@ class StudioBrainAndSkillsMixin:
         self._last_brain_vault_sync = now
         try:
             self.brain.sync_from_vault()
-        except Exception:
-            pass
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     def brain_list(
         self,
@@ -752,8 +753,7 @@ class StudioBrainAndSkillsMixin:
                     meta=self._extract_job_message_meta(detail, state),
                 )
                 self.sse.publish("chats_updated", {"project": detail.get("project", ""), "chat_id": linked_chat_id, "job_id": job_id})
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         self.sse.publish("job_done", {"job_id": job_id, "project": str(detail.get("project") or ""), "state": state, "job": detail})
         return {"terminated": True, "was_active": False, "job_id": job_id, "job": detail}
 
@@ -973,8 +973,7 @@ class StudioBrainAndSkillsMixin:
                 try:
                     jdet = self.serialize_job_detail(jid, include_buffers=False)
                     self.sse.publish("job_update", {"job_id": jid, "project": str(jdet.get("project") or ""), "job": jdet})
-                except Exception:
-                    pass
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
         def worker():
             job_proj_hint = ""
@@ -1022,8 +1021,7 @@ class StudioBrainAndSkillsMixin:
                             meta=self._extract_job_message_meta(detail, state),
                         )
                         self.sse.publish("chats_updated", {"project": detail.get("project", ""), "chat_id": linked_chat_id, "job_id": job_id})
-                    except Exception:
-                        pass
+                    except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
                 self.sse.publish("job_done", {"job_id": job_id, "project": str(detail.get("project") or job_proj_hint), "state": state, "job": detail})
                 self._schedule_quota_refresh()
             except Exception as exc:

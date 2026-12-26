@@ -73,7 +73,7 @@ class TestV2360ModularSplitXssAndPolish(unittest.TestCase):
             self.assertNotRegex(txt, r'href\s*=\s*["\']\s*javascript:', f"Raw javascript: href in {jf.name}")
 
     def test_light_theme_narrow_tray_and_zero_dead_gap_hover_css(self):
-        css = (WEB_UI / "styles.css").read_text(encoding="utf-8")
+        css = "\n".join((WEB_UI / f).read_text(encoding="utf-8") for f in ("styles.css", "styles_views.css", "styles_enhancements.css"))
         self.assertIn("max-height: 0;", css)
         self.assertIn(".chat-turn-assistant:last-of-type .chat-turn-actions", css)
         self.assertIn("max-height: min(260px, 42vh);", css)

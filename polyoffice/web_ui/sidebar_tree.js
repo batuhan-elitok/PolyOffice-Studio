@@ -479,7 +479,7 @@
               ev.dataTransfer.effectAllowed = 'move';
               ev.dataTransfer.setData('application/x-po-drag', JSON.stringify(activeDrag));
               ev.dataTransfer.setData('text/plain', cid);
-            } catch {}
+            } catch (_e) { if (window.poDiag) window.poDiag('sidebar_tree', _e); }
           });
           el.addEventListener('dragend', clearDragClasses);
         });
@@ -498,7 +498,7 @@
                 ev.dataTransfer.effectAllowed = 'move';
                 ev.dataTransfer.setData('application/x-po-drag', JSON.stringify(activeDrag));
                 ev.dataTransfer.setData('text/plain', fname);
-              } catch {}
+              } catch (_e) { if (window.poDiag) window.poDiag('sidebar_tree', _e); }
             });
             row.addEventListener('dragend', clearDragClasses);
           }
@@ -508,7 +508,7 @@
             try {
               const raw = ev.dataTransfer?.getData('application/x-po-drag');
               if (raw) return JSON.parse(raw);
-            } catch {}
+            } catch (_e) { if (window.poDiag) window.poDiag('sidebar_tree', _e); }
             return null;
           };
 
@@ -525,7 +525,7 @@
             const drag = parseDrag(ev);
             if (!canAccept(drag)) return;
             ev.preventDefault();
-            try { ev.dataTransfer.dropEffect = 'move'; } catch {}
+            try { ev.dataTransfer.dropEffect = 'move'; } catch (_e) { if (window.poDiag) window.poDiag('sidebar_tree', _e); }
             row.classList.add('is-drop-target');
           });
           row.addEventListener('dragleave', () => {

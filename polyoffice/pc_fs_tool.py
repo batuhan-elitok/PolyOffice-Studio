@@ -12,6 +12,8 @@ Security invariants:
 - Every tool call (allowed or blocked) is recorded in an immutable SQLite `fs_audit` log.
 """
 from __future__ import annotations
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 
 from contextlib import contextmanager
 import difflib
@@ -341,8 +343,7 @@ class PCFilesystemGuard:
         for p in extra_forbidden:
             try:
                 protected.append(Path(p).resolve())
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         if os.name == "nt":
             for env_key in ("WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
                 val = os.environ.get(env_key)
@@ -437,8 +438,7 @@ class PCFilesystemGuard:
         with self._lock:
             try:
                 self.db.close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     @contextmanager
     def _tx(self):
@@ -458,8 +458,7 @@ class PCFilesystemGuard:
                        VALUES(?,?,?,?,?,?,?)""",
                     (run_id[:60], tool[:40], str(target_path)[:400], status[:24], str(detail)[:400], str(model)[:120], int(time.time())),
                 )
-        except Exception:
-            pass
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     def _validate_root_candidate(self, raw_path: str) -> Path:
         raw = str(raw_path or "").strip().strip('"').strip("'")

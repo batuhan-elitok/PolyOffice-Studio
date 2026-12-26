@@ -16,6 +16,8 @@ Architecture:
 """
 from __future__ import annotations
 
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 from contextlib import contextmanager
 import hashlib
 import json
@@ -1695,8 +1697,7 @@ class SecondBrain:
         with self._lock:
             try:
                 self.db.close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     @contextmanager
     def _tx(self):
@@ -2771,8 +2772,7 @@ class SecondBrain:
     def _refresh_roadmap_file_quiet(self) -> None:
         try:
             self.export_roadmap_markdown()
-        except Exception:
-            pass
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     def hygiene_report(self, *, project: str | None = None, stale_days: int = 45) -> dict:
         """Read-only diagnostic listing stale, rejected, superseded, negatively-rated, or aging notes."""
@@ -3881,8 +3881,7 @@ class SecondBrain:
             with self._tx() as conn:
                 for m in used_meta:
                     conn.execute("UPDATE brain_note SET hits = hits + 1 WHERE id=?", (m["id"],))
-        except Exception:
-            pass
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
         block = "\n".join(lines)
         if len(block.encode("utf-8")) > max_bytes:

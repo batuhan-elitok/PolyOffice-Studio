@@ -5,6 +5,8 @@ exact runtime contracts and re-exports.
 """
 from __future__ import annotations
 
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 import queue
 import re
 import secrets
@@ -585,8 +587,7 @@ def run_live_quota_refresh(
                             backend.health_cache[a.id] = prev_h
                     return
             backend.check_account_health(lead.id, publish=False, force_models=False)
-        except Exception:
-            pass
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     try:
         groups = list(grouped.values())

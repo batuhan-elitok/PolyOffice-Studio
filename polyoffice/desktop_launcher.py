@@ -5,6 +5,8 @@ modular while preserving exact symbol re-exports in `web_server.py`.
 """
 from __future__ import annotations
 
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 import json
 import os
 from pathlib import Path
@@ -120,8 +122,7 @@ def _report_startup_error(base: Path | None, title: str, message: str) -> None:
     if sys.stderr is not None:
         try:
             print(f"{title}: {clean_msg}", file=sys.stderr, flush=True)
-        except Exception:
-            pass
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
     elif os.name == "nt":
         # Windowless launch (BASLAT.vbs / pythonw.exe): surface actionable error instead of vanishing silently
         try:
@@ -131,8 +132,7 @@ def _report_startup_error(base: Path | None, title: str, message: str) -> None:
             if log_path is not None:
                 shown += f"\n\nGünlük dosyası:\n{log_path}"
             ctypes.windll.user32.MessageBoxW(0, shown[:1200], f"PolyOffice Studio — {title}", 0x10)
-        except Exception:
-            pass
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
 
 # ---- Windows Frameless Soft Window Chrome Controller (Zero Extra Dependencies) ----
@@ -211,8 +211,7 @@ class DesktopWindowController:
                     import ctypes
                     is_max = bool(ctypes.windll.user32.IsZoomed(self.hwnd))
                     self.maximized = is_max
-                except Exception:
-                    pass
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
             if not alive:
                 return {"frameless": False, "maximized": False}
             return {
@@ -235,10 +234,8 @@ class DesktopWindowController:
                     if hi:
                         try:
                             user32.DestroyIcon(hi)
-                        except Exception:
-                            pass
-            except Exception:
-                pass
+                        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
             self._hicons.clear()
 
     def _apply_window_icon(self, hwnd: int) -> None:
@@ -280,8 +277,7 @@ class DesktopWindowController:
             if h_big:
                 user32.SendMessageW(hwnd, _WM_SETICON, _ICON_BIG, h_big)
                 self._hicons.append(h_big)
-        except Exception:
-            pass
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     def attach_async(self, *, timeout_s: float = 12.0) -> bool:
         if os.name != "nt":
@@ -404,8 +400,7 @@ class DesktopWindowController:
                 dwmapi.DwmSetWindowAttribute(hwnd, _DWMWA_CAPTION_COLOR, ctypes.byref(val_col), ctypes.sizeof(val_col))
                 val_round = ctypes.c_int(_DWMWCP_ROUND)
                 dwmapi.DwmSetWindowAttribute(hwnd, _DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(val_round), ctypes.sizeof(val_round))
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
         # CRITICAL FOR WINDOWS 11 AERO SNAP:
         # Preserve WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_SYSMENU
@@ -464,8 +459,7 @@ class DesktopWindowController:
                     if self.on_attached:
                         try:
                             self.on_attached(st)
-                        except Exception:
-                            pass
+                        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
                     return
                 except Exception:
                     return
@@ -532,8 +526,7 @@ class DesktopWindowController:
                     self._restored_rect = (nx, ny, rw, rh)
                 try:
                     user32.PostMessageW(self.hwnd, _WM_SYSCOMMAND, _SC_MOVE_CAPTION, 0)
-                except Exception:
-                    pass
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
                 return {"ok": True, **self.status()}
             if act in ("move_by", "move_to"):
                 if self.maximized:
@@ -645,8 +638,7 @@ class PyWebViewWindowBridge:
                     nx = max(0, int(int(x) - w * r_x))
                     ny = max(0, int(int(y) - 22))
                     self._window.move(nx, ny)
-                except Exception:
-                    pass
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         return self.status()
 
     def move_by(self, dx: int = 0, dy: int = 0) -> dict:
@@ -656,8 +648,7 @@ class PyWebViewWindowBridge:
                 self._maximized = False
             try:
                 self._window.move(int(self._window.x) + int(dx), int(self._window.y) + int(dy))
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         return self.status()
 
     def close(self) -> dict:
@@ -702,8 +693,7 @@ def launch_native_webview2(
     if on_closed is not None:
         try:
             window.events.closed += on_closed
-        except Exception:
-            pass
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
     start_kwargs: dict = {"gui": "edgechromium", "private_mode": False}
     if storage_dir:
         Path(storage_dir).mkdir(parents=True, exist_ok=True)

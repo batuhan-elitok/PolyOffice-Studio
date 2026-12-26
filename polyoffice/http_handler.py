@@ -5,6 +5,8 @@ headers, Origin/CSRF verification, LAN/Tunnel role gates, and REST/SSE endpoint 
 """
 from __future__ import annotations
 
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler
 import ipaddress
@@ -242,8 +244,7 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                 c = SimpleCookie()
                 try:
                     c.load(raw_cookie)
-                except Exception:
-                    pass
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
                 if cookie_name in c:
                     return c[cookie_name].value.strip()
             return ""
@@ -444,8 +445,7 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
             try:
                 if getattr(self, "connection", None) is not None:
                     self.connection.settimeout(None)
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")

@@ -237,8 +237,8 @@
         osc.start(now + idx * 0.11);
         osc.stop(now + idx * 0.11 + 0.2);
       });
-      setTimeout(() => { try { ctx.close(); } catch {} }, 600);
-    } catch {}
+      setTimeout(() => { try { ctx.close(); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); } }, 600);
+    } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
   }
 
   function notifyTaskEvent(title, body, tone = 'ok') {
@@ -451,7 +451,7 @@
     const prevFocus = state.lastFocusedBeforeModal;
     state.lastFocusedBeforeModal = null;
     if (prevFocus && document.contains(prevFocus)) {
-      try { prevFocus.focus(); } catch {}
+      try { prevFocus.focus(); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
     }
   }
 
@@ -528,7 +528,7 @@
   async function loadBootstrap(requestedProject = null) {
     let effReq = requestedProject;
     if (effReq === null) {
-      try { effReq = localStorage.getItem('po_active_project') || null; } catch {}
+      try { effReq = localStorage.getItem('po_active_project') || null; } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
     }
     const q = effReq ? `?project=${encodeURIComponent(effReq)}` : '';
     const data = await api(`/api/bootstrap${q}`);
@@ -551,7 +551,7 @@
     syncNetworkModeUI();
     state.project = data.active_project || '';
     if (state.project) {
-      try { localStorage.setItem('po_active_project', state.project); } catch {}
+      try { localStorage.setItem('po_active_project', state.project); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
     }
     state.globalProjectName = data.global_project || 'Global';
     state.projectLinks = data.project_links || {};
@@ -623,7 +623,7 @@
     if (state.view === 'agent') loadAgentScreen();
 
     let savedChatId = null;
-    try { savedChatId = state.project ? localStorage.getItem(`po_active_chat::${state.project}`) : null; } catch {}
+    try { savedChatId = state.project ? localStorage.getItem(`po_active_chat::${state.project}`) : null; } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
     const targetChatId =
       state.activeChatId && state.chats.some((c) => c.id === state.activeChatId)
         ? state.activeChatId
@@ -642,582 +642,43 @@
   // =========================================================================
   // MODERN AI CLIENT MODEL PICKER (Searchable · Grouped · Effort Pills)
   // =========================================================================
+  let _modelPickerMod = null;
+  function modelPickerMod() {
+    if (!_modelPickerMod && window.POModelPicker) {
+      _modelPickerMod = window.POModelPicker.create({
+        $,
+        esc,
+        t,
+        curLang,
+        state,
+        api,
+        setView,
+        closeContextMenu,
+        selectedManagerChoice,
+        toggleAutoFailover,
+        renderArchFlowGraph,
+        persistActiveObserverPrefs,
+      });
+    }
+    return _modelPickerMod;
+  }
   const EFFORT_LABELS_TR = {
-    default: 'Standart',
-    none: 'Kapalı',
-    minimal: 'Minimal',
-    low: 'Düşük',
-    medium: 'Orta',
-    high: 'Yüksek',
-    xhigh: 'Maks',
-    max: 'Maks',
-    ultra: 'Ultra',
-    persistent: 'Sürekli',
+    default: 'Standart', none: 'Kapalı', minimal: 'Minimal', low: 'Düşük',
+    medium: 'Orta', high: 'Yüksek', xhigh: 'Maks', max: 'Maks', ultra: 'Ultra', persistent: 'Sürekli',
   };
   const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent', 'default'];
-
-  function stripTierSuffix(modelId) {
-    const m = String(modelId || '').trim();
-    const match = m.match(/^(.*)-(low|medium|high|xhigh|max|ultra|persistent)$/i);
-    if (match) return { base: match[1], tier: match[2].toLowerCase() };
-    return { base: m, tier: '' };
-  }
-
-  function formatCatalogDiffText(diff) {
-    if (!diff || typeof diff !== 'object') return '';
-    const added = Array.isArray(diff.added) ? diff.added.filter(Boolean) : [];
-    const removed = Array.isArray(diff.removed) ? diff.removed.filter(Boolean) : [];
-    if (!added.length && !removed.length) return '';
-    const parts = [];
-    if (added.length) {
-      const sample = added.slice(0, 3).map((m) => `+${prettyModelName(stripTierSuffix(m).base)}`).join(', ');
-      parts.push(added.length > 3 ? `${sample} (+${added.length - 3})` : sample);
-    }
-    if (removed.length) {
-      const sample = removed.slice(0, 3).map((m) => `-${prettyModelName(stripTierSuffix(m).base)}`).join(', ');
-      parts.push(removed.length > 3 ? `${sample} (-${removed.length - 3})` : sample);
-    }
-    return parts.join(' · ');
-  }
-
-  function prettyModelName(baseSlug) {
-    const raw = String(baseSlug || '').trim();
-    const low = raw.toLowerCase();
-    const known = {
-      'mock-manager': curLang() === 'en' ? 'Mock Manager' : 'Mock Yönetici',
-      'mock-coder': curLang() === 'en' ? 'Mock Developer' : 'Mock Geliştirici',
-      'mock-qa': 'Mock QA',
-      auto: curLang() === 'en' ? 'Auto' : 'Otomatik',
-    };
-    if (known[low]) return known[low];
-    const mGpt = low.match(/^gpt-(\d+(?:\.\d+)?)(?:-(.+))?$/);
-    if (mGpt) {
-      const rest = mGpt[2]
-        ? ' ' + mGpt[2].split(/[-_]+/).map((w) => (w ? w[0].toUpperCase() + w.slice(1) : '')).join(' ')
-        : '';
-      return `GPT-${mGpt[1]}${rest}`;
-    }
-    const mClaude = low.match(/^claude-(opus|sonnet|haiku)-(\d+)(?:-(\d+))?(?:-(.+))?$/);
-    if (mClaude) {
-      const fam = mClaude[1][0].toUpperCase() + mClaude[1].slice(1);
-      const ver = mClaude[3] ? `${mClaude[2]}.${mClaude[3]}` : mClaude[2];
-      const extra = mClaude[4]
-        ? ' ' + mClaude[4].split(/[-_]+/).map((w) => (w ? w[0].toUpperCase() + w.slice(1) : '')).join(' ')
-        : '';
-      return `Claude ${fam} ${ver}${extra}`;
-    }
-    return raw
-      .split(/[-_]+/)
-      .map((w) => (w.toLowerCase() === 'gpt' ? 'GPT' : w ? w[0].toUpperCase() + w.slice(1) : ''))
-      .join(' ');
-  }
-
-  function classifyModelBadge(item) {
-    if (item.kind === 'ollama_local' || (item.kind === 'openai_compat' && item.billing_mode === 'local_zero_cost')) {
-      return { cls: 'mp-tag-local', text: 'Yerel · 0 İnternet' };
-    }
-    if (item.kind === 'openai_compat' && item.billing_mode === 'free_tier') {
-      return { cls: 'mp-tag-chat', text: 'Özel · Ücretsiz Katman' };
-    }
-    if (item.is_paid_api) return { cls: 'mp-tag-paid', text: item.kind === 'openai_compat' ? 'OpenAI-Uyumlu · API' : 'Ücretli API' };
-    if (item.kind === 'codex_cli') {
-      return { cls: 'mp-tag-codex', text: 'Codex · 0 TL API' };
-    }
-    if (item.kind === 'antigravity_cli' || item.kind === 'gemini_cli' || item.kind === 'claude_cli') {
-      return { cls: 'mp-tag-chat', text: 'Abonelik · 0 TL API' };
-    }
-    return null;
-  }
-
-  function buildNormalizedPickerEntries() {
-    const pool = state.bootstrap?.model_pool || [];
-    const byKey = new Map();
-
-    for (const c of pool) {
-      const { base, tier } = stripTierSuffix(c.model);
-      const key = `${c.account_id}::${base}`;
-      let entry = byKey.get(key);
-      if (!entry) {
-        entry = {
-          key,
-          account_id: c.account_id,
-          account_label: c.account_label,
-          kind: c.kind,
-          kind_short: c.kind_short || c.kind,
-          family: inferModelFamily(c.model, c.family),
-          billing_mode: c.billing_mode || '',
-          is_paid_api: Boolean(c.is_paid_api),
-          base,
-          title: prettyModelName(base),
-          variants: {}, // effort -> { model, effort, value }
-          defaultValue: `${c.account_id}::${c.model}::${c.effort || 'default'}`,
-        };
-        byKey.set(key, entry);
-      }
-
-      const supported = Array.isArray(c.efforts) && c.efforts.length ? c.efforts : [c.effort || 'default'];
-      if (tier) {
-        entry.variants[tier] = {
-          model: c.model,
-          effort: tier,
-          value: `${c.account_id}::${c.model}::${tier}`,
-        };
-      } else {
-        const effsToAdd =
-          supported.length > 1
-            ? supported
-            : c.kind !== 'mock' && c.kind !== 'ollama_local' && c.kind !== 'openai_compat'
-            ? ['low', 'medium', 'high', 'xhigh']
-            : supported;
-        for (const eff of effsToAdd) {
-          const e = String(eff || 'default').toLowerCase();
-          if (!entry.variants[e]) {
-            entry.variants[e] = {
-              model: c.model,
-              effort: e,
-              value: `${c.account_id}::${c.model}::${e}`,
-            };
-          }
-        }
-      }
-    }
-
-    const entries = [...byKey.values()].map((en) => {
-      const effs = Object.keys(en.variants).sort((a, b) => {
-        const ia = EFFORT_ORDER.indexOf(a);
-        const ib = EFFORT_ORDER.indexOf(b);
-        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-      });
-      en.efforts = effs;
-      const pref = effs.includes('high') ? 'high' : effs.includes('medium') ? 'medium' : effs[0] || 'default';
-      en.defaultEffort = pref;
-      en.defaultValue = en.variants[pref]?.value || en.defaultValue;
-      return en;
-    });
-    return entries;
-  }
-
-  function findPickerEntryForValue(rawVal) {
-    const entries = buildNormalizedPickerEntries();
-    const [accId, mod, eff] = String(rawVal || '').split('::');
-    const { base, tier } = stripTierSuffix(mod || '');
-    const exact = entries.find((e) => e.account_id === accId && e.base === base);
-    if (exact) {
-      const resolvedEff = tier || (eff && exact.variants[eff] ? eff : exact.defaultEffort);
-      return { entry: exact, effort: resolvedEff };
-    }
-    const first = entries[0];
-    return first ? { entry: first, effort: first.defaultEffort } : null;
-  }
-
-  function setHiddenSelectValue(selectEl, val) {
-    if (!selectEl || !val) return;
-    if (![...selectEl.options].some((o) => o.value === val)) {
-      const opt = document.createElement('option');
-      opt.value = val;
-      opt.textContent = val;
-      selectEl.appendChild(opt);
-    }
-    selectEl.value = val;
-  }
-
-  function syncModelPickerTrigger(target) {
-    const sel = target === 'observer' ? $('observerModelSelect') : $('managerSelect');
-    const btn = target === 'observer' ? $('observerPickerBtn') : $('managerPickerBtn');
-    if (!sel || !btn) return;
-    const found = findPickerEntryForValue(sel.value);
-    if (!found) return;
-    const { entry, effort } = found;
-    const isLocal =
-      entry.kind === 'mock' ||
-      entry.kind === 'ollama_local' ||
-      (entry.kind === 'openai_compat' && entry.billing_mode === 'local_zero_cost');
-    const famCls =
-      entry.kind === 'mock'
-        ? 'fam-mock'
-        : isLocal
-        ? 'fam-local'
-        : `fam-${entry.family}`;
-    const effLabel = effortLabel(effort);
-    const scopeTag =
-      target === 'manager'
-        ? `<span class="mp-scope-tag ${isLocal ? 'is-local' : 'is-cloud'}" title="${esc(
-            isLocal
-              ? (curLang() === 'en' ? 'Runs locally on your PC' : 'Bilgisayarında yerel çalışır')
-              : (curLang() === 'en' ? 'Sends prompt to cloud provider' : 'Bulut sağlayıcıya bağlanır')
-          )}">${isLocal ? (curLang() === 'en' ? 'Local' : 'Yerel') : (curLang() === 'en' ? 'Cloud' : 'Bulut')}</span>`
-        : '';
-    btn.innerHTML = `
-      <span class="mp-dot ${esc(famCls)}"></span>
-      <span class="mp-name">${esc(entry.title)}</span>
-      ${effort && effort !== 'default' ? `<span class="mp-effort-tag">${esc(effLabel)}</span>` : ''}
-      ${scopeTag}
-      <span class="mp-caret">▾</span>
-    `;
-    btn.title = `${entry.account_label} · ${entry.title} (${effLabel})`;
-    if (target === 'manager') syncInlineEffortBar(entry, effort);
-  }
-
-  function syncInlineEffortBar(entry, activeEffort) {
-    const bar = $('inlineEffortBar');
-    if (!bar) return;
-    const avail = entry.efforts.filter((e) => e !== 'default');
-    if (!entry || entry.kind === 'mock' || entry.kind === 'ollama_local' || (entry.kind === 'openai_compat' && avail.length < 2)) {
-      bar.classList.add('hidden');
-      return;
-    }
-    const pills = avail.length >= 2 ? avail : ['low', 'medium', 'high', 'xhigh'];
-    bar.classList.remove('hidden');
-    bar.innerHTML = pills
-      .map((ef) => {
-        const supported = Boolean(entry.variants[ef]) || !stripTierSuffix(entry.variants[entry.defaultEffort]?.model || '').tier;
-        const isAct = ef === activeEffort;
-        return `<button type="button" class="eff-chip ${isAct ? 'active' : ''}" data-ieff="${esc(ef)}" ${supported ? '' : 'disabled'}>${esc(effortLabel(ef))}</button>`;
-      })
-      .join('');
-    bar.querySelectorAll('.eff-chip').forEach((b) => {
-      b.onclick = () => {
-        const ef = b.dataset.ieff;
-        const sel = $('managerSelect');
-        const targetVal = entry.variants[ef]?.value || `${entry.account_id}::${entry.base}::${ef}`;
-        setHiddenSelectValue(sel, targetVal);
-        syncModelPickerTrigger('manager');
-        if (state.activeChatId && state.project) {
-          api(`/api/chats/${encodeURIComponent(state.activeChatId)}/update`, {
-            method: 'POST',
-            body: { project: state.project, model_choice: selectedManagerChoice() },
-          }).catch(() => {});
-        }
-      };
-    });
-  }
-
-  function closeModelPicker() {
-    const pop = $('modelPickerPopover');
-    if (pop) pop.classList.add('hidden');
-    if ($('managerPickerBtn')) $('managerPickerBtn').setAttribute('aria-expanded', 'false');
-    if ($('observerPickerBtn')) $('observerPickerBtn').setAttribute('aria-expanded', 'false');
-    state.pickerTarget = null;
-  }
-
-  function openModelPicker(target, triggerEl) {
-    const pop = $('modelPickerPopover');
-    if (!pop || !triggerEl) return;
-    if (state.pickerTarget === target && !pop.classList.contains('hidden')) {
-      closeModelPicker();
-      return;
-    }
-    closeContextMenu();
-    state.pickerTarget = target;
-    triggerEl.setAttribute('aria-expanded', 'true');
-
-    const sel = target === 'observer' ? $('observerModelSelect') : $('managerSelect');
-    const entries = buildNormalizedPickerEntries();
-    let cur = findPickerEntryForValue(sel.value);
-    let activeEffort = cur?.effort || 'high';
-    let searchTerm = '';
-    let activeAccFilter = '';
-
-    const applySelection = (entry, chosenEff, closeAfter = true) => {
-      const eff = entry.variants[chosenEff] ? chosenEff : entry.defaultEffort;
-      const val = entry.variants[eff]?.value || entry.defaultValue;
-      setHiddenSelectValue(sel, val);
-      syncModelPickerTrigger(target);
-      try {
-        localStorage.setItem(target === 'observer' ? 'po_observer_model' : 'po_manager_model', val);
-      } catch {}
-      if (target === 'observer') {
-        persistActiveObserverPrefs();
-      } else if (target === 'manager' && state.activeChatId && state.project) {
-        const mc = selectedManagerChoice();
-        api(`/api/chats/${encodeURIComponent(state.activeChatId)}/update`, {
-          method: 'POST',
-          body: { project: state.project, model_choice: mc },
-        }).catch(() => {});
-      }
-      if (state.officeSubTab === 'team') renderArchFlowGraph();
-      if (closeAfter) closeModelPicker();
-    };
-
-    const renderPopover = () => {
-      cur = findPickerEntryForValue(sel.value);
-      const curEntry = cur?.entry;
-      const curEffs = curEntry?.efforts?.filter((e) => e !== 'default') || [];
-      const q = searchTerm.trim().toLowerCase();
-      const filtered = entries.filter(
-        (e) =>
-          (!activeAccFilter || e.account_id === activeAccFilter) &&
-          (!q ||
-            e.title.toLowerCase().includes(q) ||
-            e.base.toLowerCase().includes(q) ||
-            e.account_label.toLowerCase().includes(q) ||
-            e.family.toLowerCase().includes(q))
-      );
-
-      const realAccs = (state.bootstrap?.accounts || []).filter((a) => a.kind !== 'mock');
-      const accountsBarHtml = realAccs.length
-        ? `<div class="mp-accounts-bar">
-             <span class="muted-sm" style="font-size:10.5px;">${esc(t('mp.accounts_lbl'))}</span>
-             <button type="button" class="mp-acc-chip ${!activeAccFilter ? 'active' : ''}" data-mpacc="">${esc(t('mp.all_accounts'))}</button>
-             ${realAccs
-               .map((a) => {
-                 const isAct = activeAccFilter === a.id || (!activeAccFilter && curEntry?.account_id === a.id);
-                 const famCls = a.kind === 'ollama_local' ? 'fam-local' : `fam-${a.family || 'gemini'}`;
-                 return `<button type="button" class="mp-acc-chip ${isAct ? 'active' : ''}" data-mpacc="${esc(a.id)}" title="${esc(a.kind_label || a.label)}"><span class="mp-dot ${esc(famCls)}"></span>${esc(a.label)}</button>`;
-               })
-               .join('')}
-           </div>`
-        : '';
-
-      const isLocalEntry = (e) => e.kind === 'ollama_local' || (e.kind === 'openai_compat' && e.billing_mode === 'local_zero_cost');
-      const isRemoteCustomOrApi = (e) => !isLocalEntry(e) && (e.kind === 'openai_compat' || e.is_paid_api);
-      const groups = [
-        {
-          title: '⌨️ Codex CLI (OpenAI · ChatGPT Abonelik)',
-          items: filtered.filter((e) => e.family === 'openai' && e.kind !== 'mock' && !isLocalEntry(e) && !isRemoteCustomOrApi(e)),
-        },
-        {
-          title: '✦ Google Gemini (Antigravity / CLI)',
-          items: filtered.filter((e) => e.family === 'gemini' && e.kind !== 'mock' && !isLocalEntry(e) && !isRemoteCustomOrApi(e)),
-        },
-        {
-          title: '✦ Anthropic Claude (Antigravity / CLI)',
-          items: filtered.filter((e) => e.family === 'anthropic' && e.kind !== 'mock' && !isLocalEntry(e) && !isRemoteCustomOrApi(e)),
-        },
-        {
-          title: '⬡ Yerel Modeller (Ollama · LM Studio · 0 İnternet)',
-          items: filtered.filter(isLocalEntry),
-        },
-        {
-          title: '🌐 Harici & Özel Modeller (OpenAI-Uyumlu · Resmi API)',
-          items: filtered.filter(isRemoteCustomOrApi),
-        },
-        {
-          title: '◇ Çevrimdışı Simülasyon (Mock)',
-          items: filtered.filter((e) => e.kind === 'mock'),
-        },
-      ].filter((g) => g.items.length > 0);
-
-      const displayEffs =
-        curEntry && curEntry.kind !== 'mock' && curEntry.kind !== 'ollama_local'
-          ? curEffs.length >= 2
-            ? curEffs
-            : ['low', 'medium', 'high', 'xhigh']
-          : [];
-      const effortHtml =
-        displayEffs.length > 0
-          ? `<div class="mp-effort-row">
-               <span>${esc(t('mp.effort_title'))}</span>
-               <div class="mp-effort-pills">
-                 ${displayEffs
-                   .map((ef) => {
-                     const ok = Boolean(curEntry?.variants[ef]) || !stripTierSuffix(curEntry?.variants[curEntry.defaultEffort]?.model || '').tier;
-                     return `<button type="button" class="mp-eff-pill ${ef === activeEffort ? 'active' : ''}" data-mpeff="${esc(ef)}" ${ok ? '' : 'disabled'}>${esc(effortLabel(ef))}</button>`;
-                   })
-                   .join('')}
-               </div>
-             </div>`
-          : '';
-
-      const listHtml = groups.length
-        ? groups
-            .map(
-              (g) => `
-              <div class="mp-group-head"><span>${esc(g.title)}</span><span>${g.items.length}</span></div>
-              ${g.items
-                .map((e) => {
-                  const isSel = curEntry && curEntry.key === e.key;
-                  const famCls = e.kind === 'mock' ? 'fam-mock' : e.kind === 'ollama_local' ? 'fam-local' : `fam-${e.family}`;
-                  const badge = classifyModelBadge(e);
-                  const effCount = e.efforts.filter((x) => x !== 'default').length;
-                  const sub = `${e.account_label}${effCount > 1 ? ` · ${effCount} seviye` : ''}`;
-                  return `
-                    <button type="button" class="mp-option ${isSel ? 'selected' : ''}" data-mpkey="${esc(e.key)}">
-                      <div class="mp-opt-main">
-                        <span class="mp-dot ${esc(famCls)}"></span>
-                        <div class="mp-opt-text">
-                          <span class="mp-opt-title">${esc(e.title)}</span>
-                          <span class="mp-opt-sub">${esc(sub)}</span>
-                        </div>
-                      </div>
-                      <div class="mp-opt-badges">
-                        ${badge ? `<span class="mp-tag ${esc(badge.cls)}">${esc(badge.text)}</span>` : ''}
-                      </div>
-                    </button>`;
-                })
-                .join('')}
-            `
-            )
-            .join('')
-        : `<div class="empty-inline" style="margin:12px;">${esc(t('mp.no_match'))}</div>`;
-
-      const foChecked = state.policy?.auto_failover !== false;
-      pop.innerHTML = `
-        <div class="mp-pop-head">
-          <input id="mpSearchInput" type="search" class="mp-search" placeholder="${esc(t('mp.search_ph'))}" value="${esc(searchTerm)}" />
-          ${accountsBarHtml}
-          ${effortHtml}
-        </div>
-        <div class="mp-list">${listHtml}</div>
-        <div class="mp-pop-footer" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-          <label class="mp-failover-chk" title="${esc(t('models.failover_tip'))}">
-            <input type="checkbox" id="mpAutoFailoverChk" ${foChecked ? 'checked' : ''} />
-            <span>${esc(t('mp.failover_short'))}</span>
-          </label>
-          <button type="button" id="mpManageAccountsBtn" class="btn btn-sm btn-ghost" style="padding:2px 7px;font-size:11px;">+ ${esc(t('nav.models'))}</button>
-        </div>
-      `;
-
-      const inp = $('mpSearchInput');
-      if (inp) {
-        inp.oninput = (ev) => {
-          searchTerm = ev.target.value;
-          const pos = inp.selectionStart;
-          renderPopover();
-          const nextInp = $('mpSearchInput');
-          if (nextInp) {
-            nextInp.focus();
-            nextInp.setSelectionRange(pos, pos);
-          }
-        };
-      }
-      pop.querySelectorAll('.mp-acc-chip').forEach((b) => {
-        b.onclick = (ev) => {
-          ev.stopPropagation();
-          activeAccFilter = b.dataset.mpacc || '';
-          renderPopover();
-        };
-      });
-      if ($('mpAutoFailoverChk')) {
-        $('mpAutoFailoverChk').onchange = (ev) => {
-          ev.stopPropagation();
-          toggleAutoFailover(ev.target.checked);
-        };
-      }
-      if ($('mpManageAccountsBtn')) {
-        $('mpManageAccountsBtn').onclick = (ev) => {
-          ev.stopPropagation();
-          closeModelPicker();
-          setView('providers');
-        };
-      }
-      pop.querySelectorAll('.mp-eff-pill').forEach((b) => {
-        b.onclick = (ev) => {
-          ev.stopPropagation();
-          activeEffort = b.dataset.mpeff;
-          if (curEntry) applySelection(curEntry, activeEffort, false);
-          renderPopover();
-        };
-      });
-      pop.querySelectorAll('.mp-option').forEach((b) => {
-        b.onclick = (ev) => {
-          ev.stopPropagation();
-          const chosen = entries.find((x) => x.key === b.dataset.mpkey);
-          if (chosen) applySelection(chosen, activeEffort, true);
-        };
-      });
-    };
-
-    renderPopover();
-    pop.classList.remove('hidden');
-    pop.style.maxHeight = `${Math.max(220, window.innerHeight - 24)}px`;
-    const tr = triggerEl.getBoundingClientRect();
-    const pr = pop.getBoundingClientRect();
-    const left = Math.max(10, Math.min(tr.left, window.innerWidth - pr.width - 12));
-    const spaceBelow = window.innerHeight - tr.bottom - 12;
-    const spaceAbove = tr.top - 12;
-    let top;
-    if (spaceBelow >= pr.height) {
-      top = tr.bottom + 6;
-    } else if (spaceAbove >= pr.height || spaceAbove > spaceBelow) {
-      top = Math.max(10, tr.top - pr.height - 6);
-    } else {
-      top = tr.bottom + 6;
-    }
-    top = Math.max(10, Math.min(top, window.innerHeight - pr.height - 10));
-    pop.style.left = `${left}px`;
-    pop.style.top = `${top}px`;
-    if ($('mpSearchInput')) $('mpSearchInput').focus();
-  }
-
-  function updateModelSelectors() {
-    const pool = state.bootstrap?.model_pool || [];
-    const accounts = state.bootstrap?.accounts || [];
-    let savedMgr = '';
-    let savedObs = '';
-    try {
-      savedMgr = localStorage.getItem('po_manager_model') || '';
-      savedObs = localStorage.getItem('po_observer_model') || '';
-    } catch {}
-    const activeObsTh = (state.observerThreads || []).find((x) => x.id === state.activeObserverThreadId);
-    const prevMgr = $('managerSelect').value || savedMgr;
-    const prevObs = $('observerModelSelect').value || activeObsTh?.model_choice || savedObs;
-
-    const liveItems = pool.filter((c) => c.kind !== 'mock');
-    const mockItems = pool.filter((c) => c.kind === 'mock');
-    const renderOpt = (c) => {
-      const val = `${c.account_id}::${c.model}::${c.effort}`;
-      const paid = c.is_paid_api ? ' [Ücretli API]' : '';
-      return `<option value="${esc(val)}">${esc(c.account_label)} · ${esc(c.model)} (${esc(c.effort)})${paid}</option>`;
-    };
-
-    const buildGrouped = () => {
-      if (!liveItems.length) {
-        return mockItems.map(renderOpt).join('') || '<option value="mock-local::mock-manager::medium">Mock · mock-manager</option>';
-      }
-      let html = `<optgroup label="Canlı Sağlayıcı Modelleri">${liveItems.map(renderOpt).join('')}</optgroup>`;
-      if (mockItems.length) {
-        html += `<optgroup label="Çevrimdışı Simülasyon (Mock)">${mockItems.map(renderOpt).join('')}</optgroup>`;
-      }
-      return html;
-    };
-
-    const pickBalancedDefault = (items) => {
-      if (!items.length) return '';
-      const score = (c) => {
-        const eff = String(c.effort || 'default').toLowerCase();
-        const mod = String(c.model || '').toLowerCase();
-        if (eff === 'medium' || mod.endsWith('-medium')) return 100;
-        if (eff === 'default') return 85;
-        if (eff === 'low' || mod.endsWith('-low')) return 75;
-        if (eff === 'high' || mod.endsWith('-high')) return 55;
-        return 10; // avoid xhigh/max as silent first default to save tokens & latency
-      };
-      const best = [...items].sort((a, b) => score(b) - score(a))[0];
-      return best ? `${best.account_id}::${best.model}::${best.effort}` : '';
-    };
-
-    const pickFallbackForPrev = (sel, prevVal) => {
-      const opts = [...sel.options];
-      if (prevVal && opts.some((o) => o.value === prevVal)) return prevVal;
-      // If a retired model was removed during live sync, migrate cleanly to the top live model on the SAME account first!
-      const prevAcc = prevVal ? prevVal.split('::')[0] : '';
-      if (prevAcc) {
-        const sameAccItems = (liveItems.length ? liveItems : mockItems).filter((c) => c.account_id === prevAcc);
-        const sameAccBest = pickBalancedDefault(sameAccItems);
-        if (sameAccBest && opts.some((o) => o.value === sameAccBest)) return sameAccBest;
-      }
-      if (defaultVal && opts.some((o) => o.value === defaultVal)) return defaultVal;
-      return opts[0]?.value || '';
-    };
-
-    const optsHtml = buildGrouped();
-    const defaultVal = pickBalancedDefault(liveItems.length ? liveItems : mockItems);
-    $('managerSelect').innerHTML = optsHtml;
-    const nextMgr = pickFallbackForPrev($('managerSelect'), prevMgr);
-    if (nextMgr) $('managerSelect').value = nextMgr;
-
-    $('observerModelSelect').innerHTML = optsHtml;
-    const nextObs = pickFallbackForPrev($('observerModelSelect'), prevObs);
-    if (nextObs) $('observerModelSelect').value = nextObs;
-
-    syncModelPickerTrigger('manager');
-    syncModelPickerTrigger('observer');
-
-    const nonMockCount = accounts.filter((a) => a.kind !== 'mock').length;
-    $('sbProviders').textContent = t('sb.providers_n', { n: nonMockCount });
-    $('sbSkills').textContent = t('sb.skills_n', { n: (state.bootstrap?.approved_skills || []).length });
-  }
+  const stripTierSuffix = (m) => modelPickerMod().stripTierSuffix(m);
+  const formatCatalogDiffText = (d) => modelPickerMod().formatCatalogDiffText(d);
+  const prettyModelName = (b) => modelPickerMod().prettyModelName(b);
+  const classifyModelBadge = (i) => modelPickerMod().classifyModelBadge(i);
+  const buildNormalizedPickerEntries = () => modelPickerMod().buildNormalizedPickerEntries();
+  const findPickerEntryForValue = (v) => modelPickerMod().findPickerEntryForValue(v);
+  const setHiddenSelectValue = (s, v) => modelPickerMod().setHiddenSelectValue(s, v);
+  const syncModelPickerTrigger = (tgt) => modelPickerMod().syncModelPickerTrigger(tgt);
+  const syncInlineEffortBar = (e, a) => modelPickerMod().syncInlineEffortBar(e, a);
+  const closeModelPicker = () => modelPickerMod().closeModelPicker();
+  const openModelPicker = (tgt, el) => modelPickerMod().openModelPicker(tgt, el);
+  const updateModelSelectors = () => modelPickerMod().updateModelSelectors();
 
   function updateTopbarQuotaAndCounts() {
     const accounts = state.bootstrap?.accounts || [];
@@ -1284,7 +745,7 @@
 
   function connectSSE() {
     if (state.sse) {
-      try { state.sse.close(); } catch {}
+      try { state.sse.close(); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
     }
     const es = new EventSource('/api/events');
     state.sse = es;
@@ -1337,12 +798,12 @@
       try {
         const snap = JSON.parse(e?.data || '{}');
         limitsGhostMod().applyQuotaSnapshot(snap);
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
     });
 
     es.addEventListener('providers_updated', async (e) => {
       let evData = {};
-      try { evData = JSON.parse(e?.data || '{}'); } catch {}
+      try { evData = JSON.parse(e?.data || '{}'); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
       const data = await api(`/api/bootstrap?project=${encodeURIComponent(state.project)}`);
       state.bootstrap = data;
       state.remote = data.remote || null;
@@ -1391,14 +852,14 @@
             syncProjectFolderAndAccessUI();
           }
         }
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
     });
 
     es.addEventListener('account_failover', (e) => {
       try {
         const d = JSON.parse(e.data);
         toast(`🔁 ${d.from} → ${d.to}`, 'warn', 5500);
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
     });
 
     es.addEventListener('oauth_login_done', (e) => {
@@ -1411,7 +872,7 @@
           d.ok ? 'ok' : 'info',
           4800
         );
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
     });
 
     es.addEventListener('files_updated', async () => {
@@ -1421,7 +882,7 @@
           const data = await api(`/api/files/read?project=${encodeURIComponent(state.project)}&path=${encodeURIComponent(state.openFile.path)}`);
           state.openFile = { path: data.path, content: data.content, sha256: data.sha256, dirty: false };
           renderWorkspaceEditor();
-        } catch {}
+        } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
       }
     });
 
@@ -1535,7 +996,7 @@
         if (d.auto_learned && (d.captured || d.updated)) {
           toast(t('turn.brain_learned', { n: (d.captured || 0) + (d.updated || 0) }), 'ok', 3400);
         }
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
     });
 
     es.addEventListener('skills_updated', async () => {
@@ -1551,7 +1012,7 @@
         renderPlannerQuickStats();
         renderActiveChatSkills();
         if (state.view === 'skills') await loadSkills();
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
     });
 
     es.addEventListener('chat_delta', (e) => {
@@ -1608,7 +1069,7 @@
       try {
         state.remote = await api('/api/remote/status');
         syncRemoteAccessPill();
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
     });
 
     es.addEventListener('job_pausing', () => {
@@ -1742,7 +1203,7 @@
           `${d.tool || 'Agent'}: ${d.focus || d.risk_reason || ''}`,
           'warn'
         );
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
     });
 
     es.addEventListener('agent_approval_resolved', (e) => {
@@ -1751,7 +1212,7 @@
         if (!d || !d.id) return;
         state.pendingApprovals = (state.pendingApprovals || []).filter((x) => x.id !== d.id);
         renderApprovalDock();
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
     });
 
     es.addEventListener('agent_fs_updated', async () => {
@@ -1760,7 +1221,7 @@
         state.agentRoots = res.roots || [];
         updateAgentCounters();
         if (state.view === 'agent') await loadAgentScreen();
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
     });
 
     es.addEventListener('mcp_updated', async () => {
@@ -1769,7 +1230,7 @@
         state.mcpServers = res.servers || [];
         state.mcpPresets = res.presets || state.mcpPresets;
         if (state.view === 'agent') renderMcpServers();
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
     });
 
     es.addEventListener('observer_delta', (e) => {
@@ -1797,7 +1258,7 @@
         state.windowDragEnabled = Boolean(d.drag_enabled || d.frameless);
         state.windowMaximized = Boolean(d.maximized);
         syncWindowControlsUI();
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
     });
   }
 
@@ -1810,540 +1271,41 @@
     syncStreamingStopButtons();
   }
 
-  function stripToolCallProtocol(raw) {
-    let s = String(raw || '');
-    if (!s.includes('<<<')) return s;
-    s = s.replace(/<<<TOOL_CALL>>>[\s\S]*?<<<END_TOOL_CALL>>>/g, '');
-    s = s.replace(/<<<TOOL_CALL>>>[\s\S]*$/g, '');
-    s = s.replace(/<<<(?:T(?:O(?:O(?:L(?:_(?:C(?:A(?:L(?:L(?:>(?:>(?:>)?)?)?)?)?)?)?)?)?)?)?)?$/g, '');
-    return s.replace(/\n{3,}/g, '\n\n').trim();
-  }
-
-  function extractThoughtHeadline(thinking) {
-    const raw = String(thinking || '').trim();
-    if (!raw) return '';
-    const lines = raw
-      .split(/\r?\n/)
-      .map((l) => l.replace(/^[\s#>*\-•\d.)]+/, '').replace(/\*\*/g, '').trim())
-      .filter((l) => l.length >= 6 && !l.startsWith('<<<'));
-    if (!lines.length) return '';
-    const last = lines[lines.length - 1];
-    return last.length > 96 ? `${last.slice(0, 95)}…` : last;
-  }
-
-  function toolIconFor(tool) {
-    const k = String(tool || '').toLowerCase();
-    if (k === 'fs_roots' || k === 'fs_list' || k === 'ws_list' || k === 'fs_mkdir' || k === 'ws_mkdir') return '📁';
-    if (k === 'fs_read' || k === 'ws_read') return '📄';
-    if (k === 'fs_write' || k === 'ws_write' || k === 'fs_edit' || k === 'ws_edit' || k === 'fs_patch' || k === 'ws_patch') return '✏';
-    if (k === 'fs_delete' || k === 'ws_delete') return '🗑';
-    if (k === 'fs_search' || k === 'ws_search') return '🔎';
-    if (k === 'cmd_run') return '💻';
-    if (k === 'git_readonly') return '🌿';
-    if (k.startsWith('brain_')) return '◈';
-    if (k.startsWith('web_')) return '🌐';
-    if (k.startsWith('mcp_')) return '🔌';
-    return '🔧';
-  }
-
-  function defaultToolFocus(tool) {
-    const isEn = curLang() === 'en';
-    const k = String(tool || '').toLowerCase();
-    const mapTr = {
-      fs_roots: 'İzinli klasörleri kontrol ediyor',
-      fs_list: 'Klasör içeriğini listeliyor',
-      ws_list: 'Proje dosyalarını listeliyor',
-      fs_read: 'Dosya okuyor',
-      ws_read: 'Proje dosyası okuyor',
-      fs_write: 'Dosya yazıyor',
-      ws_write: 'Proje dosyası yazıyor',
-      fs_edit: 'Dosya düzenliyor',
-      ws_edit: 'Proje dosyası düzenliyor',
-      fs_search: 'Kod içinde arıyor',
-      ws_search: 'Proje içinde arıyor',
-      cmd_run: 'Komut çalıştırıyor',
-      git_readonly: 'Git durumunu inceliyor',
-      brain_search: "2. Beyin'de arıyor",
-      brain_read: '2. Beyin notu okuyor',
-      brain_save: "2. Beyin'e kaydediyor",
-      web_search: "Web'de arıyor",
-      web_fetch: 'Web sayfası okuyor',
-      web_download: 'Dosya indiriyor',
-    };
-    const mapEn = {
-      fs_roots: 'Listing allowed folders',
-      fs_list: 'Listing folder contents',
-      ws_list: 'Listing workspace files',
-      fs_read: 'Reading file',
-      ws_read: 'Reading workspace file',
-      fs_write: 'Writing file',
-      ws_write: 'Writing workspace file',
-      fs_edit: 'Editing file',
-      ws_edit: 'Editing workspace file',
-      fs_search: 'Searching codebase',
-      ws_search: 'Searching workspace',
-      cmd_run: 'Running command',
-      git_readonly: 'Inspecting Git status',
-      brain_search: 'Searching 2nd Brain',
-      brain_read: 'Reading 2nd Brain note',
-      brain_save: 'Saving to 2nd Brain',
-      web_search: 'Searching web',
-      web_fetch: 'Reading web page',
-      web_download: 'Downloading file',
-    };
-    return (isEn ? mapEn[k] : mapTr[k]) || (isEn ? `Running ${tool}` : `Araç yürütülüyor: ${tool}`);
-  }
-
-  function applyJobStreamEvent(jobId, d) {
-    if (!jobId || !d || !d.node_id) return false;
-    const byNode = (state.liveStreamByNode[jobId] ||= {});
-    const actByNode = (state.liveNodeActivity[jobId] ||= {});
-    const act = (actByNode[d.node_id] ||= {
-      thinking: '',
-      focus: '',
-      currentStep: 0,
-      maxSteps: 0,
-      steps: [],
-    });
-    const parseDetail = () => {
-      if (!d.detail) return {};
-      if (typeof d.detail === 'object') return d.detail;
-      try {
-        return JSON.parse(d.detail);
-      } catch {
-        return { focus: String(d.detail) };
-      }
-    };
-    if (d.kind === 'text_delta' && d.text) {
-      byNode[d.node_id] = (byNode[d.node_id] || '') + d.text;
-      const clean = stripToolCallProtocol(byNode[d.node_id]);
-      if (clean.trim() && !act.steps.some((s) => s.running)) {
-        act.focus = curLang() === 'en' ? 'Writing answer…' : 'Yanıtını yazıyor…';
-      }
-      return true;
+  let _liveCardsMod = null;
+  function liveCardsMod() {
+    if (!_liveCardsMod && window.POLiveStreamCards) {
+      _liveCardsMod = window.POLiveStreamCards.create({
+        $,
+        esc,
+        t,
+        curLang,
+        state,
+        fmtNum,
+        formatRichText,
+        extractPrimaryAnswer,
+        stateLabel,
+        statePillClass,
+        tokenBreakdownForJob,
+        renderChatThread,
+        renderTheaterOutput,
+        scrollChatToBottom,
+      });
     }
-    if (d.kind === 'thinking_delta' && d.text) {
-      act.thinking += d.text;
-      const hl = extractThoughtHeadline(act.thinking);
-      if (hl) act.focus = hl;
-      return true;
-    }
-    if (d.kind === 'focus') {
-      const p = parseDetail();
-      if (p.step) act.currentStep = Number(p.step) || act.currentStep;
-      if (p.max_steps) act.maxSteps = Number(p.max_steps) || act.maxSteps;
-      if (p.focus) act.focus = String(p.focus);
-      return true;
-    }
-    if (d.kind === 'step_reset') {
-      const p = parseDetail();
-      if (p.step) act.currentStep = Number(p.step) || act.currentStep;
-      if (p.max_steps) act.maxSteps = Number(p.max_steps) || act.maxSteps;
-      byNode[d.node_id] = '';
-      return true;
-    }
-    if (d.kind === 'tool_start') {
-      const p = parseDetail();
-      const focusLbl = p.focus || defaultToolFocus(p.tool);
-      const turnNo = p.turn || p.step;
-      if (turnNo) act.currentStep = Number(turnNo) || act.currentStep;
-      if (p.max_steps) act.maxSteps = Number(p.max_steps) || act.maxSteps;
-      act.focus = focusLbl;
-      const existing = act.steps.findIndex((s) => s.step === p.step && s.tool === p.tool);
-      const rec = {
-        step: p.step || act.steps.length + 1,
-        tool: p.tool || 'tool',
-        focus: focusLbl,
-        args_summary: p.args_summary || '',
-        running: true,
-        ok: true,
-        summary: curLang() === 'en' ? 'Running…' : 'Çalıştırılıyor…',
-      };
-      if (existing >= 0) act.steps[existing] = rec;
-      else act.steps.push(rec);
-      return true;
-    }
-    if (d.kind === 'tool_done') {
-      const p = parseDetail();
-      const idx = act.steps.findIndex((s) => s.step === p.step && s.tool === p.tool);
-      const rec = {
-        step: p.step || (idx >= 0 ? act.steps[idx].step : act.steps.length + 1),
-        tool: p.tool || 'tool',
-        focus: p.focus || (idx >= 0 ? act.steps[idx].focus : defaultToolFocus(p.tool)),
-        args_summary: p.args_summary || (idx >= 0 ? act.steps[idx].args_summary : ''),
-        running: false,
-        ok: Boolean(p.ok),
-        summary: p.summary || '',
-        duration_ms: p.duration_ms ?? null,
-        isolation_backend: p.isolation_backend || '',
-        isolated: p.isolated,
-        path: p.path || '',
-        workspace_path: p.workspace_path || '',
-        backup_id: p.backup_id || '',
-      };
-      if (idx >= 0) act.steps[idx] = rec;
-      else act.steps.push(rec);
-      byNode[d.node_id] = '';
-      act.focus = curLang() === 'en' ? 'Reviewing tool output…' : 'Araç sonucunu değerlendiriyor…';
-      return true;
-    }
-    return false;
+    return _liveCardsMod;
   }
-
-  function renderLiveFocusBar({ focus, step, maxSteps, isLive, agentLabel }) {
-    if (!isLive && !focus) return '';
-    const isEn = curLang() === 'en';
-    const text = focus || (isEn ? 'Thinking & planning next step…' : 'Düşünüyor ve sıradaki adımı planlıyor…');
-    const stepChip =
-      step && maxSteps
-        ? `<span class="ag-step-chip mono">${isEn ? 'Step' : 'Adım'} ${step}/${maxSteps}</span>`
-        : step
-        ? `<span class="ag-step-chip mono">${isEn ? 'Step' : 'Adım'} ${step}</span>`
-        : '';
-    return `
-      <div class="ag-focus-bar ${isLive ? 'is-running' : ''}">
-        <span class="ag-focus-dot" aria-hidden="true"></span>
-        ${agentLabel ? `<span class="ag-focus-agent">${esc(agentLabel)}</span>` : ''}
-        <span class="ag-focus-text">${esc(text)}</span>
-        ${stepChip}
-      </div>`;
-  }
-
-  function renderToolStepsTimeline(steps, { isLive = false, title = '' } = {}) {
-    if (!Array.isArray(steps) || !steps.length) return '';
-    const isEn = curLang() === 'en';
-    const doneCount = steps.filter((s) => !s.running).length;
-    const headTitle =
-      title ||
-      (isLive
-        ? isEn
-          ? `Live Action Steps (${doneCount}/${steps.length})`
-          : `Canlı Çalışma Adımları (${doneCount}/${steps.length})`
-        : isEn
-        ? `Tool Steps (${steps.length})`
-        : `Çalışma Adımları (${steps.length})`);
-    const rowsHtml = steps
-      .map((st) => {
-        const isCmd = String(st.tool || '').toLowerCase() === 'cmd_run';
-        const isoBadge = isCmd
-          ? st.isolation_backend === 'windows_mxc' || st.isolated === true
-            ? `<span class="iso-badge-mxc" title="Windows MXC dosya+ağ yalıtımı">🛡 MXC</span>`
-            : st.isolation_backend === 'full_dev_process_guard'
-            ? `<span class="iso-badge-direct" title="Tam Yetki — ProcessTreeGuard">⚡ Direkt</span>`
-            : ''
-          : '';
-        const durBadge =
-          !st.running && typeof st.duration_ms === 'number'
-            ? `<span class="ag-dur-badge mono">${st.duration_ms >= 1000 ? `${(st.duration_ms / 1000).toFixed(1)}s` : `${st.duration_ms}ms`}</span>`
-            : '';
-        const statusCls = st.running ? 'is-running' : st.ok ? 'is-ok' : 'is-err';
-        const statusIcon = st.running ? '⟳' : st.ok ? '✓' : '✕';
-        const label = st.focus || defaultToolFocus(st.tool);
-        const detailSummary = st.summary && st.summary !== label ? st.summary : '';
-        const argsTxt = st.args_summary && st.args_summary !== '{}' ? st.args_summary : '';
-        return `
-          <details class="ag-tool-row ${statusCls}">
-            <summary class="ag-tool-summary">
-              <span class="ag-tool-status ${statusCls}">${statusIcon}</span>
-              <span class="ag-tool-icon">${toolIconFor(st.tool)}</span>
-              <span class="ag-tool-title">${esc(label)}</span>
-              <span class="ag-tool-badges">
-                ${isoBadge}
-                ${durBadge}
-                <span class="ag-tool-tag mono">${esc(st.tool)}</span>
-                <span class="muted-sm mono">#${st.step}</span>
-              </span>
-            </summary>
-            <div class="ag-tool-detail">
-              ${detailSummary ? `<div class="ag-tool-res">${esc(detailSummary)}</div>` : ''}
-              ${argsTxt ? `<pre class="ag-tool-args">${esc(argsTxt)}</pre>` : ''}
-            </div>
-          </details>`;
-      })
-      .join('');
-    return `
-      <div class="ag-timeline-box">
-        <div class="ag-timeline-head">${esc(headTitle)}</div>
-        <div class="ag-timeline-list">${rowsHtml}</div>
-      </div>`;
-  }
-
-  function formatQaVerdictPill(verdict) {
-    if (!verdict) return '';
-    const isEn = curLang() === 'en';
-    if (verdict === 'approve') return `<span class="pill pill-emerald">${isEn ? 'APPROVED' : 'ONAY'}</span>`;
-    if (verdict === 'reject') return `<span class="pill pill-red">${isEn ? 'REVISE' : 'REVİZYON'}</span>`;
-    if (verdict === 'unknown') return `<span class="pill pill-amber">${isEn ? 'QA UNVERIFIED' : 'QA BELİRSİZ'}</span>`;
-    return `<span class="pill pill-muted">${esc(verdict)}</span>`;
-  }
-
-  function formatNodeModelLabel(n) {
-    const isEn = curLang() === 'en';
-    const planned = String(n.planned_model || n.model || '').trim();
-    const reported = String(n.reported_model || '').trim();
-    const finished = n.state && n.state !== 'ready' && n.state !== 'running';
-    if (reported && planned && reported.toLowerCase() !== planned.toLowerCase()) {
-      return `${reported} (${isEn ? 'planned' : 'plan'}: ${planned})`;
-    }
-    if (reported) return reported;
-    if (finished && n.model_confirmed === false) {
-      return planned
-        ? `${planned} (${isEn ? 'model unreported' : 'model bildirilmedi'})`
-        : isEn ? 'Model unreported' : 'Model bildirilmedi';
-    }
-    return planned || '—';
-  }
-
-  function formatTeamSummaryTag(meta, job) {
-    const isEn = curLang() === 'en';
-    const ts = (meta && meta.team_summary) || (job && job.team_summary) || null;
-    if (!ts) return t('turn.mode_team');
-    const w = Number(ts.worker_count || 0);
-    const wLbl = isEn ? `${w} Specialist${w === 1 ? '' : 's'}` : `${w} Uzman`;
-    let qaLbl = '';
-    if (!ts.qa_ran) qaLbl = isEn ? 'No QA' : 'QA Yok';
-    else if (ts.qa_verdict === 'approve') qaLbl = isEn ? 'QA Approved' : 'QA Onay';
-    else if (ts.qa_verdict === 'reject') qaLbl = isEn ? 'QA Revise' : 'QA Red';
-    else if (ts.qa_verdict === 'unknown') qaLbl = isEn ? 'QA Unverified' : 'QA Belirsiz';
-    else qaLbl = 'QA';
-    const st = String(ts.state || (meta && meta.state) || (job && job.state) || '');
-    const stSuffix =
-      st === 'failed'
-        ? isEn ? ' · Failed' : ' · Hata'
-        : st === 'needs_review'
-        ? isEn ? ' · Review' : ' · İnceleme'
-        : '';
-    return w > 0 ? `${wLbl} · ${qaLbl}${stSuffix}` : `${t('turn.mode_team')}${stSuffix}`;
-  }
-
-  function renderTeamProgressCard(j, liveMap, actMap, tb) {
-    const isEn = curLang() === 'en';
-    const nodes = j.nodes || [];
-    const activeNodes = nodes.filter((n) => n.state !== 'skipped');
-    const doneN = activeNodes.filter((n) => n.state === 'completed').length;
-    const totalN = activeNodes.length || 1;
-    const pct = Math.min(100, Math.round((doneN / totalN) * 100));
-    const runningNode = nodes.find((n) => n.state === 'running');
-    const runningAct = runningNode ? actMap[runningNode.node_id] || null : null;
-
-    const liveFocusHtml =
-      j.is_active && runningNode
-        ? renderLiveFocusBar({
-            focus:
-              runningAct?.focus ||
-              extractThoughtHeadline(runningAct?.thinking || runningNode.thinking) ||
-              (runningNode.task ? runningNode.task.slice(0, 96) : isEn ? 'Working on task…' : 'Görev üzerinde çalışıyor…'),
-            step: runningAct?.currentStep || (runningAct?.steps?.length || 0),
-            maxSteps: runningAct?.maxSteps || 0,
-            isLive: true,
-            agentLabel: `${runningNode.node_id} · ${runningNode.agent_name}`,
-          })
-        : '';
-
-    const nodesHtml = nodes
-      .map((n) => {
-        const act = actMap[n.node_id] || {};
-        const nSteps = (act.steps && act.steps.length ? act.steps : n.tool_steps) || [];
-        const nThinking = n.thinking || act.thinking || '';
-        const cleanLive = stripToolCallProtocol(liveMap[n.node_id] || '');
-        const cleanAnswer = stripToolCallProtocol(n.answer || '');
-        const nText = cleanAnswer || cleanLive || '';
-        const nTok = n.usage?.total_tokens ? `${fmtNum(n.usage.total_tokens)} tok` : '';
-        const qa = formatQaVerdictPill(n.verdict);
-        const nodeModelDisp = formatNodeModelLabel(n);
-        const checkIcon =
-          n.state === 'completed' ? '✓' : n.state === 'running' ? '◉' : n.state === 'failed' ? '✕' : n.state === 'needs_review' ? '!' : n.state === 'skipped' ? '–' : '○';
-        const checkCls =
-          n.state === 'completed' ? 'is-ok' : n.state === 'running' ? 'is-running' : n.state === 'failed' ? 'is-err' : 'is-pending';
-        const taskSnippet = n.task ? (n.task.length > 110 ? `${n.task.slice(0, 109)}…` : n.task) : '';
-        const stepSummaryPill = nSteps.length
-          ? `<span class="ag-step-chip mono">${nSteps.length} ${isEn ? 'tools' : 'araç'}</span>`
-          : '';
-        const thinkBlock = nThinking
-          ? `<details class="thinking-details ag-node-thinking" ${n.state === 'running' ? 'open' : ''}>
-               <summary>💭 ${esc(n.state === 'running' ? (isEn ? 'Live Thinking…' : 'Düşünme Süreci (Canlı)…') : (isEn ? 'Thinking Process' : 'Düşünme Süreci'))}</summary>
-               <pre>${esc(nThinking)}</pre>
-             </details>`
-          : '';
-        const toolsBlock = nSteps.length ? renderToolStepsTimeline(nSteps, { isLive: n.state === 'running' }) : '';
-        const bodyBlock = nText
-          ? `<div class="home-step-body">${formatRichText(nText)}</div>`
-          : n.state === 'running' && !nSteps.length && !nThinking
-          ? `<div class="home-step-body muted-sm">${esc(t('turn.model_replying'))}</div>`
-          : '';
-
-        return `
-          <details class="home-step-item ag-plan-node state-${esc(n.state)}" data-node-id="${esc(n.node_id)}" ${n.state === 'running' ? 'open' : ''}>
-            <summary class="ag-plan-node-head">
-              <div class="ag-plan-node-main">
-                <span class="ag-check-icon ${checkCls}">${checkIcon}</span>
-                <div class="ag-plan-node-info">
-                  <div class="ag-plan-node-title">
-                    <span class="dag-task-id">${esc(n.node_id)}</span>
-                    <strong>${esc(n.agent_name)}</strong>
-                    <span class="mono muted-sm">${esc(nodeModelDisp)}</span>
-                    ${nTok ? `<span class="muted-sm">· ${esc(nTok)}</span>` : ''}
-                  </div>
-                  ${taskSnippet ? `<div class="ag-plan-node-task">${esc(taskSnippet)}</div>` : ''}
-                </div>
-              </div>
-              <span class="ag-plan-node-right">${stepSummaryPill}${qa}<span class="pill ${statePillClass(n.state)}">${esc(stateLabel(n.state))}</span></span>
-            </summary>
-            <div class="ag-plan-node-detail">
-              ${thinkBlock}
-              ${toolsBlock}
-              ${bodyBlock}
-            </div>
-          </details>`;
-      })
-      .join('');
-
-    const qaRejectBanner =
-      !j.is_active && (j.state === 'needs_review' || j.state === 'failed')
-        ? `<div class="output-note-banner" style="margin:8px 16px 0;"><strong>⚠ ${esc(stateLabel(j.state))}:</strong> ${esc(j.detail || '')}</div>`
-        : '';
-
-    return (
-      qaRejectBanner +
-      liveFocusHtml +
-      `
-      <details class="home-steps-drawer ag-plan-drawer" ${j.is_active ? 'open' : ''}>
-        <summary class="home-steps-summary">
-          <span class="home-steps-caret" aria-hidden="true">▸</span>
-          <span>${esc(j.is_active ? t('turn.team_running', { done: doneN, total: activeNodes.length }) : t('turn.team_steps', { done: doneN, total: activeNodes.length, tok: fmtNum(tb.total) }))}</span>
-          <span class="ag-progress-track" aria-hidden="true"><span class="ag-progress-fill" style="width:${pct}%"></span></span>
-          <span class="muted-sm mono">${pct}%</span>
-        </summary>
-        <div class="home-steps-list ag-plan-list">
-          ${nodesHtml}
-        </div>
-      </details>`
-    );
-  }
-
-  function patchLiveStreamCards() {
-    const cid = state.activeChatId;
-    const stream = cid ? state.directChatStreaming[cid] : null;
-    const agentStream = cid ? state.agentStreaming[cid] : null;
-    if (stream) {
-      const card = $('liveDirectStreamCard');
-      if (!card) return false;
-      const bodyEl = card.querySelector('.chat-turn-body');
-      if (bodyEl) bodyEl.innerHTML = formatRichText(stream.text || 'Model yanıt üretiyor…');
-      const thinkEl = card.querySelector('details.thinking-details pre');
-      if (stream.thinking) {
-        if (thinkEl) {
-          thinkEl.textContent = stream.thinking;
-          thinkEl.scrollTop = thinkEl.scrollHeight;
-        } else {
-          const det = document.createElement('details');
-          det.className = 'thinking-details';
-          det.style.margin = '10px 16px 0';
-          det.open = true;
-          det.innerHTML = `<summary>💭 ${esc(t('turn.thinking_live'))}</summary><pre>${esc(stream.thinking)}</pre>`;
-          if (bodyEl) card.insertBefore(det, bodyEl);
-        }
-      }
-      return true;
-    }
-    if (agentStream) {
-      const card = $('liveAgentStreamCard');
-      if (!card) return false;
-      const focusSlot = card.querySelector('.live-agent-focus-slot');
-      if (focusSlot) {
-        focusSlot.innerHTML = renderLiveFocusBar({
-          focus: agentStream.focus || extractThoughtHeadline(agentStream.thinking),
-          step: agentStream.currentStep || agentStream.steps.length,
-          maxSteps: agentStream.maxSteps,
-          isLive: true,
-        });
-      }
-      const cleanBody = stripToolCallProtocol(agentStream.text || '');
-      const bodyEl = card.querySelector('.chat-turn-body');
-      if (bodyEl) {
-        bodyEl.innerHTML = formatRichText(
-          cleanBody || (agentStream.steps.some((s) => s.running) ? (curLang() === 'en' ? 'Running tool…' : 'Araç yürütülüyor…') : t('turn.agent_working'))
-        );
-      }
-      const stepsWrap = card.querySelector('.live-agent-steps-slot');
-      if (stepsWrap) {
-        const openSteps = new Set(
-          Array.from(stepsWrap.querySelectorAll('details.ag-tool-row[open]')).map((el) => el.querySelector('.muted-sm.mono')?.textContent || '')
-        );
-        stepsWrap.innerHTML = renderToolStepsTimeline(agentStream.steps, { isLive: true });
-        if (openSteps.size) {
-          stepsWrap.querySelectorAll('details.ag-tool-row').forEach((el) => {
-            const key = el.querySelector('.muted-sm.mono')?.textContent || '';
-            if (openSteps.has(key)) el.open = true;
-          });
-        }
-      }
-      const thinkEl = card.querySelector('details.thinking-details pre');
-      if (agentStream.thinking) {
-        if (thinkEl) {
-          thinkEl.textContent = agentStream.thinking;
-          thinkEl.scrollTop = thinkEl.scrollHeight;
-        } else {
-          const det = document.createElement('details');
-          det.className = 'thinking-details';
-          det.style.margin = '10px 16px 0';
-          det.open = true;
-          det.innerHTML = `<summary>💭 ${esc(t('turn.thinking_live'))}</summary><pre>${esc(agentStream.thinking)}</pre>`;
-          if (bodyEl) card.insertBefore(det, bodyEl);
-        }
-      }
-      return true;
-    }
-    // Live Team Job in-place patch (preserves open/closed <details> and thinking scroll!)
-    if (state.currentJob && state.currentJob.is_active) {
-      const teamSlot = document.querySelector(`.live-team-progress-slot[data-live-job-id="${state.currentJob.id}"]`);
-      if (teamSlot) {
-        const j = state.currentJob;
-        const liveMap = state.liveStreamByNode[j.id] || {};
-        const actMap = state.liveNodeActivity[j.id] || {};
-        const openNodeIds = new Set(
-          Array.from(teamSlot.querySelectorAll('details.ag-plan-node[open]')).map((el) => el.dataset.nodeId)
-        );
-        const closedNodeIds = new Set(
-          Array.from(teamSlot.querySelectorAll('details.ag-plan-node:not([open])')).map((el) => el.dataset.nodeId)
-        );
-        const tb = tokenBreakdownForJob(j);
-        teamSlot.innerHTML = renderTeamProgressCard(j, liveMap, actMap, tb);
-        teamSlot.querySelectorAll('details.ag-plan-node').forEach((el) => {
-          const nid = el.dataset.nodeId;
-          if (openNodeIds.has(nid)) el.open = true;
-          else if (closedNodeIds.has(nid)) el.open = false;
-        });
-        teamSlot.querySelectorAll('details.ag-node-thinking pre').forEach((pre) => {
-          pre.scrollTop = pre.scrollHeight;
-        });
-        const card = teamSlot.closest('.chat-turn-assistant');
-        const bodyEl = card?.querySelector('.chat-turn-body');
-        if (bodyEl) {
-          const primary = extractPrimaryAnswer(j);
-          if (primary.text) bodyEl.innerHTML = formatRichText(primary.text);
-        }
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function scheduleLiveOutputRender() {
-    if (state.rafPending) return;
-    if (state.view !== 'live' && state.view !== 'planner') return;
-    state.rafPending = true;
-    requestAnimationFrame(() => {
-      state.rafPending = false;
-      if (state.view === 'live') renderTheaterOutput();
-      if (state.view === 'planner') {
-        if (!patchLiveStreamCards()) {
-          renderChatThread();
-        }
-        scrollChatToBottom(false);
-      }
-    });
-  }
+  const stripToolCallProtocol = (r) => liveCardsMod().stripToolCallProtocol(r);
+  const extractThoughtHeadline = (th) => liveCardsMod().extractThoughtHeadline(th);
+  const toolIconFor = (tl) => liveCardsMod().toolIconFor(tl);
+  const defaultToolFocus = (tl) => liveCardsMod().defaultToolFocus(tl);
+  const applyJobStreamEvent = (id, d) => liveCardsMod().applyJobStreamEvent(id, d);
+  const renderLiveFocusBar = (o) => liveCardsMod().renderLiveFocusBar(o);
+  const renderToolStepsTimeline = (s, o) => liveCardsMod().renderToolStepsTimeline(s, o);
+  const formatQaVerdictPill = (v) => liveCardsMod().formatQaVerdictPill(v);
+  const formatNodeModelLabel = (n) => liveCardsMod().formatNodeModelLabel(n);
+  const formatTeamSummaryTag = (m, j) => liveCardsMod().formatTeamSummaryTag(m, j);
+  const renderTeamProgressCard = (j, lm, am, tb) => liveCardsMod().renderTeamProgressCard(j, lm, am, tb);
+  const patchLiveStreamCards = () => liveCardsMod().patchLiveStreamCards();
+  const scheduleLiveOutputRender = () => liveCardsMod().scheduleLiveOutputRender();
 
   // =========================================================================
   // SCREEN 1: PLANNER (AUTO + FULL MANUAL EDITING)
@@ -2469,7 +1431,7 @@
     if (pid && pid !== 'pending') {
       try {
         await api(`/api/plan/${encodeURIComponent(pid)}/cancel`, { method: 'POST', body: {} });
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
     }
     stopPlanningTimer();
     state.activePlanId = null;
@@ -3526,7 +2488,7 @@
 
   function setWorkMode(mode, { persist = true } = {}) {
     state.workMode = mode === 'chat' ? 'chat' : mode === 'agent' ? 'agent' : 'team';
-    try { localStorage.setItem('po_work_mode', state.workMode); } catch {}
+    try { localStorage.setItem('po_work_mode', state.workMode); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
     applyWorkModeUI();
     if (persist && state.activeChatId && state.project) {
       api(`/api/chats/${encodeURIComponent(state.activeChatId)}/update`, {
@@ -3657,7 +2619,7 @@
       if (reqSeq !== state.chatSelectSeq || reqProj !== state.project) return;
       const chat = res.chat;
       state.activeChatId = chat.id;
-      try { localStorage.setItem(`po_active_chat::${reqProj}`, chat.id); } catch {}
+      try { localStorage.setItem(`po_active_chat::${reqProj}`, chat.id); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
       state.activeChat = chat;
       if ($('activeChatTitle')) $('activeChatTitle').textContent = chat.title;
 
@@ -5708,7 +4670,7 @@
       }
       state.userToggledObserver = true;
       const hidden = $('observerPane').classList.toggle('hidden');
-      try { localStorage.setItem('po_observer_open', hidden ? '0' : '1'); } catch {}
+      try { localStorage.setItem('po_observer_open', hidden ? '0' : '1'); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
       $('btnToggleObserver').classList.toggle('active', !hidden);
       syncTopbarMoreStates();
       if (state.officeSubTab === 'team') requestAnimationFrame(() => drawArchFlowWires());
@@ -5755,7 +4717,7 @@
         if (res && typeof res.drag_enabled === 'boolean') state.windowDragEnabled = res.drag_enabled;
         if (res && typeof res.maximized === 'boolean') state.windowMaximized = res.maximized;
         syncWindowControlsUI();
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
     };
     window.addEventListener('pywebviewready', () => {
       state.windowFrameless = true;
@@ -5858,7 +4820,7 @@
         const savedR = Number(localStorage.getItem('po_right_w') || 0);
         if (savedL >= 180 && savedL <= 460) rootStyle.setProperty('--left-w', `${savedL}px`);
         if (savedR >= 240 && savedR <= 620) rootStyle.setProperty('--right-w', `${savedR}px`);
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
 
       const bindResizer = (el, side) => {
         if (!el) return;
@@ -5879,7 +4841,7 @@
             rootStyle.setProperty(side === 'left' ? '--left-w' : '--right-w', `${nextW}px`);
             try {
               localStorage.setItem(side === 'left' ? 'po_left_w' : 'po_right_w', String(nextW));
-            } catch {}
+            } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
             if (state.officeSubTab === 'team' && state.archViewMode === 'graph') {
               requestAnimationFrame(() => drawArchFlowWires());
             }
@@ -6257,13 +5219,13 @@
     document.querySelectorAll('#langToggle [data-lang]').forEach((btn) => {
       btn.onclick = () => {
         if (I18N) I18N.setLang(btn.dataset.lang);
-        try { renderProvidersView(); } catch {}
-        try { renderMcpServers(); } catch {}
-        try { renderAgentRoots(); } catch {}
-        try { renderAgentBackups(); } catch {}
-        try { renderAgentAudit(); } catch {}
-        try { updateAgentCounters(); } catch {}
-        try { renderLiveView(); } catch {}
+        try { renderProvidersView(); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
+        try { renderMcpServers(); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
+        try { renderAgentRoots(); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
+        try { renderAgentBackups(); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
+        try { renderAgentAudit(); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
+        try { updateAgentCounters(); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
+        try { renderLiveView(); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
       };
     });
     if ($('btnOpenHelp')) {
@@ -6351,7 +5313,7 @@
         $('observerPane')?.classList.add('hidden');
         $('btnToggleObserver')?.classList.remove('active');
         state.userToggledObserver = true;
-        try { localStorage.setItem('po_observer_open', '0'); } catch {}
+        try { localStorage.setItem('po_observer_open', '0'); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
         if (typeof syncTopbarMoreStates === 'function') syncTopbarMoreStates();
       };
     }
@@ -6365,7 +5327,7 @@
       try {
         const savedOf = localStorage.getItem('po_observer_files');
         if (savedOf !== null) $('chkObserverFiles').checked = savedOf === '1';
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
       $('chkObserverFiles').onchange = () => persistActiveObserverPrefs();
     }
     try {
@@ -6398,11 +5360,11 @@
       if (savedRev && $('revSelect') && [...$('revSelect').options].some((o) => o.value === savedRev)) {
         $('revSelect').value = savedRev;
       }
-    } catch {}
-    if ($('chkIncludeFiles')) $('chkIncludeFiles').onchange = () => { try { localStorage.setItem('po_include_files', $('chkIncludeFiles').checked ? '1' : '0'); } catch {} syncComposerOptionsSummary(); };
-    if ($('agentStepsSelect')) $('agentStepsSelect').onchange = () => { try { localStorage.setItem('po_agent_steps', $('agentStepsSelect').value); } catch {} };
-    if ($('complexitySelect')) $('complexitySelect').onchange = () => { try { localStorage.setItem('po_complexity', $('complexitySelect').value); } catch {} };
-    if ($('revSelect')) $('revSelect').onchange = () => { try { localStorage.setItem('po_rev_rounds', $('revSelect').value); } catch {} };
+    } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
+    if ($('chkIncludeFiles')) $('chkIncludeFiles').onchange = () => { try { localStorage.setItem('po_include_files', $('chkIncludeFiles').checked ? '1' : '0'); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); } syncComposerOptionsSummary(); };
+    if ($('agentStepsSelect')) $('agentStepsSelect').onchange = () => { try { localStorage.setItem('po_agent_steps', $('agentStepsSelect').value); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); } };
+    if ($('complexitySelect')) $('complexitySelect').onchange = () => { try { localStorage.setItem('po_complexity', $('complexitySelect').value); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); } };
+    if ($('revSelect')) $('revSelect').onchange = () => { try { localStorage.setItem('po_rev_rounds', $('revSelect').value); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); } };
     if ($('chkAllowWeb')) $('chkAllowWeb').onchange = syncComposerOptionsSummary;
     if ($('chkAllowCmd')) $('chkAllowCmd').onchange = syncComposerOptionsSummary;
     if ($('chkRequireApproval')) {
@@ -6412,7 +5374,7 @@
           const nextPol = { ...(state.policy || {}), require_tool_approval: Boolean($('chkRequireApproval').checked) };
           const saved = await api('/api/policy', { method: 'POST', body: nextPol });
           state.policy = saved.policy || nextPol;
-        } catch {}
+        } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
       };
     }
     if ($('chkAllowPaid')) $('chkAllowPaid').onchange = syncComposerOptionsSummary;
@@ -6459,7 +5421,7 @@
     // 2. Beyin per-turn bypass toggle
     if ($('chkUseBrain')) {
       $('chkUseBrain').onchange = () => {
-        try { localStorage.setItem('po_use_brain', $('chkUseBrain').checked ? '1' : '0'); } catch {}
+        try { localStorage.setItem('po_use_brain', $('chkUseBrain').checked ? '1' : '0'); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
         syncUseBrainUI();
       };
       syncUseBrainUI();
@@ -7005,7 +5967,7 @@
     function applyTheme(theme) {
       const th = THEME_ORDER.includes(theme) ? theme : 'dark';
       document.documentElement.setAttribute('data-theme', th);
-      try { localStorage.setItem('po_theme', th); } catch {}
+      try { localStorage.setItem('po_theme', th); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
       if ($('themeCycleIcon')) $('themeCycleIcon').textContent = THEME_ICONS[th] || '🌙';
       if ($('themeCycleLabel')) $('themeCycleLabel').textContent = THEME_NAMES[th] || 'Koyu';
     }
@@ -7029,7 +5991,7 @@
           return toast(isEn ? 'Speech recognition is not supported in this browser.' : 'Bu tarayıcıda sesli dikte desteklenmiyor.', 'warn');
         }
         if (voiceRec) {
-          try { voiceRec.stop(); } catch {}
+          try { voiceRec.stop(); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
           voiceRec = null;
           $('btnVoiceInput').classList.remove('is-recording');
           return;
@@ -7828,7 +6790,7 @@
     try {
       state.remote = await api('/api/remote/status');
       syncRemoteAccessPill();
-    } catch {}
+    } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
     const rem = state.remote || {};
     const isRemoteClient = Boolean(rem.client_is_remote);
     const active = Boolean(rem.enabled);
@@ -8138,7 +7100,7 @@
         try {
           console.error('[PolyOffice unhandledrejection]', ev.reason);
           toast(curLang() === 'en' ? `Unexpected UI error: ${msg.slice(0, 140)}` : `Beklenmeyen arayüz hatası: ${msg.slice(0, 140)}`, 'warn', 5000);
-        } catch {}
+        } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
       }
     });
     if (I18N) I18N.applyDomTranslations();
@@ -8150,7 +7112,7 @@
       if (window.location.search && window.location.search.includes('token=')) {
         try {
           window.history.replaceState({}, '', window.location.pathname);
-        } catch {}
+        } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
       }
     } catch (err) {
       toast(`Başlatma hatası: ${err.message}`, 'err', 8000);

@@ -10,6 +10,8 @@ Gemini, Local Ollama, LM Studio, OpenRouter) to standard stdio MCP servers with:
 """
 from __future__ import annotations
 
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 import hashlib
 import json
 import os
@@ -221,8 +223,7 @@ class MCPStdioSession:
                     pass
             try:
                 self._guard.terminate(proc)
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         self._guard.__exit__(exc_type, exc, tb)
         return False
 

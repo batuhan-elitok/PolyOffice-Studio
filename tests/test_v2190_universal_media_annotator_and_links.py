@@ -361,7 +361,7 @@ console.log('V2190_NODE_OK');
         self.assertTrue(found_msg.get("text"))
 
         # Verify Light & Contrast theme CSS overrides ALL core root background tokens
-        css_txt = (WEB_UI_DIR / "styles.css").read_text(encoding="utf-8")
+        css_txt = "\n".join((WEB_UI_DIR / f).read_text(encoding="utf-8") for f in ("styles.css", "styles_views.css", "styles_enhancements.css"))
         light_idx = css_txt.find('html[data-theme="light"]')
         self.assertGreater(light_idx, 0)
         light_block = css_txt[light_idx : light_idx + 1200]

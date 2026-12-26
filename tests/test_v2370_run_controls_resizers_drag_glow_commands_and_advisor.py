@@ -161,7 +161,7 @@ class TestV2370LiveUxAdvisorCommandsAndControls(unittest.TestCase):
 
     def test_frontend_run_controls_resizers_smooth_glow_and_observer_slash(self) -> None:
         html = (WEB_UI / "index.html").read_text(encoding="utf-8")
-        css = (WEB_UI / "styles.css").read_text(encoding="utf-8")
+        css = "\n".join((WEB_UI / f).read_text(encoding="utf-8") for f in ("styles.css", "styles_views.css", "styles_enhancements.css"))
         app = (WEB_UI / "app.js").read_text(encoding="utf-8")
         arch = (WEB_UI / "arch_canvas.js").read_text(encoding="utf-8")
         obs = (WEB_UI / "live_observer_view.js").read_text(encoding="utf-8")

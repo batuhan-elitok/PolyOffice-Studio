@@ -806,7 +806,7 @@
   try {
     const saved = window.localStorage.getItem('po_lang');
     if (saved === 'en' || saved === 'tr') currentLang = saved;
-  } catch {}
+  } catch (_e) { if (window.poDiag) window.poDiag('i18n', _e); }
 
   const listeners = new Set();
 
@@ -853,12 +853,12 @@
     currentLang = next;
     try {
       window.localStorage.setItem('po_lang', next);
-    } catch {}
+    } catch (_e) { if (window.poDiag) window.poDiag('i18n', _e); }
     applyDomTranslations(document);
     listeners.forEach((fn) => {
       try {
         fn(next);
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('i18n', _e); }
     });
   }
 

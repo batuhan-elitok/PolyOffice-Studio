@@ -11,6 +11,8 @@ Supports `project="__all__"` (Global) or any single project, plus `range` (`24h`
 """
 from __future__ import annotations
 
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 from datetime import datetime, timedelta
 import json
 import time
@@ -104,8 +106,7 @@ def build_analytics(
         for p in backend.workspace.projects():
             if p:
                 all_projects.add(str(p))
-    except Exception:
-        pass
+    except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     # Accounts lookup for pretty labels
     acc_labels: dict[str, str] = {}

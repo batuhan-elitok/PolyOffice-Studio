@@ -1,4 +1,6 @@
 """OpenAI Codex CLI (ChatGPT subscription) adapter with live JSONL streaming."""
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 from contextlib import contextmanager
 import json
 import os
@@ -500,13 +502,11 @@ class CodexAppServerSession:
         if guard is not None:
             try:
                 guard.close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         if self._cwd_cm is not None:
             try:
                 self._cwd_cm.__exit__(None, None, None)
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
             self._cwd_cm = None
         for th in (self._t_out, self._t_err):
             if th is not None and th.is_alive():
@@ -552,8 +552,7 @@ class CodexCliAdapter:
         for s in to_close:
             try:
                 s.close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     def _schedule_reaper_locked(self) -> None:
         if (self._warm_reaper is not None and self._warm_reaper.is_alive()) or not self._warm_entries:
@@ -578,8 +577,7 @@ class CodexCliAdapter:
         for s in drop:
             try:
                 s.close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     @contextmanager
     def persistent_session(self, profile: AccountProfile, *, model: str, effort: str, workdir: str | None = None):
@@ -601,8 +599,7 @@ class CodexCliAdapter:
             self._tls.active_session = prev
             try:
                 sess.close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     @contextmanager
     def warm_session(self, pool_key: str, profile: AccountProfile, *, model: str, effort: str, workdir: str | None = None):
@@ -643,8 +640,7 @@ class CodexCliAdapter:
         for old in evict:
             try:
                 old.close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         prev = getattr(self._tls, "active_session", None)
         self._tls.active_session = (profile.id, model, sess)
         try:
@@ -665,8 +661,7 @@ class CodexCliAdapter:
             if drop_s:
                 try:
                     sess.close()
-                except Exception:
-                    pass
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     def invalidate_cache(self, profile: AccountProfile | None = None) -> None:
         if profile is None:
@@ -806,8 +801,7 @@ class CodexCliAdapter:
                             )
                         )
                     return models
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         return [
             ModelSpec(
                 id=mid,

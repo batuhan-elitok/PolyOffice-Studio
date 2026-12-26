@@ -11,6 +11,8 @@ Security invariants:
 """
 from __future__ import annotations
 
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from html.parser import HTMLParser
@@ -479,8 +481,7 @@ def fetch_web_page(
         code = exc.code
         try:
             exc.close()
-        except Exception:
-            pass
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         raise RuntimeError(f"Web sayfası HTTP {code} hatası döndürdü.") from None
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, ValueError) or "SSRF engeli" in str(exc.reason):
@@ -586,8 +587,7 @@ def download_public_file(
         code = exc.code
         try:
             exc.close()
-        except Exception:
-            pass
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         raise RuntimeError(f"İndirme HTTP {code} hatası döndürdü.") from None
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, ValueError) or "SSRF engeli" in str(exc.reason):

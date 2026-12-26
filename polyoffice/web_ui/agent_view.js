@@ -241,7 +241,7 @@
           try {
             const j = await resp.json();
             if (j?.error) msg = j.error;
-          } catch (_) {}
+          } catch (_) { if (window.poDiag) window.poDiag('agent_view', _); }
           throw new Error(msg);
         }
         const blob = await resp.blob();

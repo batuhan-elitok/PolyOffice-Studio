@@ -12,6 +12,8 @@ Design goals:
 """
 from __future__ import annotations
 
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 import gc
 import json
 import os
@@ -118,8 +120,7 @@ def trim_process_working_set() -> bool:
     """Run Python GC and ask Windows to trim idle working-set pages (keeps tray RAM tiny)."""
     try:
         gc.collect()
-    except Exception:
-        pass
+    except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
     if os.name != "nt":
         return False
     try:
@@ -401,8 +402,7 @@ def _enable_dpi_awareness() -> None:
             # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4
             if fn(ctypes.c_void_p(-4)):
                 return
-    except Exception:
-        pass
+    except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
     try:
         import ctypes
 
@@ -412,14 +412,12 @@ def _enable_dpi_awareness() -> None:
             shcore.SetProcessDpiAwareness.restype = ctypes.c_long
             if shcore.SetProcessDpiAwareness(2) == 0:
                 return
-    except Exception:
-        pass
+    except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
     try:
         import ctypes
 
         ctypes.windll.user32.SetProcessDPIAware()
-    except Exception:
-        pass
+    except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
 
 def _get_win32_tray_api() -> dict:
@@ -623,8 +621,7 @@ def _get_win32_tray_api() -> dict:
         try:
             shcore.GetDpiForMonitor.argtypes = [wintypes.HMONITOR, ctypes.c_int, ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.UINT)]
             shcore.GetDpiForMonitor.restype = ctypes.c_long
-        except Exception:
-            pass
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     # Optional built-in Windows GDI+ for silky-smooth anti-aliased pills, dots & toggle switches
     try:
@@ -728,8 +725,7 @@ class _DarkTrayPopupMenu:
         if self._hdr_hicon:
             try:
                 u32.DestroyIcon(self._hdr_hicon)
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
             self._hdr_hicon = 0
             self._hdr_hicon_sz = 0
         if self._icon_path and self._icon_path.is_file():
@@ -739,8 +735,7 @@ class _DarkTrayPopupMenu:
                     self._hdr_hicon = loaded
                     self._hdr_hicon_sz = desired_sz
                     return loaded
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         return self._hicon
 
     def close(self) -> None:
@@ -749,8 +744,7 @@ class _DarkTrayPopupMenu:
         try:
             api = _get_win32_tray_api()
             api["user32"].DestroyWindow(self._hwnd)
-        except Exception:
-            pass
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         self._hwnd = 0
 
     def cleanup_class(self) -> None:
@@ -761,20 +755,17 @@ class _DarkTrayPopupMenu:
         if self._hdr_hicon:
             try:
                 api["user32"].DestroyIcon(self._hdr_hicon)
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
             self._hdr_hicon = 0
         if self._registered:
             try:
                 api["user32"].UnregisterClassW(self._class_name, self._hinstance)
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
             self._registered = False
         if self._bg_brush:
             try:
                 api["gdi32"].DeleteObject(self._bg_brush)
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
             self._bg_brush = 0
 
     def _hit_test(self, mx: int, my: int) -> int:
@@ -857,8 +848,7 @@ class _DarkTrayPopupMenu:
                             gp.GdipClosePathFigure(path)
                             gp.GdipFillPath(gp_gfx, br, path)
                             return
-                    except Exception:
-                        pass
+                    except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
                     finally:
                         if path.value:
                             gp.GdipDeletePath(path)
@@ -877,8 +867,7 @@ class _DarkTrayPopupMenu:
                         if gp.GdipCreateSolidFill(argb_col, ctypes.byref(br)) == 0:
                             gp.GdipFillEllipse(gp_gfx, br, float(cx), float(cy), float(diam), float(diam))
                             return
-                    except Exception:
-                        pass
+                    except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
                     finally:
                         if br.value:
                             gp.GdipDeleteBrush(br)
@@ -1087,8 +1076,7 @@ class _DarkTrayPopupMenu:
                     if self._hwnd == hwnd_val:
                         self._hwnd = 0
                     return 0
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
             return user32.DefWindowProcW(hwnd_val, msg, wparam, lparam)
 
         self._wndproc_ref = WNDPROC(_popup_wndproc)
@@ -1187,8 +1175,7 @@ class _DarkTrayPopupMenu:
         if self._owner_hwnd:
             try:
                 user32.SetForegroundWindow(self._owner_hwnd)
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
         hwnd = int(
             user32.CreateWindowExW(
@@ -1221,8 +1208,7 @@ class _DarkTrayPopupMenu:
                 dwmapi.DwmSetWindowAttribute(hwnd, _DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(v_round), ctypes.sizeof(v_round))
                 v_border = ctypes.c_int(_rgb(38, 54, 82))
                 dwmapi.DwmSetWindowAttribute(hwnd, _DWMWA_BORDER_COLOR, ctypes.byref(v_border), ctypes.sizeof(v_border))
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
         user32.SetWindowPos(hwnd, ctypes.c_void_p(-1), x, py, self._width, self._height, 0x0040)  # HWND_TOPMOST | SWP_SHOWWINDOW
         user32.ShowWindow(hwnd, _SW_SHOW)
@@ -1310,8 +1296,7 @@ class WindowsSystemTray:
                 u32 = ctypes.windll.user32
                 u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
                 u32.PostMessageW(self._hwnd, _WM_CLOSE, 0, 0)
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         if self._thread is not None and self._thread.is_alive() and threading.current_thread() is not self._thread:
             self._thread.join(timeout=2.5)
         self._active = False
@@ -1459,8 +1444,7 @@ class WindowsSystemTray:
                     popup_menu.close()
                     user32.PostQuitMessage(0)
                     return 0
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
             return user32.DefWindowProcW(hwnd_val, msg, wparam, lparam)
 
         self._wndproc_ref = WNDPROC(_wnd_proc)
@@ -1492,8 +1476,7 @@ class WindowsSystemTray:
                 user32.DispatchMessageW(ctypes.byref(msg))
             try:
                 shell32.Shell_NotifyIconW(_NIM_DELETE, ctypes.byref(nid))
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         else:
             user32.DestroyWindow(hwnd)
 
@@ -1501,12 +1484,10 @@ class WindowsSystemTray:
         if own_icon and hicon:
             try:
                 user32.DestroyIcon(hicon)
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         try:
             user32.UnregisterClassW(class_name, hinstance)
-        except Exception:
-            pass
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         self._hwnd = 0
         self._active = False
 
@@ -1563,15 +1544,13 @@ class DesktopTrayHost:
                         else:
                             u32.ShowWindow(self._win_ctrl.hwnd, 5)  # SW_SHOW
                         u32.SetForegroundWindow(self._win_ctrl.hwnd)
-                    except Exception:
-                        pass
+                    except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
                 return {"ok": True, "action": "focused"}
 
             if self._win_ctrl is not None:
                 try:
                     self._win_ctrl.stop()
-                except Exception:
-                    pass
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
                 self._win_ctrl = None
 
             if self._launch_fn is None:
@@ -1605,8 +1584,7 @@ class DesktopTrayHost:
                     import ctypes
 
                     ctypes.windll.user32.PostMessageW(wc.hwnd, _WM_CLOSE, 0, 0)
-                except Exception:
-                    pass
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         if self._tray is not None:
             self._tray.stop()
         return {"ok": True, "quitting": True}
@@ -1628,8 +1606,7 @@ class DesktopTrayHost:
                 res = fn()
                 if isinstance(res, dict):
                     return res
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         # Fallback introspection of cancel maps on StudioBackend
         bk = self.server.backend
         try:
@@ -1656,10 +1633,8 @@ class DesktopTrayHost:
                     if active_cnt == 0:
                         try:
                             fn()
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
+                        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         if active_cnt == 0:
             trim_process_working_set()
             self._trimmed_idle = True
@@ -1726,8 +1701,7 @@ class DesktopTrayHost:
             if self._win_ctrl is not None:
                 try:
                     self._win_ctrl.stop()
-                except Exception:
-                    pass
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
             if self._tray is not None:
                 self._tray.stop()
             self.server.backend.desktop_host = None

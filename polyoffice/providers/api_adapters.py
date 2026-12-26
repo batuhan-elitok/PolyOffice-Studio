@@ -4,6 +4,8 @@ Priority-2 routes behind official subscription CLIs and local Ollama. Uses only
 the Python standard library (TLS verified, no redirects, no ambient proxies,
 bounded stream reads, live SSE deltas, and strict BudgetGuard / DLP enforcement).
 """
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 from contextlib import contextmanager
 import http.client
 import json
@@ -96,8 +98,7 @@ class _AbortTracker:
     def _kill_conn(cls, conn) -> None:
         try:
             cls._kill_sock(getattr(conn, "sock", None))
-        except Exception:
-            pass
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     @classmethod
     def _kill_stream(cls, stream) -> None:
@@ -122,8 +123,7 @@ class _AbortTracker:
         if not found_sock:
             try:
                 stream.close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     def abort(self, reason: str) -> None:
         with self._lock:
@@ -224,8 +224,7 @@ def _cancellable_open(custom_opener, req: Request, *, timeout: float, deadline: 
         if stream is not None:
             try:
                 stream.close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         watch.join(timeout=0.5)
 
 

@@ -18,6 +18,8 @@ Security invariants:
 """
 from __future__ import annotations
 
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 import base64
 import hashlib
 import io
@@ -294,8 +296,7 @@ def _extract_pdf_text(raw: bytes) -> tuple[str, dict]:
                 chunks.append(f"--- Sayfa {idx} ---\n{t}")
         if chunks:
             return _scrub_extracted_text("\n\n".join(chunks)), {"pages": pages_est, "extractor": "pypdf"}
-    except Exception:
-        pass
+    except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     # Built-in stdlib PDF stream + FlateDecode text extractor (handles standard uncompressed & zlib streams)
     extracted: list[str] = []

@@ -260,8 +260,9 @@ class TestAntigravityLiveTrackerV2110(unittest.TestCase):
                 backend.close()
 
     def test_frontend_app_js_sanitizes_tool_protocol_and_wires_antigravity_tracker(self) -> None:
-        js = (REPO_ROOT / "polyoffice" / "web_ui" / "app.js").read_text(encoding="utf-8")
-        css = (REPO_ROOT / "polyoffice" / "web_ui" / "styles.css").read_text(encoding="utf-8")
+        ui = REPO_ROOT / "polyoffice" / "web_ui"
+        js = "\n".join((ui / f).read_text(encoding="utf-8") for f in ("app.js", "model_picker.js", "live_stream_cards.js"))
+        css = "\n".join((ui / f).read_text(encoding="utf-8") for f in ("styles.css", "styles_views.css", "styles_enhancements.css"))
         self.assertIn("function stripToolCallProtocol(", js)
         self.assertIn("function applyJobStreamEvent(", js)
         self.assertIn("function renderTeamProgressCard(", js)
@@ -288,7 +289,7 @@ if (fn(sample3) !== 'Parça') process.exit(5);
 console.log('JS_SANITIZER_OK');
 """
         proc = subprocess.run(
-            ["node", "-e", node_script, str(REPO_ROOT / "polyoffice" / "web_ui" / "app.js")],
+            ["node", "-e", node_script, str(REPO_ROOT / "polyoffice" / "web_ui" / "live_stream_cards.js")],
             capture_output=True,
             text=True,
             timeout=10,

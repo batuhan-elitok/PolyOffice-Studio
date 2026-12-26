@@ -200,7 +200,7 @@ class TestV2380GhostPromptAndRealtimeLimits(unittest.TestCase):
     def test_frontend_limits_popover_ghost_ui_and_trust_root(self) -> None:
         self.assertIn("next_prompt_predictor.py", selfdev.TRUST_ROOT)
         html = (WEB_UI / "index.html").read_text(encoding="utf-8")
-        css = (WEB_UI / "styles.css").read_text(encoding="utf-8")
+        css = "\n".join((WEB_UI / f).read_text(encoding="utf-8") for f in ("styles.css", "styles_views.css", "styles_enhancements.css"))
         app = (WEB_UI / "app.js").read_text(encoding="utf-8")
         mod = (WEB_UI / "limits_and_ghost.js").read_text(encoding="utf-8")
 

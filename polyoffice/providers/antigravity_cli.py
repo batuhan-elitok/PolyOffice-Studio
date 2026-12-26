@@ -5,6 +5,8 @@ Claude 5.5 Opus / Sonnet models exposed by the user's official local `agy.exe`.
 Uses documented official `agy models`, `agy usage`, and `agy --print --output-format stream-json`
 inside Windows Job Object (`ProcessTreeGuard`).
 """
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 from contextlib import contextmanager
 import json
 import os
@@ -583,13 +585,11 @@ class AntigravityStreamSession:
         if guard is not None:
             try:
                 guard.close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         if self._cwd_cm is not None:
             try:
                 self._cwd_cm.__exit__(None, None, None)
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
             self._cwd_cm = None
         for th in (self._t_out, self._t_err):
             if th is not None and th.is_alive():
@@ -640,8 +640,7 @@ class WarmAntigravitySessionPool:
         for s in to_close:
             try:
                 s.close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     def acquire(
         self,
@@ -699,8 +698,7 @@ class WarmAntigravitySessionPool:
         for old in evict:
             try:
                 old.close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
         return sess, reused
 
     def release(self, pool_key: str, sess: AntigravityStreamSession) -> None:
@@ -718,8 +716,7 @@ class WarmAntigravitySessionPool:
         if drop:
             try:
                 sess.close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     def close_key(self, pool_key: str) -> None:
         ent = None
@@ -728,8 +725,7 @@ class WarmAntigravitySessionPool:
         if ent is not None:
             try:
                 ent["session"].close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     def close_all(self, *, only_idle: bool = False) -> None:
         with self._lock:
@@ -750,8 +746,7 @@ class WarmAntigravitySessionPool:
         for s in sessions:
             try:
                 s.close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
 
 class AntigravityCliAdapter:
@@ -845,8 +840,7 @@ class AntigravityCliAdapter:
             self._tls.active_session = prev
             try:
                 sess.close()
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     def _cache_key(self, cmd: list[str], profile: AccountProfile) -> tuple[tuple[str, ...], str]:
         pdir = str(getattr(profile, "profile_dir", "") or "").strip()

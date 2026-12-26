@@ -146,7 +146,7 @@
         } else if (typeof onSelectResult === 'function') {
           onSelectResult(it);
         }
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('palette', _e); }
     }
 
     async function refresh(rawQ) {
@@ -171,7 +171,7 @@
         items = [...localCmds, ...remoteItems];
         activeIdx = 0;
         render();
-      } catch {}
+      } catch (_e) { if (window.poDiag) window.poDiag('palette', _e); }
     }
 
     function openPalette(prefill) {
@@ -196,7 +196,7 @@
       }
       if (bd) bd.classList.add('hidden');
       if (lastFocus && document.contains(lastFocus)) {
-        try { lastFocus.focus(); } catch {}
+        try { lastFocus.focus(); } catch (_e) { if (window.poDiag) window.poDiag('palette', _e); }
       }
       lastFocus = null;
     }

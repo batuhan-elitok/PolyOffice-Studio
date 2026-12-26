@@ -1,4 +1,6 @@
 """Unified ProviderRegistry binding Vault v2, BudgetGuard, and all adapters."""
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
 from dataclasses import replace as dc_replace
 from ..budget_guard import (
     AccountProfile,
@@ -111,8 +113,7 @@ class ProviderRegistry:
                 if hasattr(adapter, "invalidate_cache"):
                     try:
                         adapter.invalidate_cache(None)
-                    except Exception:
-                        pass
+                    except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
             return
         try:
             profile, _ = self.resolve_account(account_id)
@@ -122,8 +123,7 @@ class ProviderRegistry:
         if adapter is not None and hasattr(adapter, "invalidate_cache"):
             try:
                 adapter.invalidate_cache(profile)
-            except Exception:
-                pass
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
 
     @staticmethod
     def _infer_model_family(model: str, fallback_family: str) -> str:
