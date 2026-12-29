@@ -34,6 +34,7 @@ Most people jump between separate browser tabs for ChatGPT, Gemini, Claude, and 
 - **Learns automatically as you chat (zero extra tokens):** As you make decisions, state preferences, or define project rules, PolyOffice quietly captures them into a linked knowledge web on your machine.
 - **Smart, low-token recall:** When you ask something later, PolyOffice follows the relevant branches of your Second Brain and sends only the compact facts the AI needs — giving you personalized answers faster and with far fewer tokens.
 - **You are always in control:** Browse, search, edit, or delete any note anytime (saved as standard Markdown files compatible with **Obsidian**). Want a fresh, unbiased answer? Simply toggle Second Brain off or say *"don't use second brain"* in your message.
+- **Also available standalone (MCP):** Want to use this exact live memory vault directly inside **Codex**, **Antigravity**, **Claude Code**, or **Cursor** without opening the full desktop studio? Check out the companion [**PolyOffice Second Brain (Standalone MCP)**](https://github.com/batuhan-elitok/PolyOffice-Second-Brain) repository — both tools sync against the same live vault concurrently.
 
 #### 3. Three Work Modes for Every Kind of Task
 - **💬 Direct Chat:** Fast, low-token conversation with any single model. Ideal for everyday questions, brainstorming, and quick coding help.
@@ -133,6 +134,7 @@ Günümüzde çoğu kişi ChatGPT, Gemini, Claude ve yerel yapay zeka modelleri 
 - **Sen konuştukça kendiliğinden öğrenir (ek token harcamaz):** Kararlarını, kodlama alışkanlıklarını, sevdiğin araçları ve proje kurallarını sohbet sırasında otomatik olarak yerel bir bilgi ağına (`[[bağlantılı]]` notlar halinde) kaydeder.
 - **Az token, tam isabetli yanıtlar:** Daha sonra yeni bir şey sorduğunda tüm geçmişi göndermek yerine bu sinir ağındaki ilgili dalları takip edip yalnızca gerekli özet bilgileri modele aktarır — hem çok daha az token harcar hem de seni tanıyan yanıtlar verir.
 - **Kontrol tamamen sende:** İstediğin notu düzenleyebilir veya silebilirsin (notlar **Obsidian** uyumlu standart Markdown dosyaları olarak tutulur). Tamamen bağımsız ve sıfırdan bir yanıt istediğinde arayüzden kapatabilir veya mesajına *"2. beyini kullanma"* yazabilirsin.
+- **Bağımsız MCP sürümü de mevcut:** Masaüstü stüdyoyu açmadan doğrudan **Codex**, **Antigravity**, **Claude Code** veya **Cursor** içinde aynı canlı hafıza kasasını kullanmak istersen [**PolyOffice Second Brain (Bağımsız MCP)**](https://github.com/batuhan-elitok/PolyOffice-Second-Brain) reposuna göz atabilirsin — iki araç aynı kasayla eşzamanlı çalışır.
 
 #### 3. Her İşe Uygun 3 Net Çalışma Modu
 - **💬 Doğrudan Sohbet:** Tek modelle hızlı, sade ve en düşük token tüketimli sohbet. Günlük sorular, fikir geliştirme ve hızlı destek için birebir.
