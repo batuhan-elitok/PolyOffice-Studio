@@ -4,7 +4,8 @@ from __future__ import annotations
 import re
 import sqlite3
 
-CATALOG = "ortak-komut-kutuphanesi-v2"
+CATALOG = "ortak-komut-kutuphanesi-v3"
+CATALOG_FALLBACKS = ("ortak-komut-kutuphanesi-v3", "ortak-komut-kutuphanesi-v2")
 # name: (summary, default, minimum, maximum, trusted local instructions)
 COMMANDS = {
     'konsey': (
@@ -65,14 +66,14 @@ COMMANDS = {
         'Örnek → `/temizle Kullanılmayan paketleri incele`'
     ),
     'git': (
-        'Etkin projeyi private GitHub reposuyla eşitle', 0, 0, 0,
-        "1. Kullanıcının doğrudan ve tek başına verdiği /git, etkin projeyi GitHub'a commit ve push ile eşitleme isteğidir. /kisa ve /otonom eşlik edebilir. /git durum veya /git --dry-run yalnız inceleme ve plan üretir. Açıklama, örnek, taslak, başka bir mod veya belirsiz argüman gönderim izni değildir.\n"
-        "2. Etkin dizini, gerçek repo kökünü, dalı, upstream'i, fetch ve push hedeflerini doğrula. Üst dizindeki başka bir repoyu kullanma. GitHub'da oturum açan aktif hesabın ve hedefdeki doğru private projenin eşleştiğini kontrol et. Açık hafızada github-repo-ve-iki-dilli-readme-standardi tercihine bak. URL içindeki kimlik bilgilerini gösterme.\n"
-        '3. Mevcut doğrulanmış GitHub reposunda aynı remote ve çalışma dalını güncelle. Upstream yoksa doğrulanmış tek GitHub hedefini kullan. Uzak durumu fetch ile kontrol et. Gerideyse yalnız temiz ağaçta güvenli fast-forward yap. Ayrışmış geçmiş, çatışma, detached HEAD, birden çok belirsiz hedef, public veya farklı sahip varsa dur ve sebebi belirt. Force push, reset, görünürlük değişimi veya remote üzerine yazma yapma.\n'
-        "4. Remote yoksa hesapta proje adını ve varsa geçmiş bağını kontrol et. Eşleşme kanıtlıysa mevcut private repoya bağlan. Sadece ad benzerliği yeterli değildir. Yetki veya bağlantı hatasını repo yokluğu sayma. GitHub'da proje bulunmadığı doğrulanırsa proje adından geçerli bir ad türet, gerekiyorsa yerelde main ile Git başlat. Hazırlık tamamlanınca gh repo create <ad> --private ile oluştur, gizliliği doğrula ve boş remote konumuna bağla. Yerel geçmişi koru.\n"
+        'Etkin projeyi private GitHub reposuyla feature branch + PR akışıyla eşitle', 0, 0, 0,
+        "1. Kullanıcının doğrudan ve tek başına verdiği /git, etkin projeyi private GitHub reposuyla eşitleme isteğidir (/kisa ve /otonom eşlik edebilir). /git durum veya /git --dry-run yalnız salt okunur inceleme ve plan üretir. Açıklama, örnek, taslak, başka bir mod veya belirsiz argüman gönderim izni değildir.\n"
+        "2. Etkin dizini, gerçek repo kökünü, varsayılan ana dalı (main/master), aktif dalı ve remote hedeflerini doğrula. Üst dizindeki başka bir repoyu kullanma. GitHub'da oturum açan aktif hesabın ve hedefteki doğru private projenin eşleştiğini kontrol et. Güncel tercihler için 2. Beyin'deki github-repo-ve-iki-dilli-readme-standardi-2 notuna bak. URL içindeki kimlik bilgilerini gösterme.\n"
+        "3. Mevcut doğrulanmış repoda uzak durumu git fetch ile kontrol et. Ayrışmış geçmiş, çatışma, detached HEAD, public veya farklı sahip varsa dur ve sebebi belirt. Force push, reset, görünürlük değişimi veya remote üzerine yazma yapma. Varsayılan olarak ana dala doğrudan push etmek yerine temiz bir feature dalı aç (feat/..., fix/..., chore/...); zaten uygun bir feature dalındaysan ondan devam edebilirsin. Yeni boş repoda ilk kurulum push'unda veya kullanıcı açıkça doğrudan push istediğinde esnek davran.\n"
+        "4. Remote yoksa hesapta proje adını ve varsa geçmiş bağını kontrol et. Eşleşme kanıtlıysa mevcut private repoya bağlan (yetki/bağlantı hatasını repo yokluğu sayma). GitHub'da proje bulunmadığı doğrulanırsa proje adından geçerli bir ad türet, gerekiyorsa yerelde main ile Git başlat. Hazırlık tamamlanınca gh repo create <ad> --private ile oluştur, gizliliği doğrula ve boş remote konumuna bağla. Yerel geçmişi koru.\n"
         '5. README.md başına [🇬🇧 English](#english) · [🇹🇷 Türkçe](#turkce) koy. Önce <a id="english"></a> altında İngilizce, sonra <a id="turkce"></a> altında Türkçe yaz. Her bölümde amaç, mimari, özellikler, önkoşullar, klonlama, temiz kurulum, çalıştırma, örnek ve test olsun. Var olan doğru içeriği koru. Komutları projeden doğrula.\n'
-        "6. Değişiklikleri, indeksi ve gönderilecek commit geçmişini incele. Secret, .env, anahtar, özel veri, bağımlılık ve üretilmiş çıktıları hariç tut. Riskli geçmişte dur. İlgisiz staged dosyaları bozma veya gönderme. Uygun testleri ve diff kontrolünü çalıştır. Başarısız doğrulamada push yapma. Yalnız incelenmiş proje dosyalarını tek tek stage et, staged diff'i doğrula, anlamlı commit oluştur. Değişiklik yoksa boş commit atma, gönderilmemiş commit varsa onları da kontrol et.\n"
-        '7. Sadece ilgili dalı normal push ile gönder. İlk gönderimde upstream kur. Uzak dalın SHA değerini yerel HEAD ile ve private durumunu GitHub ile karşılaştır. Sonuçta repo bağlantısı, dal, kısa SHA, README ve test durumu, atlanan dosyalar ve varsa engel yer alsın. Uzak teyit olmadan başarı bildirme. Yetkiyi yükseltme.\n'
+        "6. Değişiklikleri, indeksi ve diff'i incele. Secret, .env, anahtar, özel veri, bağımlılık ve geçici derleme artıklarını hariç tut. Riskli geçmişte dur. İlgisiz staged dosyaları bozma. İlgili test/derleme/simülasyon kontrollerini çalıştır; başarısız doğrulamada push yapma. Dosyaları kontrollü stage et ve Conventional Commits tarzında anlamlı commit oluştur (boş commit atma).\n"
+        "7. Feature dalını git push -u origin <branch> ile gönder, gh pr create --base <ana-dal> --head <branch> ile özet ve doğrulama sonuçlarını içeren PR aç. Repo üzerinde CI varsa gh pr checks --watch ile yeşil (PASS) geçmesini bekle; hata çıkarsa aynı dalda düzeltip tekrar doğrula. Onay/CI sonrası gh pr merge --merge --delete-branch ile ana dala birleştir ve yerel ana dalı git checkout <ana-dal> && git pull origin <ana-dal> ile eşitle. Sonuçta repo ve PR bağlantısı, dal, kısa SHA, CI/test ve README durumu, atlanan dosyalar ve varsa engel yer alsın. Uzak teyit olmadan başarı bildirme. Yetkiyi yükseltme.\n"
         '\n'
         'Örnek → `/git`'
     ),
@@ -174,7 +175,7 @@ def list_shared_commands(brain=None) -> list[dict]:
         for note in notes:
             tags = {str(t or "").lower() for t in (note.get("tags") or [])}
             slug = str(note.get("slug") or "").lower()
-            if not (slug == CATALOG or "komut" in tags or "slash-command" in tags or "commands" in tags):
+            if not (slug in CATALOG_FALLBACKS or "komut" in tags or "slash-command" in tags or "commands" in tags):
                 continue
             body = str(note.get("active_content") or note.get("content") or "")
             if not body and note.get("id"):
@@ -263,15 +264,17 @@ def validate_shortcuts(text: str, *, agent=False) -> bool:
 def _defaults(brain):
     defaults = {name: item[1] for name, item in COMMANDS.items() if item[1]}
     if brain is not None:
-        try:
-            note = brain.get_note(CATALOG, model_visible_only=True)
-            if note.get("scope") == "global":
-                for raw_name, digits in _ROW.findall(note.get("content") or ""):
-                    name = _fold_cmd_name(raw_name)
-                    if name in defaults and COMMANDS[name][2] <= int(digits) <= COMMANDS[name][3]:
-                        defaults[name] = int(digits)
-        except (LookupError, OSError, ValueError, sqlite3.Error):
-            pass
+        for slug in CATALOG_FALLBACKS:
+            try:
+                note = brain.get_note(slug, model_visible_only=True)
+                if note.get("scope") == "global":
+                    for raw_name, digits in _ROW.findall(note.get("content") or ""):
+                        name = _fold_cmd_name(raw_name)
+                        if name in defaults and COMMANDS[name][2] <= int(digits) <= COMMANDS[name][3]:
+                            defaults[name] = int(digits)
+                    break
+            except (LookupError, OSError, ValueError, sqlite3.Error):
+                continue
     return defaults
 
 

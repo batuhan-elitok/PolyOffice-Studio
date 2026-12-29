@@ -126,6 +126,8 @@ class SharedCommandsTest(unittest.TestCase):
             self.assertNotIn("gh repo create", command_context(text))
         self.assertIn("salt okunur", command_context("/git durum"))
         self.assertIn("gh repo create", command_context("/git"))
+        self.assertIn("gh pr create", command_context("/git"))
+        self.assertIn("feature dalı", command_context("/git"))
         self.assertIn("salt okunur", command_context("/tara /bug test"))
         self.assertIn("Yalnız yardım", command_context("/komut /git"))
 
