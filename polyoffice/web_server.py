@@ -901,7 +901,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
             capture_output=True,
             text=True,
             env=env,
-            timeout=15,
+            timeout=45,
             **silent_windows_popen_kwargs(),
         )
         if proc.returncode != 0:
