@@ -80,7 +80,7 @@ Most people jump between separate browser tabs for ChatGPT, Gemini, Claude, and 
    ```
 
 2. **Launch PolyOffice Studio**
-   - **Console-Free Desktop Launch (recommended):** Double-click **`BASLAT.vbs`**, or run **`MASAUSTU_KISAYOL_OLUSTUR.bat`** once (or click **`📱 Phone → Create Desktop Icon`** inside the app) to add a **`PolyOffice Studio`** Desktop shortcut that launches directly via `wscript.exe //nologo BASLAT.vbs` (`pythonw`) with **zero CMD window**.
+   - **Console-Free Desktop Launch (recommended):** Double-click **`BASLAT.vbs`**, or run **`MASAUSTU_KISAYOL_OLUSTUR.bat`** once (or click **`📱 Phone → Create Desktop Icon`** inside the app) to add a **`PolyOffice Studio`** Desktop shortcut that launches directly via `pythonw.exe -B -m polyoffice.web_server` (WSH-free, falling back to `BASLAT.vbs` if needed) with **zero CMD window**.
    - **Console Debug Mode:** Run **`BASLAT.bat --console`** whenever you explicitly want live terminal logs (or **`BASLAT_TELEFON.bat`** for console + Wi-Fi Phone Access).
    - **Safe Sandbox / Test Mode** *(separate test profile, external AI calls disabled)*: Double-click **`BASLAT_TEST.bat`**.
 
@@ -171,7 +171,7 @@ Günümüzde çoğu kişi ChatGPT, Gemini, Claude ve yerel yapay zeka modelleri 
    cd PolyOffice-Studio
    ```
 2. **Uygulamayı başlat:**
-   - **Konsolsuz Masaüstü Başlatma (önerilen):** Doğrudan **`BASLAT.vbs`** dosyasına çift tıkla veya bir kez **`MASAUSTU_KISAYOL_OLUSTUR.bat`** çalıştır (ya da uygulama içinden **`📱 Telefon → Masaüstü Kısayolu Oluştur`**) — `wscript.exe //nologo BASLAT.vbs` (`pythonw`) üzerinden hiç siyah CMD penceresi açmadan başlar.
+   - **Konsolsuz Masaüstü Başlatma (önerilen):** Doğrudan **`BASLAT.vbs`** dosyasına çift tıkla veya bir kez **`MASAUSTU_KISAYOL_OLUSTUR.bat`** çalıştır (ya da uygulama içinden **`📱 Telefon → Masaüstü Kısayolu Oluştur`**) — doğrudan `pythonw.exe -B -m polyoffice.web_server` üzerinden (WSH gerektirmeden, gerekirse `BASLAT.vbs` yedeğiyle) hiç siyah CMD penceresi açmadan başlar.
    - **Konsollu Hata Ayıklama Modu:** Canlı terminal çıktısı görmek istediğinde **`BASLAT.bat --console`** (veya konsol + Wi-Fi telefon erişimi için **`BASLAT_TELEFON.bat`**) çalıştır.
    - **İzole test / deneme modu:** **`BASLAT_TEST.bat`**.
 3. **Telefondan Takip Et & Yanıt Ver (İsteğe Bağlı, Aynı Wi-Fi):**

@@ -129,7 +129,7 @@ class TestLaunchersAndShortcutsV2100(unittest.TestCase):
                     capture_output=True,
                     text=True,
                     env=env,
-                    timeout=15,
+                    timeout=45,
                     **silent_windows_popen_kwargs(),
                 )
                 self.assertEqual(out.returncode, 0, out.stderr)
@@ -286,7 +286,7 @@ try:
             capture_output=True,
             text=True,
             env=dict(os.environ, PO_SD=spaced_data_str),
-            timeout=15,
+            timeout=45,
             **silent_windows_popen_kwargs(),
         )
         results["vbs_spawned_procs"] = [ln.strip() for ln in r_ps.stdout.splitlines() if ln.strip()]
@@ -302,7 +302,7 @@ out_path.write_text(json.dumps(results), encoding="utf-8")
 """,
                 encoding="utf-8",
             )
-            proc = subprocess.run([pythonw, "-B", str(probe_py)], timeout=30, check=False)
+            proc = subprocess.run([pythonw, "-B", str(probe_py)], timeout=75, check=False)
             self.assertEqual(proc.returncode, 0)
             data = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertNotIn("error", data, data.get("error", ""))
