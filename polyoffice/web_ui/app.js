@@ -5574,7 +5574,7 @@
       { cmd: '/tara', icon: '◈', desc_tr: 'Proje yapısını salt okunur incele', desc_en: 'Map the project without editing it' },
       { cmd: '/bug', icon: '◈', desc_tr: 'Hatanın nedenini bul, düzelt ve doğrula', desc_en: 'Diagnose, fix and verify a bug' },
       { cmd: '/temizle', icon: '◈', desc_tr: 'Gereksiz kod ve bağımlılıkları raporla', desc_en: 'Audit unused code and dependencies' },
-      { cmd: '/git', icon: '◈', desc_tr: 'Private GitHub reposuyla eşitle · /git durum ile önizle', desc_en: 'Sync to private GitHub · preview with /git durum' },
+      { cmd: '/git', icon: '◈', desc_tr: 'Private GitHub reposuyla branch + PR ile eşitle · /git durum', desc_en: 'Sync to private GitHub via branch + PR · preview with /git durum' },
       { cmd: '/otonom', icon: '◈', desc_tr: 'Görevi mevcut yetkilerle tamamla ve test et', desc_en: 'Complete and verify the authorized task' },
       { cmd: '/kisa', icon: '◈', desc_tr: 'Cevabı kısa ve doğrudan maddelerle ver', desc_en: 'Keep the answer short and direct' },
       { cmd: '/benolsam', icon: '◈', desc_tr: 'Hedeflerime göre gerekçeli bir seçim öner', desc_en: 'Recommend a choice based on my goals' },

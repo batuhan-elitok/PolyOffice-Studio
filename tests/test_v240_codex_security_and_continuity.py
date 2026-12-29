@@ -577,6 +577,11 @@ class TestV240CodexSecurityAndContinuity(unittest.TestCase):
                 self.assertFalse(captured_kwargs.get("allow_cmd"))
                 self.assertFalse(captured_kwargs.get("use_brain"))
 
+                # Wait for first resume worker thread to finish cleaning up chat_cancels before starting second resume
+                wait_idle = time.monotonic() + 3.0
+                while cid in backend.chat_cancels and time.monotonic() < wait_idle:
+                    time.sleep(0.02)
+
                 # Now remove RootA and resume another checkpoint scoped to [ra] -> intersection is []
                 backend.pc_fs.remove_root(ra["id"])
                 backend.memory.add_message(
