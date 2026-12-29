@@ -1,0 +1,21 @@
+{
+  "name": "PolyOffice Studio",
+  "short_name": "PolyOffice",
+  "description": "Çoklu AI Ofis — Gemini, Claude, GPT ve Yerel Modeller",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone"],
+  "theme_color": "#06080d",
+  "background_color": "#06080d",
+  "icons": [
+    {
+      "src": "/assets/icon-256.png",
+      "sizes": "256x256",
+      "type": "image/png"
+    },
+    {
+      "src": "/assets/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

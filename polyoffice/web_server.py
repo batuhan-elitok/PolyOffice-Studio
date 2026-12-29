@@ -1,0 +1,4706 @@
+"""PolyOffice Studio — Local Loopback HTTP + SSE Backend & Native Desktop App Launcher.
+
+Pure Python stdlib (`ThreadingHTTPServer`), zero external dependencies, strict 127.0.0.1
+binding with per-launch random session token + Origin CSRF protection.
+Reuses the exact same `DemoOffice`, `Workspace`, `ProviderVault` (Windows DPAPI),
+`BudgetGuard`, `ProviderRegistry`, `MultiAgentOrchestrator`, and `auto_planner` stores.
+"""
+from __future__ import annotations
+
+import logging as _po_logging
+_po_log = _po_logging.getLogger(__name__)
+import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+import hashlib
+from http import HTTPStatus
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import ipaddress
+import json
+import mimetypes
+import os
+from pathlib import Path
+import queue
+import re
+import secrets
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from uuid import uuid4
+import webbrowser
+import zipfile
+
+from . import __version__
+from .agent_runtime import (
+    AgentToolRegistry,
+    UniversalAgentRunner,
+    _CUMULATIVE_SESSION_USAGE_KINDS,
+    _SESSION_REUSE_KINDS,
+)
+from .attachments import AttachmentStore
+from .auto_planner import (
+    DraftMember,
+    DraftTask,
+    PlanDraft,
+    approved_skills_catalog,
+    collect_model_pool,
+    dynamic_model_score,
+    ensure_sample_skills_approved,
+    infer_model_family,
+    materialize_plan,
+    parse_skill_frontmatter_description,
+    plan_deterministic,
+    plan_with_manager_ai,
+)
+from .backup_bundle import _directory, maintenance_lock
+from .budget_guard import (
+    AccountProfile,
+    BillingMode,
+    BudgetGuard,
+    EFFORT_LEVELS,
+    ExecutionConsent,
+    ProviderKind,
+    default_billing_mode,
+    provider_family,
+)
+from .data_guard import reject_credentials
+from .demo import DemoOffice, TITLES
+from .desktop_launcher import (
+    DesktopWindowController,
+    PyWebViewWindowBridge,
+    _TOKEN_SCRUB_RE,
+    _find_chromium_app_browser,
+    _report_startup_error,
+    _scrub_startup_secret,
+    _suppress_edge_compose_prefs,
+    detect_webview2_runtime,
+    launch_desktop_window,
+    launch_native_webview2,
+)
+from .dispatch_context import MAX_SKILL_BYTES, digest as skill_digest
+from .draft_codec import compute_dag_waves, deserialize_draft, serialize_draft
+from .folder_tree import (
+    load_folder_parents as _ft_load_folder_parents,
+    remove_folder_from_hierarchy as _ft_remove_folder_from_hierarchy,
+    rename_folder_in_hierarchy as _ft_rename_folder_in_hierarchy,
+    set_folder_parent as _ft_set_folder_parent,
+)
+from .mcp_client import MCP_PRESETS, MCPRegistry
+from .memory_store import (
+    MAX_CHAT_SKILLS,
+    MEMORY_CATEGORIES,
+    MEMORY_CATEGORY_LABELS,
+    MEMORY_FENCE_NOTICE,
+    MemoryStore,
+)
+from .model_policy import ModelPolicyStore
+from .next_prompt_predictor import predict_next_user_prompt
+from .orchestrator import AgentBinding, MultiAgentOrchestrator
+from .safe_cmd_tool import probe_cmd_isolation
+from .pc_fs_tool import PCFilesystemGuard, UndoConflictError, _path_within
+from .providers import INSTALL_HINTS, ModelSpec, ProviderRegistry, TurnEvent, TurnRequest, TurnResult
+from .providers.base import ProviderAuthError, ProviderCancelledError, ProviderError
+from .providers.process_guard import (
+    ProcessTreeGuard,
+    cli_login_command,
+    profile_env_for_account,
+    sanitized_cli_env,
+    silent_windows_popen_kwargs,
+)
+from .remote_access import RemoteAccessController, is_private_lan_host
+from .safe_cmd_tool import run_git_readonly
+from .shared_commands import command_context, list_shared_commands, validate_shortcuts
+from .second_brain import (
+    BRAIN_FENCE_NOTICE,
+    BrainLearnStreamFilter,
+    PARA_BUCKETS,
+    PARA_LABELS,
+    SecondBrain,
+    build_brain_learn_instruction,
+    distill_candidate_from_text,
+    extract_brain_learn_blocks,
+    should_bypass_brain,
+    should_skip_brain_save,
+)
+import logging
+
+_LOG = logging.getLogger(__name__)
+from .profile_backup import (
+    STUDIO_PROFILE_BACKUP_FORMAT,
+    STUDIO_PROFILE_SCHEMA_VERSION,
+    _STUDIO_PROFILE_ALLOWED_DIRS,
+    _STUDIO_PROFILE_ALLOWED_ROOT_FILES,
+    _STUDIO_PROFILE_MAX_FILES,
+    _STUDIO_PROFILE_MAX_MANIFEST_BYTES,
+    _STUDIO_PROFILE_MAX_MEMBER_BYTES,
+    _STUDIO_PROFILE_MAX_TOTAL_BYTES,
+    _read_bounded_zip_member,
+    _validate_profile_arcname,
+    build_diagnostic_report,
+    export_studio_profile_zip,
+    restore_safe_profile_zip,
+    restore_studio_profile_zip_b64,
+)
+from .http_handler import _TUNNEL_LOGIN_HTML, make_handler
+from .studio_brain_ops import (
+    SKILL_CATEGORIES,
+    StudioBrainAndSkillsMixin,
+    _SKILL_CAT_FRONTMATTER_RE,
+    _SKILL_CAT_IDS,
+    _SKILL_SLUG_FOLD,
+    _normalize_skill_slug,
+    _sanitize_yaml_scalar,
+    infer_skill_category,
+)
+from .studio_observer_ops import StudioObserverMixin
+from .windows_tray import (
+    DesktopSettingsStore,
+    DesktopTrayHost,
+    remove_instance_meta,
+    try_wake_existing_instance,
+    write_instance_meta,
+)
+from .studio_realtime import (
+    SSEHub,
+    TOKEN_MODES,
+    ToolApprovalBroker,
+    _LAN_ALLOWED_SSE_EVENTS,
+    _LAN_GET_EXACT,
+    _LAN_GET_PREFIXES,
+    _LAN_POST_EXACT,
+    _LAN_STRIPPED_EVENT_KEYS,
+    _SMALL_TALK_PROMPT_RE,
+    _is_lan_route_allowed,
+    _sanitize_lan_sse_payload,
+    collect_live_quotas,
+    resolve_token_profile,
+    run_live_quota_refresh,
+)
+from .team import ROLE_DEPARTMENTS
+from .vault_v2 import ProviderVault, validate_cli_path
+from .workspace import Workspace
+
+WEB_UI_DIR = Path(__file__).resolve().parent / "web_ui"
+MAX_BODY_BYTES = 2 * 1024 * 1024
+MAX_UPLOAD_BODY_BYTES = 56_000_000
+MAX_DIRECT_CHAT_SKILLS_BYTES = 48_000
+KIND_LABELS = {
+    ProviderKind.ANTIGRAVITY_CLI: "Antigravity CLI (Canlı Gemini & Claude Modelleri)",
+    ProviderKind.CODEX_CLI: "Codex CLI (ChatGPT · Canlı GPT Modelleri)",
+    ProviderKind.GEMINI_CLI: "Gemini CLI (Google Abonelik)",
+    ProviderKind.CLAUDE_CLI: "Claude Code CLI (Anthropic Abonelik)",
+    ProviderKind.OLLAMA_LOCAL: "Ollama (Yerel Loopback)",
+    ProviderKind.GEMINI_API: "Gemini API (Google AI Studio)",
+    ProviderKind.ANTHROPIC_API: "Anthropic Claude API",
+    ProviderKind.OPENAI_API: "OpenAI GPT API",
+    ProviderKind.OPENAI_COMPAT: "OpenAI-Uyumlu Model (LM Studio · DeepSeek · OpenRouter · Groq · vLLM)",
+    ProviderKind.MOCK: "Yerel Simülasyon (Mock)",
+}
+
+LIVE_MODEL_SOURCES = frozenset({
+    "codex_app_server",
+    "agy_live_models",
+    "gemini_cli_live",
+    "openai_api",
+    "gemini_api",
+    "anthropic_api",
+    "openai_compat",
+    "ollama_local_tags",
+})
+
+
+def _is_live_model_source(source: str | None) -> bool:
+    return str(source or "").strip().lower() in LIVE_MODEL_SOURCES
+
+KIND_SHORT = {
+    ProviderKind.ANTIGRAVITY_CLI: "Antigravity",
+    ProviderKind.CODEX_CLI: "Codex CLI",
+    ProviderKind.GEMINI_CLI: "Gemini CLI",
+    ProviderKind.CLAUDE_CLI: "Claude CLI",
+    ProviderKind.OLLAMA_LOCAL: "Ollama",
+    ProviderKind.GEMINI_API: "Gemini API",
+    ProviderKind.ANTHROPIC_API: "Claude API",
+    ProviderKind.OPENAI_API: "OpenAI API",
+    ProviderKind.OPENAI_COMPAT: "OpenAI-Uyumlu",
+    ProviderKind.MOCK: "Mock",
+}
+
+OPENAI_COMPAT_PRESETS = (
+    {"id": "lmstudio", "label": "LM Studio (Yerel · 0 İnternet)", "base_url": "http://127.0.0.1:1234/v1", "billing": "local_zero_cost", "default_model": "local-model", "needs_key": False},
+    {"id": "vllm", "label": "vLLM / llama.cpp (Yerel · 0 İnternet)", "base_url": "http://127.0.0.1:8080/v1", "billing": "local_zero_cost", "default_model": "default", "needs_key": False},
+    {"id": "deepseek", "label": "DeepSeek API (R1 / V3)", "base_url": "https://api.deepseek.com/v1", "billing": "api_budgeted", "default_model": "deepseek-chat", "needs_key": True},
+    {"id": "openrouter", "label": "OpenRouter (100+ Model)", "base_url": "https://openrouter.ai/api/v1", "billing": "api_budgeted", "default_model": "deepseek/deepseek-r1:free", "needs_key": True},
+    {"id": "groq", "label": "Groq (Ultra Hızlı Llama/Qwen)", "base_url": "https://api.groq.com/openai/v1", "billing": "free_tier", "default_model": "llama-3.3-70b-versatile", "needs_key": True},
+    {"id": "mistral", "label": "Mistral AI", "base_url": "https://api.mistral.ai/v1", "billing": "api_budgeted", "default_model": "mistral-large-latest", "needs_key": True},
+    {"id": "custom", "label": "Özel OpenAI-Uyumlu Uç Nokta", "base_url": "https://", "billing": "api_budgeted", "default_model": "default", "needs_key": True},
+)
+
+BILLING_LABELS = {
+    BillingMode.SUBSCRIPTION_CLI: "Abonelik CLI",
+    BillingMode.LOCAL_ZERO_COST: "Yerel Ücretsiz",
+    BillingMode.FREE_TIER: "Ücretsiz Katman",
+    BillingMode.API_BUDGETED: "API (Bütçeli)",
+    BillingMode.MOCK: "Simülasyon",
+}
+
+SPECIALIST_ROLES = ("Developer", "Researcher", "QA", "Critic", "UX", "Prompt Architect")
+
+
+class _TestVaultCipher:
+    """In-memory XOR cipher used ONLY in isolated test mode (never Windows production)."""
+
+    def seal(self, raw: bytes) -> bytes:
+        return bytes(b ^ 0x5A for b in raw)
+
+    def unseal(self, raw: bytes) -> bytes:
+        return bytes(b ^ 0x5A for b in raw)
+
+
+class _OfficeActor:
+    """Owns a single DemoOffice SQLite connection on one dedicated thread."""
+
+    def __init__(self, db_path: Path):
+        self._db_path = db_path
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="polyoffice-db")
+        self._office: DemoOffice | None = None
+        self._closed = False
+        self._pool.submit(self._init_on_thread).result()
+
+    def _init_on_thread(self):
+        office = DemoOffice(self._db_path)
+        office.recover()
+        office.db.execute(
+            """CREATE TABLE IF NOT EXISTS ui_multimodel_binding(
+                agent TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                effort TEXT NOT NULL
+            )"""
+        )
+        if not office.projects():
+            office.create_project("Workspace")
+            office.seed_base("Workspace")
+        self._office = office
+
+    def call(self, fn):
+        if self._closed:
+            raise RuntimeError("OfficeActor kapalı.")
+        return self._pool.submit(lambda: fn(self._office)).result()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._pool.submit(lambda: self._office.close() if self._office else None).result(timeout=5)
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
+        self._pool.shutdown(wait=False)
+
+
+GLOBAL_PROJECT_NAME = "Global"
+
+
+class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
+    """Core thread-safe state and service layer behind PolyOffice Studio."""
+
+    def __init__(self, base_dir: Path, *, enabled: bool = True, vault_dir: Path | None = None):
+        self.base_dir = Path(base_dir).resolve()
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        self.enabled = enabled
+        self.token = secrets.token_urlsafe(32)
+        self._launch_codes: dict[str, float] = {}
+        self.remote_token: str = ""
+        self.remote_controller: RemoteAccessController | None = None
+        self.db_path = self.base_dir / "demo.sqlite"
+
+        self.office_actor = _OfficeActor(self.db_path)
+        self.workspace = Workspace(
+            self.base_dir / "workspaces",
+            lambda p: self.office_actor.call(lambda o: any(x["name"] == p for x in o.projects())),
+            links_file=self.base_dir / "project_links.json",
+        )
+
+        cipher = None if (enabled and os.name == "nt") else _TestVaultCipher()
+        resolved_vault = (
+            vault_dir
+            if vault_dir is not None
+            else (Path(os.environ["LOCALAPPDATA"]) / "PolyOffice")
+            if (enabled and os.name == "nt")
+            else (self.base_dir / "vault_test")
+        )
+        self.vault = ProviderVault(resolved_vault, cipher=cipher)
+        self.policy_store = ModelPolicyStore(self.base_dir / "model_policy.json")
+        self.memory = MemoryStore(self.base_dir / "studio-memory.sqlite")
+        self.brain = SecondBrain(self.base_dir / "second_brain")
+        self.attachments = AttachmentStore(self.base_dir)
+        self.mcp = MCPRegistry(self.base_dir)
+        self.pc_fs = PCFilesystemGuard(
+            self.base_dir,
+            extra_forbidden=(resolved_vault,),
+            workspace_base=self.workspace.base,
+        )
+        self.budget = BudgetGuard(self.base_dir / "multimodel-budget.sqlite")
+        self.registry = ProviderRegistry(
+            self.vault,
+            self.budget,
+            auto_failover_fn=lambda: self.policy_store.load().auto_failover,
+            policy_check_fn=lambda acc, mid, eff: self.policy_store.load().allows(
+                family=infer_model_family(mid, acc.kind),
+                model_id=mid,
+                effort=eff or "default",
+            ),
+        )
+        self.agent_tools = AgentToolRegistry(self.pc_fs, self.brain, workspace=self.workspace, mcp=self.mcp)
+        self.agent_runner = UniversalAgentRunner(self.registry, self.agent_tools)
+        self.orchestrator = MultiAgentOrchestrator(self.base_dir / "multimodel-office.sqlite", self.registry)
+        self.orchestrator.recover()
+
+        self.sse = SSEHub()
+        self.approvals = ToolApprovalBroker(self.sse)
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self.model_cache: dict[str, list[ModelSpec]] = {}
+        self.model_sync_meta: dict[str, dict] = {}
+        self.health_cache: dict[str, dict] = {}
+        self._email_cache: dict[str, tuple[float, str]] = {}
+        self.detected_cache: dict[str, dict] = {}
+        self.job_cancels: dict[str, threading.Event] = {}
+        self.job_pause_flags: dict[str, threading.Event] = {}
+        self.stream_buffers: dict[str, list[dict]] = {}
+        self.job_node_steps: dict[str, dict[str, list[dict]]] = {}
+        self.observer_history: dict[str, list[dict]] = {}
+        self.observer_cancels: dict[str, threading.Event] = {}
+        self.observer_states: dict[str, dict] = {}
+        self.observer_provider_sessions: dict[str, dict] = {}
+        self.plan_cancels: dict[str, threading.Event] = {}
+        self.plan_states: dict[str, dict] = {}
+        self.chat_cancels: dict[str, threading.Event] = {}
+        self.chat_pause_flags: dict[str, threading.Event] = {}
+        self.chat_provider_sessions: dict[str, dict] = {}
+        self.chat_turn_states: dict[str, dict] = {}
+        self.live_agent_runs: dict[str, dict] = {}
+        self._resuming_messages: set[str] = set()
+        self._oauth_procs: dict[str, tuple[subprocess.Popen, ProcessTreeGuard]] = {}
+        self._oauth_login_timeout: float = 300.0
+        self.model_sync_interval_sec: float = 1800.0
+        self._last_quota_refresh_ts: float = 0.0
+        self._quota_refresh_inflight: bool = False
+        self.window_controller: DesktopWindowController | None = None
+        self.desktop_settings = DesktopSettingsStore(self.base_dir / "desktop_settings.json")
+        self.desktop_host: DesktopTrayHost | None = None
+        self.wake_token = secrets.token_urlsafe(24)
+        self.folder_hierarchy_path = self.base_dir / "folder_hierarchy.json"
+        self.closed = False
+        self.office_actor.call(self._ensure_global_project)
+        self._load_live_model_cache()
+
+    def load_folder_parents(self, known_projects: set[str] | None = None) -> dict[str, str]:
+        """Return `{child_folder: parent_folder}` mapping for nested Codex-style folders."""
+        if known_projects is None:
+            known_projects = {p["name"] for p in self.office_actor.call(lambda o: o.projects())}
+        return _ft_load_folder_parents(
+            self.folder_hierarchy_path,
+            known_projects,
+            global_name=GLOBAL_PROJECT_NAME,
+        )
+
+    def set_folder_parent(self, child: str, parent: str | None) -> dict[str, str]:
+        """Nest `child` folder under `parent` (or move to root if `parent` is empty), preventing cycles."""
+        known = {p["name"] for p in self.office_actor.call(lambda o: o.projects())}
+        with self._lock:
+            return _ft_set_folder_parent(
+                self.folder_hierarchy_path,
+                known,
+                child,
+                parent,
+                global_name=GLOBAL_PROJECT_NAME,
+            )
+
+    def rename_project_folder(self, old_name: str, new_name: str) -> dict:
+        """Atomically rename a non-Global project folder across all local stores & hierarchy."""
+        src = str(old_name or "").strip()
+        dst = str(new_name or "").strip()
+        if not src or not dst:
+            raise ValueError("Eski ve yeni klasör adı gerekli.")
+        if src == GLOBAL_PROJECT_NAME or dst == GLOBAL_PROJECT_NAME:
+            raise ValueError("Global klasörü yeniden adlandırılamaz.")
+        if src == dst:
+            projects_now = self.office_actor.call(lambda o: o.projects())
+            return {
+                "ok": True,
+                "old_name": src,
+                "new_name": dst,
+                "projects": projects_now,
+                "project_parents": self.load_folder_parents({p["name"] for p in projects_now}),
+                "project_links": self.workspace.list_links(),
+                "project_chats": self.all_project_chats(projects_now, active_project=dst),
+            }
+        with self._lock:
+            self.office_actor.call(lambda o: o.rename_project(src, dst))
+            self.memory.rename_project(src, dst)
+            self.orchestrator.rename_project(src, dst)
+            self.workspace.rename_project_storage(src, dst)
+            self.brain.rename_project(src, dst)
+            projects_now = self.office_actor.call(lambda o: o.projects())
+            parents_now = _ft_rename_folder_in_hierarchy(
+                self.folder_hierarchy_path,
+                src,
+                dst,
+                {p["name"] for p in projects_now},
+                global_name=GLOBAL_PROJECT_NAME,
+            )
+            payload = {
+                "ok": True,
+                "old_name": src,
+                "new_name": dst,
+                "projects": projects_now,
+                "project_parents": parents_now,
+                "project_links": self.workspace.list_links(),
+                "project_chats": self.all_project_chats(projects_now, active_project=dst),
+            }
+        self.sse.publish("chats_updated", {"project": dst, "renamed_from": src})
+        return payload
+
+    def delete_project_folder(self, name: str) -> dict:
+        """Delete a non-Global project folder cleanly while preserving Global 2nd Brain & external PC files."""
+        target = str(name or "").strip()
+        if not target:
+            raise ValueError("Silinecek klasör adı gerekli.")
+        if target == GLOBAL_PROJECT_NAME:
+            raise ValueError("Global klasörü silinemez.")
+        with self._lock:
+            self.office_actor.call(lambda o: o.delete_project(target))
+            self.memory.delete_project(target)
+            self.workspace.delete_project_storage(target)
+            projects_now = self.office_actor.call(lambda o: o.projects())
+            parents_now = _ft_remove_folder_from_hierarchy(
+                self.folder_hierarchy_path,
+                target,
+                {p["name"] for p in projects_now},
+                global_name=GLOBAL_PROJECT_NAME,
+            )
+            next_active = next(
+                (p["name"] for p in projects_now if p["name"] != GLOBAL_PROJECT_NAME),
+                GLOBAL_PROJECT_NAME,
+            )
+            payload = {
+                "ok": True,
+                "deleted": target,
+                "active_project": next_active,
+                "projects": projects_now,
+                "project_parents": parents_now,
+                "project_links": self.workspace.list_links(),
+                "project_chats": self.all_project_chats(projects_now, active_project=next_active),
+            }
+        self.sse.publish("chats_updated", {"project": next_active, "deleted_project": target})
+        return payload
+
+    def move_chat_to_project(self, chat_id: str, to_project: str, *, from_project: str | None = None) -> dict:
+        """Move a chat thread and its messages into another existing project folder."""
+        dst = str(to_project or "").strip()
+        if not dst:
+            raise ValueError("Hedef klasör gerekli.")
+        known = {p["name"] for p in self.office_actor.call(lambda o: o.projects())}
+        if dst not in known:
+            raise LookupError("Hedef klasör bulunamadı.")
+        moved = self.memory.move_chat(chat_id, dst, from_project=from_project)
+        projects_now = self.office_actor.call(lambda o: o.projects())
+        self.sse.publish("chats_updated", {"project": dst, "chat_id": moved["id"], "moved": True})
+        return {
+            "ok": True,
+            "chat": moved,
+            "project_chats": self.all_project_chats(projects_now, active_project=dst),
+        }
+
+    @staticmethod
+    def _ensure_global_project(office: DemoOffice) -> None:
+        """Ensure the built-in `Global` everyday-conversations folder always exists."""
+        existing = {p["name"] for p in office.projects()}
+        if GLOBAL_PROJECT_NAME not in existing:
+            office.create_project(GLOBAL_PROJECT_NAME, 2)
+            office.seed_base(GLOBAL_PROJECT_NAME)
+
+    def all_project_chats(
+        self,
+        projects: list[dict],
+        *,
+        active_project: str = "",
+        allowed_projects: set[str] | None = None,
+        limit_per_project: int = 40,
+    ) -> dict[str, list[dict]]:
+        """Return chat lists grouped by project folder for the Codex-style sidebar tree."""
+        grouped: dict[str, list[dict]] = {}
+        for p in projects:
+            pname = str(p.get("name") or "").strip()
+            if not pname:
+                continue
+            if allowed_projects is not None and pname not in allowed_projects:
+                continue
+            if pname == active_project:
+                grouped[pname] = self._bootstrap_project_chats(pname)[:limit_per_project]
+            else:
+                grouped[pname] = self.memory.list_chats(pname)[:limit_per_project]
+        return grouped
+
+    def _normalize_allowed_root_ids(self, raw_ids, *, default_snapshot: bool = True) -> list[str]:
+        """Strictly validate external PC folder scope — NEVER silently broaden on invalid types.
+
+        - If `raw_ids` is None: returns explicit snapshot of currently registered root IDs when
+          `default_snapshot=True` (so folders added AFTER pause never expand a paused task),
+          or `[]` when `default_snapshot=False`.
+        - If `raw_ids` is not a list/tuple/set (e.g. string '*', int, dict): raises ValueError!
+        """
+        valid_ids = [r["id"] for r in self.pc_fs.list_roots()]
+        valid_set = set(valid_ids)
+        if raw_ids is None:
+            return list(valid_ids) if default_snapshot else []
+        if not isinstance(raw_ids, (list, tuple, set)):
+            raise ValueError("Geçersiz klasör kapsamı: allowed_root_ids bir klasör kimliği listesi olmalıdır.")
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in raw_ids:
+            if not isinstance(item, str):
+                raise ValueError("Geçersiz klasör kapsamı öğesi: metin kimlik bekleniyor.")
+            rid = item.strip()
+            if rid and rid in valid_set and rid not in seen:
+                seen.add(rid)
+                out.append(rid)
+        return out
+
+    def create_desktop_launch_code(self, *, ttl_sec: int = 90) -> str:
+        """Mint a short-lived, single-use desktop bootstrap code so the persistent session token
+        never appears in browser process args, URL bar, or history."""
+        now = time.monotonic()
+        with self._lock:
+            self._launch_codes = {k: exp for k, exp in self._launch_codes.items() if exp > now}
+            code = secrets.token_urlsafe(18)
+            self._launch_codes[code] = now + max(15, int(ttl_sec))
+            return code
+
+    def redeem_desktop_launch_code(self, code: str) -> bool:
+        """Atomically consume a single-use desktop launch code."""
+        raw = str(code or "").strip()
+        if not raw:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            exp = self._launch_codes.pop(raw, None)
+            self._launch_codes = {k: v for k, v in self._launch_codes.items() if v > now}
+            return exp is not None and exp > now
+
+    def export_safe_profile_zip(self) -> tuple[bytes, str]:
+        """Build a hot-consistent, credential-free portable backup ZIP of the user's PolyOffice profile."""
+        return export_studio_profile_zip(
+            self,
+            max_member_bytes=_STUDIO_PROFILE_MAX_MEMBER_BYTES,
+            max_total_bytes=_STUDIO_PROFILE_MAX_TOTAL_BYTES,
+        )
+
+    def restore_profile_zip_to_new_dir(self, data_b64: str, *, profile_name: str = "") -> dict:
+        """Verify and restore a PolyOffice Studio profile ZIP into a brand-new sibling profile folder."""
+        return restore_studio_profile_zip_b64(self, data_b64, profile_name=profile_name)
+
+    def _is_local_only_account(self, acc: AccountProfile) -> bool:
+        if acc.kind in (ProviderKind.MOCK, ProviderKind.OLLAMA_LOCAL):
+            return True
+        if acc.kind is ProviderKind.OPENAI_COMPAT and acc.billing_mode is BillingMode.LOCAL_ZERO_COST:
+            host = (urllib.parse.urlparse(acc.base_url or "").hostname or "").lower()
+            return host in ("127.0.0.1", "localhost", "::1")
+        return False
+
+    def _network_mode(self) -> str:
+        try:
+            return str(self.policy_store.load().network_mode or "default").strip().lower()
+        except Exception:
+            return "default"
+
+    def _enforce_network_mode(self, acc: AccountProfile) -> str:
+        net_mode = self._network_mode()
+        if net_mode == "offline" and not self._is_local_only_account(acc):
+            raise ValueError(
+                f"✈ Çevrimdışı Mod (0 İnternet) aktif — '{acc.label}' bulut sağlayıcısına erişim engellendi. "
+                "Yerel Ollama/LM Studio seçin veya Ayarlar'dan İnternet modunu değiştirin."
+            )
+        return net_mode
+
+    def _live_model_cache_path(self) -> Path:
+        return self.base_dir / "live_model_cache.json"
+
+    def _load_live_model_cache(self) -> None:
+        """Restore previously live-synced provider model catalogs so restarts never regress to stale defaults."""
+        p = self._live_model_cache_path()
+        if not p.is_file():
+            return
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        accounts_map = raw.get("accounts")
+        if not isinstance(accounts_map, dict):
+            return
+        try:
+            valid_ids = {a.id for a in self.vault.list_accounts()}
+        except Exception:
+            valid_ids = None
+        loaded: dict[str, list[ModelSpec]] = {}
+        meta_loaded: dict[str, dict] = {}
+        for acc_id, entry in accounts_map.items():
+            if not isinstance(acc_id, str) or not isinstance(entry, dict):
+                continue
+            if valid_ids is not None and acc_id not in valid_ids:
+                continue
+            raw_models = entry.get("models")
+            if not isinstance(raw_models, list) or not raw_models:
+                continue
+            specs: list[ModelSpec] = []
+            for item in raw_models:
+                if not isinstance(item, dict):
+                    continue
+                mid = str(item.get("id") or "").strip()
+                prov_raw = str(item.get("provider") or "").strip()
+                if not mid or not prov_raw:
+                    continue
+                try:
+                    pk = ProviderKind(prov_raw)
+                except ValueError:
+                    continue
+                effs = tuple(str(e).strip() for e in (item.get("efforts") or ("default",)) if str(e).strip()) or ("default",)
+                specs.append(
+                    ModelSpec(
+                        id=mid,
+                        provider=pk,
+                        display_name=str(item.get("display_name") or mid),
+                        efforts=effs,
+                        supports_streaming=bool(item.get("supports_streaming", True)),
+                        supports_thinking=bool(item.get("supports_thinking", False)),
+                        supports_tools=bool(item.get("supports_tools", False)),
+                        context_window=item.get("context_window") if isinstance(item.get("context_window"), int) else None,
+                        source=str(item.get("source") or "live_cache"),
+                    )
+                )
+            if specs:
+                loaded[acc_id] = specs
+                meta_loaded[acc_id] = {
+                    "synced_at": int(entry.get("synced_at") or 0),
+                    "live": True,
+                }
+        with self._lock:
+            self.model_cache.update(loaded)
+            self.model_sync_meta.update(meta_loaded)
+
+    def _save_live_model_cache(self) -> None:
+        """Atomically persist live-discovered model catalogs per account."""
+        with self._lock:
+            payload_accounts: dict[str, dict] = {}
+            for acc_id, specs in self.model_cache.items():
+                meta = self.model_sync_meta.get(acc_id) or {}
+                if not specs or not meta.get("live"):
+                    continue
+                payload_accounts[acc_id] = {
+                    "synced_at": int(meta.get("synced_at") or int(time.time())),
+                    "models": [
+                        {
+                            "id": m.id,
+                            "provider": m.provider.value,
+                            "display_name": m.display_name,
+                            "efforts": list(m.efforts),
+                            "supports_streaming": bool(m.supports_streaming),
+                            "supports_thinking": bool(m.supports_thinking),
+                            "supports_tools": bool(m.supports_tools),
+                            "context_window": m.context_window,
+                            "source": m.source,
+                        }
+                        for m in specs
+                    ],
+                }
+        p = self._live_model_cache_path()
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            data = json.dumps({"version": 1, "accounts": payload_accounts}, ensure_ascii=False, indent=2).encode("utf-8")
+            fd, tmp_name = tempfile.mkstemp(prefix=".live-models-", dir=p.parent)
+            tmp = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, p)
+            finally:
+                tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _sync_live_accounts_once(self, *, force_models: bool = False) -> dict[str, list[str]]:
+        """Refresh live catalogs for all eligible enabled accounts and return aggregated model diff."""
+        accounts = self.vault.list_accounts()
+        eligible_ids = [
+            a.id
+            for a in accounts
+            if a.enabled
+            and (
+                a.kind in (
+                    ProviderKind.ANTIGRAVITY_CLI,
+                    ProviderKind.CODEX_CLI,
+                    ProviderKind.GEMINI_CLI,
+                    ProviderKind.CLAUDE_CLI,
+                    ProviderKind.OLLAMA_LOCAL,
+                )
+                or (a.kind is ProviderKind.OPENAI_COMPAT and (a.billing_mode is BillingMode.LOCAL_ZERO_COST or a.has_secret))
+                or (a.kind in (ProviderKind.OPENAI_API, ProviderKind.GEMINI_API, ProviderKind.ANTHROPIC_API) and a.has_secret)
+            )
+        ]
+        added_all: list[str] = []
+        removed_all: list[str] = []
+        for aid in eligible_ids:
+            if self.closed or self._stop_event.is_set():
+                break
+            try:
+                res = self.check_account_health(aid, publish=False, force_models=force_models)
+                diff = res.get("catalog_diff") or {}
+                for m in diff.get("added") or []:
+                    if m not in added_all:
+                        added_all.append(m)
+                for m in diff.get("removed") or []:
+                    if m not in removed_all:
+                        removed_all.append(m)
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
+        return {"added": added_all, "removed": removed_all}
+
+    def start_background_discovery(self) -> None:
+        """Warm up local CLI detection & live model/quota metadata, then periodically sync new/retired models."""
+        if not self.enabled:
+            return
+
+        def worker():
+            try:
+                # Auto-import bundled local skills once on a brand-new live install (100% offline, 0 network!)
+                try:
+                    existing_cnt = self.office_actor.call(lambda o: len(o.skills()))
+                    if existing_cnt == 0:
+                        projs = self.office_actor.call(lambda o: o.projects())
+                        first_p = projs[0]["name"] if projs else "Workspace"
+                        self.office_actor.call(lambda o: ensure_sample_skills_approved(o, first_p))
+                        self.sse.publish("skills_updated", {"reason": "auto_seed_bundled"})
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
+                net_mode = self._network_mode()
+                if net_mode not in ("limit", "offline"):
+                    self.deduplicate_global_cli_accounts()
+                    self.scan_local()
+                    if net_mode == "saver":
+                        # Internet Saver mode: skip automatic background quota/health polling on startup
+                        self.sse.publish("providers_updated", {"reason": "startup_discovery_saver"})
+                    else:
+                        diff = self._sync_live_accounts_once(force_models=False)
+                        if not self.closed:
+                            payload = {"reason": "startup_discovery"}
+                            if diff["added"] or diff["removed"]:
+                                payload["catalog_diff"] = diff
+                            self.sse.publish("providers_updated", payload)
+
+                # Periodic background live model sync (respects internet saving & exits immediately on close)
+                interval = max(60.0, float(self.model_sync_interval_sec or 1800.0))
+                while not self._stop_event.wait(interval):
+                    if self.closed:
+                        return
+                    if self._network_mode() != "default":
+                        continue
+                    diff = self._sync_live_accounts_once(force_models=True)
+                    if not self.closed and (diff["added"] or diff["removed"]):
+                        self.sse.publish(
+                            "providers_updated",
+                            {"reason": "periodic_model_sync", "catalog_diff": diff},
+                        )
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
+
+        threading.Thread(target=worker, daemon=True, name="polyoffice-discovery").start()
+
+    def create_desktop_shortcut(self, *, desktop_dir: Path | None = None, repo_dir: Path | None = None) -> dict:
+        """Create a standalone Windows Desktop shortcut (.lnk) launching PolyOffice directly via pythonw.exe (zero CMD, zero WSH)."""
+        if os.name != "nt":
+            raise ValueError("Masaüstü kısayolu yalnızca Windows üzerinde desteklenir.")
+        import shutil as _shutil
+
+        base_repo = (Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parent.parent).resolve()
+        # Upgrade any stale legacy BASLAT_UYGULAMA.vbs (older cmd.exe /c BASLAT.bat wrapper) in-place
+        legacy_vbs = base_repo / "BASLAT_UYGULAMA.vbs"
+        if legacy_vbs.is_file():
+            try:
+                legacy_body = (
+                    "' Upgraded legacy launcher shim: delegates directly to BASLAT.vbs without cmd.exe\r\n"
+                    'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
+                    'Set sh = CreateObject("WScript.Shell")\r\n'
+                    'vbs = fso.GetParentFolderName(WScript.ScriptFullName) & "\\BASLAT.vbs"\r\n'
+                    'sh.Run "wscript.exe //nologo """ & vbs & """", 0, False\r\n'
+                )
+                legacy_vbs.write_text(legacy_body, encoding="utf-8")
+            except OSError:
+                pass
+
+        # Resolve console-free pythonw.exe directly so Windows Script Host (wscript.exe) is NEVER required!
+        target_path = ""
+        target_args = "-B -m polyoffice.web_server"
+        wsh_free = False
+        venv_pyw = base_repo / ".venv" / "Scripts" / "pythonw.exe"
+        sib_pyw = Path(sys.executable).with_name("pythonw.exe")
+        which_pyw = _shutil.which("pythonw.exe") or ""
+        which_pylauncher = _shutil.which("pyw.exe") or ""
+        if venv_pyw.is_file():
+            target_path = str(venv_pyw.resolve())
+            wsh_free = True
+        elif sib_pyw.is_file():
+            target_path = str(sib_pyw.resolve())
+            wsh_free = True
+        elif which_pyw and Path(which_pyw).is_file() and "WindowsApps" not in which_pyw:
+            target_path = str(Path(which_pyw).resolve())
+            wsh_free = True
+        elif which_pylauncher and Path(which_pylauncher).is_file():
+            target_path = str(Path(which_pylauncher).resolve())
+            target_args = "-3 -B -m polyoffice.web_server"
+            wsh_free = True
+        else:
+            vbs = base_repo / "BASLAT.vbs"
+            if not vbs.is_file():
+                raise FileNotFoundError(f"Konsolsuz başlatıcı bulunamadı (pythonw.exe veya {vbs}).")
+            target_path = "wscript.exe"
+            target_args = f'//nologo "{vbs}"'
+
+        ico = base_repo / "polyoffice" / "web_ui" / "favicon.ico"
+        if not ico.is_file():
+            ico = WEB_UI_DIR / "favicon.ico"
+        ps_cmd = (
+            "$ws = New-Object -ComObject WScript.Shell; "
+            "$desk = if ($env:PO_DESK) { $env:PO_DESK } else { [Environment]::GetFolderPath('Desktop') }; "
+            "$out = Join-Path $desk 'PolyOffice Studio.lnk'; "
+            "$lnk = $ws.CreateShortcut($out); "
+            "$lnk.TargetPath = $env:PO_TARGET; "
+            "$lnk.Arguments = $env:PO_ARGS; "
+            "$lnk.WorkingDirectory = $env:PO_DIR; "
+            "if ($env:PO_ICO -and (Test-Path -LiteralPath $env:PO_ICO)) { $lnk.IconLocation = $env:PO_ICO + ',0' }; "
+            "$lnk.Description = 'PolyOffice Studio - Coklu AI Masaustu Calisma Alani'; "
+            "$lnk.Save(); Write-Output $out"
+        )
+        env = dict(os.environ)
+        env["PO_TARGET"] = target_path
+        env["PO_ARGS"] = target_args
+        env["PO_DIR"] = str(base_repo)
+        env["PO_ICO"] = str(ico) if ico.is_file() else ""
+        env["PO_DESK"] = str(Path(desktop_dir).resolve()) if desktop_dir is not None else ""
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+            **silent_windows_popen_kwargs(),
+        )
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout or "Kısayol oluşturulamadı.").strip()[:240])
+        lnk_path = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else "Desktop\\PolyOffice Studio.lnk"
+        return {
+            "created": True,
+            "path": lnk_path,
+            "launcher": target_path,
+            "arguments": target_args,
+            "wsh_free": wsh_free,
+        }
+
+    def remote_status(self) -> dict:
+        if self.remote_controller is None:
+            return {"enabled": False, "ip": "127.0.0.1", "ips": [], "port": 0, "url": "", "qr_svg": "", "started_at": 0}
+        return self.remote_controller.status()
+
+    def active_work_summary(self) -> dict:
+        """Report currently running background AI workloads (chats, agents, team DAG jobs, plans, advisors)."""
+        with self._lock:
+            chats = len(self.chat_cancels)
+            jobs = len(self.job_cancels)
+            plans = len(self.plan_cancels)
+            observers = len(self.observer_cancels)
+        return {
+            "active_count": chats + jobs + plans + observers,
+            "chats": chats,
+            "jobs": jobs,
+            "plans": plans,
+            "observers": observers,
+        }
+
+    def close(self) -> None:
+        self.closed = True
+        self._stop_event.set()
+        self.approvals.close()
+        with self._lock:
+            for ev in (
+                list(self.job_cancels.values())
+                + list(self.plan_cancels.values())
+                + list(self.chat_cancels.values())
+                + list(self.observer_cancels.values())
+            ):
+                ev.set()
+            oauth_active = list(self._oauth_procs.values())
+            self._oauth_procs.clear()
+        for proc, guard in oauth_active:
+            try:
+                guard.terminate(proc)
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
+            try:
+                guard.close()
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
+        for _ad in getattr(self.registry, "adapters", {}).values():
+            if hasattr(_ad, "close_warm_sessions"):
+                try:
+                    _ad.close_warm_sessions()
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
+        self.orchestrator.close()
+        self.pc_fs.close()
+        self.brain.close()
+        self.memory.close()
+        self.budget.close()
+        self.office_actor.close()
+
+    # ---- Accounts & Providers ----
+
+    def all_accounts(self) -> list[AccountProfile]:
+        mock_acc = AccountProfile(
+            id="mock-local",
+            label="Yerel Simülasyon (Mock)",
+            kind=ProviderKind.MOCK,
+            billing_mode=BillingMode.MOCK,
+            default_model="mock-coder",
+        )
+        return [*self.vault.list_accounts(), mock_acc]
+
+    def _detect_local_bound_email(self, acc: AccountProfile) -> str:
+        """Read the real bound login email for a CLI account strictly from local profile/session state (zero network)."""
+        with self._lock:
+            h = self.health_cache.get(acc.id)
+            if isinstance(h, dict):
+                hem = str(h.get("active_email") or "").strip()
+                if hem:
+                    self._email_cache[acc.id] = (time.monotonic(), hem)
+                    return hem
+            cached = self._email_cache.get(acc.id)
+            if cached and (time.monotonic() - cached[0]) < 300.0:
+                return cached[1]
+
+        if acc.kind not in (
+            ProviderKind.CODEX_CLI,
+            ProviderKind.GEMINI_CLI,
+            ProviderKind.CLAUDE_CLI,
+            ProviderKind.ANTIGRAVITY_CLI,
+        ):
+            return ""
+        # In isolated test mode (`enabled=False`), only read explicit isolated profile_dir (never host home)
+        pdir = str(getattr(acc, "profile_dir", "") or "").strip()
+        if not self.enabled and not pdir:
+            return ""
+
+        email = ""
+        try:
+            if acc.kind is ProviderKind.CODEX_CLI:
+                base = Path(pdir) if pdir else Path.home()
+                for cand in (base / ".codex" / "auth.json", base / "auth.json"):
+                    if not cand.is_file():
+                        continue
+                    data = json.loads(cand.read_text(encoding="utf-8", errors="ignore"))
+                    toks = data.get("tokens") if isinstance(data, dict) else None
+                    id_tok = str((toks or {}).get("id_token") or "")
+                    parts = id_tok.split(".")
+                    if len(parts) >= 2:
+                        pad = "=" * (-len(parts[1]) % 4)
+                        pl = json.loads(base64.urlsafe_b64decode(parts[1] + pad).decode("utf-8", errors="ignore"))
+                        em = str((pl or {}).get("email") or "").strip()
+                        if "@" in em:
+                            email = em
+                            break
+            elif acc.kind is ProviderKind.GEMINI_CLI:
+                from .providers.gemini_cli import GeminiCliAdapter
+
+                base = Path(pdir) if pdir else Path.home()
+                email = GeminiCliAdapter._read_active_email(base)
+            elif acc.kind is ProviderKind.CLAUDE_CLI:
+                base = Path(pdir) if pdir else Path.home()
+                for cand in (base / ".claude.json", base / ".claude" / "credentials.json"):
+                    if not cand.is_file():
+                        continue
+                    data = json.loads(cand.read_text(encoding="utf-8", errors="ignore"))
+                    if isinstance(data, dict):
+                        oa = data.get("oauthAccount") or {}
+                        em = str((oa if isinstance(oa, dict) else {}).get("emailAddress") or data.get("email") or "").strip()
+                        if "@" in em:
+                            email = em
+                            break
+            elif acc.kind is ProviderKind.ANTIGRAVITY_CLI:
+                agy_adapter = self.registry._adapters.get(ProviderKind.ANTIGRAVITY_CLI)
+                if agy_adapter is not None and hasattr(agy_adapter, "get_cached_email"):
+                    email = agy_adapter.get_cached_email(acc)
+                if not email and self._network_mode() != "offline":
+                    from .providers.antigravity_cli import parse_agy_login_status_email
+                    from .providers.process_guard import resolve_cli_command
+
+                    cmd = resolve_cli_command(ProviderKind.ANTIGRAVITY_CLI, acc.cli_path)
+                    if cmd:
+                        res = subprocess.run(
+                            [*cmd, "login", "--status"],
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            timeout=6,
+                            env=sanitized_cli_env(strip_api_keys=True),
+                            **(silent_windows_popen_kwargs() if os.name == "nt" else {}),
+                        )
+                        email = parse_agy_login_status_email((res.stdout or "") + "\n" + (res.stderr or ""))
+        except Exception:
+            email = ""
+
+        with self._lock:
+            self._email_cache[acc.id] = (time.monotonic(), email)
+        return email
+
+    def serialize_account(self, acc: AccountProfile) -> dict:
+        with self._lock:
+            health = self.health_cache.get(acc.id)
+            models = self.model_cache.get(acc.id)
+            sync_meta = dict(self.model_sync_meta.get(acc.id) or {})
+        bound_email = self._detect_local_bound_email(acc)
+        return {
+            "id": acc.id,
+            "label": acc.label,
+            "bound_email": bound_email,
+            "kind": acc.kind.value,
+            "kind_short": KIND_SHORT.get(acc.kind, acc.kind.value),
+            "kind_label": KIND_LABELS.get(acc.kind, acc.kind.value),
+            "family": provider_family(acc.kind),
+            "billing_mode": acc.billing_mode.value,
+            "billing_label": BILLING_LABELS.get(acc.billing_mode, acc.billing_mode.value),
+            "is_paid_api": acc.is_paid_api,
+            "enabled": acc.enabled,
+            "default_model": acc.default_model,
+            "cli_path": acc.cli_path,
+            "base_url": acc.base_url,
+            "max_concurrency": acc.max_concurrency,
+            "max_daily_calls": acc.max_daily_calls,
+            "max_daily_usd": acc.max_daily_usd,
+            "has_secret": acc.has_secret,
+            "profile_dir": acc.profile_dir,
+            "isolated": bool(acc.profile_dir),
+            "health": health,
+            "models_cached": len(models) if models is not None else 0,
+            "models_live": bool(sync_meta.get("live", False)),
+            "models_synced_at": int(sync_meta.get("synced_at") or 0),
+        }
+
+    def serialize_model_pool(self) -> list[dict]:
+        accounts = self.all_accounts()
+        with self._lock:
+            cache_copy = dict(self.model_cache)
+        pool = collect_model_pool(accounts, model_cache=cache_copy, allow_paid_api=True, include_mock=True)
+        spec_efforts: dict[tuple[str, str], list[str]] = {}
+        for aid, specs in cache_copy.items():
+            for sp in specs:
+                spec_efforts[(aid, sp.id)] = list(sp.efforts or ())
+
+        def _efforts_for(c) -> list[str]:
+            cached = [e for e in spec_efforts.get((c.account_id, c.model), []) if e]
+            if len(cached) > 1:
+                return cached
+            if cached == ["default"]:
+                return ["default"]
+            if c.kind in (ProviderKind.CODEX_CLI, ProviderKind.OPENAI_API, ProviderKind.ANTHROPIC_API, ProviderKind.GEMINI_CLI):
+                return ["low", "medium", "high", "xhigh"]
+            if c.kind is ProviderKind.CLAUDE_CLI:
+                return ["low", "medium", "high", "max"]
+            if c.kind is ProviderKind.ANTIGRAVITY_CLI:
+                return cached or ([c.effort] if c.effort else ["medium"])
+            return cached or ([c.effort] if c.effort else ["default"])
+
+        return [
+            {
+                "account_id": c.account_id,
+                "account_label": c.account_label,
+                "kind": c.kind.value,
+                "kind_short": KIND_SHORT.get(c.kind, c.kind.value),
+                "family": c.family,
+                "billing_mode": c.billing_mode.value,
+                "is_paid_api": c.billing_mode is BillingMode.API_BUDGETED,
+                "model": c.model,
+                "effort": c.effort,
+                "efforts": _efforts_for(c),
+                "display_name": c.display_name,
+            }
+            for c in pool
+        ]
+
+    def scan_local(self) -> dict[str, dict]:
+        found = self.registry.detect_local()
+        serialized: dict[str, dict] = {}
+        for pk, info in found.items():
+            serialized[pk.value] = {
+                "kind": pk.value,
+                "label": KIND_LABELS.get(pk, pk.value),
+                "short": KIND_SHORT.get(pk, pk.value),
+                "family": provider_family(pk),
+                "installed": bool(info.get("installed")),
+                "running": info.get("running"),
+                "version": info.get("version") or "",
+                "display_path": info.get("display_path") or "",
+                "install_hint": info.get("install_hint") or INSTALL_HINTS.get(pk, ""),
+            }
+        with self._lock:
+            self.detected_cache = serialized
+        return serialized
+
+    def deduplicate_global_cli_accounts(self) -> list[str]:
+        """Remove duplicate unisolated Antigravity CLI cards sharing the same single global `agy` session."""
+        removed: list[str] = []
+        agy_accs = [
+            a for a in self.vault.list_accounts()
+            if a.kind is ProviderKind.ANTIGRAVITY_CLI and not str(a.profile_dir or "").strip() and not str(a.cli_path or "").strip()
+        ]
+        if len(agy_accs) <= 1:
+            return removed
+        for dup in agy_accs[1:]:
+            try:
+                if self.vault.delete_account(dup.id):
+                    removed.append(dup.id)
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
+        return removed
+
+    def add_detected_accounts(self) -> dict:
+        if self.enabled:
+            self.deduplicate_global_cli_accounts()
+        found = self.registry.detect_local()
+        to_add = {kind: info.get("display_path", "") for kind, info in found.items() if info.get("installed")}
+        added = self.vault.ensure_detected_accounts(to_add)
+        self.scan_local()
+        for acc in added:
+            if self.enabled:
+                try:
+                    self.check_account_health(acc.id, publish=False)
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
+        self.sse.publish("providers_updated", {"reason": "add_detected"})
+        return {
+            "added": [self.serialize_account(a) for a in added],
+            "accounts": [self.serialize_account(a) for a in self.all_accounts()],
+            "model_pool": self.serialize_model_pool(),
+        }
+
+    def _sync_account_label_to_active_email(self, acc: AccountProfile, active_email: str) -> str:
+        """Automatically keep CLI account labels aligned with the currently signed-in email.
+
+        - Preserves custom non-email nicknames chosen by the user (e.g. 'Okul Hesabım').
+        - Updates generic auto-generated labels (e.g. 'Antigravity CLI ...', 'Codex CLI ...')
+          and stale email labels (e.g. 'old@example.com' after switching to
+          'active@example.com') immediately on health check.
+        - Cleanly disambiguates with provider short tag if two different CLIs share the same email.
+        """
+        email = str(active_email or "").strip()
+        if not email or "@" not in email or acc.kind is ProviderKind.MOCK:
+            return acc.label
+        cur_label = str(acc.label or "").strip()
+        m_cur = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", cur_label)
+        cur_email = m_cur.group(0).casefold() if m_cur else ""
+        if cur_email == email.casefold():
+            return cur_label
+
+        generic_prefixes = (
+            "antigravity",
+            "codex cli",
+            "gemini cli",
+            "claude code",
+            "claude cli",
+        )
+        is_generic = any(cur_label.casefold().startswith(p) for p in generic_prefixes)
+        if not cur_email and not is_generic:
+            # Respect intentional custom non-email nicknames (live email pill still shows underneath)
+            return cur_label
+
+        others = {a.label.casefold() for a in self.vault.list_accounts() if a.id != acc.id}
+        short_tag = KIND_SHORT.get(acc.kind, acc.kind.value)
+        candidates = [
+            email,
+            f"{email} ({short_tag})",
+            f"{email} ({short_tag} · {acc.id[:4]})",
+        ]
+        chosen = next((c for c in candidates if c.casefold() not in others), candidates[-1])
+        if chosen.casefold() == cur_label.casefold():
+            return cur_label
+        try:
+            self.vault.update_account(acc.id, label=chosen)
+            return chosen
+        except Exception:
+            return cur_label
+
+    def check_account_health(self, acc_id: str, *, publish: bool = True, force_models: bool = False) -> dict:
+        if not self.enabled and acc_id != "mock-local":
+            raise ValueError("İzole test modunda dış sağlayıcı taraması kapalı.")
+        accounts = {a.id: a for a in self.all_accounts()}
+        acc = accounts.get(acc_id)
+        if acc is not None and self._network_mode() in ("limit", "offline") and not self._is_local_only_account(acc):
+            is_off = self._network_mode() == "offline"
+            return {
+                "account_id": acc_id,
+                "health": {
+                    "ok": False,
+                    "detail": (
+                        "✈ Çevrimdışı Mod (0 İnternet) açık — bulut sağlık kontrolü atlandı."
+                        if is_off
+                        else "🪫 İnternet Limit Modu (En Az Veri · 0 İndirme) açık — bulut sağlık/kota yoklaması atlandı."
+                    ),
+                    "version": "",
+                    "authenticated": None,
+                    "binary_path": "",
+                    "models_count": 0,
+                    "usage": [],
+                    "limits": {},
+                    "active_email": "",
+                    "checked_at": int(time.time()),
+                },
+                "models": [],
+                "catalog_diff": {"added": [], "removed": []},
+            }
+        if force_models:
+            self.registry.invalidate_model_cache(acc_id)
+        health = self.registry.health_check(acc_id)
+        models = self.registry.list_models(acc_id, force=False) if health.ok else []
+        active_email = str((health.diagnostics or {}).get("active_email") or "").strip()
+        if active_email and acc is not None and acc.kind in (
+            ProviderKind.ANTIGRAVITY_CLI,
+            ProviderKind.CODEX_CLI,
+            ProviderKind.GEMINI_CLI,
+            ProviderKind.CLAUDE_CLI,
+        ):
+            self._sync_account_label_to_active_email(acc, active_email)
+        with self._lock:
+            self._email_cache[acc_id] = (time.monotonic(), active_email)
+        now_ts = int(time.time())
+        health_dict = {
+            "ok": health.ok,
+            "detail": health.detail,
+            "version": health.version,
+            "authenticated": health.authenticated,
+            "binary_path": health.binary_path,
+            "models_count": len(models) or health.models_count,
+            "usage": (health.diagnostics or {}).get("usage") or [],
+            "limits": (health.diagnostics or {}).get("limits") or {},
+            "active_email": active_email,
+            "checked_at": now_ts,
+        }
+        is_live_catalog = bool(models) and any(_is_live_model_source(m.source) for m in models)
+        catalog_diff = {"added": [], "removed": []}
+        healed_default = ""
+        with self._lock:
+            self.health_cache[acc_id] = health_dict
+            prev_models = self.model_cache.get(acc_id)
+            prev_meta = self.model_sync_meta.get(acc_id) or {}
+            prev_was_live = bool(prev_meta.get("live"))
+            if models and (is_live_catalog or not prev_was_live):
+                if prev_models is not None:
+                    old_ids = {m.id for m in prev_models}
+                    new_ids = {m.id for m in models}
+                    catalog_diff["added"] = sorted(new_ids - old_ids)
+                    catalog_diff["removed"] = sorted(old_ids - new_ids)
+                # Atomic replacement: newly released models are added and retired models are pruned immediately!
+                self.model_cache[acc_id] = list(models)
+                self.model_sync_meta[acc_id] = {
+                    "synced_at": now_ts,
+                    "live": is_live_catalog,
+                }
+        if is_live_catalog:
+            self._save_live_model_cache()
+            # Auto-heal retired default_model in Vault so no account stays pinned to a deleted model
+            if acc is not None and acc.kind is not ProviderKind.MOCK:
+                cur_def = str(acc.default_model or "").strip()
+                live_ids = {m.id for m in models}
+                if cur_def and cur_def != "default" and cur_def not in live_ids:
+                    non_default = [m for m in models if m.id != "default"] or list(models)
+                    best_spec = max(non_default, key=lambda sp: (dynamic_model_score(sp.id, "Manager"), sp.id))
+                    try:
+                        self.vault.update_account(acc.id, default_model=best_spec.id)
+                        healed_default = best_spec.id
+                    except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
+        if publish:
+            ev_payload: dict = {"account_id": acc_id}
+            if catalog_diff["added"] or catalog_diff["removed"]:
+                ev_payload["catalog_diff"] = catalog_diff
+            self.sse.publish("providers_updated", ev_payload)
+        return {
+            "account_id": acc_id,
+            "health": health_dict,
+            "models": [
+                {
+                    "id": m.id,
+                    "display_name": m.display_name,
+                    "efforts": list(m.efforts),
+                    "context_window": m.context_window,
+                    "supports_thinking": m.supports_thinking,
+                    "source": m.source,
+                }
+                for m in models
+            ],
+            "catalog_diff": catalog_diff,
+            "healed_default_model": healed_default,
+        }
+
+    # ---- Real-Time Live Quota Snapshot & Fast Refresh ----
+
+    def get_live_quotas(self) -> dict:
+        return collect_live_quotas(self, KIND_SHORT)
+
+    def refresh_live_quotas(
+        self,
+        *,
+        account_ids: list[str] | None = None,
+        force: bool = False,
+        publish: bool = True,
+    ) -> dict:
+        return run_live_quota_refresh(self, KIND_SHORT, account_ids=account_ids, force=force, publish=publish)
+
+    def _schedule_quota_refresh(self, account_id: str = "") -> None:
+        if self.closed or self._stop_event.is_set() or not self.enabled or self._network_mode() == "offline":
+            return
+        ids = [account_id] if account_id else None
+        threading.Thread(
+            target=lambda: self.refresh_live_quotas(account_ids=ids, force=False, publish=True),
+            daemon=True,
+            name="polyoffice-quota-refresh",
+        ).start()
+
+    def suggest_next_prompt(
+        self,
+        chat_id: str,
+        *,
+        project: str = "",
+        work_mode: str = "chat",
+        language: str = "tr",
+    ) -> dict:
+        ch = self.memory.get_chat(chat_id, project=project or None, limit=12)
+        return predict_next_user_prompt(
+            list(ch.get("messages") or []),
+            work_mode=str(work_mode or ch.get("mode") or "chat"),
+            language=str(language or "tr"),
+        )
+
+    # ---- Bootstrap & Projects ----
+
+    def bootstrap(self, requested_project: str | None = None) -> dict:
+        def _read_office(office: DemoOffice):
+            self._ensure_global_project(office)
+            projects = office.projects()
+            if any(p["name"] == requested_project for p in projects):
+                active = str(requested_project)
+            else:
+                non_global = [p["name"] for p in projects if p["name"] != GLOBAL_PROJECT_NAME]
+                active = non_global[0] if non_global else (projects[0]["name"] if projects else "")
+            skills_full = approved_skills_catalog(office, project=active or None)
+            skills = [
+                {
+                    "id": s["id"],
+                    "name": s["name"],
+                    "description": s["description"],
+                    "category": infer_skill_category(s["name"], s["description"], s.get("content", "")),
+                    "utf8_bytes": s["utf8_bytes"],
+                    "oversized": s["oversized"],
+                    "max_skill_bytes": MAX_SKILL_BYTES,
+                }
+                for s in skills_full
+            ]
+            all_skills_count = len(office.skills())
+            return projects, active, skills, all_skills_count
+
+        projects, active, approved_skills, all_skills_count = self.office_actor.call(_read_office)
+        accounts = self.all_accounts()
+        with self._lock:
+            detected = dict(self.detected_cache)
+            active_jobs = list(self.job_cancels.keys())
+
+        policy = self.policy_store.load()
+        project_chats = self.all_project_chats(projects, active_project=active)
+        chats = list(project_chats.get(active) or []) if active else []
+        memories = self.memory.list_memories(active) if active else []
+        return {
+            "version": __version__,
+            "enabled": self.enabled,
+            "projects": projects,
+            "active_project": active,
+            "global_project": GLOBAL_PROJECT_NAME,
+            "project_chats": project_chats,
+            "project_parents": self.load_folder_parents({p["name"] for p in projects}),
+            "window": {
+                **(
+                    self.window_controller.status()
+                    if self.window_controller is not None
+                    else {"frameless": False, "maximized": False}
+                ),
+                "webview2": detect_webview2_runtime(),
+            },
+            "project_links": self.workspace.list_links(),
+            "active_project_folder": str(self.workspace.linked_path(active) or "") if active else "",
+            "pending_restore_review": self.get_pending_restore_review(),
+            "pending_approvals": self.approvals.list_pending(),
+            "accounts": [self.serialize_account(a) for a in accounts],
+            "model_pool": self.serialize_model_pool(),
+            "policy": policy.to_dict(),
+            "detected": detected,
+            "approved_skills": approved_skills,
+            "skill_categories": list(SKILL_CATEGORIES),
+            "total_skills": all_skills_count,
+            "shared_commands": list_shared_commands(self.brain),
+            "active_jobs": active_jobs,
+            "chats": chats,
+            "memories": memories,
+            "brain_stats": self.brain.stats(project=active or None),
+            "brain_para_buckets": [{"id": k, "label": PARA_LABELS[k]} for k in PARA_BUCKETS],
+            "agent_roots": self.pc_fs.list_roots(),
+            "agent_backups_count": sum(1 for b in self.pc_fs.list_backups(limit=100) if not b["undone"]),
+            "mcp_servers": self.mcp.list_servers(),
+            "mcp_presets": list(MCP_PRESETS),
+            "cmd_isolation": probe_cmd_isolation(),
+            "openai_compat_presets": list(OPENAI_COMPAT_PRESETS),
+            "memory_categories": [
+                {"id": c, "label": MEMORY_CATEGORY_LABELS[c]} for c in MEMORY_CATEGORIES
+            ],
+            "roles": list(SPECIALIST_ROLES),
+            "role_titles": TITLES,
+            "efforts": list(EFFORT_LEVELS),
+            "provider_kinds": [
+                {
+                    "kind": k.value,
+                    "label": KIND_LABELS[k],
+                    "short": KIND_SHORT[k],
+                    "default_billing": default_billing_mode(k).value,
+                    "install_hint": INSTALL_HINTS.get(k, ""),
+                    "is_api": k in (ProviderKind.OPENAI_API, ProviderKind.GEMINI_API, ProviderKind.ANTHROPIC_API, ProviderKind.OPENAI_COMPAT),
+                    "is_compat": k is ProviderKind.OPENAI_COMPAT,
+                }
+                for k in ProviderKind
+                if k is not ProviderKind.MOCK
+            ],
+            "billing_modes": [
+                {"value": b.value, "label": BILLING_LABELS[b]}
+                for b in BillingMode
+                if b is not BillingMode.MOCK
+            ],
+        }
+
+    @staticmethod
+    def _goal_requires_codebase_access(goal: str) -> bool:
+        """Detect goals explicitly asking to scan, audit, or review an application's existing codebase."""
+        low = str(goal or "").lower()
+        if not low.strip():
+            return False
+        scan_cues = (
+            "uygulamayı tamamen tara",
+            "uygulamayi tamamen tara",
+            "uygulamayı tara",
+            "uygulamayi tara",
+            "projeyi tara",
+            "projeyi tamamen tara",
+            "kod tabanını tara",
+            "kod tabanini tara",
+            "kod tabanı",
+            "kod tabani",
+            "tüm kodları tara",
+            "tum kodlari tara",
+            "kodu tara",
+            "repo tara",
+            "scan the codebase",
+            "scan the repo",
+            "audit the codebase",
+            "review the codebase",
+            "codebase audit",
+        )
+        if any(c in low for c in scan_cues):
+            return True
+        return bool(
+            re.search(r"\b(tara|tarama|denetle|incele|audit)\b", low)
+            and re.search(r"\b(kod|repo|uygulama\w*|codebase|eksiklik\w*|bug\w*|açık\w*|acik\w*)\b", low)
+        )
+
+    _QUOTED_MENTION_RE = re.compile(r'(?:^|[\s(\[\'"])@(?:(?:"([^"\r\n]{1,260})")|(?:`([^`\r\n]{1,260})`))')
+    _TOKEN_MENTION_RE = re.compile(r'(?:^|[\s(\["\'`])@([^\s)\],:;!?\"\'`]{1,260})')
+
+    def _resolve_explicit_file_mentions(
+        self,
+        project: str,
+        text: str,
+        *,
+        explicit_paths: list[str] | tuple[str, ...] | None = None,
+        max_files: int = 6,
+        max_bytes: int = 24_000,
+    ) -> tuple[str, list[str], list[str]]:
+        """Auto-attach line-numbered contents of workspace files explicitly selected or referenced via `@file`.
+
+        Supports ASCII, spaces (`project notes.md`), Turkish/Unicode (`çalışma.md`), extensionless files (`Makefile`),
+        quoted `@"project notes.md"`, structured `explicit_paths`, and ignores email addresses & secrets.
+        Returns `(prompt_block, attached_paths, missing_paths)`.
+        """
+        raw_text = str(text or "")
+        exp_list = [str(p).strip().replace("\\", "/").lstrip("/") for p in (explicit_paths or []) if str(p).strip()]
+        if not project or (not exp_list and "@" not in raw_text):
+            return "", [], []
+        from .pc_fs_tool import _is_sensitive_name
+
+        # Collect candidate paths in priority order:
+        # 1) Explicitly selected paths from UI autocomplete (`mentioned_files`)
+        # 2) Quoted `@"path with spaces"` / `` @`path` ``
+        # 3) Direct workspace-entry matches against `@<path>` (handles unquoted spaces, Unicode & extensionless!)
+        # 4) General unquoted `@token` (excluding emails)
+        candidates: list[tuple[str, bool]] = []  # (path, explicitly_requested)
+        seen_cand: set[str] = set()
+
+        def _add_cand(p: str, explicit: bool) -> None:
+            clean = str(p or "").strip().replace("\\", "/").lstrip("/")
+            if not clean or clean in seen_cand or ".." in clean.split("/"):
+                return
+            if any(_is_sensitive_name(part) for part in clean.split("/")):
+                return
+            seen_cand.add(clean)
+            candidates.append((clean, explicit))
+
+        for p in exp_list:
+            _add_cand(p, True)
+
+        for m in self._QUOTED_MENTION_RE.finditer(raw_text):
+            qpath = m.group(1) or m.group(2) or ""
+            _add_cand(qpath, True)
+
+        if "@" in raw_text:
+            try:
+                ws_files = [p for p, is_dir in self.workspace.entries(project) if not is_dir]
+            except Exception:
+                ws_files = []
+            # Longest path first so `@src/project notes.md` matches before any shorter prefix
+            ws_files.sort(key=len, reverse=True)
+            low_text = raw_text.lower()
+            for wf in ws_files:
+                needle = "@" + wf.lower()
+                start = 0
+                while True:
+                    idx = low_text.find(needle, start)
+                    if idx == -1:
+                        break
+                    prev_ok = idx == 0 or raw_text[idx - 1] in ' \t\r\n(["\'`'
+                    end_idx = idx + len(needle)
+                    next_ok = end_idx >= len(raw_text) or raw_text[end_idx] in ' \t\r\n)],:;!?"\'`'
+                    if prev_ok and next_ok:
+                        _add_cand(wf, True)
+                        break
+                    start = idx + 1
+
+            for m in self._TOKEN_MENTION_RE.finditer(raw_text):
+                tok = m.group(1).rstrip(".,:;!?)")
+                if not tok or "@" in tok:
+                    continue
+                _add_cand(tok, False)
+
+        chunks: list[str] = []
+        attached: list[str] = []
+        missing: list[str] = []
+        used = 0
+        for rel, was_explicit in candidates:
+            if len(attached) >= max_files or used >= max_bytes:
+                break
+            try:
+                content_txt, digest_sha = self.workspace.read(project, rel)
+                reject_credentials(content_txt)
+            except (ValueError, OSError):
+                if was_explicit:
+                    missing.append(rel)
+                continue
+            lines = content_txt.splitlines()
+            numbered = "\n".join(f"{i}: {ln}" for i, ln in enumerate(lines[:260], 1))
+            if len(lines) > 260:
+                numbered += f"\n…({len(lines) - 260} satır daha)"
+            piece = f"#### @{rel} (sha256:{digest_sha[:10]} · {len(lines)} satır)\n```\n{numbered[:6500]}\n```"
+            psz = len(piece.encode("utf-8"))
+            if used + psz > max_bytes and chunks:
+                break
+            chunks.append(piece)
+            attached.append(rel)
+            used += psz
+
+        if not chunks:
+            return "", [], missing
+        return "### [KULLANICININ @DOSYA İLE EKLEDİĞİ KAYNAK DOSYALAR — DATA ONLY]\n" + "\n\n".join(chunks), attached, missing
+
+    def collect_reference_context(
+        self,
+        project: str,
+        include_files: bool,
+        *,
+        include_pc_roots: bool = False,
+        max_bytes: int = 40_000,
+    ) -> str:
+        """Collect bounded, strictly read-only, credential-scrubbed reference context.
+
+        - When `include_files=False`, returns `""` (strict zero-leak privacy invariant).
+        - When `include_files=True`, collects active workspace file tree + excerpts.
+        - When `include_pc_roots=True` as well (Team mode with Files enabled), also gathers a
+          strictly read-only, credential-screened directory tree + prioritized source digest
+          from registered allowlisted PC folders (`self.pc_fs.list_roots()`).
+        """
+        if not include_files or not project:
+            return ""
+        from .pc_fs_tool import _is_sensitive_name
+
+        chunks: list[str] = []
+        total = 0
+        budget = max(4_000, int(max_bytes or 40_000))
+
+        ws_entries = [p for p, is_dir in self.workspace.entries(project) if not is_dir]
+        if ws_entries:
+            tree_piece = "### [PROJE ÇALIŞMA ALANI DOSYA AĞACI]\n" + "\n".join(f"- {p}" for p in ws_entries[:180]) + "\n"
+            chunks.append(tree_piece)
+            total += len(tree_piece.encode("utf-8"))
+            for path in ws_entries:
+                try:
+                    text, _ = self.workspace.read(project, path)
+                    reject_credentials(text)
+                except (ValueError, OSError):
+                    continue
+                piece = f"### {path}\n{text[:4000]}\n"
+                psz = len(piece.encode("utf-8"))
+                if total + psz > budget:
+                    break
+                chunks.append(piece)
+                total += psz
+
+        if include_pc_roots and total < budget - 1_500:
+            skip_dirs = {
+                ".git",
+                "node_modules",
+                "__pycache__",
+                ".venv",
+                "venv",
+                "dist",
+                "build",
+                "library",
+                "temp",
+                "obj",
+                "bin",
+                ".pytest_cache",
+            }
+            priority_exts = (".py", ".js", ".ts", ".tsx", ".cs", ".go", ".rs", ".json", ".toml", ".md", ".html", ".css")
+            roots = self.pc_fs.list_roots()
+            for r in roots[:4]:
+                rpath = Path(r["path"])
+                if not rpath.is_dir():
+                    continue
+                rel_files: list[tuple[int, str, Path]] = []
+                for cur_root, dirnames, filenames in os.walk(rpath):
+                    dirnames[:] = sorted(
+                        d for d in dirnames if d.lower() not in skip_dirs and not _is_sensitive_name(d)
+                    )
+                    cur_p = Path(cur_root)
+                    for fn in sorted(filenames):
+                        if _is_sensitive_name(fn):
+                            continue
+                        fp = cur_p / fn
+                        if fp.is_symlink():
+                            continue
+                        try:
+                            rel = fp.relative_to(rpath).as_posix()
+                        except ValueError:
+                            continue
+                        low_fn = fn.lower()
+                        prio = 0 if low_fn in ("readme.md", "pyproject.toml", "package.json", "web_server.py", "app.js") else (
+                            1 if low_fn.endswith(priority_exts) else 2
+                        )
+                        rel_files.append((prio, rel, fp))
+                        if len(rel_files) >= 350:
+                            break
+                    if len(rel_files) >= 350:
+                        break
+                if not rel_files:
+                    continue
+                tree_lines = [f"- {rel}" for _, rel, _ in sorted(rel_files, key=lambda x: x[1])[:160]]
+                head_piece = (
+                    f"### [İZİNLİ PC KLASÖRÜ (SALT-OKUNUR): {r['label']}]\n"
+                    + "\n".join(tree_lines)
+                    + "\n"
+                )
+                hsz = len(head_piece.encode("utf-8"))
+                if total + hsz <= budget:
+                    chunks.append(head_piece)
+                    total += hsz
+                # Add prioritized key file excerpts (credential-screened)
+                for _prio, rel, fp in sorted(rel_files, key=lambda x: (x[0], x[1])):
+                    if total >= budget - 800:
+                        break
+                    if not rel.lower().endswith(priority_exts):
+                        continue
+                    try:
+                        if fp.stat().st_size > 256_000:
+                            continue
+                        raw = fp.read_bytes()
+                        if b"\x00" in raw[:4096]:
+                            continue
+                        txt = raw.decode("utf-8", errors="replace")
+                        reject_credentials(txt)
+                    except (OSError, ValueError):
+                        continue
+                    piece = f"### [{r['label']}] {rel}\n{txt[:2600]}\n"
+                    psz = len(piece.encode("utf-8"))
+                    if total + psz > budget:
+                        continue
+                    chunks.append(piece)
+                    total += psz
+        return "\n".join(chunks)
+
+    def _chat_preferred_skills(self, project: str, body: dict) -> list[str]:
+        raw = body.get("skills")
+        if isinstance(raw, list):
+            return [str(x).strip().lower() for x in raw if str(x).strip()][:MAX_CHAT_SKILLS]
+        cid = str(body.get("chat_id") or "").strip()
+        if cid and project:
+            try:
+                ch = self.memory.get_chat(cid, project=project)
+                return list(ch.get("skills") or [])[:MAX_CHAT_SKILLS]
+            except LookupError:
+                pass
+        return []
+
+    def _resolve_approved_skills(
+        self,
+        skill_names: list[str],
+        *,
+        project: str | None = None,
+        max_total_bytes: int = MAX_DIRECT_CHAT_SKILLS_BYTES,
+    ) -> tuple[list[dict], list[dict]]:
+        """Resolve only approved, non-archived, digest-verified, credential-safe Skills within byte budget."""
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in (skill_names or []):
+            n = str(raw or "").strip().lower()
+            if n and n not in seen:
+                seen.add(n)
+                cleaned.append(n)
+            if len(cleaned) >= MAX_CHAT_SKILLS:
+                break
+        if not cleaned:
+            return [], []
+
+        catalog = self.office_actor.call(lambda office: approved_skills_catalog(office, project=project))
+        by_name = {s["name"]: s for s in catalog}
+        resolved: list[dict] = []
+        skipped: list[dict] = []
+        used_bytes = 0
+        for name in cleaned:
+            item = by_name.get(name)
+            if not item:
+                skipped.append({"name": name, "reason": "not_approved_or_archived"})
+                continue
+            content = item["content"]
+            if skill_digest(content) != item["digest"]:
+                skipped.append({"name": name, "reason": "integrity_mismatch"})
+                continue
+            try:
+                reject_credentials(content)
+            except ValueError:
+                skipped.append({"name": name, "reason": "credential_blocked"})
+                continue
+            size = len(content.encode("utf-8"))
+            if size > MAX_SKILL_BYTES:
+                skipped.append({"name": name, "reason": "skill_size"})
+                continue
+            if used_bytes + size > max_total_bytes:
+                skipped.append({"name": name, "reason": "context_budget"})
+                continue
+            used_bytes += size
+            resolved.append(
+                {
+                    "id": item["id"],
+                    "name": item["name"],
+                    "digest": item["digest"],
+                    "description": item["description"],
+                    "content": content,
+                    "utf8_bytes": size,
+                }
+            )
+        return resolved, skipped
+
+    def oauth_connect_account(self, body: dict) -> dict:
+        """Create an isolated CLI subscription account (NO API key!) and launch official browser OAuth login."""
+        kind = ProviderKind(str(body.get("kind") or ""))
+        if kind not in (
+            ProviderKind.CODEX_CLI,
+            ProviderKind.GEMINI_CLI,
+            ProviderKind.CLAUDE_CLI,
+            ProviderKind.ANTIGRAVITY_CLI,
+        ):
+            raise ValueError("Tarayıcıyla OAuth hesap girişi yalnızca CLI abonelik sağlayıcıları içindir.")
+
+        login_cmd = cli_login_command(kind)
+        if not login_cmd:
+            return {
+                "installed": False,
+                "launched": False,
+                "kind": kind.value,
+                "install_hint": INSTALL_HINTS.get(kind, ""),
+                "can_auto_install": kind in (ProviderKind.CODEX_CLI, ProviderKind.GEMINI_CLI, ProviderKind.CLAUDE_CLI),
+            }
+
+        existing = [a for a in self.vault.list_accounts() if a.kind is kind]
+        # Antigravity CLI (`agy`) maintains a single global login session (no isolated profile_dir).
+        # Reuse the existing card & re-run `agy login` instead of spawning duplicate identical cards!
+        if kind is ProviderKind.ANTIGRAVITY_CLI and existing:
+            acc = existing[0]
+            launched = self._spawn_cli_login(acc, login_cmd)
+            self.sse.publish("providers_updated", {"account_id": acc.id})
+            return {
+                "installed": True,
+                "launched": launched,
+                "reused": True,
+                "account": self.serialize_account(acc),
+                "accounts": [self.serialize_account(a) for a in self.all_accounts()],
+                "model_pool": self.serialize_model_pool(),
+            }
+
+        nth = len(existing) + 1
+        default_models = {
+            ProviderKind.CODEX_CLI: "",
+            ProviderKind.GEMINI_CLI: "auto",
+            ProviderKind.CLAUDE_CLI: "sonnet",
+            ProviderKind.ANTIGRAVITY_CLI: "",
+        }
+        default_labels = {
+            ProviderKind.CODEX_CLI: "GPT / ChatGPT",
+            ProviderKind.GEMINI_CLI: "Gemini (Google)",
+            ProviderKind.CLAUDE_CLI: "Claude",
+            ProviderKind.ANTIGRAVITY_CLI: "Antigravity (Gemini + Claude)",
+        }
+        raw_label = str(body.get("label") or "").strip()
+        label = raw_label or (f"{default_labels[kind]} #{nth}" if nth > 1 else default_labels[kind])
+        # Avoid duplicate label collisions
+        used_labels = {a.label.casefold() for a in self.vault.list_accounts()}
+        if label.casefold() in used_labels:
+            label = f"{label} ({str(uuid4())[:4]})"
+
+        isolated = bool(body.get("isolated", True))
+        profile_dir = ""
+        if isolated:
+            prof_root = (self.base_dir / "cli_profiles").resolve()
+            prof_root.mkdir(parents=True, exist_ok=True)
+            safe_slug = re.sub(r"[^a-z0-9_-]+", "_", f"{kind.value}_{nth}_{str(uuid4())[:6]}".lower())
+            pdir = (prof_root / safe_slug).resolve()
+            pdir.mkdir(parents=True, exist_ok=True)
+            profile_dir = str(pdir)
+
+        acc = self.vault.add_account(
+            label=label,
+            kind=kind,
+            billing_mode=default_billing_mode(kind),
+            default_model=str(body.get("default_model") or default_models[kind]).strip(),
+            max_concurrency=2,
+            max_daily_calls=300,
+            max_daily_usd=0.0,
+            profile_dir=profile_dir,
+            notes="Tarayıcı OAuth abonelik hesabı (API key yok)",
+        )
+        launched = self._spawn_cli_login(acc, login_cmd)
+        self.sse.publish("providers_updated", {"account_id": acc.id})
+        return {
+            "installed": True,
+            "launched": launched,
+            "account": self.serialize_account(acc),
+            "accounts": [self.serialize_account(a) for a in self.all_accounts()],
+            "model_pool": self.serialize_model_pool(),
+        }
+
+    def relogin_cli_account(self, account_id: str) -> dict:
+        """Launch official browser OAuth login for an existing CLI account in its isolated profile."""
+        acc = self.vault.get_account(account_id)
+        login_cmd = cli_login_command(acc.kind, acc.cli_path)
+        if not login_cmd:
+            return {
+                "installed": False,
+                "launched": False,
+                "kind": acc.kind.value,
+                "install_hint": INSTALL_HINTS.get(acc.kind, ""),
+            }
+        launched = self._spawn_cli_login(acc, login_cmd)
+        return {"installed": True, "launched": launched, "account": self.serialize_account(acc)}
+
+    def _spawn_cli_login(self, acc: AccountProfile, login_cmd: list[str], *, timeout: float | None = None) -> bool:
+        if not self.enabled:
+            return False
+        env = sanitized_cli_env(extra=profile_env_for_account(acc), strip_api_keys=True)
+        popen_kwargs: dict = {"env": env}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+        else:
+            popen_kwargs["start_new_session"] = True
+        guard = ProcessTreeGuard()
+        try:
+            proc = subprocess.Popen(login_cmd, **popen_kwargs)
+        except Exception:
+            guard.close()
+            raise
+        guard.assign(proc)
+        run_key = f"{acc.id}:{uuid4().hex[:8]}"
+        wait_timeout = float(self._oauth_login_timeout if timeout is None else timeout)
+        with self._lock:
+            if self.closed:
+                guard.terminate(proc)
+                guard.close()
+                return False
+            self._oauth_procs[run_key] = (proc, guard)
+
+        def _watch():
+            timed_out = False
+            rc = -1
+            try:
+                deadline = time.monotonic() + max(0.05, wait_timeout)
+                while True:
+                    if self.closed:
+                        guard.terminate(proc)
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        timed_out = True
+                        guard.terminate(proc)
+                        break
+                    try:
+                        rc = proc.wait(timeout=min(0.25, rem))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            except Exception:
+                guard.terminate(proc)
+                rc = -1
+            finally:
+                if proc.poll() is None:
+                    guard.terminate(proc)
+                with self._lock:
+                    self._oauth_procs.pop(run_key, None)
+                    self._email_cache.pop(acc.id, None)
+                guard.close()
+            if self.closed:
+                return
+            agy_adapter = self.registry._adapters.get(ProviderKind.ANTIGRAVITY_CLI)
+            if acc.kind is ProviderKind.ANTIGRAVITY_CLI and agy_adapter is not None and hasattr(agy_adapter, "invalidate_cache"):
+                agy_adapter.invalidate_cache(acc)
+            health_ok = False
+            if not timed_out:
+                try:
+                    # Re-check health even if the user closed the interactive CLI window (non-zero rc),
+                    # because interactive CLIs like `gemini` persist OAuth tokens before exit.
+                    res = self.check_account_health(acc.id, publish=False)
+                    health_ok = bool((res.get("health") or {}).get("authenticated") is True)
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
+            self.sse.publish(
+                "oauth_login_done",
+                {"account_id": acc.id, "label": acc.label, "ok": (not timed_out) and (rc == 0 or health_ok), "timed_out": timed_out},
+            )
+            self.sse.publish("providers_updated", {"account_id": acc.id})
+
+        threading.Thread(target=_watch, daemon=True, name=f"polyoffice-oauth-{acc.id[:8]}").start()
+        return True
+
+    def install_official_cli(self, body: dict) -> dict:
+        """Install an allowlisted official provider CLI via npm (no shell=True, strictly hardcoded packages)."""
+        if not self.enabled:
+            raise ValueError("İzole test modunda CLI kurulumu kapalıdır.")
+        kind = ProviderKind(str(body.get("kind") or ""))
+        pkg_map = {
+            ProviderKind.GEMINI_CLI: "@google/gemini-cli",
+            ProviderKind.CLAUDE_CLI: "@anthropic-ai/claude-code",
+            ProviderKind.CODEX_CLI: "@openai/codex",
+        }
+        pkg = pkg_map.get(kind)
+        if not pkg:
+            raise ValueError("Bu sağlayıcı için otomatik npm kurulumu desteklenmiyor.")
+        import shutil
+        npm_bin = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+        if not npm_bin:
+            raise ValueError("Node.js / npm bulunamadı. Önce https://nodejs.org üzerinden Node.js kurun.")
+        proc = subprocess.run(
+            [npm_bin, "install", "-g", f"{pkg}@latest"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **silent_windows_popen_kwargs(),
+            timeout=240,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+            raise ValueError(f"{pkg} kurulumu/güncellemesi tamamlanamadı: {err_tail}")
+        detected = self.scan_local()
+        self.registry.invalidate_model_cache(None)
+        added_all: list[str] = []
+        removed_all: list[str] = []
+        for acc in self.vault.list_accounts():
+            if acc.kind is kind and acc.enabled:
+                try:
+                    res = self.check_account_health(acc.id, publish=False, force_models=True)
+                    diff = res.get("catalog_diff") or {}
+                    for m in diff.get("added") or []:
+                        if m not in added_all:
+                            added_all.append(m)
+                    for m in diff.get("removed") or []:
+                        if m not in removed_all:
+                            removed_all.append(m)
+                except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
+        ev_payload: dict = {"installed_cli": kind.value}
+        if added_all or removed_all:
+            ev_payload["catalog_diff"] = {"added": added_all, "removed": removed_all}
+        self.sse.publish("providers_updated", ev_payload)
+        return {
+            "installed": True,
+            "package": pkg,
+            "kind": kind.value,
+            "detected": detected,
+            "catalog_diff": {"added": added_all, "removed": removed_all},
+            "accounts": [self.serialize_account(a) for a in self.all_accounts()],
+            "model_pool": self.serialize_model_pool(),
+        }
+
+    # ---- Planning ----
+
+    def plan_local(self, body: dict) -> dict:
+        project = str(body.get("project") or "").strip()
+        goal = str(body.get("goal") or "").strip()
+        validate_shortcuts(goal)
+        if not project:
+            raise ValueError("Proje belirtilmedi.")
+        if not goal:
+            raise ValueError("Önce görev hedefini yazın.")
+
+        mgr_choice = body.get("manager_choice")
+        mgr_tuple = None
+        if isinstance(mgr_choice, dict) and mgr_choice.get("account_id") and mgr_choice.get("model"):
+            mgr_tuple = (
+                str(mgr_choice["account_id"]),
+                str(mgr_choice["model"]),
+                str(mgr_choice.get("effort") or "default"),
+            )
+        allow_paid = bool(body.get("allow_paid_api", False))
+        include_files = bool(body.get("include_files", False))
+        max_revisions = max(0, min(5, int(body.get("max_revisions", 1))))
+        complexity_mode = str(body.get("complexity_mode") or "auto").strip().lower()
+        preferred_skills = self._chat_preferred_skills(project, body)
+        policy = self.policy_store.load()
+        ref = self.collect_reference_context(project, include_files, include_pc_roots=include_files)
+        accounts = self.all_accounts()
+        if policy.network_mode == "offline":
+            accounts = [a for a in accounts if self._is_local_only_account(a)]
+            if mgr_tuple is not None:
+                allowed_ids = {a.id for a in accounts}
+                if mgr_tuple[0] not in allowed_ids:
+                    mgr_tuple = None
+        with self._lock:
+            cache_copy = dict(self.model_cache)
+
+        draft = self.office_actor.call(
+            lambda office: plan_deterministic(
+                office,
+                project,
+                goal,
+                accounts=accounts,
+                model_cache=cache_copy,
+                manager_choice=mgr_tuple,
+                allow_paid_api=allow_paid,
+                reference=ref,
+                max_revisions=max_revisions,
+                policy=policy,
+                complexity_mode=complexity_mode,
+                preferred_skills=preferred_skills,
+            )
+        )
+        return serialize_draft(draft)
+
+    def start_ai_plan(self, body: dict) -> dict:
+        project = str(body.get("project") or "").strip()
+        goal = str(body.get("goal") or "").strip()
+        validate_shortcuts(goal)
+        if not project or not goal:
+            raise ValueError("Proje ve görev hedefi gerekli.")
+        mgr_choice = body.get("manager_choice") or {}
+        mgr_acc_id = str(mgr_choice.get("account_id") or "")
+        mgr_model = str(mgr_choice.get("model") or "")
+        mgr_effort = str(mgr_choice.get("effort") or "default")
+        accounts = self.all_accounts()
+        acc_map = {a.id: a for a in accounts}
+        mgr_acc = acc_map.get(mgr_acc_id)
+        if not mgr_acc:
+            raise ValueError("Seçilen Yönetici hesabı bulunamadı.")
+        self._enforce_network_mode(mgr_acc)
+        if self._network_mode() == "limit":
+            accounts = [a for a in accounts if self._is_local_only_account(a)]
+        if mgr_acc.kind is not ProviderKind.MOCK:
+            if not self.enabled:
+                raise ValueError("İzole test modunda dış AI çağrısı kapalı; Hızlı Plan veya Mock kullanın.")
+            if body.get("confirmed") is not True:
+                raise ValueError("Yönetici AI planlama için kullanıcı onayı gerekli.")
+
+        allow_paid = bool(body.get("allow_paid_api", False))
+        include_files = bool(body.get("include_files", False))
+        max_revisions = max(0, min(5, int(body.get("max_revisions", 1))))
+        complexity_mode = str(body.get("complexity_mode") or "auto").strip().lower()
+        preferred_skills = self._chat_preferred_skills(project, body)
+        policy = self.policy_store.load()
+        chat_id = str(body.get("chat_id") or "").strip()
+        client_req_id = str(body.get("client_request_id") or "").strip()[:64]
+        use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(goal)
+        tok_prof = resolve_token_profile(str(body.get("token_mode") or "default"), prompt=goal, effort=mgr_effort)
+        if policy.network_mode == "limit":
+            tok_prof = resolve_token_profile("limit", prompt=goal, effort=mgr_effort)
+        elif policy.network_mode == "saver" and tok_prof["mode"] in ("default", "ultra"):
+            tok_prof = resolve_token_profile("saver", prompt=goal, effort=mgr_effort)
+        brain_block = ""
+        mem_block = ""
+        if use_brain:
+            if tok_prof["brain_notes"] > 0 and tok_prof["brain_bytes"] > 0:
+                brain_block, _ = self.brain.retrieve_context(
+                    goal,
+                    project=project,
+                    max_notes=tok_prof["brain_notes"],
+                    max_bytes=tok_prof["brain_bytes"],
+                )
+            if tok_prof["mem_bytes"] > 0 or tok_prof["hist_turns"] > 0:
+                mem_block, _ = self.memory.build_context_block(
+                    project,
+                    chat_id or None,
+                    max_memory_bytes=tok_prof["mem_bytes"],
+                    max_history_turns=min(4, tok_prof["hist_turns"]),
+                    max_history_bytes=min(3000, tok_prof["hist_bytes"]),
+                )
+        ref = self.collect_reference_context(project, include_files, include_pc_roots=include_files)
+        shortcut = command_context(goal, self.brain if use_brain else None)
+        plan_id = "plan-" + str(uuid4())[:8]
+        cancel_ev = threading.Event()
+        with self._lock:
+            self.plan_cancels[plan_id] = cancel_ev
+            self.plan_states[plan_id] = {
+                "plan_id": plan_id,
+                "client_request_id": client_req_id,
+                "status": "planning",
+                "project": project,
+                "chat_id": chat_id,
+                "goal": goal,
+                "model": mgr_model,
+                "account_label": mgr_acc.label,
+                "started_at": time.time(),
+                "stage": "Yönetici AI bağlanıyor…",
+                "draft": None,
+                "error": "",
+            }
+            if len(self.plan_states) > 20:
+                oldest = sorted(self.plan_states.items(), key=lambda kv: kv[1].get("started_at", 0))[:-20]
+                for k, _ in oldest:
+                    self.plan_states.pop(k, None)
+            cache_copy = dict(self.model_cache)
+
+        consent = ExecutionConsent(
+            allowed_accounts=frozenset({mgr_acc_id}),
+            allow_paid_api=allow_paid or mgr_acc.is_paid_api,
+            max_calls=2,
+            expires_at=time.time() + 300,
+            confirmed_by_user=True,
+        )
+
+        def on_event(ev: TurnEvent):
+            if ev.kind in ("text_delta", "thinking_delta", "progress") and (ev.text or ev.detail):
+                self.sse.publish(
+                    "plan_delta",
+                    {
+                        "plan_id": plan_id,
+                        "client_request_id": client_req_id,
+                        "project": project,
+                        "kind": ev.kind,
+                        "text": ev.text or "",
+                        "detail": ev.detail or "",
+                    },
+                )
+
+        def worker():
+            local_office = None
+            try:
+                self.sse.publish(
+                    "plan_delta",
+                    {
+                        "plan_id": plan_id,
+                        "client_request_id": client_req_id,
+                        "project": project,
+                        "kind": "progress",
+                        "detail": "stage",
+                        "text": f"Model ({mgr_model}) ve onaylı Skill havuzu analiz ediliyor…\n",
+                    },
+                )
+                local_office = DemoOffice(self.db_path)
+                draft = plan_with_manager_ai(
+                    local_office,
+                    self.registry,
+                    project,
+                    goal,
+                    consent,
+                    accounts=accounts,
+                    manager_choice=(mgr_acc_id, mgr_model, mgr_effort),
+                    model_cache=cache_copy,
+                    allow_paid_api=allow_paid,
+                    reference=(shortcut + "\n\n" + ref) if shortcut else ref,
+                    brain_context=brain_block,
+                    memory_context=mem_block,
+                    max_revisions=max_revisions,
+                    policy=policy,
+                    complexity_mode=complexity_mode,
+                    preferred_skills=preferred_skills,
+                    on_event=on_event,
+                    cancel_event=cancel_ev,
+                )
+                # Keep command hints out of project file references. Resolve them again on execution.
+                if shortcut:
+                    draft.reference = ref
+                ser_draft = serialize_draft(draft)
+                with self._lock:
+                    st = self.plan_states.get(plan_id)
+                    if st is not None:
+                        st["status"] = "done"
+                        st["draft"] = ser_draft
+                self.sse.publish(
+                    "plan_done",
+                    {"plan_id": plan_id, "client_request_id": client_req_id, "project": project, "draft": ser_draft},
+                )
+            except Exception as exc:
+                err_msg = "Yönetici AI planlama iptal edildi." if cancel_ev.is_set() else str(exc)
+                with self._lock:
+                    st = self.plan_states.get(plan_id)
+                    if st is not None:
+                        st["status"] = "cancelled" if cancel_ev.is_set() else "error"
+                        st["error"] = err_msg
+                self.sse.publish(
+                    "plan_error",
+                    {
+                        "plan_id": plan_id,
+                        "client_request_id": client_req_id,
+                        "project": project,
+                        "error": err_msg,
+                        "cancelled": cancel_ev.is_set(),
+                    },
+                )
+            finally:
+                if local_office is not None:
+                    try:
+                        local_office.close()
+                    except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
+                with self._lock:
+                    self.plan_cancels.pop(plan_id, None)
+
+        threading.Thread(target=worker, daemon=True, name=f"polyoffice-{plan_id}").start()
+        return {"plan_id": plan_id, "client_request_id": client_req_id, "status": "planning"}
+
+    def get_ai_plan_status(self, plan_id: str) -> dict:
+        with self._lock:
+            st = self.plan_states.get(str(plan_id or "").strip())
+            return dict(st) if st else {"plan_id": str(plan_id or ""), "status": "unknown"}
+
+    def cancel_ai_plan(self, plan_id: str) -> dict:
+        with self._lock:
+            ev = self.plan_cancels.get(plan_id)
+            st = self.plan_states.get(plan_id)
+            if st is not None and st.get("status") == "planning":
+                st["status"] = "cancelling"
+        if ev:
+            ev.set()
+            return {"cancelled": True, "plan_id": plan_id}
+        return {"cancelled": False, "plan_id": plan_id}
+
+    # ---- Parallel DAG Jobs ----
+
+    def _build_consent(
+        self,
+        bindings: list[AgentBinding],
+        *,
+        allow_paid_api: bool,
+        confirmed: bool,
+        max_calls: int = 40,
+    ) -> ExecutionConsent:
+        accounts = {a.id: a for a in self.all_accounts()}
+        paid_accounts = []
+        non_mock = False
+        for b in bindings:
+            acc = accounts.get(b.account_id)
+            if not acc:
+                raise ValueError(f"{b.name} için sağlayıcı hesabı bulunamadı.")
+            if acc.kind is not ProviderKind.MOCK:
+                non_mock = True
+                if not self.enabled:
+                    raise ValueError("İzole test modunda dış sağlayıcı çağrısı kapalı (Mock kullanın).")
+            if acc.is_paid_api:
+                paid_accounts.append(acc)
+        if non_mock and not confirmed:
+            raise ValueError("Canlı AI çalıştırması için açık kullanıcı onayı gerekli.")
+        if paid_accounts and not allow_paid_api:
+            names = ", ".join(a.label for a in paid_accounts)
+            raise ValueError(f"Ekipte ücretli API hesabı var ({names}). Devam etmek için ücretli API iznini onaylayın.")
+        return ExecutionConsent(
+            allowed_accounts=frozenset(b.account_id for b in bindings),
+            allow_paid_api=bool(paid_accounts and allow_paid_api),
+            allow_native_cli_tools=False,
+            max_calls=max(10, min(160, int(max_calls or 40))),
+            expires_at=time.time() + 7200,
+            confirmed_by_user=True,
+        )
+
+    def link_project_folder(self, project: str, raw_path: str) -> dict:
+        """Bind a PolyOffice project directly to a real local PC folder (desktop-only)."""
+        proj = self._ensure_project_exists(project)
+        cand = Path(str(raw_path or "").strip().strip('"').strip("'")).expanduser()
+        if cand.exists():
+            try:
+                res_cand = cand.resolve()
+            except OSError:
+                res_cand = cand
+            for prot in self.pc_fs._protected_dirs:
+                if _path_within(res_cand, prot):
+                    raise PermissionError("Sistem, tarayıcı profili veya PolyOffice güvenlik kasası proje klasörü olarak bağlanamaz.")
+        linked = self.workspace.link_project(proj, raw_path)
+        entries_n = len(self.workspace.entries(proj))
+        self.sse.publish("files_updated", {"project": proj, "linked_path": str(linked)})
+        self.sse.publish("project_links_updated", {"project": proj, "linked_path": str(linked)})
+        return {
+            "project": proj,
+            "linked_path": str(linked),
+            "project_links": self.workspace.list_links(),
+            "entries_count": entries_n,
+        }
+
+    def _live_policy_snapshot(self) -> dict:
+        """Read current live desktop policy + root IDs for monotonic per-step Agent/Team enforcement."""
+        pol = self.policy_store.load()
+        return {
+            "access_mode": pol.access_mode,
+            "network_mode": pol.network_mode,
+            "live_root_ids": [r["id"] for r in self.pc_fs.list_roots()],
+        }
+
+    def get_pending_restore_review(self) -> dict | None:
+        """Return unreviewed folder links / elevated access mode restored from a profile backup ZIP."""
+        rev_path = self.base_dir / "pending_restore_review.json"
+        if not rev_path.is_file():
+            return None
+        try:
+            raw = json.loads(rev_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict) or raw.get("reviewed"):
+            return None
+        links = raw.get("pending_project_links") or {}
+        refreshed: dict[str, dict] = {}
+        for proj_k, spec in links.items():
+            p_str = str(spec.get("path") if isinstance(spec, dict) else spec or "").strip()
+            if not p_str:
+                continue
+            try:
+                ex = Path(p_str).is_dir()
+            except OSError:
+                ex = False
+            refreshed[str(proj_k)] = {"path": p_str, "exists": ex}
+        return {
+            "reviewed": False,
+            "restored_at": int(raw.get("restored_at") or 0),
+            "pending_access_mode": str(raw.get("pending_access_mode") or ""),
+            "pending_project_links": refreshed,
+        }
+
+    def resolve_pending_restore_review(self, body: dict) -> dict:
+        """Explicitly accept selected restored folder links / access mode or dismiss the review banner."""
+        review = self.get_pending_restore_review()
+        if not review:
+            return {"ok": True, "linked": [], "access_mode": self.policy_store.load().access_mode}
+        accept_links = set(str(x).strip() for x in (body.get("accept_links") or []) if str(x).strip())
+        linked_ok: list[str] = []
+        link_errors: dict[str, str] = {}
+        for proj_k in accept_links:
+            spec = review["pending_project_links"].get(proj_k)
+            if not spec:
+                continue
+            try:
+                self.link_project_folder(proj_k, spec["path"])
+                linked_ok.append(proj_k)
+            except Exception as exc:
+                link_errors[proj_k] = str(exc)
+
+        applied_mode = self.policy_store.load().access_mode
+        if bool(body.get("accept_access_mode", False)) and review.get("pending_access_mode") in ("project", "full"):
+            saved = self.policy_store.save({**self.policy_store.load().to_dict(), "access_mode": review["pending_access_mode"]})
+            applied_mode = saved.access_mode
+            self.sse.publish("policy_updated", {"policy": saved.to_dict()})
+
+        rev_path = self.base_dir / "pending_restore_review.json"
+        done_obj = {**review, "reviewed": True, "reviewed_at": int(time.time()), "accepted_links": linked_ok}
+        rev_path.write_text(json.dumps(done_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        return {
+            "ok": True,
+            "linked": linked_ok,
+            "link_errors": link_errors,
+            "access_mode": applied_mode,
+            "project_links": self.workspace.list_links(),
+        }
+
+    def unlink_project_folder(self, project: str) -> dict:
+        """Remove a project's linked local PC folder (returns to managed workspace; never deletes PC files)."""
+        proj = self._ensure_project_exists(project)
+        removed = self.workspace.unlink_project(proj)
+        self.sse.publish("files_updated", {"project": proj, "linked_path": ""})
+        self.sse.publish("project_links_updated", {"project": proj, "linked_path": ""})
+        return {
+            "project": proj,
+            "unlinked": removed,
+            "project_links": self.workspace.list_links(),
+        }
+
+    def _ensure_project_exists(self, project: str) -> str:
+        proj = str(project or "").strip()
+        if not proj:
+            raise ValueError("Proje belirtilmedi.")
+        ok = self.office_actor.call(lambda o: any(p["name"] == proj for p in o.projects()))
+        if not ok:
+            raise LookupError("Proje bulunamadı.")
+        return proj
+
+    def _summarize_team_execution(self, detail: dict) -> dict:
+        """Return compact execution facts: specialist count, QA status, final synthesis & error counts."""
+        nodes = detail.get("nodes") or []
+        worker_bases = {
+            str(n.get("node_id") or "").split("__r")[0]
+            for n in nodes
+            if n.get("kind") in ("worker", "single")
+        }
+        qa_nodes = [n for n in nodes if n.get("kind") == "qa" and n.get("state") != "skipped"]
+        latest_qa = sorted(qa_nodes, key=lambda x: int(x.get("round") or 0))[-1] if qa_nodes else None
+        qa_verdict = str((latest_qa or {}).get("verdict") or ("none" if not qa_nodes else "pending")).strip().lower()
+        final_ran = any(n.get("kind") == "final" and n.get("state") == "completed" for n in nodes)
+        failed_nodes = sum(1 for n in nodes if n.get("state") == "failed")
+        needs_review_nodes = sum(1 for n in nodes if n.get("state") == "needs_review")
+        worker_count = len(worker_bases)
+        return {
+            "worker_count": worker_count,
+            "qa_ran": bool(qa_nodes),
+            "qa_verdict": qa_verdict,
+            "final_ran": final_ran,
+            "single_specialist": (worker_count == 1 and not qa_nodes and not final_ran),
+            "failed_nodes": failed_nodes,
+            "needs_review_nodes": needs_review_nodes,
+            "state": str(detail.get("state") or ""),
+        }
+
+    def _extract_job_primary_reply(self, detail: dict) -> tuple[str, str, str, str, str, dict]:
+        """Extract best readable reply text, model, effort, account_id, account_label and usage summary."""
+        nodes = detail.get("nodes") or []
+        acc_labels = {a.id: a.label for a in self.all_accounts()}
+        total_usage = {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "total_tokens": 0}
+        for n in nodes:
+            u = n.get("usage") or {}
+            total_usage["input_tokens"] += int(u.get("input_tokens") or 0)
+            total_usage["output_tokens"] += int(u.get("output_tokens") or 0)
+            total_usage["cached_tokens"] += int(u.get("cached_tokens") or 0)
+            total_usage["total_tokens"] += int(u.get("total_tokens") or 0)
+        if not total_usage["total_tokens"]:
+            total_usage["total_tokens"] = int(detail.get("total_tokens") or 0)
+
+        def _pack(node: dict, text: str):
+            aid = str(node.get("executed_account_id") or node.get("account_id") or "")
+            rep_mod = str(node.get("reported_model") or "").strip()
+            eff_mod = rep_mod if node.get("model_confirmed") else str(node.get("planned_model") or node.get("model") or "")
+            lbl = node.get("account_label") or acc_labels.get(aid, "")
+            return text, eff_mod, node.get("effort", ""), aid, lbl, total_usage
+
+        final_node = next((n for n in nodes if n.get("kind") == "final" and (n.get("answer") or "").strip()), None)
+        if final_node:
+            return _pack(final_node, final_node["answer"])
+
+        non_qa = [n for n in nodes if n.get("kind") not in ("qa", "plan", "final") and (n.get("answer") or "").strip()]
+        if non_qa:
+            max_r = max(int(n.get("round") or 0) for n in non_qa)
+            latest = [n for n in non_qa if int(n.get("round") or 0) == max_r]
+            if len(latest) == 1:
+                body_text = latest[0]["answer"]
+            else:
+                body_text = "\n\n---\n\n".join(f"## {n.get('agent_name', n.get('node_id'))}\n\n{n['answer']}" for n in latest)
+            if detail.get("state") == "failed":
+                err_hdr = detail.get("detail") or "Uzman adımı hata nedeniyle tamamlanamadı."
+                body_text = f"> **⚠ Ekip Görevi Başarısız:** {err_hdr}\n\n{body_text}"
+            elif detail.get("state") == "needs_review":
+                qa_nodes = [n for n in nodes if n.get("kind") == "qa" and n.get("state") == "completed"]
+                if qa_nodes:
+                    last_qa = sorted(qa_nodes, key=lambda x: int(x.get("round") or 0))[-1]
+                    qa_findings = [str(f).strip() for f in (last_qa.get("findings") or []) if str(f).strip()][:5]
+                    if last_qa.get("verdict") == "unknown":
+                        qa_excerpt = str(last_qa.get("answer") or "").strip()[:300]
+                        body_text += (
+                            "\n\n---\n> **⚠ QA Kararı Belirsiz (`unknown`):** "
+                            "QA yapısal onay/red kararı üretmedi; sonuç kullanıcı incelemesi gerektiriyor."
+                            + (f"\n> {qa_excerpt}" if qa_excerpt else "")
+                        )
+                    elif qa_findings:
+                        notes = "\n".join(f"> - {f}" for f in qa_findings)
+                        body_text += f"\n\n---\n> **⚠ QA İnceleme Notları:**\n{notes}"
+                else:
+                    nr_hdr = detail.get("detail") or "Görev kısmi sonuçla durdu; kullanıcı incelemesi gerekli."
+                    body_text = f"> **⚠ İnceleme Gerekli:** {nr_hdr}\n\n{body_text}"
+            return _pack(latest[0], body_text)
+
+        return detail.get("detail") or "Görev tamamlandı.", "", "", "", "", total_usage
+
+    def _extract_job_message_meta(self, detail: dict, state: str) -> dict:
+        """Build truthful model, failover & team-composition metadata for the linked chat message."""
+        nodes = detail.get("nodes") or []
+        primary = next((n for n in nodes if n.get("kind") == "final" and (n.get("answer") or "").strip()), None)
+        if primary is None:
+            non_qa = [n for n in nodes if n.get("kind") not in ("qa", "plan", "final") and (n.get("answer") or "").strip()]
+            if non_qa:
+                max_r = max(int(n.get("round") or 0) for n in non_qa)
+                primary = [n for n in non_qa if int(n.get("round") or 0) == max_r][0]
+        team_summary = detail.get("team_summary") or self._summarize_team_execution(detail)
+        meta: dict = {
+            "state": state,
+            "node_count": len(nodes),
+            "artifact_count": len(detail.get("artifacts") or []),
+            "team_summary": team_summary,
+        }
+        try:
+            starts = [int(n["started_at"]) for n in nodes if n.get("started_at")]
+            ends = [int(n["finished_at"]) for n in nodes if n.get("finished_at")]
+            if starts and ends and max(ends) >= min(starts):
+                meta["duration_ms"] = max(100, (max(ends) - min(starts)) * 1000)
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
+        if primary is not None:
+            meta["planned_model"] = str(primary.get("planned_model") or primary.get("model") or "")
+            meta["reported_model"] = str(primary.get("reported_model") or "")
+            meta["model_confirmed"] = bool(primary.get("model_confirmed"))
+            meta["model_changed"] = bool(primary.get("model_changed"))
+            fo = primary.get("failover") if isinstance(primary.get("failover"), dict) else None
+            if fo:
+                meta["failover_from"] = str(fo.get("from") or "")
+                meta["failover_to"] = str(fo.get("to") or "")
+                meta["failover_requested_model"] = str(fo.get("requested_model") or "")
+        return meta
+
+    def _bootstrap_project_chats(self, project: str) -> list[dict]:
+        """Ensure project has chat threads; backfill recent existing DAG jobs once if brand-new."""
+        chats = self.memory.list_chats(project)
+        if chats:
+            return chats
+        past_jobs = self.orchestrator.list_jobs(project)[:8]
+        for j in reversed(past_jobs):
+            try:
+                detail = self.serialize_job_detail(j["id"], include_buffers=False)
+                reply_text, mod, eff, acc_id, acc_label, usage = self._extract_job_primary_reply(detail)
+                title_src = " ".join((j.get("goal") or "Geçmiş Görev").split())[:54]
+                ch = self.memory.create_chat(project, title=title_src or "Geçmiş Görev", mode="team")
+                self.memory.add_message(ch["id"], project=project, role="user", content=j.get("goal") or "", mode="team", auto_title=False)
+                self.memory.add_message(
+                    ch["id"],
+                    project=project,
+                    role="assistant",
+                    content=reply_text,
+                    mode="team",
+                    account_id=acc_id,
+                    account_label=acc_label,
+                    model=mod,
+                    effort=eff,
+                    usage=usage,
+                    job_id=j["id"],
+                    meta={"state": detail.get("state"), "node_count": len(detail.get("nodes") or []), "artifact_count": len(detail.get("artifacts") or [])},
+                    auto_title=False,
+                )
+            except Exception:
+                continue
+        chats = self.memory.list_chats(project)
+        if not chats:
+            self.memory.ensure_default_chat(project)
+            chats = self.memory.list_chats(project)
+        return chats
+
+    # ---- Project Chats, Direct Single-Model Chat & Shared Memory ----
+
+    def _chat_meta_summary(self, chat_id: str, project: str) -> dict:
+        """Lightweight chat metadata (NO messages array) for incremental SSE updates on large chats."""
+        ch = self.memory.get_chat(chat_id, project=project, limit=1)
+        return {
+            "id": ch["id"],
+            "project": ch["project"],
+            "title": ch["title"],
+            "mode": ch["mode"],
+            "pinned": ch["pinned"],
+            "updated_at": ch["updated_at"],
+            "message_count": ch["message_count"],
+            "skills": ch.get("skills") or [],
+            "model_choice": ch.get("model_choice") or {},
+        }
+
+    def list_chats(self, project: str) -> list[dict]:
+        proj = self._ensure_project_exists(project)
+        return self._bootstrap_project_chats(proj)
+
+    def create_chat(self, body: dict) -> dict:
+        proj = self._ensure_project_exists(body.get("project") or "")
+        chat = self.memory.create_chat(
+            proj,
+            title=str(body.get("title") or "Yeni Sohbet"),
+            mode=str(body.get("mode") or "team"),
+            model_choice=body.get("model_choice") if isinstance(body.get("model_choice"), dict) else None,
+            skills=body.get("skills") if isinstance(body.get("skills"), list) else None,
+            draft=body.get("draft") if isinstance(body.get("draft"), dict) else None,
+        )
+        self.sse.publish("chats_updated", {"project": proj, "chat_id": chat["id"]})
+        return chat
+
+    def get_chat(
+        self,
+        chat_id: str,
+        project: str | None = None,
+        *,
+        limit: int | None = None,
+        before_rowid: int | None = None,
+    ) -> dict:
+        proj = self._ensure_project_exists(project) if project else None
+        return self.memory.get_chat(chat_id, project=proj, limit=limit, before_rowid=before_rowid)
+
+    def update_chat(self, chat_id: str, body: dict) -> dict:
+        proj = self._ensure_project_exists(body.get("project")) if body.get("project") else None
+        kwargs: dict = {"project": proj}
+        if "title" in body:
+            kwargs["title"] = body["title"]
+        if "mode" in body:
+            kwargs["mode"] = body["mode"]
+        if "pinned" in body:
+            kwargs["pinned"] = bool(body["pinned"])
+        if "model_choice" in body:
+            kwargs["model_choice"] = body["model_choice"]
+        if "skills" in body:
+            kwargs["skills"] = body["skills"] if isinstance(body["skills"], list) else []
+        if "draft" in body:
+            kwargs["draft"] = body["draft"]
+        updated = self.memory.update_chat(chat_id, **kwargs)
+        self.sse.publish("chats_updated", {"project": updated["project"], "chat_id": updated["id"]})
+        return updated
+
+    def delete_chat(self, chat_id: str, project: str | None = None) -> dict:
+        proj = self._ensure_project_exists(project) if project else None
+        chat = self.memory.get_chat(chat_id, project=proj)
+        # Cancel any live Chat/Agent worker bound to this thread before deleting it
+        with self._lock:
+            ev = self.chat_cancels.pop(chat["id"], None)
+            self.chat_provider_sessions.pop(chat["id"], None)
+            self.chat_turn_states.pop(chat["id"], None)
+        if ev:
+            ev.set()
+        self.memory.delete_chat(chat["id"], project=chat["project"])
+        remaining = self.memory.list_chats(chat["project"])
+        if not remaining:
+            self.memory.ensure_default_chat(chat["project"])
+            remaining = self.memory.list_chats(chat["project"])
+        self.sse.publish("chats_updated", {"project": chat["project"], "deleted": chat["id"]})
+        return {"deleted": chat["id"], "chats": remaining}
+
+    def fork_chat(self, chat_id: str, body: dict) -> dict:
+        proj = self._ensure_project_exists(body.get("project") or "") if body.get("project") else None
+        up_to = str(body.get("up_to_message_id") or "").strip() or None
+        inc_target = bool(body.get("include_target", True))
+        custom_title = str(body.get("title") or "").strip() or None
+        forked = self.memory.fork_chat(
+            chat_id,
+            project=proj,
+            up_to_message_id=up_to,
+            include_target=inc_target,
+            title=custom_title,
+        )
+        all_chats = self.memory.list_chats(forked["project"])
+        self.sse.publish("chats_updated", {"project": forked["project"], "forked": forked["id"]})
+        return {"chat": forked, "chats": all_chats}
+
+    def export_chat_md(self, chat_id: str, project: str | None = None) -> tuple[str, str]:
+        proj = self._ensure_project_exists(project) if project else None
+        return self.memory.export_chat_markdown(chat_id, project=proj)
+
+    def unified_search(
+        self,
+        query: str,
+        *,
+        project: str = "",
+        allowed_projects: frozenset[str] | None = None,
+        limit: int = 24,
+    ) -> dict:
+        """Fast Ctrl+K local search across projects, chats, Second Brain notes, skills, and workspace files."""
+        q = str(query or "").strip()
+        q_low = q.lower()
+        cap_each = max(3, min(12, int(limit or 24) // 2))
+        proj_clean = str(project or "").strip()
+        if allowed_projects is not None and proj_clean and proj_clean not in allowed_projects:
+            raise PermissionError("Bu cihaz oturumu belirtilen projede arama yetkisine sahip değil.")
+
+        # 1) Projects
+        all_projs = self.office_actor.call(lambda o: o.projects())
+        proj_hits = []
+        for p in all_projs:
+            nm = str(p.get("name") or "")
+            if allowed_projects is not None and nm not in allowed_projects:
+                continue
+            if not q_low or q_low in nm.lower():
+                proj_hits.append({"name": nm, "autonomy": p.get("autonomy", 2)})
+                if len(proj_hits) >= 6:
+                    break
+
+        # 2) Chats & message snippets
+        chat_hits = (
+            self.memory.search_chats(q, project=proj_clean or None, allowed_projects=allowed_projects, limit=cap_each)
+            if q
+            else []
+        )
+
+        # 3) Second Brain notes (respects scope & project isolation!)
+        brain_hits = []
+        if q:
+            b_proj = proj_clean or (sorted(allowed_projects)[0] if allowed_projects else None)
+            for n in self.brain.list_notes(project=b_proj, query=q, limit=cap_each):
+                n_proj = str(n.get("project") or "").strip()
+                if allowed_projects is not None and n_proj and n_proj not in allowed_projects:
+                    continue
+                brain_hits.append(
+                    {
+                        "id": n["id"],
+                        "slug": n.get("slug", ""),
+                        "title": n.get("title", ""),
+                        "scope": n.get("scope", "global"),
+                        "project": n_proj,
+                        "para": n.get("para", "resources"),
+                        "snippet": str(n.get("excerpt") or n.get("summary") or "")[:140],
+                    }
+                )
+
+        # 4) Approved skills
+        skill_hits = []
+        if q:
+            for s in self.list_skills():
+                if s.get("status") != "approved":
+                    continue
+                blob = f"{s.get('name', '')} {s.get('description', '')} {s.get('category', '')}".lower()
+                if q_low in blob:
+                    skill_hits.append(
+                        {
+                            "id": s["id"],
+                            "name": s["name"],
+                            "category": s.get("category", "custom"),
+                            "description": str(s.get("description") or "")[:120],
+                        }
+                    )
+                    if len(skill_hits) >= 6:
+                        break
+
+        # 5) Active project workspace files
+        file_hits = []
+        if q and proj_clean:
+            try:
+                for rel_p, is_dir in self.workspace.entries(proj_clean):
+                    if is_dir:
+                        continue
+                    if q_low in str(rel_p).lower():
+                        file_hits.append({"project": proj_clean, "path": str(rel_p)})
+                        if len(file_hits) >= 8:
+                            break
+            except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
+
+        return {
+            "query": q,
+            "project": proj_clean,
+            "projects": proj_hits,
+            "chats": chat_hits,
+            "brain": brain_hits,
+            "skills": skill_hits,
+            "files": file_hits,
+        }
+
+    def run_model_compare(self, body: dict) -> dict:
+        """Run two AI models side-by-side in parallel on the exact same prompt & shared context."""
+        proj = self._ensure_project_exists(body.get("project") or "")
+        prompt = str(body.get("prompt") or "").strip()
+        validate_shortcuts(prompt)
+        if not prompt:
+            raise ValueError("Karşılaştırılacak soru/görev boş olamaz.")
+        if len(prompt) > 24_000:
+            raise ValueError("Karşılaştırma metni çok uzun (maks 24.000 karakter).")
+        reject_credentials(prompt)
+
+        left_spec = body.get("left") if isinstance(body.get("left"), dict) else {}
+        right_spec = body.get("right") if isinstance(body.get("right"), dict) else {}
+        allow_paid = bool(body.get("allow_paid_api", False))
+        use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(prompt)
+        tok_prof = resolve_token_profile(str(body.get("token_mode") or "default"), prompt=prompt)
+        policy = self.policy_store.load()
+        net_mode = str(body.get("network_mode") or policy.network_mode or "default").strip().lower()
+        accounts = {a.id: a for a in self.all_accounts()}
+
+        # Build shared Second Brain + Memory context ONCE so both models get an identical fair test
+        ctx_parts = [f"### Aktif Proje: {proj}"]
+        if use_brain and tok_prof["brain_notes"] > 0 and tok_prof["brain_bytes"] > 0:
+            b_ctx, _ = self.brain.retrieve_context(
+                prompt,
+                project=proj,
+                max_notes=tok_prof["brain_notes"],
+                max_bytes=tok_prof["brain_bytes"],
+            )
+            if b_ctx:
+                ctx_parts.append(b_ctx)
+        if use_brain and tok_prof["mem_bytes"] > 0:
+            m_ctx, _ = self.memory.build_context_block(
+                proj,
+                max_memory_bytes=tok_prof["mem_bytes"],
+                max_history_turns=0,
+                max_history_bytes=0,
+            )
+            if m_ctx:
+                ctx_parts.append(m_ctx)
+        shortcut = command_context(prompt, self.brain if use_brain else None)
+        if shortcut:
+            ctx_parts.append(shortcut)
+        shared_ctx = "\n\n".join(ctx_parts)
+        instruction = (
+            "Sen PolyOffice Studio yan-yana model karşılaştırma oturumundaki bir yapay zeka asistanısın. "
+            "Verilen proje bağlamına sadık kalarak doğrudan, net ve yüksek kaliteli yanıt üret.\n\n"
+            + MEMORY_FENCE_NOTICE
+            + (f"\n{BRAIN_FENCE_NOTICE}" if use_brain else "")
+        )
+
+        def _validate_side(side: dict, label: str) -> tuple[AccountProfile, str, str]:
+            aid = str(side.get("account_id") or "mock-local").strip()
+            mid = str(side.get("model") or "mock-pro").strip()
+            eff = str(side.get("effort") or tok_prof["effort"] or "medium").strip() or "medium"
+            acc = accounts.get(aid)
+            if not acc:
+                raise ValueError(f"{label} için seçilen hesap bulunamadı: {aid}")
+            if acc.kind is not ProviderKind.MOCK:
+                if not self.enabled:
+                    raise ValueError(f"{label} test modunda yalnız Mock sağlayıcı çalışır.")
+                if net_mode == "offline" and acc.billing_mode is not BillingMode.LOCAL_ZERO_COST:
+                    raise ValueError(f"{label}: Çevrimdışı (0 İnternet) modda yalnızca yerel modeller kullanılabilir.")
+                if acc.is_paid_api and not allow_paid:
+                    raise ValueError(f"{label} ({acc.label}) ücretli API hesabı; devam için API izni gerekir.")
+                fam = infer_model_family(mid, acc.kind)
+                if not policy.allows(family=fam, model_id=mid, effort=eff):
+                    raise ValueError(f"{label} ({mid}) mevcut Model Politikası kurallarına göre kapalı.")
+            return acc, mid, eff
+
+        l_acc, l_mod, l_eff = _validate_side(left_spec, "Sol Model")
+        r_acc, r_mod, r_eff = _validate_side(right_spec, "Sağ Model")
+        cmp_id = "cmp-" + str(uuid4())[:10]
+
+        def _run_side(side_key: str, acc: AccountProfile, mid: str, eff: str) -> dict:
+            t0 = time.monotonic()
+            consent = ExecutionConsent(
+                allowed_accounts=frozenset({acc.id}),
+                allow_paid_api=bool(acc.is_paid_api and allow_paid),
+                allow_native_cli_tools=False,
+                max_calls=2,
+                expires_at=time.time() + 180,
+                confirmed_by_user=True,
+            )
+            req = TurnRequest(
+                account_id=acc.id,
+                model=mid,
+                effort=eff,
+                instruction=instruction,
+                prompt=f"{shared_ctx}\n\n---\n\n{prompt}",
+                max_output_tokens=tok_prof["chat_max_output"],
+                timeout_seconds=120,
+            )
+            try:
+                res = self.registry.execute_turn(
+                    request=req,
+                    consent=consent,
+                    job_id=f"{cmp_id}-{side_key}",
+                )
+                return {
+                    "ok": True,
+                    "side": side_key,
+                    "account_id": acc.id,
+                    "account_label": acc.label,
+                    "billing_mode": acc.billing_mode.value,
+                    "model": res.model or mid,
+                    "effort": eff,
+                    "text": res.text or "",
+                    "usage": dict(res.usage or {}),
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                    "error": "",
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "side": side_key,
+                    "account_id": acc.id,
+                    "account_label": acc.label,
+                    "billing_mode": acc.billing_mode.value,
+                    "model": mid,
+                    "effort": eff,
+                    "text": "",
+                    "usage": {},
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                    "error": str(exc)[:300],
+                }
+
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="polyoffice-cmp") as pool:
+            f_left = pool.submit(_run_side, "left", l_acc, l_mod, l_eff)
+            f_right = pool.submit(_run_side, "right", r_acc, r_mod, r_eff)
+            left_res = f_left.result()
+            right_res = f_right.result()
+
+        return {
+            "compare_id": cmp_id,
+            "project": proj,
+            "prompt": prompt,
+            "left": left_res,
+            "right": right_res,
+        }
+
+    def adopt_compare_result(self, chat_id: str, body: dict) -> dict:
+        """Persist a chosen Compare Arena winner (user prompt + winning reply) into an active chat."""
+        proj = self._ensure_project_exists(body.get("project") or "") if body.get("project") else None
+        chat = self.memory.get_chat(chat_id, project=proj)
+        prompt = str(body.get("prompt") or "").strip()
+        answer = str(body.get("answer") or "").strip()
+        if not prompt or not answer:
+            raise ValueError("Sohbete eklenecek soru ve seçilen yanıt boş olamaz.")
+        u_msg = self.memory.add_message(
+            chat["id"],
+            project=chat["project"],
+            role="user",
+            content=prompt,
+            mode="chat",
+        )
+        a_msg = self.memory.add_message(
+            chat["id"],
+            project=chat["project"],
+            role="assistant",
+            content=answer,
+            mode="chat",
+            account_id=str(body.get("account_id") or "")[:80],
+            account_label=str(body.get("account_label") or "")[:120],
+            model=str(body.get("model") or "AI")[:100],
+            effort=str(body.get("effort") or "default")[:24],
+            usage=body.get("usage") if isinstance(body.get("usage"), dict) else {},
+            meta={
+                "adopted_from_compare": True,
+                "winner_side": str(body.get("winner_side") or ""),
+                "compared_with": str(body.get("compared_with") or "")[:120],
+                "billing_mode": str(body.get("billing_mode") or ""),
+                "duration_ms": int(body.get("duration_ms") or 0),
+            },
+            auto_title=False,
+        )
+        self.sse.publish("chats_updated", {"project": chat["project"], "chat_id": chat["id"]})
+        return {"chat": self.memory.get_chat(chat["id"], project=chat["project"]), "user_message": u_msg, "assistant_message": a_msg}
+
+    def stop_chat_turn(self, chat_id: str) -> dict:
+        with self._lock:
+            ev = self.chat_cancels.get(chat_id)
+            pev = self.chat_pause_flags.get(chat_id)
+        if pev:
+            pev.clear()
+        if ev:
+            ev.set()
+            return {"stopped": True, "chat_id": chat_id}
+        return {"stopped": False, "chat_id": chat_id}
+
+    def pause_chat_turn(self, chat_id: str) -> dict:
+        with self._lock:
+            ev = self.chat_cancels.get(chat_id)
+            pev = self.chat_pause_flags.get(chat_id)
+        if pev:
+            pev.set()
+        if ev:
+            ev.set()
+            return {"paused": True, "chat_id": chat_id}
+        return {"paused": False, "chat_id": chat_id}
+
+    @staticmethod
+    def _compute_session_delta_usage(
+        acc_kind: ProviderKind,
+        raw_usage: dict | None,
+        prev_usage: dict | None,
+        *,
+        resumed: bool,
+    ) -> tuple[dict, dict]:
+        """Compute per-turn delta usage for stateful CLIs that report cumulative session totals."""
+        raw = dict(raw_usage or {})
+        if not resumed or acc_kind not in _CUMULATIVE_SESSION_USAGE_KINDS:
+            snap = {k: int(v) for k, v in raw.items() if isinstance(v, int)}
+            return raw, snap
+        prev = dict(prev_usage or {})
+        out: dict = {}
+        new_prev = dict(prev)
+        for k in ("input_tokens", "output_tokens", "cached_tokens", "reasoning_tokens", "total_tokens"):
+            v = raw.get(k)
+            if isinstance(v, int):
+                pv = prev.get(k, 0)
+                delta = (v - pv) if v >= pv else v
+                out[k] = max(0, delta)
+                new_prev[k] = v
+        if "total_tokens" not in out and "input_tokens" in out and "output_tokens" in out:
+            out["total_tokens"] = out["input_tokens"] + out["output_tokens"]
+        return out, new_prev
+
+    def get_chat_active_status(self, chat_id: str) -> dict:
+        cid = str(chat_id or "").strip()
+        with self._lock:
+            st = dict(self.chat_turn_states.get(cid) or {})
+            is_running = cid in self.chat_cancels
+        if not st:
+            return {"chat_id": cid, "running": is_running, "status": "running" if is_running else "idle"}
+        st["running"] = is_running and st.get("status") == "running"
+        return st
+
+    def send_chat_message(self, chat_id: str, body: dict) -> dict:
+        """Send a lean direct single-model chat turn (ChatGPT / Gemini / Claude / Ollama) using Shared Memory."""
+        proj = self._ensure_project_exists(body.get("project") or "")
+        chat = self.memory.get_chat(chat_id, project=proj)
+        content = str(body.get("content") or "").strip()
+        validate_shortcuts(content)
+        raw_att_ids = body.get("attachments") if isinstance(body.get("attachments"), list) else []
+        att_public, att_prompt_block, att_model_images = self.attachments.resolve_for_turn(raw_att_ids, project=proj)
+        if not content and not att_public:
+            raise ValueError("Mesaj içeriği boş olamaz.")
+        if not content:
+            lang_hint = str(body.get("language") or "tr").strip().lower()
+            content = "Inspect the attached file(s)." if lang_hint.startswith("en") else "Ekli dosya/görselleri incele."
+
+        account_id = str(body.get("account_id") or "mock-local").strip()
+        model = str(body.get("model") or "mock-coder").strip()
+        effort = str(body.get("effort") or "default").strip() or "default"
+        tok_prof = resolve_token_profile(str(body.get("token_mode") or "default"), prompt=content, effort=effort)
+        eff_effort = tok_prof["effort"]
+        include_files = bool(body.get("include_files", False)) and tok_prof["ref_files_cap"] > 0
+        allow_paid = bool(body.get("allow_paid_api", False))
+        confirmed = bool(body.get("confirmed", False))
+
+        accounts = {a.id: a for a in self.all_accounts()}
+        acc = accounts.get(account_id)
+        if not acc:
+            raise ValueError("Seçilen sağlayıcı hesabı bulunamadı.")
+        if acc.kind is not ProviderKind.MOCK:
+            if not self.enabled:
+                raise ValueError("İzole test modunda dış sağlayıcı çağrısı kapalı (Mock seçin).")
+            if not confirmed:
+                raise ValueError("Canlı AI sohbeti için açık kullanıcı onayı gerekli.")
+            if acc.is_paid_api and not allow_paid:
+                raise ValueError(f"Seçilen hesap ({acc.label}) ücretli API kullanıyor; ücretli API iznini işaretleyin.")
+        net_mode = self._enforce_network_mode(acc)
+        if net_mode == "limit":
+            tok_prof = resolve_token_profile("limit", prompt=content, effort=effort)
+            eff_effort = tok_prof["effort"]
+            include_files = include_files and tok_prof["ref_files_cap"] > 0
+        elif net_mode == "saver" and tok_prof["mode"] in ("default", "ultra"):
+            tok_prof = resolve_token_profile("saver", prompt=content, effort=effort)
+            eff_effort = tok_prof["effort"]
+            include_files = include_files and tok_prof["ref_files_cap"] > 0
+
+        requested_skills = (
+            body.get("skills") if isinstance(body.get("skills"), list) else list(chat.get("skills") or [])
+        )
+        resolved_skills, skipped_skills = self._resolve_approved_skills(requested_skills, project=proj)
+        active_skill_names = [s["name"] for s in resolved_skills]
+
+        use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(content)
+        allow_brain_write = bool(use_brain and not should_skip_brain_save(content))
+        user_meta: dict = {
+            "brain_read_allowed": use_brain,
+            "brain_write_allowed": allow_brain_write,
+            "brain_harvest_allowed": allow_brain_write,
+        }
+        if active_skill_names:
+            user_meta["skills"] = active_skill_names
+        if att_public:
+            user_meta["attachments"] = att_public
+
+        # Capture previous last message ID BEFORE adding the new user message so session reuse
+        # can guarantee no out-of-band messages (Agent/Team/Compare/Delete) occurred in between.
+        prev_msgs = chat.get("messages") or []
+        prev_last_msg_id = str(prev_msgs[-1]["id"]) if prev_msgs else ""
+
+        user_msg = self.memory.add_message(
+            chat["id"],
+            project=proj,
+            role="user",
+            content=content,
+            mode="chat",
+            account_id=acc.id,
+            account_label=acc.label,
+            model=model,
+            effort=effort,
+            meta=user_meta,
+        )
+        update_kwargs: dict = {
+            "project": proj,
+            "mode": "chat",
+            "model_choice": {"account_id": acc.id, "model": model, "effort": effort},
+        }
+        if isinstance(body.get("skills"), list):
+            update_kwargs["skills"] = body.get("skills")
+        self.memory.update_chat(chat["id"], **update_kwargs)
+
+        if use_brain and (tok_prof["hist_turns"] > 0 or tok_prof["mem_bytes"] > 0):
+            mem_block, mem_stats = self.memory.build_context_block(
+                proj,
+                chat["id"],
+                exclude_message_id=user_msg["id"],
+                max_memory_bytes=tok_prof["mem_bytes"],
+                max_history_turns=tok_prof["hist_turns"],
+                max_history_bytes=tok_prof["hist_bytes"],
+            )
+        else:
+            mem_block, mem_stats = "", {"memories_used": 0, "messages_used": 0, "bypassed": not use_brain}
+        if use_brain and tok_prof["brain_notes"] > 0:
+            brain_block, brain_stats = self.brain.retrieve_context(
+                content,
+                project=proj,
+                max_notes=tok_prof["brain_notes"],
+                max_bytes=tok_prof["brain_bytes"],
+            )
+        else:
+            brain_block, brain_stats = "", {"notes_used": 0, "notes": [], "branches": [], "bytes": 0, "bypassed": not use_brain}
+        # Live AI providers distill clean Second Brain insights themselves (via <<<BRAIN_LEARN>>>,
+        # matching Codex & Antigravity quality) instead of blindly dumping raw chat sentences via regex.
+        # Keep immediate regex capture only for offline MockProvider compatibility.
+        pre_auto_cap = (
+            self._maybe_auto_capture_brain(
+                content,
+                "",
+                project=proj,
+                model=model,
+                chat_id=chat["id"],
+                use_brain=allow_brain_write,
+            )
+            if acc.kind is ProviderKind.MOCK
+            else {"captured": 0, "updated": 0, "notes": []}
+        )
+        ref_files = self.collect_reference_context(proj, include_files)
+        raw_mentions = body.get("mentioned_files") if isinstance(body.get("mentioned_files"), list) else None
+        mention_block, mentioned_files, missing_mentions = self._resolve_explicit_file_mentions(
+            proj, content, explicit_paths=raw_mentions
+        )
+
+        prompt_parts = [] if (tok_prof["small_talk"] and not mention_block) else [f"Proje: {proj}"]
+        if resolved_skills and not tok_prof["small_talk"]:
+            skills_chunks = [
+                f"#### Skill: {s['name']} (sha256:{s['digest'][:12]})\n{s['content']}"
+                for s in resolved_skills
+            ]
+            prompt_parts.append(
+                "### [AKTİF ONAYLI SKILL SETLERİ — KULLANICI TARAFINDAN SEÇİLDİ]\n"
+                + "\n\n---\n\n".join(skills_chunks)
+            )
+        if brain_block:
+            prompt_parts.append(brain_block)
+        if mem_block:
+            prompt_parts.append(mem_block)
+        if mention_block:
+            prompt_parts.append(mention_block)
+        if ref_files and tok_prof["ref_files_cap"] > 0:
+            prompt_parts.append(f"### [PROJE DOSYALARI — DATA ONLY]\n{ref_files[:tok_prof['ref_files_cap']]}")
+        if att_prompt_block:
+            prompt_parts.append(att_prompt_block)
+        shortcut = command_context(content, self.brain if use_brain else None)
+        if shortcut:
+            prompt_parts.append(shortcut)
+        prompt_parts.append(content if tok_prof["small_talk"] else f"### KULLANICI MESAJI\n{content}")
+        full_prompt = "\n\n".join(prompt_parts)
+
+        skill_notice = (
+            " Kullanıcı bu sohbete onaylı Skill setleri ekledi ([AKTİF ONAYLI SKILL SETLERİ]); "
+            "güvenlik sınırlarını ihlal etmeden bu Skill kurallarına ve üslubuna uy."
+            if (resolved_skills and not tok_prof["small_talk"])
+            else ""
+        )
+        brain_notice = (" " + BRAIN_FENCE_NOTICE) if brain_block else ""
+        lang = str(body.get("language") or "tr").strip().lower()
+        brain_learn_notice = (
+            build_brain_learn_instruction(lang)
+            if (allow_brain_write and not tok_prof["small_talk"] and tok_prof["mode"] != "limit")
+            else ""
+        )
+        if tok_prof["small_talk"]:
+            st_rule = self.brain.match_exact_small_talk_rule(content, project=proj) if use_brain else ""
+            base_st = "Reply naturally in 1–2 short sentences." if lang.startswith("en") else "1–2 kısa ve samimi cümleyle Türkçe yanıt ver."
+            instruction = f"{base_st} {st_rule}".strip() if st_rule else base_st
+        elif tok_prof["mode"] == "limit":
+            instruction = (
+                ("Be maximally concise and token-frugal in English. Zero filler." if lang.startswith("en") else "En az tokenle, çok kısa, net ve gereksiz giriş olmadan Türkçe yanıt ver.")
+                + skill_notice + ((" " + MEMORY_FENCE_NOTICE) if mem_block else "") + brain_notice
+            )
+        elif tok_prof["mode"] == "saver":
+            instruction = (
+                ("Reply concisely in clear English Markdown with zero repetition." if lang.startswith("en") else "Kısa, öz, tekrarsız ve okunaklı Türkçe Markdown yanıt ver.")
+                + skill_notice + ((" " + MEMORY_FENCE_NOTICE) if mem_block else "") + brain_notice + brain_learn_notice
+            )
+        elif lang.startswith("en"):
+            ultra_add = " Provide deep, thorough analysis, edge cases, and high-precision engineering detail." if tok_prof["mode"] == "ultra" else ""
+            instruction = (
+                "You are PolyOffice Studio's direct AI assistant. "
+                "Reply directly, concisely, and naturally in clear English Markdown. "
+                "Previous chat history, Second Brain notes, or shared project memory may have been produced by another AI model or account — "
+                "continue seamlessly without redundant boilerplate."
+                + ultra_add
+                + skill_notice
+                + " "
+                + MEMORY_FENCE_NOTICE
+                + brain_notice
+                + brain_learn_notice
+            )
+        else:
+            ultra_add = " Token sınırı olmadan derinlemesine analiz, sınır durumları ve üst düzey mühendislik kalitesiyle kapsamlı yanıt ver." if tok_prof["mode"] == "ultra" else ""
+            instruction = (
+                "Sen PolyOffice Studio'nun doğrudan yapay zeka asistanısın. "
+                "Kullanıcıya doğrudan, net, sohbet akıcılığında ve okunaklı Markdown ile Türkçe yanıt ver. "
+                "Önceki sohbet, 2. Beyin veya ortak proje hafızası farklı bir yapay zeka modeli ya da hesabı tarafından "
+                "üretilmiş olabilir; bağlamı kesintisiz sürdür, gereksiz tekrar ve şablon şişirmesi yapma."
+                + ultra_add
+                + skill_notice
+                + " "
+                + MEMORY_FENCE_NOTICE
+                + brain_notice
+                + brain_learn_notice
+            )
+
+        consent = ExecutionConsent(
+            allowed_accounts=frozenset({acc.id}),
+            allow_paid_api=bool(acc.is_paid_api and allow_paid),
+            allow_native_cli_tools=False,
+            max_calls=2,
+            expires_at=time.time() + 600,
+            confirmed_by_user=True,
+        )
+        ask_id = "turn-" + str(uuid4())[:8]
+        cancel_ev = threading.Event()
+        turn_started_mono = time.monotonic()
+        with self._lock:
+            old_ev = self.chat_cancels.get(chat["id"])
+            if old_ev:
+                old_ev.set()
+            self.chat_cancels[chat["id"]] = cancel_ev
+            self.chat_turn_states[chat["id"]] = {
+                "chat_id": chat["id"],
+                "project": proj,
+                "kind": "chat",
+                "ask_id": ask_id,
+                "status": "running",
+                "started_at": time.time(),
+                "error": "",
+            }
+
+        # Check whether an active stateful CLI conversation for this chat can be safely reused
+        # (reduces cold CLI prompt overhead by ~80-85% via server-side prompt caching).
+        skills_sig = hashlib.sha256(
+            "|".join(f"{s['name']}:{s['digest']}" for s in resolved_skills).encode("utf-8")
+        ).hexdigest()[:16]
+        brain_sig = hashlib.sha256((brain_block or "").encode("utf-8")).hexdigest()[:16] if brain_block else ""
+        session_fp = (
+            acc.id,
+            model,
+            eff_effort,
+            bool(use_brain),
+            skills_sig,
+            bool(include_files),
+            tok_prof["mode"],
+            lang,
+            bool(tok_prof["small_talk"]),
+        )
+        can_reuse_cli = (
+            acc.kind in _SESSION_REUSE_KINDS
+            and not tok_prof["small_talk"]
+            and not should_bypass_brain(content)
+            and not att_model_images
+        )
+        reuse_entry = None
+        if can_reuse_cli:
+            with self._lock:
+                cand_sess = self.chat_provider_sessions.get(chat["id"])
+                if (
+                    cand_sess
+                    and cand_sess.get("fingerprint") == session_fp
+                    and cand_sess.get("last_msg_id") == prev_last_msg_id
+                    and cand_sess.get("session_id")
+                    and int(cand_sess.get("turns") or 0) < 12
+                    and (time.monotonic() - float(cand_sess.get("updated_at") or 0.0)) < 1200.0
+                ):
+                    reuse_entry = dict(cand_sess)
+
+        stream_filter = BrainLearnStreamFilter()
+
+        def on_event(ev: TurnEvent):
+            if ev.kind == "attempt_reset":
+                stream_filter.reset()
+                self.sse.publish(
+                    "chat_delta",
+                    {
+                        "chat_id": chat["id"],
+                        "project": proj,
+                        "ask_id": ask_id,
+                        "kind": "attempt_reset",
+                        "text": "",
+                    },
+                )
+                return
+            if ev.kind == "text_delta" and ev.text:
+                visible = stream_filter.feed(ev.text)
+                if visible:
+                    self.sse.publish(
+                        "chat_delta",
+                        {
+                            "chat_id": chat["id"],
+                            "project": proj,
+                            "ask_id": ask_id,
+                            "kind": "text_delta",
+                            "text": visible,
+                        },
+                    )
+                return
+            if ev.kind == "thinking_delta" and ev.text:
+                self.sse.publish(
+                    "chat_delta",
+                    {
+                        "chat_id": chat["id"],
+                        "project": proj,
+                        "ask_id": ask_id,
+                        "kind": ev.kind,
+                        "text": ev.text,
+                    },
+                )
+
+        def worker():
+            try:
+                persist_flag = bool(can_reuse_cli)
+                used_resumed_session = False
+                res = None
+                with ExitStack() as warm_stack:
+                    if can_reuse_cli and hasattr(self.registry, "adapter_for"):
+                        try:
+                            _ad = self.registry.adapter_for(acc.kind)
+                            if hasattr(_ad, "warm_session"):
+                                warm_stack.enter_context(
+                                    _ad.warm_session(f"chat:{chat['id']}", acc, model=model, effort=eff_effort)
+                                )
+                        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
+                    if reuse_entry is not None:
+                        resumed_parts: list[str] = []
+                        if brain_block and brain_sig != reuse_entry.get("brain_sig"):
+                            resumed_parts.append(brain_block)
+                        if mention_block:
+                            resumed_parts.append(mention_block)
+                        if att_prompt_block:
+                            resumed_parts.append(att_prompt_block)
+                        if shortcut:
+                            resumed_parts.append(shortcut)
+                        resumed_parts.append(f"### KULLANICI MESAJI\n{content}")
+                        resumed_inst = (
+                            "Continue this PolyOffice Studio chat naturally and concisely in English Markdown."
+                            if lang.startswith("en")
+                            else "Bu PolyOffice Studio sohbetini aynı bağlamda, kısa ve net Türkçe Markdown ile sürdür."
+                        ) + brain_learn_notice
+                        resumed_req = TurnRequest(
+                            account_id=acc.id,
+                            model=model,
+                            effort=eff_effort,
+                            instruction=resumed_inst,
+                            prompt="\n\n".join(resumed_parts),
+                            session_id=str(reuse_entry["session_id"]),
+                            max_output_tokens=tok_prof["chat_max_output"],
+                            metadata={
+                                "kind": "direct_chat",
+                                "project": proj,
+                                "chat_id": chat["id"],
+                                "token_mode": tok_prof["mode"],
+                                "persist_session": True,
+                                "session_reused": True,
+                            },
+                            attachments=att_model_images,
+                        )
+                        exec_kw: dict = {}
+                        code_obj = getattr(self.registry.execute_turn, "__code__", None)
+                        if code_obj is None or "auto_failover" in code_obj.co_varnames:
+                            exec_kw["auto_failover"] = False
+                        try:
+                            res = self.registry.execute_turn(
+                                resumed_req,
+                                consent,
+                                job_id=ask_id,
+                                step_id="chat",
+                                on_event=on_event,
+                                cancel_event=cancel_ev,
+                                **exec_kw,
+                            )
+                            used_resumed_session = True
+                        except ProviderError as sess_exc:
+                            if isinstance(sess_exc, (ProviderAuthError, ProviderCancelledError)):
+                                raise
+                            # Cleanly fall back ONCE to full stateless turn with complete history & 2nd Brain
+                            with self._lock:
+                                self.chat_provider_sessions.pop(chat["id"], None)
+                            on_event(TurnEvent("attempt_reset", detail="session_fallback"))
+                            res = None
+
+                    if res is None:
+                        req = TurnRequest(
+                            account_id=acc.id,
+                            model=model,
+                            effort=eff_effort,
+                            instruction=instruction,
+                            prompt=full_prompt,
+                            max_output_tokens=tok_prof["chat_max_output"],
+                            metadata={
+                                "kind": "direct_chat",
+                                "project": proj,
+                                "chat_id": chat["id"],
+                                "token_mode": tok_prof["mode"],
+                                "persist_session": persist_flag,
+                            },
+                            attachments=att_model_images,
+                        )
+                        res = self.registry.execute_turn(
+                            req,
+                            consent,
+                            job_id=ask_id,
+                            step_id="chat",
+                            on_event=on_event,
+                            cancel_event=cancel_ev,
+                        )
+
+                tail_vis = stream_filter.flush()
+                if tail_vis:
+                    self.sse.publish(
+                        "chat_delta",
+                        {
+                            "chat_id": chat["id"],
+                            "project": proj,
+                            "ask_id": ask_id,
+                            "kind": "text_delta",
+                            "text": tail_vis,
+                        },
+                    )
+                elapsed_ms = max(1, int(round((time.monotonic() - turn_started_mono) * 1000)))
+                clean_reply, learned_items = extract_brain_learn_blocks(res.text)
+                distilled_cap = self._apply_distilled_brain_learnings(
+                    learned_items,
+                    user_prompt=content,
+                    project=proj,
+                    model=res.model or model,
+                    chat_id=chat["id"],
+                    allow_write=allow_brain_write,
+                )
+                merged_notes = list(pre_auto_cap.get("notes") or [])
+                seen_nids = {n.get("id") for n in merged_notes if isinstance(n, dict)}
+                for dn in (distilled_cap.get("notes") or []):
+                    if isinstance(dn, dict) and dn.get("id") not in seen_nids:
+                        seen_nids.add(dn.get("id"))
+                        merged_notes.append(dn)
+                auto_cap = {
+                    "captured": int(pre_auto_cap.get("captured") or 0) + int(distilled_cap.get("captured") or 0),
+                    "updated": int(pre_auto_cap.get("updated") or 0) + int(distilled_cap.get("updated") or 0),
+                    "notes": merged_notes,
+                }
+                failover_to = str((res.diagnostics or {}).get("failover_to") or "")
+                failover_from = str((res.diagnostics or {}).get("failover_from") or "")
+                if failover_to:
+                    self.sse.publish(
+                        "account_failover",
+                        {"from": failover_from, "to": failover_to, "chat_id": chat["id"], "project": proj},
+                    )
+                same_sid = bool(
+                    used_resumed_session
+                    and not failover_to
+                    and (not res.session_id or res.session_id == reuse_entry.get("session_id"))
+                )
+                eff_usage, raw_usage_snap = self._compute_session_delta_usage(
+                    acc.kind,
+                    res.usage or {},
+                    reuse_entry.get("prev_usage") if (reuse_entry and same_sid) else None,
+                    resumed=same_sid,
+                )
+                asst_msg = self.memory.add_message(
+                    chat["id"],
+                    project=proj,
+                    role="assistant",
+                    content=clean_reply,
+                    mode="chat",
+                    account_id=str((res.diagnostics or {}).get("failover_account_id") or acc.id),
+                    account_label=failover_to or acc.label,
+                    model=res.model or model,
+                    effort=effort,
+                    thinking=res.thinking or "",
+                    usage=eff_usage,
+                    meta={
+                        "memory_stats": mem_stats,
+                        "brain_notes": brain_stats.get("notes") or [],
+                        "brain_branches": brain_stats.get("branches") or [],
+                        "brain_bypassed": not use_brain,
+                        "brain_auto_captured": auto_cap.get("notes") or [],
+                        "token_mode": tok_prof["mode"],
+                        "duration_ms": elapsed_ms,
+                        "session_reused": bool(same_sid),
+                        "failover_from": failover_from,
+                        "failover_to": failover_to,
+                        "skills": active_skill_names,
+                        "skills_skipped": skipped_skills,
+                    },
+                    auto_title=False,
+                )
+                with self._lock:
+                    if can_reuse_cli and res.session_id and not failover_to:
+                        self.chat_provider_sessions[chat["id"]] = {
+                            "session_id": res.session_id,
+                            "fingerprint": session_fp,
+                            "last_msg_id": asst_msg["id"],
+                            "brain_sig": brain_sig,
+                            "prev_usage": raw_usage_snap,
+                            "turns": (int(reuse_entry.get("turns") or 0) + 1) if (reuse_entry and same_sid) else 1,
+                            "updated_at": time.monotonic(),
+                        }
+                    else:
+                        self.chat_provider_sessions.pop(chat["id"], None)
+                    st = self.chat_turn_states.get(chat["id"])
+                    if st is not None and st.get("ask_id") == ask_id:
+                        st["status"] = "done"
+                        st["duration_ms"] = elapsed_ms
+                self.sse.publish(
+                    "chat_done",
+                    {
+                        "chat_id": chat["id"],
+                        "project": proj,
+                        "ask_id": ask_id,
+                        "message": asst_msg,
+                        "chat_meta": self._chat_meta_summary(chat["id"], proj),
+                    },
+                )
+                if acc.kind is not ProviderKind.MOCK:
+                    self._schedule_quota_refresh(acc.id)
+            except Exception as exc:
+                with self._lock:
+                    st = self.chat_turn_states.get(chat["id"])
+                    if st is not None and st.get("ask_id") == ask_id:
+                        st["status"] = "cancelled" if cancel_ev.is_set() else "error"
+                        st["error"] = str(exc)
+                self.sse.publish(
+                    "chat_error",
+                    {
+                        "chat_id": chat["id"],
+                        "project": proj,
+                        "ask_id": ask_id,
+                        "error": str(exc),
+                    },
+                )
+            finally:
+                with self._lock:
+                    if self.chat_cancels.get(chat["id"]) is cancel_ev:
+                        self.chat_cancels.pop(chat["id"], None)
+
+        threading.Thread(target=worker, daemon=True, name=f"polyoffice-chat-{ask_id}").start()
+        return {
+            "ask_id": ask_id,
+            "chat_id": chat["id"],
+            "user_message": user_msg,
+            "memory_stats": mem_stats,
+            "brain_stats": brain_stats,
+            "active_skills": active_skill_names,
+            "skipped_skills": skipped_skills,
+            "mentioned_files": mentioned_files,
+            "missing_mentions": missing_mentions,
+        }
+
+    # ---- Universal Model-Agnostic Agent Mode (PC Filesystem + 2. Beyin) ----
+
+    def run_agent_message(self, chat_id: str, body: dict) -> dict:
+        """Run a bounded ReAct Agent turn across ANY model with allowlisted PC file edits & Undo."""
+        proj = self._ensure_project_exists(body.get("project") or "")
+        chat = self.memory.get_chat(chat_id, project=proj)
+        content = str(body.get("content") or "").strip()
+        git_sync = validate_shortcuts(content, agent=True)
+        raw_att_ids = body.get("attachments") if isinstance(body.get("attachments"), list) else []
+        att_public, att_prompt_block, att_model_images = self.attachments.resolve_for_turn(raw_att_ids, project=proj)
+        if not content and not att_public:
+            raise ValueError("Agent görevi boş olamaz.")
+        if not content:
+            lang_hint = str(body.get("language") or "tr").strip().lower()
+            content = "Inspect the attached file(s)." if lang_hint.startswith("en") else "Ekli dosya/görselleri incele."
+
+        account_id = str(body.get("account_id") or "mock-local").strip()
+        model = str(body.get("model") or "mock-coder").strip()
+        effort = str(body.get("effort") or "default").strip() or "default"
+        tok_prof = resolve_token_profile(str(body.get("token_mode") or "default"), prompt=content, effort=effort)
+        eff_effort = tok_prof["effort"]
+        max_steps = max(1, min(60, int(body.get("max_steps", 16))))
+        if tok_prof["mode"] == "limit":
+            max_steps = min(max_steps, 6)
+        elif tok_prof["mode"] == "saver":
+            max_steps = min(max_steps, 12)
+        include_files = bool(body.get("include_files", False)) and tok_prof["ref_files_cap"] > 0
+        access_mode = self.policy_store.load().access_mode
+        full_access = access_mode == "full"
+        allow_web = bool(body["allow_web"]) if "allow_web" in body else full_access
+        allow_cmd = bool(body["allow_cmd"]) if "allow_cmd" in body else (access_mode in ("project", "full"))
+        allow_paid = bool(body.get("allow_paid_api", False))
+        confirmed = bool(body.get("confirmed", False))
+        allowed_root_ids = self._normalize_allowed_root_ids(body.get("allowed_root_ids"), default_snapshot=True)
+
+        accounts = {a.id: a for a in self.all_accounts()}
+        acc = accounts.get(account_id)
+        if not acc:
+            raise ValueError("Seçilen sağlayıcı hesabı bulunamadı.")
+        if acc.kind is not ProviderKind.MOCK:
+            if not self.enabled:
+                raise ValueError("İzole test modunda dış sağlayıcı çağrısı kapalı (Mock seçin).")
+            if not confirmed:
+                raise ValueError("Canlı Agent çalıştırması için açık kullanıcı onayı gerekli.")
+            if acc.is_paid_api and not allow_paid:
+                raise ValueError(f"Seçilen hesap ({acc.label}) ücretli API kullanıyor; ücretli API iznini onaylayın.")
+        net_mode_ag = self._enforce_network_mode(acc)
+        if git_sync and (not full_access or not allow_cmd or net_mode_ag in ("limit", "offline")
+                         or acc.kind is ProviderKind.MOCK):
+            raise ValueError("GitHub eşitlemesi için çalışan bir Agent, yazılabilir Git komutları ve ağ erişimi gerekli. Önizleme için /git durum kullan.")
+        if net_mode_ag in ("limit", "offline"):
+            allow_web = False
+        if net_mode_ag == "limit":
+            tok_prof = resolve_token_profile("limit", prompt=content, effort=effort)
+            eff_effort = tok_prof["effort"]
+            max_steps = min(max_steps, 8)
+            include_files = include_files and tok_prof["ref_files_cap"] > 0
+        elif net_mode_ag == "saver" and tok_prof["mode"] in ("default", "ultra"):
+            tok_prof = resolve_token_profile("saver", prompt=content, effort=effort)
+            eff_effort = tok_prof["effort"]
+            max_steps = min(max_steps, 12)
+            include_files = include_files and tok_prof["ref_files_cap"] > 0
+
+        requested_skills = (
+            body.get("skills") if isinstance(body.get("skills"), list) else list(chat.get("skills") or [])
+        )
+        resolved_skills, skipped_skills = self._resolve_approved_skills(requested_skills, project=proj)
+        active_skill_names = [s["name"] for s in resolved_skills]
+
+        use_brain = bool(body.get("use_brain", True)) and not should_bypass_brain(content)
+        allow_brain_write = bool(use_brain and not should_skip_brain_save(content))
+        agent_user_meta: dict = {
+            "brain_read_allowed": use_brain,
+            "brain_write_allowed": allow_brain_write,
+            "brain_harvest_allowed": allow_brain_write,
+        }
+        if active_skill_names:
+            agent_user_meta["skills"] = active_skill_names
+        if att_public:
+            agent_user_meta["attachments"] = att_public
+
+        user_msg = self.memory.add_message(
+            chat["id"],
+            project=proj,
+            role="user",
+            content=content,
+            mode="agent",
+            account_id=acc.id,
+            account_label=acc.label,
+            model=model,
+            effort=effort,
+            meta=agent_user_meta,
+        )
+        upd_kw: dict = {
+            "project": proj,
+            "mode": "agent",
+            "model_choice": {"account_id": acc.id, "model": model, "effort": effort},
+        }
+        if isinstance(body.get("skills"), list):
+            upd_kw["skills"] = body.get("skills")
+        self.memory.update_chat(chat["id"], **upd_kw)
+
+        if use_brain and (tok_prof["hist_turns"] > 0 or tok_prof["mem_bytes"] > 0):
+            mem_block, mem_stats = self.memory.build_context_block(
+                proj,
+                chat["id"],
+                exclude_message_id=user_msg["id"],
+                max_memory_bytes=tok_prof["mem_bytes"],
+                max_history_turns=tok_prof["hist_turns"],
+                max_history_bytes=tok_prof["hist_bytes"],
+            )
+        else:
+            mem_block, mem_stats = "", {"memories_used": 0, "messages_used": 0, "bypassed": not use_brain}
+        if use_brain and tok_prof["brain_notes"] > 0:
+            brain_block, brain_stats = self.brain.retrieve_context(
+                content,
+                project=proj,
+                max_notes=tok_prof["brain_notes"],
+                max_bytes=tok_prof["brain_bytes"],
+            )
+        else:
+            brain_block, brain_stats = "", {"notes_used": 0, "notes": [], "branches": [], "bytes": 0, "bypassed": not use_brain}
+        # Live Agents use `brain_capture` / `brain_save` tools to persist clean, distilled insights
+        # instead of blindly dumping raw chat sentences before running.
+        pre_auto_cap = (
+            self._maybe_auto_capture_brain(
+                content,
+                "",
+                project=proj,
+                model=model,
+                chat_id=chat["id"],
+                use_brain=allow_brain_write,
+            )
+            if acc.kind is ProviderKind.MOCK
+            else {"captured": 0, "updated": 0, "notes": []}
+        )
+        ref_files = self.collect_reference_context(proj, include_files)
+        raw_ag_mentions = body.get("mentioned_files") if isinstance(body.get("mentioned_files"), list) else None
+        mention_block, mentioned_ag, missing_ag_mentions = self._resolve_explicit_file_mentions(
+            proj, content, explicit_paths=raw_ag_mentions
+        )
+
+        ctx_parts: list[str] = []
+        if resolved_skills:
+            ctx_parts.append(
+                "### [AKTİF ONAYLI SKILL SETLERİ — KULLANICI TARAFINDAN SEÇİLDİ]\n"
+                + "\n\n---\n\n".join(
+                    f"#### Skill: {s['name']} (sha256:{s['digest'][:12]})\n{s['content']}" for s in resolved_skills
+                )
+            )
+        if brain_block:
+            ctx_parts.append(brain_block)
+        if mem_block:
+            ctx_parts.append(mem_block)
+        if mention_block:
+            ctx_parts.append(mention_block)
+        if ref_files and tok_prof["ref_files_cap"] > 0:
+            ctx_parts.append(f"### [PROJE DOSYALARI — DATA ONLY]\n{ref_files[:tok_prof['ref_files_cap']]}")
+        if att_prompt_block:
+            ctx_parts.append(att_prompt_block)
+        shortcut = command_context(content, self.brain if use_brain else None)
+        if shortcut:
+            ctx_parts.insert(0, shortcut)
+        base_context = "\n\n".join(ctx_parts)
+        skills_notice = (
+            "Kullanıcı bu sohbete onaylı Skill setleri ekledi ([AKTİF ONAYLI SKILL SETLERİ]); "
+            "güvenlik sınırlarını koruyarak bu kurallara uy."
+            if resolved_skills
+            else ""
+        )
+
+        consent = ExecutionConsent(
+            allowed_accounts=frozenset({acc.id}),
+            allow_paid_api=bool(acc.is_paid_api and allow_paid),
+            allow_native_cli_tools=False,
+            max_calls=max_steps + 4,
+            expires_at=time.time() + 7200,
+            confirmed_by_user=True,
+        )
+        language = str(body.get("language") or "tr").strip().lower()
+        run_id = "agent-" + str(uuid4())[:8]
+        cancel_ev = threading.Event()
+        pause_ev = threading.Event()
+        agent_started_mono = time.monotonic()
+        with self._lock:
+            old_ev = self.chat_cancels.get(chat["id"])
+            if old_ev:
+                old_ev.set()
+            self.chat_cancels[chat["id"]] = cancel_ev
+            self.chat_pause_flags[chat["id"]] = pause_ev
+            self.chat_provider_sessions.pop(chat["id"], None)
+            self.chat_turn_states[chat["id"]] = {
+                "chat_id": chat["id"],
+                "project": proj,
+                "kind": "agent",
+                "run_id": run_id,
+                "status": "running",
+                "started_at": time.time(),
+                "error": "",
+            }
+
+        def on_agent_ev(ev: dict):
+            self._record_live_agent_event(chat["id"], proj, ev, model=model, goal=content, max_steps=max_steps)
+            self.sse.publish(
+                "agent_step",
+                {"chat_id": chat["id"], "project": proj, **ev},
+            )
+            if ev.get("kind") == "tool_done" and ev.get("ok") and ev.get("workspace_path") and str(ev.get("tool") or "").lower() in ("ws_write", "ws_edit", "ws_mkdir", "ws_delete", "web_download"):
+                self.sse.publish("files_updated", {"project": proj, "paths": [ev["workspace_path"]]})
+
+        task_id = "task-" + str(uuid4())[:8]
+
+        req_approval = bool(body.get("require_approval")) if "require_approval" in body else bool(self.policy_store.load().require_tool_approval)
+        approval_timeout = int(body.get("approval_timeout_sec") or 180)
+        approval_gate = (
+            (
+                lambda **kw: self.approvals.request(
+                    chat_id=chat["id"],
+                    timeout_sec=approval_timeout,
+                    **kw,
+                )
+            )
+            if req_approval
+            else None
+        )
+
+        ag_small_talk = bool(tok_prof["small_talk"] and not att_public and not mention_block)
+        ag_st_rule = self.brain.match_exact_small_talk_rule(content, project=proj) if (ag_small_talk and use_brain) else ""
+        def worker():
+            try:
+                res = self.agent_runner.run(
+                    account=acc,
+                    model=model,
+                    effort=eff_effort,
+                    project=proj,
+                    user_prompt=content,
+                    consent=consent,
+                    base_context="" if ag_small_talk else base_context,
+                    skills_notice="" if ag_small_talk else skills_notice,
+                    role_instruction=ag_st_rule,
+                    max_steps=1 if ag_small_talk else max_steps,
+                    run_id=run_id,
+                    on_event=on_agent_ev,
+                    cancel_event=cancel_ev,
+                    pause_event=pause_ev,
+                    language=language,
+                    use_brain=use_brain,
+                    allow_brain_write=allow_brain_write,
+                    allow_web=allow_web,
+                    allow_cmd=allow_cmd,
+                    allowed_root_ids=allowed_root_ids,
+                    full_access=full_access,
+                    offline_mode=(net_mode_ag in ("limit", "offline")),
+                    network_mode=net_mode_ag,
+                    policy_resolver=self._live_policy_snapshot,
+                    approval_gate=approval_gate,
+                    max_output_tokens=192 if ag_small_talk else tok_prof["agent_max_output"],
+                    start_step=1,
+                    attachments=att_model_images,
+                    synthesize_on_max_steps=not ag_small_talk,
+                    small_talk_fast_path=ag_small_talk,
+                )
+                is_paused = res.stopped_reason == "paused"
+                clean_ag_text, ag_learned_items = extract_brain_learn_blocks(res.text)
+                res.text = clean_ag_text
+                distilled_ag = self._apply_distilled_brain_learnings(
+                    ag_learned_items,
+                    user_prompt=content,
+                    project=proj,
+                    model=res.model or model,
+                    chat_id=chat["id"],
+                    allow_write=allow_brain_write,
+                )
+                tool_saved_notes = [n for n in (res.brain_notes_saved or []) if isinstance(n, dict)]
+                if tool_saved_notes:
+                    self.sse.publish(
+                        "brain_updated",
+                        {
+                            "auto_learned": True,
+                            "captured": len(tool_saved_notes),
+                            "updated": 0,
+                            "notes": tool_saved_notes,
+                            "stats": self.brain.stats(project=proj or None),
+                        },
+                    )
+                combined_ag_notes = list(pre_auto_cap.get("notes") or []) + tool_saved_notes + list(distilled_ag.get("notes") or [])
+                auto_cap = {"notes": combined_ag_notes}
+                elapsed_ms = max(1, int(round((time.monotonic() - agent_started_mono) * 1000)))
+                steps_done = max(0, res.next_step - 1)
+                remaining_budget = max(0, max_steps - steps_done)
+                meta_obj = {
+                    "task_id": task_id,
+                    "run_id": res.run_id,
+                    "duration_ms": elapsed_ms,
+                    "token_mode": tok_prof["mode"],
+                    "memory_stats": mem_stats,
+                    "brain_notes": brain_stats.get("notes") or [],
+                    "brain_branches": brain_stats.get("branches") or [],
+                    "brain_bypassed": not use_brain,
+                    "brain_auto_captured": auto_cap.get("notes") or [],
+                    "skills": active_skill_names,
+                    "skills_skipped": skipped_skills,
+                    "agent_steps": res.steps,
+                    "agent_backups": res.backups,
+                    "workspace_files": res.workspace_files,
+                    "stopped_reason": res.stopped_reason,
+                    "use_brain": use_brain,
+                    "allow_brain_write": allow_brain_write,
+                    "allowed_root_ids": allowed_root_ids,
+                    "agent_paused": is_paused,
+                    "next_step": res.next_step,
+                    "remaining_steps": remaining_budget,
+                }
+                if is_paused:
+                    meta_obj["agent_checkpoint"] = {
+                        "task_id": task_id,
+                        "user_message_id": user_msg["id"],
+                        "user_prompt": content[:4000],
+                        "attachment_ids": [a["id"] for a in att_public],
+                        "account_id": acc.id,
+                        "model": model,
+                        "effort": effort,
+                        "max_steps": max_steps,
+                        "total_steps_done": steps_done,
+                        "next_step": res.next_step,
+                        "remaining_steps": remaining_budget,
+                        "use_brain": use_brain,
+                        "allow_brain_write": allow_brain_write,
+                        "skills": active_skill_names,
+                        "include_files": include_files,
+                        "allow_web": allow_web,
+                        "allow_cmd": allow_cmd,
+                        "full_access": full_access,
+                        "mentioned_files": mentioned_ag,
+                        "allowed_root_ids": allowed_root_ids,
+                        "allow_paid_api": allow_paid,
+                        "language": language,
+                        "steps": res.steps[-20:],
+                        "scratchpad": res.scratchpad[-10:],
+                        "backups": res.backups[-20:],
+                        "workspace_files": res.workspace_files[-30:],
+                    }
+                asst_msg = self.memory.add_message(
+                    chat["id"],
+                    project=proj,
+                    role="assistant",
+                    content=res.text,
+                    mode="agent",
+                    account_id=acc.id,
+                    account_label=acc.label,
+                    model=res.model or model,
+                    effort=effort,
+                    thinking=res.thinking or "",
+                    usage=res.usage or {},
+                    meta=meta_obj,
+                    auto_title=False,
+                )
+                if res.backups:
+                    self.sse.publish("agent_fs_updated", {"run_id": res.run_id, "backups": len(res.backups)})
+                if res.workspace_files:
+                    self.sse.publish("files_updated", {"project": proj, "paths": res.workspace_files})
+                if res.brain_notes_saved:
+                    self.sse.publish("brain_updated", {"run_id": res.run_id, "saved": len(res.brain_notes_saved)})
+                with self._lock:
+                    st = self.chat_turn_states.get(chat["id"])
+                    if st is not None and st.get("run_id") == run_id:
+                        st["status"] = "paused" if is_paused else "done"
+                        st["duration_ms"] = elapsed_ms
+                self.sse.publish(
+                    "agent_done",
+                    {
+                        "chat_id": chat["id"],
+                        "project": proj,
+                        "run_id": res.run_id,
+                        "paused": is_paused,
+                        "message": asst_msg,
+                        "chat_meta": self._chat_meta_summary(chat["id"], proj),
+                        "steps": res.steps,
+                        "backups": res.backups,
+                        "workspace_files": res.workspace_files,
+                    },
+                )
+                if acc.kind is not ProviderKind.MOCK:
+                    self._schedule_quota_refresh(acc.id)
+            except Exception as exc:
+                live_snap = self._clear_live_agent_run(chat["id"])
+                elapsed_err_ms = max(1, int(round((time.monotonic() - agent_started_mono) * 1000)))
+                err_msg = self._persist_agent_error_message(chat["id"], proj, acc, model, effort, run_id, elapsed_err_ms, exc, live_snap)
+                with self._lock:
+                    st = self.chat_turn_states.get(chat["id"])
+                    if st is not None and st.get("run_id") == run_id:
+                        st["status"] = "cancelled" if cancel_ev.is_set() else "error"
+                        st["error"] = str(exc)
+                self.sse.publish(
+                    "agent_error",
+                    {"chat_id": chat["id"], "project": proj, "run_id": run_id, "error": str(exc), "message": err_msg, "chat_meta": self._chat_meta_summary(chat["id"], proj)},
+                )
+            finally:
+                self._clear_live_agent_run(chat["id"])
+                with self._lock:
+                    if self.chat_cancels.get(chat["id"]) is cancel_ev:
+                        self.chat_cancels.pop(chat["id"], None)
+                    if self.chat_pause_flags.get(chat["id"]) is pause_ev:
+                        self.chat_pause_flags.pop(chat["id"], None)
+
+        threading.Thread(target=worker, daemon=True, name=f"polyoffice-{run_id}").start()
+        return {
+            "run_id": run_id,
+            "chat_id": chat["id"],
+            "user_message": user_msg,
+            "memory_stats": mem_stats,
+            "brain_stats": brain_stats,
+            "active_skills": active_skill_names,
+            "skipped_skills": skipped_skills,
+            "mentioned_files": mentioned_ag,
+            "missing_mentions": missing_ag_mentions,
+        }
+
+    def resume_agent_message(self, chat_id: str, body: dict) -> dict:
+        """Resume a paused Universal Agent run right from its saved checkpoint without losing
+        privacy scope, step numbering, remaining budget, or concurrency safety."""
+        proj = self._ensure_project_exists(body.get("project") or "")
+        chat = self.memory.get_chat(chat_id, project=proj)
+        msg_id = str(body.get("message_id") or "").strip()
+        target_msg = None
+        for m in reversed(chat.get("messages") or []):
+            if m.get("role") == "assistant" and (not msg_id or m.get("id") == msg_id):
+                if (m.get("meta") or {}).get("agent_paused") and (m.get("meta") or {}).get("agent_checkpoint"):
+                    target_msg = m
+                    break
+        if not target_msg:
+            raise ValueError("Devam ettirilecek duraklatılmış bir Agent görevi bulunamadı.")
+
+        target_id = str(target_msg["id"])
+        with self._lock:
+            if target_id in self._resuming_messages:
+                raise ValueError("Bu Agent görevi zaten devam ettiriliyor.")
+            active_ev = self.chat_cancels.get(chat["id"])
+            if active_ev is not None and not active_ev.is_set():
+                raise ValueError("Bu sohbette zaten çalışan bir görev var; önce bitmesini bekleyin veya duraklatın.")
+            self._resuming_messages.add(target_id)
+
+        try:
+            target_meta = dict(target_msg.get("meta") or {})
+            ckpt = dict(target_meta.get("agent_checkpoint") or {})
+            task_id = str(ckpt.get("task_id") or ("task-" + str(uuid4())[:8]))
+            account_id = str(body.get("account_id") or ckpt.get("account_id") or "mock-local").strip()
+            model = str(body.get("model") or ckpt.get("model") or "mock-coder").strip()
+            effort = str(body.get("effort") or ckpt.get("effort") or "default").strip() or "default"
+            total_budget = max(1, min(60, int(body.get("max_steps") or ckpt.get("max_steps") or 16)))
+            extra_steps = max(0, min(60, int(body.get("extra_steps") or 0)))
+            allow_paid = bool(body.get("allow_paid_api", ckpt.get("allow_paid_api", False)))
+            confirmed = bool(body.get("confirmed", False))
+            language = str(body.get("language") or ckpt.get("language") or "tr").strip().lower()
+            follow_up = str(body.get("follow_up") or "").strip()
+            if validate_shortcuts(follow_up, agent=True):
+                raise ValueError("GitHub eşitlemesini yeni bir /git mesajı olarak başlat.")
+
+            # Compute durable next_step & remaining budget without resetting budget on Pause->Resume
+            prior_steps = list(ckpt.get("steps") or [])
+            saved_next_step = max(1, int(ckpt.get("next_step") or (len(prior_steps) + 1)))
+            steps_already_done = max(int(ckpt.get("total_steps_done") or 0), saved_next_step - 1)
+            if "remaining_steps" in ckpt and ckpt.get("remaining_steps") is not None:
+                rem_base = max(0, int(ckpt["remaining_steps"]))
+            else:
+                rem_base = max(0, total_budget - steps_already_done)
+            if body.get("max_steps") is not None:
+                # If caller explicitly raised total max_steps above steps already done, respect the difference
+                rem_base = max(rem_base, max(0, total_budget - steps_already_done))
+            step_allowance = min(60, rem_base + extra_steps)
+            if step_allowance <= 0:
+                raise ValueError(
+                    f"Bu Agent görevinin adım bütçesi doldu ({steps_already_done}/{total_budget}). "
+                    "Devam etmek için ek adım bütçesi (extra_steps) belirtin."
+                )
+            effective_total_budget = max(total_budget, steps_already_done + step_allowance)
+
+            # Enforce intersection of checkpoint privacy scope & current request scope
+            if "use_brain" in ckpt:
+                ckpt_use_brain = bool(ckpt["use_brain"])
+            else:
+                ckpt_use_brain = not bool(target_meta.get("brain_bypassed", False))
+            req_use_brain = bool(body.get("use_brain", ckpt_use_brain))
+            use_brain = bool(ckpt_use_brain and req_use_brain) and not should_bypass_brain(follow_up)
+            ckpt_allow_bw = bool(ckpt.get("allow_brain_write", ckpt_use_brain))
+            req_allow_bw = bool(body.get("allow_brain_write", ckpt_allow_bw))
+            allow_brain_write = bool(use_brain and ckpt_allow_bw and req_allow_bw) and not should_skip_brain_save(follow_up)
+
+            include_files = bool(ckpt.get("include_files", False))
+            if "include_files" in body:
+                include_files = bool(include_files and bool(body["include_files"]))
+            allow_web = bool(ckpt.get("allow_web", False))
+            if "allow_web" in body:
+                allow_web = bool(allow_web and bool(body["allow_web"]))
+            allow_cmd = bool(ckpt.get("allow_cmd", True))
+            if "allow_cmd" in body:
+                allow_cmd = bool(allow_cmd and bool(body["allow_cmd"]))
+            full_access = bool(ckpt.get("full_access", False)) and (self.policy_store.load().access_mode == "full")
+
+            # Enforce strict intersection of checkpoint external-folder scope & current live roots
+            ckpt_roots = (
+                self._normalize_allowed_root_ids(ckpt.get("allowed_root_ids"), default_snapshot=False)
+                if "allowed_root_ids" in ckpt
+                else []
+            )
+            if "allowed_root_ids" in body and body.get("allowed_root_ids") is not None:
+                req_roots = self._normalize_allowed_root_ids(body.get("allowed_root_ids"), default_snapshot=False)
+                req_set = set(req_roots)
+                allowed_root_ids = [r for r in ckpt_roots if r in req_set]
+            else:
+                allowed_root_ids = ckpt_roots
+
+            accounts = {a.id: a for a in self.all_accounts()}
+            acc = accounts.get(account_id)
+            if not acc:
+                raise ValueError("Seçilen sağlayıcı hesabı bulunamadı.")
+            if acc.kind is not ProviderKind.MOCK:
+                if not self.enabled:
+                    raise ValueError("İzole test modunda dış sağlayıcı çağrısı kapalı (Mock seçin).")
+                if not confirmed:
+                    raise ValueError("Canlı Agent devamı için açık kullanıcı onayı gerekli.")
+                if acc.is_paid_api and not allow_paid:
+                    raise ValueError(f"Seçilen hesap ({acc.label}) ücretli API kullanıyor; ücretli API iznini işaretleyin.")
+            net_mode_res = self._enforce_network_mode(acc)
+            if net_mode_res in ("limit", "offline"):
+                allow_web = False
+
+            # Restore FULL original prompt from durable user_message_id (no 4000-char loss!) + original attachments!
+            orig_msg_id = str(ckpt.get("user_message_id") or "").strip()
+            orig_msg = self.memory.get_message(orig_msg_id, chat_id=chat["id"]) if orig_msg_id else None
+            base_prompt = str((orig_msg.get("content") if orig_msg else "") or ckpt.get("user_prompt") or "")
+            if validate_shortcuts(base_prompt, agent=True) and (
+                not full_access or not allow_cmd or net_mode_res in ("limit", "offline") or acc.kind is ProviderKind.MOCK
+            ):
+                raise ValueError("GitHub eşitleme yetkisi artık yok. /git durum ile kontrol et.")
+            original_prompt = base_prompt
+            if follow_up:
+                base_prompt = f"{base_prompt}\n\n[Devam Notu / Resume Note]: {follow_up}"
+
+            ckpt_att_ids = [str(x).strip() for x in (ckpt.get("attachment_ids") or []) if str(x).strip()]
+            att_prompt_block, att_model_images, _att_pub = "", (), []
+            if ckpt_att_ids:
+                missing_atts: list[str] = []
+                for aid in ckpt_att_ids:
+                    try:
+                        self.attachments.get_file(aid)
+                    except Exception:
+                        missing_atts.append(aid)
+                if missing_atts:
+                    raise ValueError(
+                        f"Bu duraklatılmış görevin özgün dosya eki artık bulunamıyor ({', '.join(missing_atts[:3])}). "
+                        "Devam etmek için dosyayı yeniden yükleyin veya yeni görev başlatın."
+                    )
+                _att_pub, att_prompt_block, att_model_images = self.attachments.resolve_for_turn(
+                    ckpt_att_ids, project=proj
+                )
+
+            requested_skills = list(ckpt.get("skills") or [])
+            resolved_skills, skipped_skills = self._resolve_approved_skills(requested_skills, project=proj)
+            active_skill_names = [s["name"] for s in resolved_skills]
+
+            if use_brain:
+                mem_block, mem_stats = self.memory.build_context_block(proj, chat["id"])
+                brain_block, brain_stats = self.brain.retrieve_context(base_prompt, project=proj)
+            else:
+                mem_block, mem_stats = "", {"memories_used": 0, "messages_used": 0, "bypassed": True}
+                brain_block, brain_stats = "", {"notes_used": 0, "notes": [], "branches": [], "bytes": 0, "bypassed": True}
+
+            ref_files = self.collect_reference_context(proj, include_files)
+            ckpt_mentions = [str(x).strip() for x in (ckpt.get("mentioned_files") or []) if str(x).strip()]
+            res_mention_block, res_mentioned_files, res_missing_mentions = self._resolve_explicit_file_mentions(
+                proj, base_prompt, explicit_paths=ckpt_mentions or None
+            )
+            if ckpt_mentions and res_missing_mentions:
+                raise ValueError(
+                    f"Bu duraklatılmış görevin @dosya referansı artık bulunamıyor ({', '.join(res_missing_mentions[:3])}). "
+                    "Dosyayı geri getirin veya yeni görev başlatın."
+                )
+            ctx_parts: list[str] = []
+            if resolved_skills:
+                ctx_parts.append(
+                    "### [AKTİF ONAYLI SKILL SETLERİ — KULLANICI TARAFINDAN SEÇİLDİ]\n"
+                    + "\n\n---\n\n".join(
+                        f"#### Skill: {s['name']} (sha256:{s['digest'][:12]})\n{s['content']}" for s in resolved_skills
+                    )
+                )
+            if brain_block:
+                ctx_parts.append(brain_block)
+            if mem_block:
+                ctx_parts.append(mem_block)
+            if res_mention_block:
+                ctx_parts.append(res_mention_block)
+            if ref_files:
+                ctx_parts.append(f"### [PROJE DOSYALARI — DATA ONLY]\n{ref_files[:14000]}")
+            if att_prompt_block:
+                ctx_parts.append(att_prompt_block)
+            shortcut = command_context(follow_up, self.brain if use_brain else None)
+            if not shortcut:
+                shortcut = command_context(original_prompt, self.brain if use_brain else None)
+            if shortcut:
+                ctx_parts.insert(0, shortcut)
+            base_context = "\n\n".join(ctx_parts)
+            skills_notice = (
+                "Kullanıcı bu sohbete onaylı Skill setleri ekledi ([AKTİF ONAYLI SKILL SETLERİ]); "
+                "güvenlik sınırlarını koruyarak bu kurallara uy."
+                if resolved_skills
+                else ""
+            )
+
+            consent = ExecutionConsent(
+                allowed_accounts=frozenset({acc.id}),
+                allow_paid_api=bool(acc.is_paid_api and allow_paid),
+                allow_native_cli_tools=False,
+                max_calls=step_allowance + 4,
+                expires_at=time.time() + 7200,
+                confirmed_by_user=True,
+            )
+            run_id = "agent-" + str(uuid4())[:8]
+            cancel_ev = threading.Event()
+            pause_ev = threading.Event()
+
+            def on_agent_ev(ev: dict):
+                self.sse.publish("agent_step", {"chat_id": chat["id"], "project": proj, **ev})
+                if ev.get("kind") == "tool_done" and ev.get("ok") and ev.get("workspace_path") and str(ev.get("tool") or "").lower() in ("ws_write", "ws_edit", "ws_mkdir", "ws_delete", "web_download"):
+                    self.sse.publish("files_updated", {"project": proj, "paths": [ev["workspace_path"]]})
+
+            req_approval_res = bool(body.get("require_approval")) if "require_approval" in body else bool(self.policy_store.load().require_tool_approval)
+            approval_timeout_res = int(body.get("approval_timeout_sec") or 180)
+            approval_gate_res = (
+                (
+                    lambda **kw: self.approvals.request(
+                        chat_id=chat["id"],
+                        timeout_sec=approval_timeout_res,
+                        **kw,
+                    )
+                )
+                if req_approval_res
+                else None
+            )
+
+            def worker():
+                try:
+                    res = self.agent_runner.run(
+                        account=acc,
+                        model=model,
+                        effort=effort,
+                        project=proj,
+                        user_prompt=base_prompt,
+                        consent=consent,
+                        base_context=base_context,
+                        skills_notice=skills_notice,
+                        max_steps=step_allowance,
+                        run_id=run_id,
+                        on_event=on_agent_ev,
+                        cancel_event=cancel_ev,
+                        pause_event=pause_ev,
+                        initial_steps=prior_steps,
+                        initial_scratchpad=list(ckpt.get("scratchpad") or []),
+                        initial_backups=list(ckpt.get("backups") or []),
+                        initial_workspace_files=list(ckpt.get("workspace_files") or []),
+                        language=language,
+                        use_brain=use_brain,
+                        allow_brain_write=allow_brain_write,
+                        allow_web=allow_web,
+                        allow_cmd=allow_cmd,
+                        allowed_root_ids=allowed_root_ids,
+                        full_access=full_access,
+                        offline_mode=(net_mode_res in ("limit", "offline")),
+                        network_mode=net_mode_res,
+                        policy_resolver=self._live_policy_snapshot,
+                        approval_gate=approval_gate_res,
+                        start_step=saved_next_step,
+                        attachments=att_model_images,
+                        synthesize_on_max_steps=True,
+                    )
+                    is_paused = res.stopped_reason == "paused"
+                    clean_res_text, res_learned_items = extract_brain_learn_blocks(res.text)
+                    res.text = clean_res_text
+                    distilled_res = self._apply_distilled_brain_learnings(
+                        res_learned_items,
+                        user_prompt=follow_up or base_prompt,
+                        project=proj,
+                        model=res.model or model,
+                        chat_id=chat["id"],
+                        allow_write=allow_brain_write,
+                    )
+                    tool_saved_res = [n for n in (res.brain_notes_saved or []) if isinstance(n, dict)]
+                    if tool_saved_res:
+                        self.sse.publish(
+                            "brain_updated",
+                            {
+                                "auto_learned": True,
+                                "captured": len(tool_saved_res),
+                                "updated": 0,
+                                "notes": tool_saved_res,
+                                "stats": self.brain.stats(project=proj or None),
+                            },
+                        )
+                    auto_cap = {"notes": tool_saved_res + list(distilled_res.get("notes") or [])}
+                    new_steps_done = max(steps_already_done, res.next_step - 1)
+                    new_remaining = max(0, effective_total_budget - new_steps_done)
+                    meta_obj = {
+                        "task_id": task_id,
+                        "run_id": res.run_id,
+                        "memory_stats": mem_stats,
+                        "brain_notes": brain_stats.get("notes") or [],
+                        "brain_branches": brain_stats.get("branches") or [],
+                        "brain_bypassed": not use_brain,
+                        "brain_auto_captured": auto_cap.get("notes") or [],
+                        "skills": active_skill_names,
+                        "skills_skipped": skipped_skills,
+                        "agent_steps": res.steps,
+                        "agent_backups": res.backups,
+                        "workspace_files": res.workspace_files,
+                        "stopped_reason": res.stopped_reason,
+                        "use_brain": use_brain,
+                        "allow_brain_write": allow_brain_write,
+                        "allowed_root_ids": allowed_root_ids,
+                        "agent_paused": is_paused,
+                        "next_step": res.next_step,
+                        "remaining_steps": new_remaining,
+                        "resumed_from": target_id,
+                    }
+                    if is_paused:
+                        meta_obj["agent_checkpoint"] = {
+                            **ckpt,
+                            "task_id": task_id,
+                            "user_prompt": base_prompt[:4000],
+                            "account_id": acc.id,
+                            "model": model,
+                            "effort": effort,
+                            "max_steps": effective_total_budget,
+                            "total_steps_done": new_steps_done,
+                            "next_step": res.next_step,
+                            "remaining_steps": new_remaining,
+                            "use_brain": use_brain,
+                            "allow_brain_write": allow_brain_write,
+                            "include_files": include_files,
+                            "allow_web": allow_web,
+                            "allow_cmd": allow_cmd,
+                            "full_access": full_access,
+                            "allowed_root_ids": allowed_root_ids,
+                            "attachment_ids": ckpt_att_ids,
+                            "user_message_id": orig_msg_id,
+                            "skills": active_skill_names,
+                            "steps": res.steps[-20:],
+                            "scratchpad": res.scratchpad[-10:],
+                            "backups": res.backups[-20:],
+                            "workspace_files": res.workspace_files[-30:],
+                        }
+                    asst_msg = self.memory.add_message(
+                        chat["id"],
+                        project=proj,
+                        role="assistant",
+                        content=res.text,
+                        mode="agent",
+                        account_id=acc.id,
+                        account_label=acc.label,
+                        model=res.model or model,
+                        effort=effort,
+                        thinking=res.thinking or "",
+                        usage=res.usage or {},
+                        meta=meta_obj,
+                        auto_title=False,
+                    )
+                    if res.backups:
+                        self.sse.publish("agent_fs_updated", {"run_id": res.run_id, "backups": len(res.backups)})
+                    if res.workspace_files:
+                        self.sse.publish("files_updated", {"project": proj, "paths": res.workspace_files})
+                    if res.brain_notes_saved:
+                        self.sse.publish("brain_updated", {"run_id": res.run_id, "saved": len(res.brain_notes_saved)})
+                    self.sse.publish(
+                        "agent_done",
+                        {
+                            "chat_id": chat["id"],
+                            "project": proj,
+                            "run_id": res.run_id,
+                            "paused": is_paused,
+                            "message": asst_msg,
+                            "chat_meta": self._chat_meta_summary(chat["id"], proj),
+                            "steps": res.steps,
+                            "backups": res.backups,
+                            "workspace_files": res.workspace_files,
+                        },
+                    )
+                except Exception as exc:
+                    # Preserve checkpoint so the user can retry resuming if the resumed attempt failed before saving
+                    try:
+                        self.memory.update_message_meta(target_id, {"agent_paused": True})
+                    except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
+                    self.sse.publish("agent_error", {"chat_id": chat["id"], "project": proj, "run_id": run_id, "error": str(exc)})
+                finally:
+                    with self._lock:
+                        if self.chat_cancels.get(chat["id"]) is cancel_ev:
+                            self.chat_cancels.pop(chat["id"], None)
+                        if self.chat_pause_flags.get(chat["id"]) is pause_ev:
+                            self.chat_pause_flags.pop(chat["id"], None)
+                        self._resuming_messages.discard(target_id)
+
+            # Flip agent_paused=False ONLY after validation & context prep succeed, right as thread starts
+            t = threading.Thread(target=worker, daemon=True, name=f"polyoffice-{run_id}")
+            with self._lock:
+                self.chat_cancels[chat["id"]] = cancel_ev
+                self.chat_pause_flags[chat["id"]] = pause_ev
+            self.memory.update_message_meta(target_id, {"agent_paused": False})
+            try:
+                t.start()
+            except Exception:
+                self.memory.update_message_meta(target_id, {"agent_paused": True})
+                with self._lock:
+                    if self.chat_cancels.get(chat["id"]) is cancel_ev:
+                        self.chat_cancels.pop(chat["id"], None)
+                    if self.chat_pause_flags.get(chat["id"]) is pause_ev:
+                        self.chat_pause_flags.pop(chat["id"], None)
+                    self._resuming_messages.discard(target_id)
+                raise
+            return {
+                "run_id": run_id,
+                "task_id": task_id,
+                "chat_id": chat["id"],
+                "resumed": True,
+                "start_step": saved_next_step,
+                "remaining_steps": step_allowance,
+                "use_brain": use_brain,
+            }
+        except Exception:
+            with self._lock:
+                self._resuming_messages.discard(target_id)
+            raise
+
+    def close_paused_agent(self, chat_id: str, body: dict) -> dict:
+        """Finalize and close a paused Agent checkpoint cleanly."""
+        proj = self._ensure_project_exists(body.get("project") or "")
+        chat = self.memory.get_chat(chat_id, project=proj)
+        msg_id = str(body.get("message_id") or "").strip()
+        closed_any = False
+        for m in reversed(chat.get("messages") or []):
+            if m.get("role") == "assistant" and (not msg_id or m.get("id") == msg_id):
+                if (m.get("meta") or {}).get("agent_paused"):
+                    self.memory.update_message_meta(m["id"], {"agent_paused": False, "stopped_reason": "closed"})
+                    closed_any = True
+                    break
+        updated_chat = self.memory.get_chat(chat["id"], project=proj)
+        self.sse.publish("chats_updated", {"project": proj, "chat_id": chat["id"]})
+        return {"closed": closed_any, "chat": updated_chat}
+
+    def pick_pc_folder_dialog(self) -> dict:
+        """Open native Windows folder picker dialog (UTF-8, TopMost, no console flash)."""
+        if not self.enabled:
+            raise ValueError("İzole test modunda sistem klasör seçici kapalıdır; klasör yolunu metin olarak girin.")
+        if os.name != "nt":
+            raise ValueError("Yerel klasör seçici şu an Windows üzerinde destekleniyor; klasör yolunu yazabilirsiniz.")
+        ps_script = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$owner = New-Object System.Windows.Forms.Form; "
+            "$owner.TopMost = $true; $owner.StartPosition = 'CenterScreen'; "
+            "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+            "$d.Description = 'PolyOffice Agent için izinli PC klasörü seçin'; "
+            "$d.ShowNewFolderButton = $true; "
+            "if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }; "
+            "$owner.Dispose()"
+        )
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **silent_windows_popen_kwargs(),
+            timeout=120,
+            check=False,
+        )
+        chosen = (proc.stdout or "").strip()
+        return {"path": chosen, "cancelled": not bool(chosen)}
+
+    def _maybe_auto_capture_brain(
+        self,
+        user_prompt: str,
+        assistant_reply: str = "",
+        *,
+        project: str = "",
+        model: str = "",
+        chat_id: str = "",
+        use_brain: bool = True,
+    ) -> dict:
+        if not use_brain or should_bypass_brain(user_prompt):
+            return {"captured": 0, "updated": 0, "notes": []}
+        try:
+            res = self.brain.auto_capture_from_turn(
+                user_prompt,
+                assistant_reply,
+                project=project,
+                model=model,
+                chat_id=chat_id,
+            )
+            if res.get("captured") or res.get("updated"):
+                fresh_stats = self.brain.stats(project=project or None)
+                self.sse.publish(
+                    "brain_updated",
+                    {
+                        "auto_learned": True,
+                        "captured": res["captured"],
+                        "updated": res["updated"],
+                        "notes": res["notes"],
+                        "stats": fresh_stats,
+                    },
+                )
+            return res
+        except Exception as exc:
+            _LOG.warning("2. Beyin otomatik öğrenme hatası (project=%s): %s", project, exc)
+            return {"captured": 0, "updated": 0, "notes": [], "error": str(exc)[:200]}
+
+    def _apply_distilled_brain_learnings(
+        self,
+        items: list[dict],
+        *,
+        user_prompt: str = "",
+        project: str = "",
+        model: str = "",
+        chat_id: str = "",
+        allow_write: bool = True,
+    ) -> dict:
+        if not allow_write or not items:
+            return {"captured": 0, "updated": 0, "notes": []}
+        try:
+            eff_brain_project = "" if str(project or "").strip().lower() == GLOBAL_PROJECT_NAME.lower() else project
+            res = self.brain.apply_distilled_learnings(
+                items,
+                user_prompt=user_prompt,
+                project=eff_brain_project,
+                model=model,
+                chat_id=chat_id,
+            )
+            if res.get("captured") or res.get("updated"):
+                fresh_stats = self.brain.stats(project=project or None)
+                self.sse.publish(
+                    "brain_updated",
+                    {
+                        "auto_learned": True,
+                        "distilled": True,
+                        "captured": res["captured"],
+                        "updated": res["updated"],
+                        "notes": res["notes"],
+                        "stats": fresh_stats,
+                    },
+                )
+            return res
+        except Exception as exc:
+            _LOG.warning("2. Beyin damıtılmış kayıt hatası (project=%s): %s", project, exc)
+            return {"captured": 0, "updated": 0, "notes": [], "error": str(exc)[:200]}
+
+    # ---- App-Wide Second Brain (2. Beyin) & Skills (delegated to StudioBrainAndSkillsMixin) ----
+
+    # ---- Observer (Danışman) ----
+
+
+class StudioServer:
+    """Lifecycle wrapper around ThreadingHTTPServer + StudioBackend + optional opt-in LAN remote server."""
+
+    def __init__(self, base_dir: Path, *, port: int = 0, enabled: bool = True, vault_dir: Path | None = None):
+        self.backend = StudioBackend(base_dir, enabled=enabled, vault_dir=vault_dir)
+        self.remote = RemoteAccessController(self.backend, make_handler)
+        self.backend.remote_controller = self.remote
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(self.backend, lan_mode=False))
+        self.httpd.daemon_threads = True
+        self.port = int(self.httpd.server_address[1])
+        self._thread: threading.Thread | None = None
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/?token={self.backend.token}"
+
+    def launch_url(self) -> str:
+        """Mint a single-use short-lived bootstrap URL for opening the desktop browser safely."""
+        code = self.backend.create_desktop_launch_code(ttl_sec=90)
+        return f"http://127.0.0.1:{self.port}/?launch={code}"
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def start(self, *, background_discovery: bool = True) -> None:
+        if background_discovery:
+            self.backend.start_background_discovery()
+        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True, name="polyoffice-http")
+        self._thread.start()
+
+    def stop(self) -> None:
+        try:
+            self.remote.disable()
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
+        try:
+            if self._thread is not None and self._thread.is_alive():
+                self.httpd.shutdown()
+            self.httpd.server_close()
+        except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
+        self.backend.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="PolyOffice Studio — Çoklu AI Ofis Masaüstü Uygulaması")
+    parser.add_argument("--data-dir", type=Path, help="İzole veri klasörü (test modu)")
+    parser.add_argument("--port", type=int, default=-1, help="Yerel 127.0.0.1 portu (varsayılan: 18765, meşgulse otomatik)")
+    parser.add_argument("--no-browser", action="store_true", help="Tarayıcı penceresi açmadan yalnız sunucuyu başlat")
+    parser.add_argument("--tray", action="store_true", help="Pencere açmadan doğrudan sağ alt sistem tepsisinde (düşük RAM) başlat")
+    parser.add_argument("--lan", action="store_true", help="Aynı Wi-Fi/LAN üzerinden güvenli HTTPS (TLS 1.2+) telefon erişimini aç")
+    parser.add_argument("--lan-insecure-http", action="store_true", help="LAN erişiminde açıkça şifresiz HTTP kullan (yalnızca güvenilir yerel ağda)")
+    parser.add_argument("--disable-gpu", action="store_true", help="PolyOffice masaüstü penceresinde GPU donanım hızlandırmasını kapat (siyah ekran/TDR tanısı için)")
+    args = parser.parse_args(argv)
+
+    base = args.data_dir or (
+        Path(os.environ["LOCALAPPDATA"]) / "PolyOfficeDemo"
+        if os.name == "nt"
+        else Path.home() / ".local" / "share" / "PolyOfficeDemo"
+    )
+    enabled = args.data_dir is None
+    try:
+        base = _directory(base, create=True)
+    except Exception as exc:
+        _report_startup_error(None, "Veri Klasörü Hatası", f"Veri klasörü hazırlanamadı: {exc}")
+        return 1
+    try:
+        lock_ctx = maintenance_lock(base)
+        lock_ctx.__enter__()
+    except Exception as exc:
+        if not args.tray and try_wake_existing_instance(base):
+            return 0
+        _report_startup_error(
+            base,
+            "Uygulama Zaten Açık",
+            f"PolyOffice Studio bu veri klasöründe zaten açık görünüyor ({exc}).\n"
+            "Sağ alt sistem tepsisindeki PolyOffice simgesine tıklayıp pencereyi açabilirsiniz.",
+        )
+        return 1
+
+    try:
+        if args.port < 0:
+            try:
+                server = StudioServer(base, port=18765, enabled=enabled)
+            except OSError:
+                server = StudioServer(base, port=0, enabled=enabled)
+        else:
+            server = StudioServer(base, port=args.port, enabled=enabled)
+        server.start(background_discovery=enabled)
+        print(f"PolyOffice Studio v{__version__} hazır: {server.base_url}", flush=True)
+        if args.lan:
+            rst = server.remote.enable_with_default_policy(insecure_http=bool(args.lan_insecure_http))
+            proto_tag = f"HTTPS TLS 1.2+ · SHA-256: {rst.get('tls_fingerprint', '')}" if rst.get("tls_enabled") else "ŞİFRESİZ HTTP (açık seçim)"
+            print(f"[Telefon / LAN Erişimi AÇIK · {proto_tag}] {rst['pairing_url']}", flush=True)
+        write_instance_meta(base, server.port, server.backend.wake_token)
+        try:
+            use_wv2 = str(os.environ.get("POLYOFFICE_USE_WEBVIEW2", "")).strip().lower() in ("1", "true", "yes", "on")
+            if args.no_browser:
+                while not server.backend.closed:
+                    time.sleep(0.5)
+            elif use_wv2 and os.name == "nt" and not args.tray and launch_native_webview2(
+                server.launch_url(), data_dir=base, on_closed=lambda: setattr(server.backend, "closed", True)
+            ):
+                pass
+            else:
+                DesktopTrayHost(
+                    server,
+                    base,
+                    disable_gpu=bool(args.disable_gpu),
+                    start_hidden=bool(args.tray),
+                    launch_fn=launch_desktop_window,
+                    window_ctrl_cls=DesktopWindowController,
+                ).run_until_quit()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            remove_instance_meta(base)
+            server.stop()
+    except Exception as exc:
+        _report_startup_error(base, "Başlatma Hatası", f"PolyOffice Studio başlatılamadı: {exc}")
+        return 1
+    finally:
+        lock_ctx.__exit__(None, None, None)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
