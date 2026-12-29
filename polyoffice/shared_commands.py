@@ -100,6 +100,32 @@ COMMANDS = {
         '\n'
         'Örnek → `/benolsam Prototipe mi teste mi öncelik verirdin?`'
     ),
+    'humanize': (
+        'Metni insan diline çevir veya baştan doğal yaz', 0, 0, 0,
+        '1. İki modda çalışır: Kullanıcı hazır bir metin/taslak verirse anlamı, sayıları, tarihleri ve olguları değiştirmeden insan elinden çıkmış doğal dile çevir; doğrudan bir istek/görev verirse (rapor, mesaj, mail, duyuru, özet) metni baştan insan elinden çıkmış doğal ritimle üret.\n'
+        '2. Tüm yapay zeka kalıplarını temizle: "Sadece X değil, aynı zamanda Y" negatif paralelliği, zoraki üçlü gruplama, cümle sonu boş -erek/-arak özet kuyrukları, şişirme kelimeler (çığır açan, ezber bozan, dönüm noktası, bütünsel, sinerji / delve, tapestry, testament, pivotal, landscape), "...olarak hizmet etmektedir" yerine düz fiil, çeviri kokan kalıplar ("Günümüzün hızla değişen dünyasında", "bir sonraki seviyeye taşımak"), peş peşe -mektedir ve robotik bağlaçlar, sohbet botu giriş/kapanışı, aşırı uzun tire (—), rastgele kalın vurgu ve gereksiz emoji.\n'
+        '3. Kısa ve orta cümleleri doğal karıştır, etken ve net özne kullan, abartmak yerine somut veriyi ver. Bağlama uygun tonda yaz. Metin dönüştürmede istenmedikçe ekstra açıklama ekleme, doğrudan temiz metni ver.\n'
+        '\n'
+        'Örnek → `/humanize Ekibe yarınki toplantının 15:00\'e alındığını bildiren kısa bir mesaj yaz`'
+    ),
+    'humanizecontrol': (
+        'Metni puanla, yapay yerleri ve düzeltmeleri göster', 0, 0, 0,
+        '1. Salt okunur denetim yap. Verilen metni (veya bağlamdaki son çıktıyı) doğrudan değiştirmeden incele.\n'
+        '2. 0–100 arası genel doğallık (insan yazımı) puanı ver ve 4 kısa başlıkta puanı neyin düşürdüğünü özetle: Dil/Klişe, Yapı/Ritim, Türkçe Doğallığı, Biçim/Sohbet Kalıntısı.\n'
+        '3. Yapay duran her cümleyi birebir alıntıla; hangi AI kalıbına düştüğünü (negatif paralellik, üçlü kuralı, şişirme kelime, düz fiilden kaçma, boş -erek/-arak kuyruğu, çeviri kokusu, peş peşe -mektedir, robotik bağlaç, aşırı tire/kalın/emoji) ve nasıl düzeltileceğini somut alternatifle yaz. Sayıları ve olguları koru; metnin tamamını baştan yazma.\n'
+        '4. /prompt ile birlikte çağrıldığında metindeki gerekli tüm değişiklikleri herhangi bir yapay zekaya yapıştırıp doğrudan uygulatabilecek tek bir kopyalanabilir düzeltme promptu üret.\n'
+        '\n'
+        'Örnek → `/humanizeControl /prompt <kontrol edilecek metin>`'
+    ),
+    'verify': (
+        'Projeyi aç, normal ve ekstrem testlerle dene ve hataları düzelt', 0, 0, 0,
+        '1. Kodu salt okumakla yetinme; projeyi (web sitesi/uygulama, oyun, çip/HDL, masaüstü veya CLI/API) gerçekten derle/başlat ve arka planda/izole dene. Kullanıcının faresine, klavyesine veya açık kişisel tarayıcısına müdahale etme.\n'
+        '2. Proje türüne göre görsel, işitsel, etkileşimli ve teknik doğrulama yap: Webde sunucu + tarayıcı + ekran görüntüsü + tıklama/form + console/network + medya/ses kontrolü; oyunda/uygulamada pencere/sahne görüntüsü + girdi/oynanış + ses varlıkları/kanalı + çökme/FPS logu; çip/HDLde lint + sentezlenebilirlik + normal ve köşe-durum testbench simülasyonu + timing/latch kontrolü; CLI/APIde gerçek istek ve sınır testi.\n'
+        '3. Hem normal akışları hem ekstrem/stres testlerini çalıştır (boş/aşırı/bozuk/Unicode girdi, sıfır/max/overflow, hızlı art arda tekrar, pencere/ekran uçları, eksik dosya/ağ hatası).\n'
+        '4. /tara ile birlikte değilse bulunan hataları kök nedeninden düzelt ve aynı normal + ekstrem testleri tekrar çalıştırıp geçtiğini kanıtla. Geçici test sunucularını kapat. Ortam kısıtı nedeniyle gerçekten göremediğin, duyamadığın veya çalıştıramadığın testi geçti sayma; ayrı ve dürüstçe bildir.\n'
+        '\n'
+        'Örnek → `/verify Oyun açılışını, ses efektlerini ve ekstrem dalga yükünü test et`'
+    ),
     'komut': (
         'Komutları listele veya kullanım örneği göster', 0, 0, 0,
         '1. Parametresiz çağrıda kayıtlı komutları amaç, desteklenen sayı ve varsayılanla göster. /komut juri ve /komut /juri aynı yardımı açar. Bir örnek, sonuç biçimi ve sınırı göster. Yardım konusu olan komutu yürütme.\n'
@@ -270,9 +296,16 @@ def command_context(text: str, brain=None) -> str:
             lines.append(f"/{name}{hint} — {body if target == name else title}")
         lines.append("Yalnız yardım metni ver. Yukarıdaki örnekler ve işlemler yürütülmez.")
     elif "prompt" in commands:
+        if "humanizecontrol" in commands:
+            lines.append(
+                "Önce metni /humanizeControl ölçütleriyle incele (0–100 doğallık puanı, AI kalıbı taşıyan somut cümleler ve her biri için net düzeltme), "
+                "ardından bu değişiklikleri herhangi bir yapay zekaya yapıştırıp doğrudan uygulatabilecek tek bir kopyalanabilir düzeltme promptu üret. "
+                "Metin verilmemişse genel bir /humanizeControl denetim promptu hazırla. "
+                "Sayıları, olguları ve hedeflenen tonu koruma şartını prompta ekle; dosya veya kod değiştirme."
+            )
         lines.append(COMMANDS["prompt"][4])
     else:
-        if {"tara", "benolsam"}.intersection(commands):
+        if {"tara", "benolsam", "humanizecontrol"}.intersection(commands):
             lines.append("Zincirin tamamı salt okunur. Kod veya dış sistemleri değiştirme.")
         for name, count in commands.items():
             hint = f" (sayı {count or defaults[name]})" if name in defaults else ""

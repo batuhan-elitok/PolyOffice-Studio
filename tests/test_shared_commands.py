@@ -20,12 +20,24 @@ class SharedCommandsTest(unittest.TestCase):
     def test_help_and_menu(self):
         js = (Path(__file__).parents[1] / "polyoffice/web_ui/app.js").read_text("utf8")
         menu = command_context("/komut")
-        self.assertEqual(len(COMMANDS), 12)
+        self.assertEqual(len(COMMANDS), 15)
         for name in COMMANDS:
             self.assertIn("/" + name, menu)
-            self.assertEqual(js.count("cmd: '/" + name + "'"), 1)
+            self.assertEqual(js.lower().count("cmd: '/" + name + "'"), 1)
             self.assertTrue(command_context("/" + name))
         self.assertNotIn("/temizle", command_context("/komut git"))
+        self.assertIn("insan", command_context("/humanize Şu metni düzelt").lower())
+        self.assertIn("/humanize", command_context("/kisa 3 /humanize Rapor yaz"))
+        self.assertIn("Geçersiz", command_context("/humanize 2 metin"))
+        self.assertIn("0–100", command_context("/humanizeControl Şu metni incele"))
+        self.assertIn("salt okunur", command_context("/humanizeControl Şu metni incele"))
+        self.assertIn("kopyalanabilir düzeltme promptu", command_context("/humanizeControl /prompt Şu metni incele"))
+        self.assertIn("kopyalanabilir düzeltme promptu", command_context("/prompt /humanizeControl Şu metni incele"))
+        self.assertIn("Geçersiz", command_context("/humanizeControl 3 metin"))
+        self.assertIn("ekstrem", command_context("/verify Uygulamayı test et").lower())
+        self.assertIn("salt okunur", command_context("/tara /verify Sadece raporla"))
+        self.assertIn("/verify", command_context("/kisa 3 /verify Siteyi dene"))
+        self.assertIn("Geçersiz", command_context("/verify 2 test"))
 
     def test_chain_and_counts(self):
         for value in [2, 8, 10, 12]:

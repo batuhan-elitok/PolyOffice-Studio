@@ -5578,6 +5578,9 @@
       { cmd: '/otonom', icon: '◈', desc_tr: 'Görevi mevcut yetkilerle tamamla ve test et', desc_en: 'Complete and verify the authorized task' },
       { cmd: '/kisa', icon: '◈', desc_tr: 'Cevabı kısa ve doğrudan maddelerle ver', desc_en: 'Keep the answer short and direct' },
       { cmd: '/benolsam', icon: '◈', desc_tr: 'Hedeflerime göre gerekçeli bir seçim öner', desc_en: 'Recommend a choice based on my goals' },
+      { cmd: '/humanize', icon: '◈', desc_tr: 'Metni insan diline çevir veya baştan doğal yaz', desc_en: 'Rewrite text naturally or draft in human voice' },
+      { cmd: '/humanizeControl', icon: '◈', desc_tr: 'Metni puanla, yapay yerleri ve düzeltmeleri göster', desc_en: 'Score text naturalness and suggest human-like edits' },
+      { cmd: '/verify', icon: '◈', desc_tr: 'Projeyi aç, normal ve ekstrem testlerle dene ve hataları düzelt', desc_en: 'Launch project, run normal & extreme tests, and fix bugs' },
       { cmd: '/komut', icon: '◈', desc_tr: 'Komutları listele veya kullanım örneği göster', desc_en: 'List commands or show usage examples' },
     ];
     const sharedNames = new Set(SHARED_COMMANDS.map((c) => c.cmd));
@@ -5661,16 +5664,17 @@
 
     const getMergedSharedCommands = () => {
       const merged = [...SHARED_COMMANDS];
-      const seen = new Set(merged.map((c) => c.cmd));
+      const seen = new Set(merged.map((c) => foldTrCmd(c.cmd)));
       for (const sc of (state.sharedCommands || [])) {
-        const cmd = foldTrCmd(sc.cmd || '');
-        if (!cmd || seen.has(cmd)) continue;
-        seen.add(cmd);
+        const rawCmd = String(sc.cmd || '').trim();
+        const key = foldTrCmd(rawCmd);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
         merged.push({
-          cmd,
+          cmd: rawCmd,
           icon: '◈',
-          desc_tr: sc.desc_tr || `2. Beyin komutu (${cmd})`,
-          desc_en: sc.desc_en || sc.desc_tr || `Second Brain command (${cmd})`,
+          desc_tr: sc.desc_tr || `2. Beyin komutu (${rawCmd})`,
+          desc_en: sc.desc_en || sc.desc_tr || `Second Brain command (${rawCmd})`,
         });
       }
       return merged;
@@ -5678,8 +5682,8 @@
 
     const getMergedSlashCommands = () => {
       const shared = getMergedSharedCommands();
-      const seen = new Set(shared.map((c) => c.cmd));
-      const extras = SLASH_COMMANDS.filter((c) => !seen.has(c.cmd));
+      const seen = new Set(shared.map((c) => foldTrCmd(c.cmd)));
+      const extras = SLASH_COMMANDS.filter((c) => !seen.has(foldTrCmd(c.cmd)));
       return [...shared, ...extras];
     };
 
@@ -5691,7 +5695,7 @@
       const before = val.slice(0, pos);
       const isEn = curLang() === 'en';
       const dynShared = getMergedSharedCommands();
-      const dynSharedSet = new Set(dynShared.map((c) => c.cmd));
+      const dynSharedSet = new Set(dynShared.map((c) => foldTrCmd(c.cmd)));
       const dynAll = getMergedSlashCommands();
 
       // 1) Slash command palette when prompt starts with `/` (Turkish-diacritic & case tolerant: /Kisa, /kısa, /jüri)
@@ -5707,10 +5711,10 @@
       const slashMatch = inChain ? [before, chain[2]] : before.match(/^(\/(?:mode [a-zçğıöşü]*|[a-zçğıöşü0-9_-]*))$/i);
       if (slashMatch) {
         const q = foldTrCmd(slashMatch[1]).trim();
-        const choices = inChain ? dynShared.filter((c) => !tokens.includes(c.cmd)) : dynAll;
+        const choices = inChain ? dynShared.filter((c) => !tokens.includes(foldTrCmd(c.cmd))) : dynAll;
         suggestItems = choices
-          .filter((c) => c.cmd.includes(q) || foldTrCmd(isEn ? c.desc_en : c.desc_tr).includes(q.slice(1)))
-          .sort((a, b) => Number(b.cmd.startsWith(q)) - Number(a.cmd.startsWith(q)))
+          .filter((c) => foldTrCmd(c.cmd).includes(q) || foldTrCmd(isEn ? c.desc_en : c.desc_tr).includes(q.slice(1)))
+          .sort((a, b) => Number(foldTrCmd(b.cmd).startsWith(q)) - Number(foldTrCmd(a.cmd).startsWith(q)))
           .map((c) => ({ icon: c.icon, label: c.cmd, value: c.cmd, desc: isEn ? c.desc_en : c.desc_tr }));
         suggestKind = 'slash';
         suggestStart = inChain ? prefix.length : 0;
@@ -6119,9 +6123,9 @@
           return;
         }
         const curFrag = foldTrCmd($('goalInput').value.slice(suggestStart).trim());
-        const dynSharedSet = new Set(getMergedSharedCommands().map((c) => c.cmd));
+        const dynSharedSet = new Set(getMergedSharedCommands().map((c) => foldTrCmd(c.cmd)));
         const exactShared = suggestKind === 'slash' && suggestIdx === 0 && dynSharedSet.has(curFrag);
-        const exactPrefix = suggestItems[suggestIdx]?.value.startsWith(curFrag);
+        const exactPrefix = foldTrCmd(suggestItems[suggestIdx]?.value).startsWith(curFrag);
         if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !exactShared &&
             (suggestKind !== 'slash' || exactPrefix || suggestIdx !== 0))) {
           e.preventDefault();
@@ -6136,10 +6140,10 @@
       }
       const rawCmd = $('goalInput').value.trim();
       const commandName = foldTrCmd(rawCmd.split(/\s+/, 1)[0]);
-      const dynSharedSet2 = new Set(getMergedSharedCommands().map((c) => c.cmd));
+      const dynSharedSet2 = new Set(getMergedSharedCommands().map((c) => foldTrCmd(c.cmd)));
       if (e.key === 'Enter' && !e.shiftKey && rawCmd.startsWith('/') && !dynSharedSet2.has(commandName)) {
         e.preventDefault();
-        if (commandName !== '/compare' && !getMergedSlashCommands().some((c) => c.cmd.split(' ')[0] === commandName)) {
+        if (commandName !== '/compare' && !getMergedSlashCommands().some((c) => foldTrCmd(c.cmd.split(' ')[0]) === commandName)) {
           closeComposerSuggest();
           toast(curLang() === 'en' ? 'Unknown command. Try /komut.' : 'Bilinmeyen komut. /komut ile listeyi aç.', 'warn');
           return;
@@ -6604,8 +6608,8 @@
       const isEn = curLang() === 'en';
       const dynShared = getMergedSharedCommands();
       obsSugItems = dynShared
-        .filter((c) => c.cmd.includes(q) || foldTrCmd(isEn ? c.desc_en : c.desc_tr).includes(q.slice(1)))
-        .sort((a, b) => Number(b.cmd.startsWith(q)) - Number(a.cmd.startsWith(q)))
+        .filter((c) => foldTrCmd(c.cmd).includes(q) || foldTrCmd(isEn ? c.desc_en : c.desc_tr).includes(q.slice(1)))
+        .sort((a, b) => Number(foldTrCmd(b.cmd).startsWith(q)) - Number(foldTrCmd(a.cmd).startsWith(q)))
         .slice(0, 8)
         .map((c) => ({ icon: c.icon, label: c.cmd, value: c.cmd, desc: isEn ? c.desc_en : c.desc_tr }));
       obsSugIdx = 0;
