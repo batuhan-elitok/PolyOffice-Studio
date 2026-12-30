@@ -1,6 +1,6 @@
 ---
 name: superpowers-brainstorming
-description: "Superpowers methodology: clarify goals, edge cases, trade-offs, and architecture options before writing any code."
+description: "Use when starting a new feature, project, architecture change, or ambiguous design request before writing code."
 category: management
 ---
 

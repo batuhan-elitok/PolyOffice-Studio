@@ -1,6 +1,6 @@
 ---
 name: superpowers-writing-plans
-description: "Superpowers methodology: break an approved design into crisp, verifiable, incremental implementation steps."
+description: "Use when turning an approved design or specification into step-by-step implementation tasks before coding."
 category: management
 ---
 

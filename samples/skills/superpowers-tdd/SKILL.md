@@ -1,12 +1,12 @@
 ---
 name: superpowers-tdd
-description: "Superpowers methodology: enforce strict RED-GREEN-REFACTOR Test-Driven Development for features and bug fixes."
+description: "Use when implementing any new feature, bugfix, or behavior change, before writing production code."
 category: coding
 ---
 
 # Superpowers — Test-Driven Development (RED → GREEN → REFACTOR)
-- Üretim kodu yazmadan önce beklenen davranışı veya hatayı kanıtlayan en küçük başarısız testi yaz (RED).
-- Testin gerçekten beklenen sebeple başarısız olduğunu doğrula; sahte/boş assertion yazma.
-- Testi geçirecek en temiz ve minimal üretim kodunu yaz (GREEN).
-- Tüm ilgili testler yeşil olduktan sonra tekrarı temizleyip okunabilirliği artır (REFACTOR) ve testleri tekrar çalıştır.
-- Sınır durumları (boş girdi, geçersiz tip, hata yolu, yetki sınırı) mutlaka kapsanmalıdır.
+- Üretim kodu yazmadan önce beklenen davranışı veya hatayı yakalayan en küçük başarısız testi yaz (RED).
+- Testin gerçekten beklenen sebeple başarısız olduğunu çalıştırıp gör; baştan geçen veya boş assertion içeren testi geçerli sayma.
+- Testi geçirecek en minimal ve temiz üretim kodunu yaz (GREEN). Regresyon testlerinde düzeltmeyi geçici geri alınca testin tekrar düştüğünü doğrula.
+- Tüm ilgili testler yeşil olduktan sonra tekrarı temizleyip okunabilirliği artır (REFACTOR) ve testleri yeniden çalıştır.
+- Sınır durumları (boş/null girdi, yanlış tip, hata yolu, yetki sınırı) mutlaka kapsanmalıdır.
