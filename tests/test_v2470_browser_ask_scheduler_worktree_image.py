@@ -566,6 +566,177 @@ class TestV2470ParityCapabilities(unittest.TestCase):
             self.assertEqual(job["interval_min"], 5)
             self.assertFalse(job["enabled"])
 
+    def test_08_media_studio_real_ffmpeg_audio_video_frame_and_range_streaming(self) -> None:
+        from polyoffice.media_tool import find_media_binaries, run_media_action
+
+        bins = find_media_binaries()
+        if not bins["ffmpeg"] or not bins["ffprobe"]:
+            self.skipTest("ffmpeg/ffprobe not installed in this runner")
+
+        with tempfile.TemporaryDirectory(prefix="po_media_") as td:
+            server = StudioServer(pathlib.Path(td), port=0, enabled=False)
+            server.start(background_discovery=False)
+            base = server.base_url
+            hdrs = {"X-PolyOffice-Token": server.backend.token, "Origin": base}
+            try:
+                ws = server.backend.workspace.root("Workspace")
+                ws.mkdir(parents=True, exist_ok=True)
+
+                # Extreme path traversal & invalid extension rejection
+                bad1 = run_media_action(ws, "probe", {"input": "../../Windows/win.ini"})
+                self.assertFalse(bad1["ok"])
+                bad2 = run_media_action(ws, "trim", {"input": "bad.exe"})
+                self.assertFalse(bad2["ok"])
+
+                # 1. Generate real 2s MP4 with video + 440Hz audio
+                gen = run_media_action(ws, "generate_demo_av", {"duration_sec": 2.0, "output": "media/clip.mp4"})
+                self.assertTrue(gen["ok"], gen)
+                self.assertGreater(gen["size_bytes"], 2000)
+
+                # 2. Probe duration, video & audio streams
+                pr = run_media_action(ws, "probe", {"input": "media/clip.mp4"})
+                self.assertTrue(pr["ok"], pr)
+                self.assertGreaterEqual(pr["duration_sec"], 1.5)
+                self.assertIsNotNone(pr["video"])
+                self.assertIsNotNone(pr["audio"])
+
+                # 3. Clean audio (-14 LUFS) + extract audio WAV + extract PNG frame
+                cl = run_media_action(ws, "audio_clean", {"input": "media/clip.mp4", "profile": "acoustic_warm"})
+                self.assertTrue(cl["ok"], cl)
+                self.assertEqual(cl["target_lufs"], -14.0)
+
+                ea = run_media_action(ws, "extract_audio", {"input": "media/clip.mp4", "format": "wav"})
+                self.assertTrue(ea["ok"], ea)
+                self.assertEqual(ea["preview_mime"], "audio/wav")
+
+                fr = run_media_action(ws, "extract_frame", {"input": "media/clip.mp4", "at_sec": 0.5})
+                self.assertTrue(fr["ok"], fr)
+                self.assertEqual(fr["preview_mime"], "image/png")
+
+                # 4. Verify HTTP 206 Partial Content range streaming on /api/files/raw for MP4 & WAV
+                req_r = urllib.request.Request(
+                    f"{base}/api/files/raw?project=Workspace&path=media/clip.mp4",
+                    headers={**hdrs, "Range": "bytes=0-1023"},
+                )
+                with urllib.request.urlopen(req_r, timeout=5) as resp:
+                    self.assertEqual(resp.status, 206)
+                    self.assertEqual(resp.headers.get("Accept-Ranges"), "bytes")
+                    self.assertIn("bytes 0-1023/", resp.headers.get("Content-Range", ""))
+                    self.assertEqual(len(resp.read()), 1024)
+            finally:
+                server.stop()
+
+    def test_09_connectors_hmac_meta_challenge_draft_approval_and_lan_block(self) -> None:
+        import hashlib
+        import hmac
+
+        with tempfile.TemporaryDirectory(prefix="po_conn_") as td:
+            server = StudioServer(pathlib.Path(td), port=0, enabled=False)
+            server.start(background_discovery=False)
+            base = server.base_url
+            hdrs = {
+                "X-PolyOffice-Token": server.backend.token,
+                "Origin": base,
+                "Content-Type": "application/json",
+            }
+            try:
+                # 1. Create WhatsApp Business Cloud connector (starts OFF + draft_first)
+                req_c = urllib.request.Request(
+                    f"{base}/api/connectors",
+                    data=json.dumps({
+                        "name": "WhatsApp Destek",
+                        "kind": "whatsapp_cloud",
+                        "approval_mode": "draft_first",
+                        "project": "Workspace",
+                    }).encode("utf-8"),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_c, timeout=5) as resp:
+                    cr = json.loads(resp.read().decode("utf-8"))
+                conn = cr["connector"]
+                cid = conn["id"]
+                sec = conn["webhook_secret_once"]
+                vtok = conn["verify_token_once"]
+                self.assertFalse(conn["enabled"])
+                self.assertEqual(conn["approval_mode"], "draft_first")
+
+                # 2. Meta GET hub.challenge verification (wrong token -> 403, right token -> 200 challenge)
+                with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                    urllib.request.urlopen(f"{base}/api/webhooks/{cid}?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=9911", timeout=5)
+                self.assertEqual(ctx_bad.exception.code, 403)
+
+                with urllib.request.urlopen(f"{base}/api/webhooks/{cid}?hub.mode=subscribe&hub.verify_token={vtok}&hub.challenge=9911", timeout=5) as r_ok:
+                    self.assertEqual(r_ok.read().decode("utf-8"), "9911")
+
+                # 3. Inbound webhook while connector OFF -> 403
+                wa_payload = json.dumps({
+                    "entry": [{"changes": [{"value": {"messages": [{"from": "905551112233", "text": {"body": "Fiyat alabilir miyim?"}}]}}]}]
+                }).encode("utf-8")
+                sig_good = "sha256=" + hmac.new(sec.encode("utf-8"), wa_payload, hashlib.sha256).hexdigest()
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx_off:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{base}/api/webhooks/{cid}",
+                            data=wa_payload,
+                            headers={"Content-Type": "application/json", "X-Hub-Signature-256": sig_good},
+                            method="POST",
+                        ),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_off.exception.code, 403)
+
+                # 4. Enable connector -> bad HMAC rejected (403) -> good HMAC creates pending draft!
+                urllib.request.urlopen(urllib.request.Request(f"{base}/api/connectors/{cid}/toggle", data=b"{}", headers=hdrs, method="POST"), timeout=5).read()
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx_sig:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"{base}/api/webhooks/{cid}",
+                            data=wa_payload,
+                            headers={"Content-Type": "application/json", "X-Hub-Signature-256": "sha256=deadbeef"},
+                            method="POST",
+                        ),
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_sig.exception.code, 403)
+
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base}/api/webhooks/{cid}",
+                        data=wa_payload,
+                        headers={"Content-Type": "application/json", "X-Hub-Signature-256": sig_good},
+                        method="POST",
+                    ),
+                    timeout=8,
+                ) as r_in:
+                    in_res = json.loads(r_in.read().decode("utf-8"))
+                self.assertTrue(in_res["ok"])
+                draft = in_res["draft"]
+                self.assertEqual(draft["status"], "pending_approval")
+                self.assertEqual(draft["sender"], "905551112233")
+
+                # 5. Approve draft -> approved_local (never sends without configured token)
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base}/api/connectors/drafts/{draft['id']}/decide",
+                        data=json.dumps({"approve": True}).encode("utf-8"),
+                        headers=hdrs,
+                        method="POST",
+                    ),
+                    timeout=5,
+                ) as r_ap:
+                    ap_res = json.loads(r_ap.read().decode("utf-8"))
+                self.assertEqual(ap_res["draft"]["status"], "approved_local")
+
+                # 6. LAN mode strictly blocks connector management routes
+                from polyoffice.http_handler import _is_lan_route_allowed
+                self.assertFalse(_is_lan_route_allowed("POST", "/api/connectors"))
+                self.assertFalse(_is_lan_route_allowed("DELETE", f"/api/connectors/{cid}"))
+            finally:
+                server.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

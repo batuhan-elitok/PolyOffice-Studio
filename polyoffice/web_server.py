@@ -73,6 +73,7 @@ from .budget_guard import (
 )
 from .data_guard import reject_credentials
 from .demo import DemoOffice, TITLES
+from .connectors import ConnectorManager
 from .scheduler import AutomationScheduler
 from .desktop_launcher import (
     DesktopWindowController,
@@ -363,12 +364,18 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
         self.agent_runner = UniversalAgentRunner(self.registry, self.agent_tools)
         self.orchestrator = MultiAgentOrchestrator(self.base_dir / "multimodel-office.sqlite", self.registry)
         self.orchestrator.recover()
+        self.tray_notify_hook = None
         self.scheduler = AutomationScheduler(
             self.base_dir / "automations.json",
             self._run_scheduled_automation,
-            on_event=lambda ev, data: self.sse.publish(ev, data) if hasattr(self, "sse") else None,
+            on_event=self._emit_automation_event,
         )
         self.scheduler.start()
+        self.connectors = ConnectorManager(
+            self.base_dir / "connectors.json",
+            reply_generator=self._generate_connector_reply,
+            on_event=self._emit_automation_event,
+        )
 
         self.sse = SSEHub()
         self.approvals = ToolApprovalBroker(self.sse)
@@ -4486,6 +4493,51 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
         resume_body["follow_up"] = "\n".join(lines)
         return self.resume_agent_message(chat_id, resume_body)
 
+    def _emit_automation_event(self, ev: str, data: dict) -> None:
+        if hasattr(self, "sse"):
+            self.sse.publish(ev, data)
+        if ev == "automation_alert" and callable(self.tray_notify_hook):
+            try:
+                self.tray_notify_hook(str(data.get("title") or "PolyOffice"), str(data.get("summary") or ""))
+            except Exception as _po_exc:
+                _po_log.debug("tray notify hook skipped: %s", _po_exc)
+
+    def _generate_connector_reply(self, connector: dict, sender: str, text: str) -> str:
+        """Generate a concise AI reply draft for an inbound official webhook/messaging event."""
+        proj = self._ensure_project_exists(str(connector.get("project") or "Workspace"))
+        sys_prompt = str(connector.get("system_prompt") or "Kısa ve doğal Türkçe yanıt taslağı hazırla.")
+        acc_id = "mock-local"
+        model = "mock-coder"
+        if self.enabled:
+            live_accs = [a for a in self.all_accounts() if a.kind is not ProviderKind.MOCK]
+            if live_accs:
+                acc_id = live_accs[0].id
+                model = live_accs[0].default_model or "default"
+        try:
+            req = TurnRequest(
+                account_id=acc_id,
+                model=model,
+                effort="low",
+                instruction=sys_prompt,
+                prompt=f"[{connector.get('kind')} · {sender}]\n{text}",
+                max_output_tokens=512,
+                allow_native_tools=False,
+                metadata={"kind": "connector_draft", "project": proj, "connector_id": connector.get("id")},
+            )
+            consent = ExecutionConsent(
+                allowed_accounts=frozenset({acc_id}),
+                allow_paid_api=False,
+                allow_native_cli_tools=False,
+                max_calls=1,
+                expires_at=time.time() + 120,
+                confirmed_by_user=True,
+            )
+            res = self.registry.execute_turn(req, consent, job_id=f"conn-{uuid4().hex[:8]}", step_id="draft")
+            return (res.text or "").strip() or f"Merhaba {sender}, mesajınız alındı."
+        except Exception as exc:
+            _po_log.debug("connector reply fallback: %s", exc)
+            return f"Merhaba {sender}, mesajınız alındı; en kısa sürede dönüş yapılacaktır."
+
     def _run_scheduled_automation(self, job: dict) -> dict:
         """Execute one scheduled automation job (chat, agent, or brain_sync) safely inside StudioBackend."""
         mode = str(job.get("mode") or "chat").strip().lower()
@@ -4493,7 +4545,9 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
         prompt = str(job.get("prompt") or "").strip()
         if mode == "brain_sync":
             st = self.brain.stats(project=proj or None)
-            return {"ok": True, "summary": f"2. Beyin kontrol edildi ({st.get('total_active', 0)} aktif not)."}
+            summ = f"2. Beyin kontrol edildi ({st.get('total_active', 0)} aktif not)."
+            self._emit_automation_event("automation_alert", {"source": "scheduler", "title": str(job.get("name") or "Otomasyon"), "summary": summ})
+            return {"ok": True, "summary": summ}
         proj = self._ensure_project_exists(proj)
         ch = self.memory.create_chat(proj, title=f"⏰ {str(job.get('name') or 'Otomasyon')[:48]}", mode=mode)
         acc_id = str(job.get("account_id") or "mock-local").strip() or "mock-local"
@@ -4508,9 +4562,13 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
         }
         if mode == "agent":
             res = self.run_agent_message(ch["id"], payload)
-            return {"ok": True, "chat_id": ch["id"], "summary": f"Agent otomasyonu başlatıldı ({res.get('run_id', '')})."}
+            summ = f"Agent otomasyonu başlatıldı ({res.get('run_id', '')})."
+            self._emit_automation_event("automation_alert", {"source": "scheduler", "title": str(job.get("name") or "Otomasyon"), "summary": summ, "chat_id": ch["id"]})
+            return {"ok": True, "chat_id": ch["id"], "summary": summ}
         res = self.send_chat_message(ch["id"], payload)
-        return {"ok": True, "chat_id": ch["id"], "summary": f"Sohbet otomasyonu başlatıldı ({res.get('ask_id', '')})."}
+        summ = f"Sohbet otomasyonu başlatıldı ({res.get('ask_id', '')})."
+        self._emit_automation_event("automation_alert", {"source": "scheduler", "title": str(job.get("name") or "Otomasyon"), "summary": summ, "chat_id": ch["id"]})
+        return {"ok": True, "chat_id": ch["id"], "summary": summ}
 
     def close_paused_agent(self, chat_id: str, body: dict) -> dict:
         """Finalize and close a paused Agent checkpoint cleanly."""
@@ -4755,14 +4813,16 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 pass
             else:
-                DesktopTrayHost(
+                tray_host = DesktopTrayHost(
                     server,
                     base,
                     disable_gpu=bool(args.disable_gpu),
                     start_hidden=bool(args.tray),
                     launch_fn=launch_desktop_window,
                     window_ctrl_cls=DesktopWindowController,
-                ).run_until_quit()
+                )
+                server.backend.tray_notify_hook = lambda title, msg: tray_host.notify(title, msg)
+                tray_host.run_until_quit()
         except KeyboardInterrupt:
             pass
         finally:

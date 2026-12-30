@@ -497,6 +497,23 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
             path = parsed.path
             query = urllib.parse.parse_qs(parsed.query)
 
+            # Official Meta WhatsApp/Instagram webhook challenge verification (GET /api/webhooks/<cid>)
+            if path.startswith("/api/webhooks/") and path.count("/") == 3:
+                cid = urllib.parse.unquote(path[len("/api/webhooks/"):])
+                mode = (query.get("hub.mode") or [""])[0]
+                vtok = (query.get("hub.verify_token") or [""])[0]
+                chal = (query.get("hub.challenge") or [""])[0]
+                ok_v, resp_txt = backend.connectors.verify_meta_challenge(cid, mode, vtok, chal)
+                if not ok_v:
+                    self._send_error_json(resp_txt, 403)
+                    return
+                raw_c = resp_txt.encode("utf-8")
+                self.send_response(200)
+                self._send_common_headers("text/plain; charset=utf-8", len(raw_c))
+                self.end_headers()
+                self.wfile.write(raw_c)
+                return
+
             if not self._host_ok():
                 self._send_error_json("Geçersiz Host başlığı.", 403)
                 return
@@ -788,18 +805,50 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                         ".webp": "image/webp",
                         ".gif": "image/gif",
                         ".svg": "image/svg+xml",
+                        ".mp4": "video/mp4",
+                        ".webm": "video/webm",
+                        ".mp3": "audio/mpeg",
+                        ".wav": "audio/wav",
+                        ".ogg": "audio/ogg",
+                        ".m4a": "audio/mp4",
                     }
                     ctype = mime_map.get(target.suffix.lower())
                     if not ctype or not target.is_file():
-                        self._send_error_json("Önizlenebilir görsel dosyası bulunamadı.", 404)
+                        self._send_error_json("Önizlenebilir medya/görsel dosyası bulunamadı.", 404)
                         return
-                    if target.stat().st_size > 10 * 1024 * 1024:
-                        self._send_error_json("Görsel dosyası 10 MB sınırını aşıyor.", 413)
+                    is_av = ctype.startswith(("video/", "audio/"))
+                    size_limit = (100 * 1024 * 1024) if is_av else (10 * 1024 * 1024)
+                    fsize = target.stat().st_size
+                    if fsize > size_limit:
+                        self._send_error_json("Medya dosyası önizleme boyut sınırını aşıyor.", 413)
                         return
-                    raw_bytes = target.read_bytes()
                     extra_h = [("X-Content-Type-Options", "nosniff"), ("Cache-Control", "private, max-age=120")]
+                    if is_av:
+                        extra_h.append(("Accept-Ranges", "bytes"))
                     if ctype == "image/svg+xml":
                         extra_h.append(("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox"))
+                    range_hdr = str(self.headers.get("Range") or "").strip()
+                    if is_av and range_hdr.startswith("bytes=") and fsize > 0:
+                        spec = range_hdr[6:].split(",", 1)[0].strip()
+                        p_a, _, p_b = spec.partition("-")
+                        try:
+                            start_b = int(p_a) if p_a else 0
+                            end_b = int(p_b) if p_b else (fsize - 1)
+                        except ValueError:
+                            start_b, end_b = 0, fsize - 1
+                        start_b = max(0, min(start_b, fsize - 1))
+                        end_b = max(start_b, min(end_b, fsize - 1))
+                        chunk_len = end_b - start_b + 1
+                        with target.open("rb") as fh:
+                            fh.seek(start_b)
+                            chunk = fh.read(chunk_len)
+                        extra_h.append(("Content-Range", f"bytes {start_b}-{end_b}/{fsize}"))
+                        self.send_response(206)
+                        self._send_common_headers(ctype, len(chunk), extra_headers=extra_h)
+                        self.end_headers()
+                        self.wfile.write(chunk)
+                        return
+                    raw_bytes = target.read_bytes()
                     self.send_response(200)
                     self._send_common_headers(ctype, len(raw_bytes), extra_headers=extra_h)
                     self.end_headers()
@@ -1022,6 +1071,12 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                 if path == "/api/automations":
                     self._send_json({"automations": backend.scheduler.list_jobs()})
                     return
+                if path == "/api/connectors":
+                    self._send_json({
+                        "connectors": backend.connectors.list_connectors(),
+                        "drafts": backend.connectors.list_drafts(),
+                    })
+                    return
                 if path == "/api/profile/export":
                     if lan_mode:
                         self._send_error_json("Güvenlik gereği profil yedeği yalnızca bilgisayardan (localhost) indirilebilir.", 403)
@@ -1096,6 +1151,30 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             query = urllib.parse.parse_qs(parsed.query)
+
+            # Inbound official webhook listener (HMAC-SHA256 / secret-token authenticated per connector)
+            if path.startswith("/api/webhooks/") and path.count("/") == 3:
+                cid = urllib.parse.unquote(path[len("/api/webhooks/"):])
+                try:
+                    clen = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    clen = 0
+                if clen < 0 or clen > 256 * 1024:
+                    self._send_error_json("Webhook gövdesi boyut sınırını aşıyor (256 KB).", 413)
+                    return
+                raw_wh = self.rfile.read(clen) if clen > 0 else b"{}"
+                try:
+                    res_wh = backend.connectors.handle_inbound_webhook(cid, raw_wh, dict(self.headers.items()))
+                    self._send_json(res_wh)
+                except KeyError as exc:
+                    self._send_error_json(str(exc), 404)
+                except PermissionError as exc:
+                    self._send_error_json(str(exc), 403)
+                except RuntimeError as exc:
+                    self._send_error_json(str(exc), 429)
+                except Exception as exc:
+                    self._send_error_json(str(exc), 400)
+                return
 
             # Tunnel 6-digit PIN login endpoint (strictly only on the isolated tunnel listener)
             if tunnel_mode and path == "/api/remote/pin-login":
@@ -2090,6 +2169,43 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                     self._send_json({"result": res_run, "automations": backend.scheduler.list_jobs()})
                     return
 
+                if path == "/api/connectors":
+                    if lan_mode:
+                        self._send_error_json("Bağlayıcı ekleme yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    conn = backend.connectors.create_connector(body)
+                    self._send_json({"connector": conn, "connectors": backend.connectors.list_connectors()})
+                    return
+
+                if path.startswith("/api/connectors/") and path.endswith("/toggle"):
+                    if lan_mode:
+                        self._send_error_json("Bağlayıcı durumu yalnızca bilgisayar ekranından değiştirilebilir.", 403)
+                        return
+                    cid = urllib.parse.unquote(path[len("/api/connectors/") : -len("/toggle")])
+                    enabled_val = body.get("enabled") if "enabled" in body else None
+                    conn = backend.connectors.toggle_connector(cid, enabled=enabled_val)
+                    self._send_json({"connector": conn, "connectors": backend.connectors.list_connectors()})
+                    return
+
+                if path.startswith("/api/connectors/") and path.endswith("/test"):
+                    if lan_mode:
+                        self._send_error_json("Bağlayıcı testi yalnızca bilgisayar ekranından çalıştırılabilir.", 403)
+                        return
+                    cid = urllib.parse.unquote(path[len("/api/connectors/") : -len("/test")])
+                    raw_sim = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                    res_sim = backend.connectors.handle_inbound_webhook(cid, raw_sim, {}, bypass_signature_local_test=True)
+                    self._send_json(res_sim)
+                    return
+
+                if path.startswith("/api/connectors/drafts/") and path.endswith("/decide"):
+                    if lan_mode:
+                        self._send_error_json("Taslak onayı yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    did = urllib.parse.unquote(path[len("/api/connectors/drafts/") : -len("/decide")])
+                    dec = backend.connectors.decide_draft(did, approve=bool(body.get("approve", False)))
+                    self._send_json({"draft": dec, "drafts": backend.connectors.list_drafts()})
+                    return
+
                 if path == "/api/mcp/servers":
                     if lan_mode:
                         self._send_error_json("MCP sunucu ekleme/izin değişikliği yalnızca bilgisayar ekranından yapılabilir.", 403)
@@ -2266,6 +2382,14 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                     aid = urllib.parse.unquote(path[len("/api/automations/"):])
                     backend.scheduler.delete_job(aid)
                     self._send_json({"deleted": aid, "automations": backend.scheduler.list_jobs()})
+                    return
+                if path.startswith("/api/connectors/"):
+                    if lan_mode:
+                        self._send_error_json("Bağlayıcı silme yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    cid = urllib.parse.unquote(path[len("/api/connectors/"):])
+                    backend.connectors.delete_connector(cid)
+                    self._send_json({"deleted": cid, "connectors": backend.connectors.list_connectors()})
                     return
                 if path.startswith("/api/mcp/servers/"):
                     if lan_mode:

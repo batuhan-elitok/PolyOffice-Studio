@@ -53,6 +53,7 @@
     if (k === 'browser_verify') return '🧭';
     if (k === 'ask_question') return '❓';
     if (k === 'generate_image') return '🎨';
+    if (k === 'media_edit') return '🎬';
     if (k.startsWith('brain_')) return '◈';
     if (k.startsWith('web_')) return '🌐';
     if (k.startsWith('mcp_')) return '🔌';
@@ -86,6 +87,7 @@
       ask_question: 'Kullanıcıdan seçim bekliyor',
       git_worktree: 'İzole Git worktree yönetiyor',
       generate_image: 'Görsel / diyagram üretiyor',
+      media_edit: 'Medya Stüdyosu (video/ses) işliyor',
     };
     const mapEn = {
       fs_roots: 'Listing allowed folders',
@@ -111,6 +113,7 @@
       ask_question: 'Waiting for user selection',
       git_worktree: 'Managing isolated Git worktree',
       generate_image: 'Generating image / diagram',
+      media_edit: 'Processing video / audio media',
     };
     return (isEn ? mapEn[k] : mapTr[k]) || (isEn ? `Running ${tool}` : `Araç yürütülüyor: ${tool}`);
   }
@@ -262,10 +265,18 @@
         const label = st.focus || defaultToolFocus(st.tool);
         const detailSummary = st.summary && st.summary !== label ? st.summary : '';
         const argsTxt = st.args_summary && st.args_summary !== '{}' ? st.args_summary : '';
-        const prevPath = String(st.preview_path || (/\.(png|jpg|jpeg|webp|gif|svg)$/i.test(String(st.workspace_path || '')) ? st.workspace_path : '') || '').trim();
-        const prevHtml = prevPath && state?.project
-          ? `<div class="po-inline-preview"><img class="po-inline-preview-img" src="/api/files/raw?project=${encodeURIComponent(state.project)}&path=${encodeURIComponent(prevPath)}" alt="${esc(prevPath)}" loading="lazy" /><div class="po-inline-preview-cap">${esc(prevPath)}</div></div>`
-          : '';
+        const prevPath = String(st.preview_path || (/\.(png|jpg|jpeg|webp|gif|svg|mp4|webm|mp3|wav|ogg|m4a)$/i.test(String(st.workspace_path || '')) ? st.workspace_path : '') || '').trim();
+        let prevHtml = '';
+        if (prevPath && state?.project) {
+          const rawUrl = `/api/files/raw?project=${encodeURIComponent(state.project)}&path=${encodeURIComponent(prevPath)}`;
+          if (/\.(mp4|webm)$/i.test(prevPath)) {
+            prevHtml = `<div class="po-inline-preview"><video class="po-inline-video" controls playsinline preload="metadata" src="${rawUrl}"></video><div class="po-inline-preview-cap">🎬 ${esc(prevPath)}</div></div>`;
+          } else if (/\.(mp3|wav|ogg|m4a)$/i.test(prevPath)) {
+            prevHtml = `<div class="po-inline-preview"><audio class="po-inline-audio" controls preload="metadata" src="${rawUrl}"></audio><div class="po-inline-preview-cap">🎵 ${esc(prevPath)}</div></div>`;
+          } else {
+            prevHtml = `<div class="po-inline-preview"><img class="po-inline-preview-img" src="${rawUrl}" alt="${esc(prevPath)}" loading="lazy" /><div class="po-inline-preview-cap">${esc(prevPath)}</div></div>`;
+          }
+        }
         return `
           <details class="ag-tool-row ${statusCls}" ${prevHtml ? 'open' : ''}>
             <summary class="ag-tool-summary">

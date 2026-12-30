@@ -2927,6 +2927,49 @@ html[data-theme="light"] .tlm-bar-val.tone-danger { color: #be123c; }
   cursor: pointer; font-size: 13px; transition: border-color 0.15s, background 0.15s;
 }
 .po-ask-opt:hover { border-color: rgba(96, 165, 250, 0.55); background: rgba(59, 130, 246, 0.08); }
+.po-ask-opt.is-selected {
+  border-color: rgba(59, 130, 246, 0.85);
+  background: rgba(59, 130, 246, 0.14);
+  box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.35);
+}
+[data-theme="light"] .po-ask-opt.is-selected {
+  border-color: #2563eb;
+  background: rgba(37, 99, 235, 0.09);
+}
+.po-ask-num {
+  width: 20px; height: 20px; border-radius: 6px; flex-shrink: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-family: var(--font-mono); font-size: 11px; font-weight: 700;
+  background: rgba(148, 163, 184, 0.14); color: var(--text-secondary);
+}
+.po-ask-opt.is-selected .po-ask-num {
+  background: #2563eb; color: #ffffff;
+}
+.po-ask-opt-txt { flex: 1; min-width: 0; }
+.po-ask-rec {
+  font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
+  background: rgba(16, 185, 129, 0.16); color: #34d399; flex-shrink: 0;
+}
+[data-theme="light"] .po-ask-rec { background: rgba(5, 150, 105, 0.12); color: #047857; }
+.po-ask-multi-pill {
+  font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 999px; margin-left: 6px;
+  background: rgba(148, 163, 184, 0.14); color: var(--text-muted);
+}
+.po-ask-badge.is-done { background: rgba(16, 185, 129, 0.18); color: #34d399; }
+.po-ask-actions { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.po-inline-video {
+  max-width: min(520px, 100%);
+  max-height: 320px;
+  border-radius: 8px;
+  background: #000;
+  display: block;
+}
+.po-inline-audio {
+  width: min(440px, 100%);
+  height: 38px;
+  display: block;
+}
+.po-conn-drafts { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
 .po-ask-other {
   margin-top: 2px; padding: 7px 10px; border-radius: 8px; font-size: 12.5px;
   border: 1px solid var(--border-subtle); background: var(--bg-input, rgba(15, 23, 42, 0.5)); color: var(--text-primary);

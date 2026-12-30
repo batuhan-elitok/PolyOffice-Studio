@@ -978,6 +978,16 @@
       await loadChats(state.activeChatId);
     });
 
+    es.addEventListener('automation_alert', (e) => {
+      try {
+        const d = JSON.parse(e.data || '{}');
+        const msg = d.title ? `${d.title}: ${d.summary || ''}` : (d.summary || 'Otomasyon bildirimi');
+        toast(msg, 'ok', 6500);
+      } catch (_e) {
+        if (window.poDiag) window.poDiag('app', _e);
+      }
+    });
+
     es.addEventListener('memory_updated', async (e) => {
       const d = JSON.parse(e.data);
       if (d.project && d.project !== state.project) return;
@@ -4628,6 +4638,13 @@
         if (mod) mod.openAutomationsModal();
       };
     }
+    if ($('btnConnectors')) {
+      $('btnConnectors').onclick = () => {
+        setTopbarMoreOpen(false);
+        const mod = connectorsMod();
+        if (mod) mod.openConnectorsModal();
+      };
+    }
     if ($('btnOnboarding')) {
       $('btnOnboarding').onclick = () => {
         setTopbarMoreOpen(false);
@@ -7132,6 +7149,20 @@
       });
     }
     return _automationsMod;
+  }
+
+  let _connectorsMod = null;
+  function connectorsMod() {
+    if (!_connectorsMod && window.POConnectorsView) {
+      _connectorsMod = window.POConnectorsView.create({
+        api,
+        state,
+        toast,
+        openModal,
+        curLang,
+      });
+    }
+    return _connectorsMod;
   }
 
   let _onboardingMod = null;

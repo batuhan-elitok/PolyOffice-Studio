@@ -58,12 +58,13 @@ from .safe_cmd_tool import run_bounded_argv, run_developer_command, run_git_read
 from .second_brain import BRAIN_FENCE_NOTICE, SecondBrain
 from .browser_tool import run_browser_verify
 from .image_gen_tool import generate_image_asset
+from .media_tool import run_media_action
 from .web_fetch_tool import DEFAULT_FETCH_TIMEOUT, download_public_file, fetch_web_page, search_web_public
 
 _MUTATING_TOOLS = frozenset({
     "ws_write", "ws_edit", "ws_mkdir", "ws_delete",
     "fs_write", "fs_edit", "fs_mkdir", "web_download",
-    "generate_image", "git_worktree",
+    "generate_image", "git_worktree", "media_edit",
 })
 _READ_ONLY_BATCH_TOOLS = frozenset({
     "ws_list", "ws_search", "ws_read", "ws_outline",
@@ -981,10 +982,10 @@ class AgentToolRegistry:
                 else '(Command execution `cmd_run` is DISABLED for this task.)\n'
             )
             advanced_lines_en = (
-                '25. `browser_verify` — args: `{"url":"http://127.0.0.1:PORT","actions":[...]}` — Headless Edge/Chrome check + PNG.\n'
-                '26. `ask_question` — args: `{"questions":[{"question":"?","options":["A","B"],"multi":false}]}` — Interactive choice card.\n'
+                '25. `browser_verify` — args: `{"url":"http://127.0.0.1:PORT","actions":[...]}` — Headless check + PNG.\n'
+                '26. `ask_question` — args: `{"questions":[{"question":"?","options":["(Recommended) A","B"],"multi":false}]}` — Choice card.\n'
                 + (
-                    '27. `generate_image` — args: `{"prompt":"...","title":"...","style":"diagram|svg"}` — Generate image/SVG.\n\n'
+                    '27. `generate_image` / `media_edit` — Image/SVG (`prompt`) or local FFmpeg video/audio (`action:"probe|trim|audio_clean|extract_audio|extract_frame|reels_format"`, `input`).\n\n'
                     if not read_only_tools
                     else "\n"
                 )
@@ -1084,10 +1085,10 @@ class AgentToolRegistry:
             else "(Bu görev için 2. Beyin KAPALI — hafıza notlarını okuma veya kaydetme araçları devre dışıdır.)\n"
         )
         advanced_lines_tr = (
-            '25. `browser_verify` — args: `{"url":"http://127.0.0.1:PORT","actions":[...]}` — Headless tarayıcı + PNG + console/ağ kontrolü.\n'
-            '26. `ask_question` — args: `{"questions":[{"question":"?","options":["A","B"],"multi":false}]}` — Tıklanabilir seçim kartı.\n'
+            '25. `browser_verify` — args: `{"url":"http://127.0.0.1:PORT","actions":[...]}` — Headless tarayıcı + PNG.\n'
+            '26. `ask_question` — args: `{"questions":[{"question":"?","options":["(Önerilen) A","B"],"multi":false}]}` — Seçim kartı.\n'
             + (
-                '27. `generate_image` — args: `{"prompt":"...","title":"...","style":"diagram|svg"}` — Görsel/SVG diyagram üret.\n\n'
+                '27. `generate_image` / `media_edit` — Görsel/SVG (`prompt`) veya yerel FFmpeg video/ses (`action:"probe|trim|audio_clean|extract_audio|extract_frame|reels_format"`, `input`).\n\n'
                 if not read_only_tools
                 else "\n"
             )
@@ -1164,6 +1165,7 @@ class AgentToolRegistry:
                 _fn("ws_write", "Create/overwrite a workspace file with Undo backup.", {"path": {"type": "string"}, "content": {"type": "string"}}, ["path", "content"]),
                 _fn("ws_edit", "Targeted edit in a workspace file with Undo backup.", {"path": {"type": "string"}, "target": {"type": "string"}, "replacement": {"type": "string"}}, ["path", "target", "replacement"]),
                 _fn("generate_image", "Generate diagram/illustration asset (PNG or SVG) into project.", {"prompt": {"type": "string"}, "title": {"type": "string"}, "style": {"type": "string"}}, ["prompt"]),
+                _fn("media_edit", "Local FFmpeg video/audio editor (probe, trim, audio_clean -14 LUFS, extract_audio, extract_frame, reels_format).", {"action": {"type": "string"}, "input": {"type": "string"}, "output": {"type": "string"}, "start_sec": {"type": "number"}, "end_sec": {"type": "number"}, "profile": {"type": "string"}}, ["action"]),
             ])
         if allow_cmd:
             tools.append(_fn("cmd_run", "Run allowlisted dev/test/lint command.", {"command": {"type": "string"}, "cwd": {"type": "string"}, "timeout": {"type": "integer"}}, ["command"]))
@@ -2059,6 +2061,17 @@ class AgentToolRegistry:
                 res_img["workspace_path"] = rel_ws
                 res_img["preview_mime"] = "image/png" if str(res_img.get("filename", "")).lower().endswith(".png") else "image/svg+xml"
                 return True, res_img, f"Görsel üretildi ({res_img.get('provider')}): {rel_ws}"
+
+            if t == "media_edit":
+                act_m = str(a.get("action") or "probe").strip().lower()
+                if act_m != "probe" and read_only_tools:
+                    return False, {"error": "Salt-okunur modda medya dosyası üretilemez/düzenlenemez."}, "Engellendi: Salt-okunur mod"
+                ws_dir = self.workspace.root(project) if self.workspace is not None else Path(tempfile.gettempdir()) / "polyoffice_media"
+                ws_dir.mkdir(parents=True, exist_ok=True)
+                res_m = run_media_action(ws_dir, act_m, a)
+                if not res_m.get("ok"):
+                    return False, res_m, f"Medya hatası ({act_m}): {res_m.get('error', '')[:140]}"
+                return True, res_m, f"Medya işlemi tamamlandı ({act_m}): {res_m.get('workspace_path', '')}"
 
             return False, {"error": f"Bilinmeyen araç: {t}"}, f"Bilinmeyen araç: {t}"
         except Exception as exc:
@@ -2996,8 +3009,8 @@ class UniversalAgentRunner:
                     pending_questions = list(tool_res.get("questions") or [])
                     emit({"kind": "agent_question", "run_id": rid, "questions": pending_questions})
 
-                # Feed browser_verify / generate_image PNGs directly into the next ReAct turn as multimodal input!
-                if ok and tool_name.lower() in ("browser_verify", "generate_image") and len(pending_visual_attachments) < 2:
+                # Feed browser_verify / generate_image / media_edit(extract_frame) PNGs directly into next ReAct turn!
+                if ok and tool_name.lower() in ("browser_verify", "generate_image", "media_edit") and len(pending_visual_attachments) < 2:
                     raw_img_p = str(tool_res.get("screenshot_path") or tool_res.get("path") or "").strip()
                     if raw_img_p:
                         try:
