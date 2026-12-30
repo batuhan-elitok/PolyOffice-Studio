@@ -73,6 +73,7 @@ from .budget_guard import (
 )
 from .data_guard import reject_credentials
 from .demo import DemoOffice, TITLES
+from .scheduler import AutomationScheduler
 from .desktop_launcher import (
     DesktopWindowController,
     PyWebViewWindowBridge,
@@ -362,6 +363,12 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
         self.agent_runner = UniversalAgentRunner(self.registry, self.agent_tools)
         self.orchestrator = MultiAgentOrchestrator(self.base_dir / "multimodel-office.sqlite", self.registry)
         self.orchestrator.recover()
+        self.scheduler = AutomationScheduler(
+            self.base_dir / "automations.json",
+            self._run_scheduled_automation,
+            on_event=lambda ev, data: self.sse.publish(ev, data) if hasattr(self, "sse") else None,
+        )
+        self.scheduler.start()
 
         self.sse = SSEHub()
         self.approvals = ToolApprovalBroker(self.sse)
@@ -938,6 +945,8 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
     def close(self) -> None:
         self.closed = True
         self._stop_event.set()
+        if hasattr(self, "scheduler"):
+            self.scheduler.stop()
         self.approvals.close()
         with self._lock:
             for ev in (
@@ -3881,7 +3890,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                     synthesize_on_max_steps=not ag_small_talk,
                     small_talk_fast_path=ag_small_talk,
                 )
-                is_paused = res.stopped_reason == "paused"
+                is_paused = res.stopped_reason in ("paused", "awaiting_user_answer")
                 clean_ag_text, ag_learned_items = extract_brain_learn_blocks(res.text)
                 res.text = clean_ag_text
                 distilled_ag = self._apply_distilled_brain_learnings(
@@ -3929,6 +3938,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                     "allow_brain_write": allow_brain_write,
                     "allowed_root_ids": allowed_root_ids,
                     "agent_paused": is_paused,
+                    "pending_questions": list(res.pending_questions or []),
                     "next_step": res.next_step,
                     "remaining_steps": remaining_budget,
                 }
@@ -4294,7 +4304,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                         attachments=att_model_images,
                         synthesize_on_max_steps=True,
                     )
-                    is_paused = res.stopped_reason == "paused"
+                    is_paused = res.stopped_reason in ("paused", "awaiting_user_answer")
                     clean_res_text, res_learned_items = extract_brain_learn_blocks(res.text)
                     res.text = clean_res_text
                     distilled_res = self._apply_distilled_brain_learnings(
@@ -4338,6 +4348,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                         "allow_brain_write": allow_brain_write,
                         "allowed_root_ids": allowed_root_ids,
                         "agent_paused": is_paused,
+                        "pending_questions": list(res.pending_questions or []),
                         "next_step": res.next_step,
                         "remaining_steps": new_remaining,
                         "resumed_from": target_id,
@@ -4448,6 +4459,58 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
             with self._lock:
                 self._resuming_messages.discard(target_id)
             raise
+
+    def answer_agent_question(self, chat_id: str, body: dict) -> dict:
+        """Submit interactive multiple-choice answers for a paused `ask_question` Agent turn and resume it."""
+        answers = body.get("answers")
+        if not isinstance(answers, list) or not answers:
+            raise ValueError("En az bir soru yanıtı gönderilmelidir.")
+        lines = ["Kullanıcının etkileşimli seçim yanıtları:"]
+        for idx, item in enumerate(answers, 1):
+            if isinstance(item, dict):
+                q = str(item.get("question") or f"Soru {idx}").strip()[:240]
+                ans = item.get("answer")
+                if isinstance(ans, list):
+                    ans_txt = ", ".join(str(x).strip() for x in ans if str(x).strip())
+                else:
+                    ans_txt = str(ans or "").strip()
+                if ans_txt:
+                    lines.append(f"- {q}: {ans_txt[:400]}")
+            else:
+                s = str(item or "").strip()
+                if s:
+                    lines.append(f"- Soru {idx}: {s[:400]}")
+        if len(lines) <= 1:
+            raise ValueError("Geçerli bir seçenek yanıtı bulunamadı.")
+        resume_body = dict(body)
+        resume_body["follow_up"] = "\n".join(lines)
+        return self.resume_agent_message(chat_id, resume_body)
+
+    def _run_scheduled_automation(self, job: dict) -> dict:
+        """Execute one scheduled automation job (chat, agent, or brain_sync) safely inside StudioBackend."""
+        mode = str(job.get("mode") or "chat").strip().lower()
+        proj = str(job.get("project") or "Workspace").strip() or "Workspace"
+        prompt = str(job.get("prompt") or "").strip()
+        if mode == "brain_sync":
+            st = self.brain.stats(project=proj or None)
+            return {"ok": True, "summary": f"2. Beyin kontrol edildi ({st.get('total_active', 0)} aktif not)."}
+        proj = self._ensure_project_exists(proj)
+        ch = self.memory.create_chat(proj, title=f"⏰ {str(job.get('name') or 'Otomasyon')[:48]}", mode=mode)
+        acc_id = str(job.get("account_id") or "mock-local").strip() or "mock-local"
+        model = str(job.get("model") or "mock-coder").strip() or "mock-coder"
+        payload = {
+            "project": proj,
+            "content": prompt,
+            "account_id": acc_id,
+            "model": model,
+            "use_brain": bool(job.get("use_brain", True)),
+            "confirmed": True,
+        }
+        if mode == "agent":
+            res = self.run_agent_message(ch["id"], payload)
+            return {"ok": True, "chat_id": ch["id"], "summary": f"Agent otomasyonu başlatıldı ({res.get('run_id', '')})."}
+        res = self.send_chat_message(ch["id"], payload)
+        return {"ok": True, "chat_id": ch["id"], "summary": f"Sohbet otomasyonu başlatıldı ({res.get('ask_id', '')})."}
 
     def close_paused_agent(self, chat_id: str, body: dict) -> dict:
         """Finalize and close a paused Agent checkpoint cleanly."""

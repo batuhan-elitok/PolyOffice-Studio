@@ -49,7 +49,10 @@
     if (k === 'fs_delete' || k === 'ws_delete') return '🗑';
     if (k === 'fs_search' || k === 'ws_search') return '🔎';
     if (k === 'cmd_run') return '💻';
-    if (k === 'git_readonly') return '🌿';
+    if (k === 'git_readonly' || k === 'git_worktree') return '🌿';
+    if (k === 'browser_verify') return '🧭';
+    if (k === 'ask_question') return '❓';
+    if (k === 'generate_image') return '🎨';
     if (k.startsWith('brain_')) return '◈';
     if (k.startsWith('web_')) return '🌐';
     if (k.startsWith('mcp_')) return '🔌';
@@ -79,6 +82,10 @@
       web_search: "Web'de arıyor",
       web_fetch: 'Web sayfası okuyor',
       web_download: 'Dosya indiriyor',
+      browser_verify: 'Headless tarayıcıda doğruluyor',
+      ask_question: 'Kullanıcıdan seçim bekliyor',
+      git_worktree: 'İzole Git worktree yönetiyor',
+      generate_image: 'Görsel / diyagram üretiyor',
     };
     const mapEn = {
       fs_roots: 'Listing allowed folders',
@@ -100,6 +107,10 @@
       web_search: 'Searching web',
       web_fetch: 'Reading web page',
       web_download: 'Downloading file',
+      browser_verify: 'Verifying in headless browser',
+      ask_question: 'Waiting for user selection',
+      git_worktree: 'Managing isolated Git worktree',
+      generate_image: 'Generating image / diagram',
     };
     return (isEn ? mapEn[k] : mapTr[k]) || (isEn ? `Running ${tool}` : `Araç yürütülüyor: ${tool}`);
   }

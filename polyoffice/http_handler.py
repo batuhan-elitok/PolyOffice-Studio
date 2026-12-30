@@ -975,6 +975,9 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                 if path == "/api/mcp/servers":
                     self._send_json({"servers": backend.mcp.list_servers(), "presets": list(MCP_PRESETS)})
                     return
+                if path == "/api/automations":
+                    self._send_json({"automations": backend.scheduler.list_jobs()})
+                    return
                 if path == "/api/profile/export":
                     if lan_mode:
                         self._send_error_json("Güvenlik gereği profil yedeği yalnızca bilgisayardan (localhost) indirilebilir.", 403)
@@ -1673,6 +1676,11 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                     self._send_json(backend.resume_agent_message(cid, body))
                     return
 
+                if path.startswith("/api/chats/") and path.endswith("/agent/answer"):
+                    cid = urllib.parse.unquote(path[len("/api/chats/") : -len("/agent/answer")])
+                    self._send_json(backend.answer_agent_question(cid, body))
+                    return
+
                 if path.startswith("/api/chats/") and path.endswith("/agent/close"):
                     cid = urllib.parse.unquote(path[len("/api/chats/") : -len("/agent/close")])
                     self._send_json(backend.close_paused_agent(cid, body))
@@ -2010,6 +2018,34 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                     self._send_json({"result": undone, "backups": backend.pc_fs.list_backups()})
                     return
 
+                if path == "/api/automations":
+                    if lan_mode:
+                        self._send_error_json("Zamanlanmış otomasyon oluşturma yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    job = backend.scheduler.create_job(body)
+                    self._send_json({"automation": job, "automations": backend.scheduler.list_jobs()})
+                    return
+
+                if path.startswith("/api/automations/") and path.endswith("/toggle"):
+                    if lan_mode:
+                        self._send_error_json("Otomasyon durumu yalnızca bilgisayar ekranından değiştirilebilir.", 403)
+                        return
+                    aid = urllib.parse.unquote(path[len("/api/automations/") : -len("/toggle")])
+                    enabled_val = body.get("enabled") if "enabled" in body else None
+                    job = backend.scheduler.toggle_job(aid, enabled_val)
+                    self._send_json({"automation": job, "automations": backend.scheduler.list_jobs()})
+                    return
+
+                if path.startswith("/api/automations/") and path.endswith("/run"):
+                    if lan_mode:
+                        self._send_error_json("Otomasyon çalıştırma yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    aid = urllib.parse.unquote(path[len("/api/automations/") : -len("/run")])
+                    async_flag = bool(body.get("async", False))
+                    res_run = backend.scheduler.run_now(aid, async_run=async_flag)
+                    self._send_json({"result": res_run, "automations": backend.scheduler.list_jobs()})
+                    return
+
                 if path == "/api/mcp/servers":
                     if lan_mode:
                         self._send_error_json("MCP sunucu ekleme/izin değişikliği yalnızca bilgisayar ekranından yapılabilir.", 403)
@@ -2178,6 +2214,14 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                         raise LookupError("İzinli klasör bulunamadı.")
                     backend.sse.publish("agent_fs_updated", {"removed": rid})
                     self._send_json({"deleted": rid, "roots": backend.pc_fs.list_roots()})
+                    return
+                if path.startswith("/api/automations/"):
+                    if lan_mode:
+                        self._send_error_json("Otomasyon silme yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    aid = urllib.parse.unquote(path[len("/api/automations/"):])
+                    backend.scheduler.delete_job(aid)
+                    self._send_json({"deleted": aid, "automations": backend.scheduler.list_jobs()})
                     return
                 if path.startswith("/api/mcp/servers/"):
                     if lan_mode:

@@ -658,6 +658,8 @@
         toggleAutoFailover,
         renderArchFlowGraph,
         persistActiveObserverPrefs,
+        inferModelFamily,
+        effortLabel,
       });
     }
     return _modelPickerMod;
@@ -3421,7 +3423,10 @@
             </div>`;
         }
         let agentPausedHtml = '';
-        if (agentPaused) {
+        const pendingQuestions = Array.isArray(m.meta?.pending_questions) ? m.meta.pending_questions : [];
+        if (agentPaused && pendingQuestions.length && window.POAskCard) {
+          agentPausedHtml = window.POAskCard.renderCardHtml(m.id, pendingQuestions, { isEn: curLang() === 'en' });
+        } else if (agentPaused) {
           agentPausedHtml = `
             <div class="paused-task-banner">
               <span class="paused-task-msg"><strong>${esc(t('turn.agent_paused_badge'))}</strong> — ${esc(t('turn.paused_agent_desc'))}</span>
@@ -3727,6 +3732,9 @@
     list.querySelectorAll('[data-resume-agent]').forEach((btn) => {
       btn.onclick = () => resumePausedAgent(btn.dataset.resumeAgent);
     });
+    if (window.POAskCard) {
+      window.POAskCard.wireCards(list, { api, state, toast, loadChat: selectChat, curLang });
+    }
     list.querySelectorAll('[data-close-agent]').forEach((btn) => {
       btn.onclick = () => closePausedAgent(btn.dataset.closeAgent);
     });
@@ -4611,6 +4619,27 @@
       $('btnRemoteAccess').onclick = () => {
         setTopbarMoreOpen(false);
         openRemoteAccessModal();
+      };
+    }
+    let _automationsMod = null;
+    function automationsMod() {
+      if (!_automationsMod && window.POAutomationsView) {
+        _automationsMod = window.POAutomationsView.create({
+          api,
+          state,
+          toast,
+          openModal,
+          closeModal,
+          curLang,
+        });
+      }
+      return _automationsMod;
+    }
+    if ($('btnAutomations')) {
+      $('btnAutomations').onclick = () => {
+        setTopbarMoreOpen(false);
+        const mod = automationsMod();
+        if (mod) mod.openAutomationsModal();
       };
     }
 
