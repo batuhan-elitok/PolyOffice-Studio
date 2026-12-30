@@ -4621,25 +4621,18 @@
         openRemoteAccessModal();
       };
     }
-    let _automationsMod = null;
-    function automationsMod() {
-      if (!_automationsMod && window.POAutomationsView) {
-        _automationsMod = window.POAutomationsView.create({
-          api,
-          state,
-          toast,
-          openModal,
-          closeModal,
-          curLang,
-        });
-      }
-      return _automationsMod;
-    }
     if ($('btnAutomations')) {
       $('btnAutomations').onclick = () => {
         setTopbarMoreOpen(false);
         const mod = automationsMod();
         if (mod) mod.openAutomationsModal();
+      };
+    }
+    if ($('btnOnboarding')) {
+      $('btnOnboarding').onclick = () => {
+        setTopbarMoreOpen(false);
+        const mod = onboardingMod();
+        if (mod) mod.openOnboardingModal();
       };
     }
 
@@ -7126,6 +7119,36 @@
     }
   }
 
+  let _automationsMod = null;
+  function automationsMod() {
+    if (!_automationsMod && window.POAutomationsView) {
+      _automationsMod = window.POAutomationsView.create({
+        api,
+        state,
+        toast,
+        openModal,
+        closeModal,
+        curLang,
+      });
+    }
+    return _automationsMod;
+  }
+
+  let _onboardingMod = null;
+  function onboardingMod() {
+    if (!_onboardingMod && window.POOnboardingWizard) {
+      _onboardingMod = window.POOnboardingWizard.create({
+        state,
+        openModal,
+        closeModal,
+        setView,
+        toast,
+        curLang,
+      });
+    }
+    return _onboardingMod;
+  }
+
   async function init() {
     window.addEventListener('unhandledrejection', (ev) => {
       const msg = ev?.reason?.message || String(ev?.reason || '');
@@ -7147,6 +7170,8 @@
           window.history.replaceState({}, '', window.location.pathname);
         } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
       }
+      const onb = onboardingMod();
+      if (onb) onb.maybeShowFirstRun();
     } catch (err) {
       toast(`Başlatma hatası: ${err.message}`, 'err', 8000);
     }

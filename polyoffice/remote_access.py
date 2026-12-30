@@ -671,6 +671,16 @@ def ensure_local_tls_cert(tls_dir: Path, ips: list[str] | None = None) -> tuple[
     return cert_path, key_path, _cert_sha256_fingerprint(cert_path)
 
 
+class _QuietRemoteHTTPServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address) -> None:
+        import sys
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutError)):
+            _po_log.debug("remote client closed (%s): %s", client_address, exc)
+            return
+        super().handle_error(request, client_address)
+
+
 class RemoteAccessController:
     """Manages opt-in private Wi-Fi/LAN AND Cloudflare Quick Tunnel (anywhere) listeners with revocable per-device sessions."""
 
@@ -955,12 +965,12 @@ class RemoteAccessController:
             handler_cls = self._handler_factory(self._backend, lan_mode=True)
             httpd = None
             if port > 0:
-                httpd = ThreadingHTTPServer(("0.0.0.0", int(port)), handler_cls)
+                httpd = _QuietRemoteHTTPServer(("0.0.0.0", int(port)), handler_cls)
             else:
                 try:
-                    httpd = ThreadingHTTPServer(("0.0.0.0", 18766), handler_cls)
+                    httpd = _QuietRemoteHTTPServer(("0.0.0.0", 18766), handler_cls)
                 except OSError:
-                    httpd = ThreadingHTTPServer(("0.0.0.0", 0), handler_cls)
+                    httpd = _QuietRemoteHTTPServer(("0.0.0.0", 0), handler_cls)
             if ssl_ctx is not None:
                 try:
                     httpd.socket = ssl_ctx.wrap_socket(httpd.socket, server_side=True)

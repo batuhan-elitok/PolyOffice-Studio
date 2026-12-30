@@ -1,4 +1,4 @@
-# PolyOffice Studio — Architecture & Security Specification (`v2.45.0`)
+# PolyOffice Studio — Architecture & Security Specification (`v2.47.0`)
 
 ## 1. High-Level Overview
 
@@ -6,21 +6,24 @@ PolyOffice Studio is a **local-first, zero-dependency Python 3.11+ desktop works
 
 ```text
 Desktop App Window (Chromium --app / WebView2, Win32 Aero Snap + WM_SETICON)
-  └── web_ui/ (Zero-build Vanilla HTML + CSS + 17 Modular JS Files + TR/EN i18n)
+  └── web_ui/ (Zero-build Vanilla HTML + 3 Modular CSS + 23 Modular JS Files + TR/EN i18n)
         ↕ JSON REST + Server-Sent Events (/api/events)
-  ├── polyoffice/http_handler.py          (HTTP/1.1, Cookie/Token/Origin CSRF/CSP, LAN & Tunnel Route Gates)
-  ├── polyoffice/web_server.py            (StudioBackend core: Projects, Accounts, Planning, DAG Jobs, Chats, Agent)
+  ├── polyoffice/http_handler.py          (HTTP/1.1, Cookie/Token/Origin CSRF/CSP, /api/files/raw sandbox, LAN & Tunnel Gates)
+  ├── polyoffice/web_server.py            (Quiet ThreadingHTTPServer, StudioBackend: Projects, Accounts, Planning, DAG, Agent)
   │     ├── polyoffice/studio_brain_ops.py     (StudioBrainAndSkillsMixin: 2nd Brain vault/harvest/graph & Skills)
   │     ├── polyoffice/studio_observer_ops.py  (StudioObserverMixin: Multi-Advisor read-only snapshot & delta sync)
   │     ├── polyoffice/studio_realtime.py      (SSEHub, ToolApprovalBroker, Token Profiles, Deduplicated Live Quotas)
+  │     ├── polyoffice/browser_tool.py         (Pure-stdlib RFC 6455 CDP Headless Edge/Chrome Verifier + SSRF Guards)
+  │     ├── polyoffice/scheduler.py            (Persistent Background Automation Scheduler, disabled-by-default, 5m–7d)
+  │     ├── polyoffice/image_gen_tool.py       (Optional Authorized Image API + XML/XSS-safe Local SVG Diagram Generator)
   │     ├── polyoffice/desktop_launcher.py     (Chromium --app / WebView2 bridge, DPI-aware WM_SETICON, Aero Snap)
   │     ├── polyoffice/windows_tray.py         (Native Win32 System Tray, Custom Dark Popup Menu, HKCU Startup, Idle Trim)
   │     ├── polyoffice/remote_access.py        (Opt-in LAN TLS 1.2+ & Isolated Cloudflare Quick Tunnel + 6-Digit PIN)
-  │     ├── polyoffice/agent_runtime.py        (Universal ReAct Agent: ws_*, ws_outline, fs_*, cmd_run, web_fetch, brain_*)
+  │     ├── polyoffice/agent_runtime.py        (Universal ReAct Agent: ws_*, browser_verify + multimodal PNG loop, ask_question, git_worktree, generate_image, native JSON tool schemas)
   │     ├── polyoffice/auto_planner.py + orchestrator.py  (Multi-Agent DAG, Wave-Parallel Execution, Cross-Model QA)
   │     ├── polyoffice/second_brain.py + brain_mcp_server.py (Obsidian PARA Vault + SQLite FTS5 + Shared MCP for Anti/Codex)
   │     ├── polyoffice/memory_store.py + analytics_engine.py (SQLite Chats, Nested Folders, Cost/Token/Time Analytics)
-  │     └── polyoffice/providers/* + vault_v2.py           (Warm agy & Codex App-Server Pools, API Adapters, Windows DPAPI)
+  │     └── polyoffice/providers/* + vault_v2.py           (Warm agy & Codex App-Server Pools, Native Tool-Calling API Adapters, Windows DPAPI)
 ```
 
 ---
@@ -33,7 +36,9 @@ Desktop App Window (Chromium --app / WebView2, Win32 Aero Snap + WM_SETICON)
 - **Deduplicated Live Quota Engine (`studio_realtime.py`):** `run_live_quota_refresh()` deduplicates CLI profiles sharing `(kind, profile_dir)` and runs lightweight quota-only probes (`agy usage`, `codex account/rateLimits/read`), avoiding redundant spawns for providers without quota APIs.
 
 ### 2.2 Universal Agent & Token-Saving Tooling (`agent_runtime.py`, `safe_cmd_tool.py`)
-- **Workspace & Code Intelligence:** `ws_list`, `ws_read`, `ws_outline` (AST/regex skeleton reader for Python/JS/TS/Verilog/C#/C/C++), `ws_search`, `ws_write`, `ws_edit`, `ws_mkdir`, `ws_delete`, read-only `git_status`/`git_log`, `web_fetch`, and `cmd_run` (direct Windows `python`/`node`/`git` fast execution + smart test-output compactor).
+- **Workspace & Code Intelligence:** `ws_list`, `ws_read`, `ws_outline` (AST/regex skeleton reader for Python/JS/TS/Verilog/C#/C/C++), `ws_search`, `ws_write`, `ws_edit`, `ws_mkdir`, `ws_delete`, read-only `git_status`/`git_log`, isolated `git_worktree` (`.polyoffice_worktrees/`), `web_fetch`, `cmd_run` (direct Windows `python`/`node`/`git` fast execution + smart test-output compactor), `browser_verify` (headless CDP verification with automatic multimodal PNG feedback into the next ReAct turn), `ask_question` (checkpoint pause + clickable choice cards), and `generate_image` (authorized image API or XML-safe local SVG).
+- **Native API Tool-Calling & Inline Previews:** API adapters (`OpenAICompatApiAdapter`, `OpenAIApiAdapter`, `GeminiApiAdapter`) support native JSON `tools`/`functionDeclarations` and map returned `tool_calls`/`functionCall` directly into the unified Agent runtime; generated PNG/SVG assets and browser screenshots preview inline via workspace-jailed `/api/files/raw` (`nosniff` + SVG sandbox CSP).
+- **Built-in Scheduled Automations & Onboarding (`scheduler.py`, `automations_view.js`, `onboarding_wizard.js`):** Persistent JSON-backed scheduler (`interval_min` 5–10080m, `daily_hhmm`, `weekly`, disabled by default, desktop-only/LAN-blocked) with 1-click presets (e.g. 5-minute GitHub notification check) plus a skippable 3-step first-run onboarding wizard.
 - **Cooperative Lifecycle & 1-Click Undo:** Policy-aware read deduplication cache, mixed-batch parallel read-only tool execution, `synthesize_on_max_steps`, durable Pause/Checkpoint/Resume/Close, and automatic pre-edit backups (`pc_fs_tool.py`) for 1-click Undo across both workspace and allowlisted PC folders.
 - **Small-Talk Fast Path:** Exact tag-matched 2nd Brain small-talk rules (e.g. `naber`) bypass heavy tool catalogs while honoring user-configured short reply rules.
 

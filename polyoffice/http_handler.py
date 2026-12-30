@@ -353,16 +353,20 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
             return ok
 
         def _send_common_headers(self, content_type: str, length: int | None = None, *, extra_headers: list[tuple[str, str]] | None = None):
+            extra_keys = {k.lower() for k, _ in (extra_headers or ())}
             self.send_header("Content-Type", content_type)
-            self.send_header("X-Content-Type-Options", "nosniff")
+            if "x-content-type-options" not in extra_keys:
+                self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Permissions-Policy", "camera=(), geolocation=(), payment=()")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header(
-                "Content-Security-Policy",
-                "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'",
-            )
+            if "cache-control" not in extra_keys:
+                self.send_header("Cache-Control", "no-store")
+            if "content-security-policy" not in extra_keys:
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'",
+                )
             if length is not None:
                 self.send_header("Content-Length", str(length))
             for k, v in (extra_headers or ()):
@@ -760,6 +764,46 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                     rel = (query.get("path") or [""])[0]
                     text, digest_sha = backend.workspace.read(proj, rel)
                     self._send_json({"project": proj, "path": rel, "content": text, "sha256": digest_sha})
+                    return
+                if path == "/api/files/raw":
+                    proj = (query.get("project") or [""])[0]
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj):
+                        self._send_error_json("Bu cihaz oturumu belirtilen projeye erişim yetkisine sahip değil.", 403)
+                        return
+                    rel = (query.get("path") or [""])[0].strip().lstrip("/\\")
+                    if not rel or ".." in Path(rel).parts:
+                        self._send_error_json("Geçersiz dosya yolu.", 400)
+                        return
+                    ws_root = backend.workspace.root(proj).resolve()
+                    target = (ws_root / rel).resolve()
+                    try:
+                        target.relative_to(ws_root)
+                    except ValueError:
+                        self._send_error_json("Dosya yolu çalışma alanı dışına çıkamaz.", 403)
+                        return
+                    mime_map = {
+                        ".png": "image/png",
+                        ".jpg": "image/jpeg",
+                        ".jpeg": "image/jpeg",
+                        ".webp": "image/webp",
+                        ".gif": "image/gif",
+                        ".svg": "image/svg+xml",
+                    }
+                    ctype = mime_map.get(target.suffix.lower())
+                    if not ctype or not target.is_file():
+                        self._send_error_json("Önizlenebilir görsel dosyası bulunamadı.", 404)
+                        return
+                    if target.stat().st_size > 10 * 1024 * 1024:
+                        self._send_error_json("Görsel dosyası 10 MB sınırını aşıyor.", 413)
+                        return
+                    raw_bytes = target.read_bytes()
+                    extra_h = [("X-Content-Type-Options", "nosniff"), ("Cache-Control", "private, max-age=120")]
+                    if ctype == "image/svg+xml":
+                        extra_h.append(("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox"))
+                    self.send_response(200)
+                    self._send_common_headers(ctype, len(raw_bytes), extra_headers=extra_h)
+                    self.end_headers()
+                    self.wfile.write(raw_bytes)
                     return
                 if path == "/api/observer":
                     proj = (query.get("project") or [""])[0]

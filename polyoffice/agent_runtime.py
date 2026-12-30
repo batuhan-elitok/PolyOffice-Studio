@@ -1133,6 +1133,52 @@ class AgentToolRegistry:
             "- Görev tamamlandığında `<<<TOOL_CALL>>>` OLMADAN, `dosya:satır` kanıtlarıyla net Türkçe Markdown yanıt ver."
         )
 
+    def native_tool_schemas(
+        self,
+        *,
+        allow_cmd: bool = False,
+        allow_web: bool = False,
+        use_brain: bool = True,
+        read_only_tools: bool = False,
+    ) -> list[dict]:
+        """Compact OpenAI/Gemini-compatible JSON tool declarations for API providers."""
+        def _fn(name: str, desc: str, props: dict, req: list[str] | None = None) -> dict:
+            schema: dict = {"type": "object", "properties": props}
+            if req:
+                schema["required"] = req
+            return {"type": "function", "function": {"name": name, "description": desc, "parameters": schema}}
+
+        tools: list[dict] = [
+            _fn("ws_list", "List project workspace files.", {"path": {"type": "string"}, "max_entries": {"type": "integer"}}),
+            _fn("ws_search", "Search text/files in project workspace.", {"query": {"type": "string"}, "glob": {"type": "string"}}, ["query"]),
+            _fn("ws_read", "Read lines from a project file.", {"path": {"type": "string"}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"}}, ["path"]),
+            _fn("ws_outline", "Fast class/function line map for a file or folder.", {"path": {"type": "string"}}, ["path"]),
+            _fn("browser_verify", "Open URL in isolated headless Chrome/Edge, run actions, inspect DOM/console/network, capture PNG.", {"url": {"type": "string"}, "actions": {"type": "array", "items": {"type": "object"}}, "viewport_width": {"type": "integer"}, "viewport_height": {"type": "integer"}}, ["url"]),
+            _fn("ask_question", "Pause and show interactive clickable multiple-choice card to user.", {"questions": {"type": "array", "items": {"type": "object"}}}, ["questions"]),
+            _fn("git_status", "Read-only git status.", {"path": {"type": "string"}}),
+            _fn("git_diff", "Read-only git diff.", {"path": {"type": "string"}, "file": {"type": "string"}}),
+            _fn("git_worktree", "Manage isolated git worktrees under .polyoffice_worktrees.", {"action": {"type": "string"}, "branch": {"type": "string"}, "name": {"type": "string"}}, ["action"]),
+        ]
+        if not read_only_tools:
+            tools.extend([
+                _fn("ws_write", "Create/overwrite a workspace file with Undo backup.", {"path": {"type": "string"}, "content": {"type": "string"}}, ["path", "content"]),
+                _fn("ws_edit", "Targeted edit in a workspace file with Undo backup.", {"path": {"type": "string"}, "target": {"type": "string"}, "replacement": {"type": "string"}}, ["path", "target", "replacement"]),
+                _fn("generate_image", "Generate diagram/illustration asset (PNG or SVG) into project.", {"prompt": {"type": "string"}, "title": {"type": "string"}, "style": {"type": "string"}}, ["prompt"]),
+            ])
+        if allow_cmd:
+            tools.append(_fn("cmd_run", "Run allowlisted dev/test/lint command.", {"command": {"type": "string"}, "cwd": {"type": "string"}, "timeout": {"type": "integer"}}, ["command"]))
+        if allow_web:
+            tools.extend([
+                _fn("web_search", "SSRF-protected web search.", {"query": {"type": "string"}, "max_results": {"type": "integer"}}, ["query"]),
+                _fn("web_fetch", "SSRF-protected read-only web page reader.", {"url": {"type": "string"}}, ["url"]),
+            ])
+        if use_brain:
+            tools.extend([
+                _fn("brain_search", "Search active 2nd Brain notes.", {"query": {"type": "string"}}),
+                _fn("brain_read", "Read full 2nd Brain note by slug.", {"slug": {"type": "string"}}, ["slug"]),
+            ])
+        return tools
+
     def _resolve_exec_dir(
         self,
         raw_dir: str,
@@ -1889,6 +1935,9 @@ class AgentToolRegistry:
                 )
                 if not res_b.get("ok"):
                     return False, res_b, f"Tarayıcı doğrulama hatası: {res_b.get('error', '')[:120]}"
+                if shot_path is not None and shot_path.is_file():
+                    res_b["workspace_path"] = f"artifacts/{shot_path.name}"
+                    res_b["preview_mime"] = "image/png"
                 n_ce = len(res_b.get("console_errors") or [])
                 n_pe = len(res_b.get("page_errors") or [])
                 n_ne = len(res_b.get("network_errors") or [])
@@ -2008,6 +2057,7 @@ class AgentToolRegistry:
                     return False, res_img, f"Görsel üretilemedi: {res_img.get('error', '')}"
                 rel_ws = f"generated_images/{res_img['filename']}"
                 res_img["workspace_path"] = rel_ws
+                res_img["preview_mime"] = "image/png" if str(res_img.get("filename", "")).lower().endswith(".png") else "image/svg+xml"
                 return True, res_img, f"Görsel üretildi ({res_img.get('provider')}): {rel_ws}"
 
             return False, {"error": f"Bilinmeyen araç: {t}"}, f"Bilinmeyen araç: {t}"
@@ -2268,6 +2318,7 @@ class UniversalAgentRunner:
         failed_sig_counts: dict[tuple[str, str], int] = {}
         cmd_timeout_count = 0
         pending_questions: list[dict] = []
+        pending_visual_attachments: list[dict] = []
         read_cache_sigs: set[tuple[str, str]] = set()
         last_policy_sig: tuple | None = None
         protocol_err_count = 0
@@ -2449,6 +2500,34 @@ class UniversalAgentRunner:
             stream_filter, on_turn_ev = _make_turn_hooks()
             out_cap = max(128 if small_talk_fast_path else 512, min(16384, int(max_output_tokens or 8192)))
             used_session_id = req_session_id or ""
+            turn_attachments = (
+                tuple(attachments) + tuple(pending_visual_attachments)
+                if step_idx == eff_start_step
+                else tuple(pending_visual_attachments)
+            )
+            pending_visual_attachments = []
+            # When returning fresh visual screenshots to the model, hint clearly in prompt so vision models inspect them
+            if turn_attachments and step_idx > eff_start_step:
+                vis_names = ", ".join(str(a.get("name") or "screenshot.png") for a in turn_attachments)
+                req_prompt += (
+                    f"\n\n[ATTACHED VISUAL EVIDENCE: {vis_names} — Inspect the attached screenshot(s) for layout, overflow, contrast, or visual defects before concluding.]"
+                    if is_en
+                    else f"\n\n[EKLİ GÖRSEL KANIT: {vis_names} — Sonuç vermeden önce ekli ekran görüntüsünü düzen, taşma, kontrast ve görsel hatalar açısından doğrudan incele.]"
+                )
+            req_meta: dict = {
+                "kind": "universal_agent",
+                "project": project,
+                "run_id": rid,
+                "step": step_idx,
+                "persist_session": bool(can_reuse_session and limit > 1),
+            }
+            if account.kind in (ProviderKind.OPENAI_COMPAT, ProviderKind.OPENAI_API, ProviderKind.GEMINI_API) and not small_talk_fast_path:
+                req_meta["native_tools_schema"] = self.tools.native_tool_schemas(
+                    allow_cmd=allow_cmd,
+                    allow_web=allow_web,
+                    use_brain=use_brain,
+                    read_only_tools=read_only_tools,
+                )
             req = TurnRequest(
                 account_id=account.id,
                 model=model,
@@ -2458,14 +2537,8 @@ class UniversalAgentRunner:
                 session_id=req_session_id,
                 max_output_tokens=out_cap,
                 allow_native_tools=False,
-                metadata={
-                    "kind": "universal_agent",
-                    "project": project,
-                    "run_id": rid,
-                    "step": step_idx,
-                    "persist_session": bool(can_reuse_session and limit > 1),
-                },
-                attachments=attachments if step_idx == eff_start_step else (),
+                metadata=req_meta,
+                attachments=turn_attachments,
             )
             exec_extra: dict = {}
             if use_session:
@@ -2505,7 +2578,7 @@ class UniversalAgentRunner:
                         max_output_tokens=out_cap,
                         allow_native_tools=False,
                         metadata={"kind": "universal_agent", "project": project, "run_id": rid, "step": step_idx, "session_fallback": True},
-                        attachments=(),
+                        attachments=turn_attachments,
                     )
                     try:
                         res = self.registry.execute_turn(
@@ -2893,6 +2966,8 @@ class UniversalAgentRunner:
                     "backup_id": tool_res.get("backup_id", ""),
                     "path": tool_res.get("path", ""),
                     "workspace_path": tool_res.get("workspace_path", ""),
+                    "preview_path": tool_res.get("workspace_path", "") if tool_res.get("preview_mime") else "",
+                    "preview_mime": str(tool_res.get("preview_mime") or ""),
                     "diff": (tool_res.get("diff") or "")[:3000],
                     "isolation_backend": str(tool_res.get("isolation_backend") or ""),
                     "isolated": tool_res.get("isolated") if "isolated" in tool_res else None,
@@ -2920,6 +2995,25 @@ class UniversalAgentRunner:
                 if ok and tool_name.lower() == "ask_question" and tool_res.get("awaiting_user_answer"):
                     pending_questions = list(tool_res.get("questions") or [])
                     emit({"kind": "agent_question", "run_id": rid, "questions": pending_questions})
+
+                # Feed browser_verify / generate_image PNGs directly into the next ReAct turn as multimodal input!
+                if ok and tool_name.lower() in ("browser_verify", "generate_image") and len(pending_visual_attachments) < 2:
+                    raw_img_p = str(tool_res.get("screenshot_path") or tool_res.get("path") or "").strip()
+                    if raw_img_p:
+                        try:
+                            import base64
+                            p_img = Path(raw_img_p)
+                            ext_l = p_img.suffix.lower()
+                            mime_map = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+                            if ext_l in mime_map and p_img.is_file() and p_img.stat().st_size <= 2_500_000:
+                                pending_visual_attachments.append({
+                                    "mime": mime_map[ext_l],
+                                    "data_b64": base64.b64encode(p_img.read_bytes()).decode("ascii"),
+                                    "name": p_img.name,
+                                    "path": str(p_img),
+                                })
+                        except Exception as _po_exc:
+                            _po_log.debug("visual attachment encode skipped: %s", _po_exc)
 
                 if ok and tool_name.lower() in ("brain_save", "brain_capture"):
                     if tool_res.get("id"):

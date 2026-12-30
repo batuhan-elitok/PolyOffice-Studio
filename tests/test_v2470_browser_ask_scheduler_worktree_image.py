@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
@@ -343,6 +344,227 @@ class TestV2470ParityCapabilities(unittest.TestCase):
         self.assertFalse(_is_lan_route_allowed("POST", "/api/automations"))
         self.assertFalse(_is_lan_route_allowed("DELETE", "/api/automations/abc"))
         self.assertFalse(_is_lan_route_allowed("POST", "/api/automations/abc/run"))
+
+    def test_06_multimodal_browser_feedback_loop_and_raw_preview_endpoint(self) -> None:
+        from polyoffice.agent_runtime import parse_tool_calls
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DemoPageHandler)
+        demo_port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="po_mm_fb_") as td:
+                server = StudioServer(pathlib.Path(td), port=0, enabled=False)
+                server.start(background_discovery=False)
+                base = server.base_url
+                hdrs = {"X-PolyOffice-Token": server.backend.token, "Origin": base}
+                try:
+                    chat_res = server.backend.create_chat({"project": "Workspace", "title": "Visual Loop", "mode": "agent"})
+                    cid = (chat_res.get("chat") or chat_res)["id"]
+                    seen_reqs: list[TurnRequest] = []
+                    orig_exec = server.backend.registry.execute_turn
+
+                    def fake_exec(req: TurnRequest, *a, **kw) -> TurnResult:
+                        seen_reqs.append(req)
+                        if len(seen_reqs) == 1:
+                            return TurnResult(
+                                text='<<<TOOL_CALL>>>\n' + json.dumps({
+                                    "tool": "browser_verify",
+                                    "args": {"url": f"http://127.0.0.1:{demo_port}/", "viewport_width": 800, "viewport_height": 600},
+                                }) + '\n<<<END_TOOL_CALL>>>',
+                                model="mock-coder",
+                                usage={},
+                                session_id=None,
+                                provider_kind=ProviderKind.MOCK,
+                            )
+                        return TurnResult(
+                            text="Ekran görüntüsü incelendi ve doğrulandı.",
+                            model="mock-coder",
+                            usage={},
+                            session_id=None,
+                            provider_kind=ProviderKind.MOCK,
+                        )
+
+                    server.backend.registry.execute_turn = fake_exec
+                    try:
+                        server.backend.run_agent_message(
+                            cid,
+                            {"project": "Workspace", "content": "Sayfayı aç ve görsel kontrol et", "account_id": "mock-local", "model": "mock-coder", "confirmed": True},
+                        )
+                        deadline = time.monotonic() + 25.0
+                        asst = None
+                        while time.monotonic() < deadline:
+                            ch = server.backend.get_chat(cid, "Workspace")
+                            assts = [m for m in ch["messages"] if m.get("role") == "assistant"]
+                            if assts and cid not in server.backend.chat_cancels:
+                                asst = assts[-1]
+                                break
+                            time.sleep(0.1)
+                        self.assertIsNotNone(asst)
+                        self.assertGreaterEqual(len(seen_reqs), 2)
+                        step0 = (asst["meta"].get("agent_steps") or [{}])[0]
+                        if not step0.get("ok") and "bulunamadı" in str(step0.get("summary", "")):
+                            self.skipTest("No Chrome/Edge installed in this runner")
+                        # Turn 2 MUST automatically receive the PNG screenshot in TurnRequest.attachments!
+                        self.assertTrue(len(seen_reqs[1].attachments) >= 1, "Turn 2 should carry PNG visual feedback")
+                        self.assertEqual(seen_reqs[1].attachments[0]["mime"], "image/png")
+                        self.assertTrue(seen_reqs[1].attachments[0]["data_b64"])
+
+                        # /api/files/raw must serve the screenshot safely with nosniff and reject traversal
+                        prev_rel = step0.get("preview_path") or step0.get("workspace_path")
+                        self.assertTrue(prev_rel)
+                        req_raw = urllib.request.Request(
+                            f"{base}/api/files/raw?project=Workspace&path={urllib.parse.quote(prev_rel)}",
+                            headers=hdrs,
+                        )
+                        with urllib.request.urlopen(req_raw, timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
+                            self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                            self.assertTrue(resp.read(8).startswith(b"\x89PNG"))
+
+                        # Traversal must be blocked (400/403)
+                        req_bad = urllib.request.Request(
+                            f"{base}/api/files/raw?project=Workspace&path=../../Windows/win.ini",
+                            headers=hdrs,
+                        )
+                        with self.assertRaises(urllib.error.HTTPError) as ctx:
+                            urllib.request.urlopen(req_bad, timeout=5)
+                        self.assertIn(ctx.exception.code, (400, 403))
+
+                        # SVG preview must carry sandbox CSP
+                        gen_dir = server.backend.workspace.root("Workspace") / "generated_images"
+                        gen_dir.mkdir(parents=True, exist_ok=True)
+                        (gen_dir / "sample.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"></svg>', encoding="utf-8")
+                        req_svg = urllib.request.Request(
+                            f"{base}/api/files/raw?project=Workspace&path=generated_images/sample.svg",
+                            headers=hdrs,
+                        )
+                        with urllib.request.urlopen(req_svg, timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
+                            self.assertIn("sandbox", resp.headers.get("Content-Security-Policy", ""))
+                    finally:
+                        server.backend.registry.execute_turn = orig_exec
+                finally:
+                    server.stop()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_07_native_json_function_calling_adapters_and_5min_scheduler(self) -> None:
+        import io
+        from polyoffice.agent_runtime import parse_tool_calls
+        from polyoffice.budget_guard import AccountProfile, BillingMode
+        from polyoffice.providers.api_adapters import GeminiApiAdapter, OpenAiCompatAdapter
+
+        captured_bodies: list[dict] = []
+
+        class _FakeResp:
+            def __init__(self, payload: bytes, ctype: str):
+                self._buf = io.BytesIO(payload)
+                self.headers = {"Content-Type": ctype}
+
+            def read(self, n=-1):
+                return self._buf.read(n)
+
+            def readline(self, n=-1):
+                return self._buf.readline(n)
+
+            def close(self):
+                return None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class _FakeOpener:
+            def __init__(self, payload: bytes, ctype: str):
+                self.payload = payload
+                self.ctype = ctype
+
+            def open(self, req, timeout=None):
+                captured_bodies.append(json.loads(req.data.decode("utf-8")))
+                return _FakeResp(self.payload, self.ctype)
+
+        schemas = [{"type": "function", "function": {"name": "ws_list", "description": "List", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}]
+
+        # 1. OpenAI-compat native JSON tool_calls (non-streaming JSON)
+        oai_payload = json.dumps({
+            "id": "cmpl-1",
+            "model": "gpt-compat",
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "tc1",
+                        "type": "function",
+                        "function": {"name": "ws_list", "arguments": '{"path":"src"}'},
+                    }],
+                },
+            }],
+        }).encode("utf-8")
+        oai_adapter = OpenAiCompatAdapter(opener=_FakeOpener(oai_payload, "application/json"))
+        prof_oai = AccountProfile(
+            id="compat-1",
+            label="Compat",
+            kind=ProviderKind.OPENAI_COMPAT,
+            billing_mode=BillingMode.LOCAL_ZERO_COST,
+            base_url="http://127.0.0.1:1234/v1",
+            default_model="gpt-compat",
+        )
+        res_oai = oai_adapter.run_turn(
+            prof_oai,
+            TurnRequest(account_id="compat-1", model="gpt-compat", prompt="List src", metadata={"native_tools_schema": schemas}),
+        )
+        self.assertIn("tools", captured_bodies[-1])
+        calls_oai = parse_tool_calls(res_oai.text)
+        self.assertEqual(len(calls_oai), 1)
+        self.assertEqual(calls_oai[0]["tool"], "ws_list")
+        self.assertEqual(calls_oai[0]["args"], {"path": "src"})
+
+        # 2. Gemini API native functionDeclarations + functionCall SSE
+        gem_sse = (
+            "data: " + json.dumps({
+                "candidates": [{
+                    "content": {"parts": [{"functionCall": {"name": "ws_list", "args": {"path": "docs"}}}]},
+                    "finishReason": "STOP",
+                }]
+            }) + "\n\n"
+        ).encode("utf-8")
+        gem_adapter = GeminiApiAdapter(opener=_FakeOpener(gem_sse, "text/event-stream"))
+        prof_gem = AccountProfile(
+            id="gem-1",
+            label="Gemini",
+            kind=ProviderKind.GEMINI_API,
+            billing_mode=BillingMode.FREE_TIER,
+            default_model="gemini-2.5-flash",
+        )
+        res_gem = gem_adapter.run_turn(
+            prof_gem,
+            TurnRequest(account_id="gem-1", model="gemini-2.5-flash", prompt="List docs", metadata={"native_tools_schema": schemas}),
+            secret="fake-test-key",
+        )
+        self.assertIn("tools", captured_bodies[-1])
+        self.assertIn("functionDeclarations", captured_bodies[-1]["tools"][0])
+        calls_gem = parse_tool_calls(res_gem.text)
+        self.assertEqual(len(calls_gem), 1)
+        self.assertEqual(calls_gem[0]["tool"], "ws_list")
+        self.assertEqual(calls_gem[0]["args"], {"path": "docs"})
+
+        # 3. 5-minute interval scheduler (e.g. GitHub notifications every 5 min)
+        with tempfile.TemporaryDirectory(prefix="po_sched5_") as td:
+            sch = AutomationScheduler(pathlib.Path(td) / "auto.json", executor=lambda job: {"ok": True, "summary": "ok"})
+            job = sch.create_job({
+                "name": "GitHub 5 dk Kontrol",
+                "schedule_type": "interval_min",
+                "interval_min": 5,
+                "mode": "agent",
+                "prompt": "gh api notifications kontrol et",
+            })
+            self.assertEqual(job["interval_min"], 5)
+            self.assertFalse(job["enabled"])
 
 
 if __name__ == "__main__":

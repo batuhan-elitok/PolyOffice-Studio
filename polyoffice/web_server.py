@@ -4640,6 +4640,17 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
     # ---- Observer (Danışman) ----
 
 
+class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that suppresses harmless client-disconnect tracebacks (SSE/tab close)."""
+
+    def handle_error(self, request, client_address) -> None:  # noqa: D401
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutError)):
+            _po_log.debug("client socket closed (%s): %s", client_address, exc)
+            return
+        super().handle_error(request, client_address)
+
+
 class StudioServer:
     """Lifecycle wrapper around ThreadingHTTPServer + StudioBackend + optional opt-in LAN remote server."""
 
@@ -4647,7 +4658,7 @@ class StudioServer:
         self.backend = StudioBackend(base_dir, enabled=enabled, vault_dir=vault_dir)
         self.remote = RemoteAccessController(self.backend, make_handler)
         self.backend.remote_controller = self.remote
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(self.backend, lan_mode=False))
+        self.httpd = _QuietThreadingHTTPServer(("127.0.0.1", port), make_handler(self.backend, lan_mode=False))
         self.httpd.daemon_threads = True
         self.port = int(self.httpd.server_address[1])
         self._thread: threading.Thread | None = None

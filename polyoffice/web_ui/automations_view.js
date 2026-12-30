@@ -60,6 +60,11 @@
           <hr class="po-auto-sep" />
           <div class="po-auto-form">
             <div class="po-auto-form-title">${isEn ? 'New Scheduled Automation' : 'Yeni Zamanlanmış Otomasyon'}</div>
+            <div class="po-auto-presets">
+              <button type="button" class="btn btn-ghost po-auto-preset" data-preset="github5">${isEn ? '⚡ GitHub Check (5m)' : '⚡ GitHub Kontrolü (5 dk)'}</button>
+              <button type="button" class="btn btn-ghost po-auto-preset" data-preset="brainDaily">${isEn ? '◈ Daily 2nd Brain' : '◈ Günlük 2. Beyin'}</button>
+              <button type="button" class="btn btn-ghost po-auto-preset" data-preset="testHourly">${isEn ? '🧪 Hourly Test Check' : '🧪 Saatlik Test Kontrolü'}</button>
+            </div>
             <div class="po-auto-grid">
               <input id="_autoName" class="input" placeholder="${isEn ? 'Name (e.g. Daily repo check)' : 'Ad (ör. Günlük proje kontrolü)'}" />
               <select id="_autoSched" class="input">
@@ -123,6 +128,39 @@
           };
         });
         const createBtn = document.getElementById('_autoCreateBtn');
+        root.querySelectorAll('.po-auto-preset').forEach((pb) => {
+          pb.onclick = () => {
+            const p = pb.dataset.preset;
+            const nEl = document.getElementById('_autoName');
+            const sEl = document.getElementById('_autoSched');
+            const tEl = document.getElementById('_autoTime');
+            const mEl = document.getElementById('_autoMode');
+            const prEl = document.getElementById('_autoPrompt');
+            if (p === 'github5') {
+              if (nEl) nEl.value = isEn ? 'GitHub Notifications (5 min)' : 'GitHub Bildirim Kontrolü (5 dk)';
+              if (sEl) sEl.value = 'interval_min';
+              if (tEl) tEl.value = '5';
+              if (mEl) mEl.value = 'agent';
+              if (prEl) prEl.value = isEn
+                ? 'Run `gh api notifications` (read-only) and summarize only new unread GitHub mentions, PR reviews, or CI failures.'
+                : 'Salt-okunur `gh api notifications` komutuyla okunmamış yeni GitHub bildirimlerini, PR yorumlarını veya CI hatalarını kısa özetle.';
+            } else if (p === 'brainDaily') {
+              if (nEl) nEl.value = isEn ? 'Daily 2nd Brain Health Check' : 'Günlük 2. Beyin Kontrolü';
+              if (sEl) sEl.value = 'daily_hhmm';
+              if (tEl) tEl.value = '09:30';
+              if (mEl) mEl.value = 'brain_sync';
+              if (prEl) prEl.value = '';
+            } else if (p === 'testHourly') {
+              if (nEl) nEl.value = isEn ? 'Hourly Project Test Check' : 'Saatlik Proje Test Kontrolü';
+              if (sEl) sEl.value = 'interval_min';
+              if (tEl) tEl.value = '60';
+              if (mEl) mEl.value = 'agent';
+              if (prEl) prEl.value = isEn
+                ? 'Check git status and run targeted unit tests; report only failures concisely.'
+                : 'Git durumunu kontrol edip hedefli birim testlerini çalıştır; yalnız hata varsa kısa raporla.';
+            }
+          };
+        });
         if (createBtn) {
           createBtn.onclick = async () => {
             const name = (document.getElementById('_autoName')?.value || '').trim();

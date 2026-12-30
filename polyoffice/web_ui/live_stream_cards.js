@@ -262,8 +262,12 @@
         const label = st.focus || defaultToolFocus(st.tool);
         const detailSummary = st.summary && st.summary !== label ? st.summary : '';
         const argsTxt = st.args_summary && st.args_summary !== '{}' ? st.args_summary : '';
+        const prevPath = String(st.preview_path || (/\.(png|jpg|jpeg|webp|gif|svg)$/i.test(String(st.workspace_path || '')) ? st.workspace_path : '') || '').trim();
+        const prevHtml = prevPath && state?.project
+          ? `<div class="po-inline-preview"><img class="po-inline-preview-img" src="/api/files/raw?project=${encodeURIComponent(state.project)}&path=${encodeURIComponent(prevPath)}" alt="${esc(prevPath)}" loading="lazy" /><div class="po-inline-preview-cap">${esc(prevPath)}</div></div>`
+          : '';
         return `
-          <details class="ag-tool-row ${statusCls}">
+          <details class="ag-tool-row ${statusCls}" ${prevHtml ? 'open' : ''}>
             <summary class="ag-tool-summary">
               <span class="ag-tool-status ${statusCls}">${statusIcon}</span>
               <span class="ag-tool-icon">${toolIconFor(st.tool)}</span>
@@ -277,6 +281,7 @@
             </summary>
             <div class="ag-tool-detail">
               ${detailSummary ? `<div class="ag-tool-res">${esc(detailSummary)}</div>` : ''}
+              ${prevHtml}
               ${argsTxt ? `<pre class="ag-tool-args">${esc(argsTxt)}</pre>` : ''}
             </div>
           </details>`;
