@@ -37,9 +37,17 @@ COMMANDS = {
         'İsteği kopyalanabilir bir prompta dönüştür', 0, 0, 0,
         '1. Kullanıcının gerçek hedefini, hedef aracı, mevcut girdileri ve değiştirilmemesi gereken noktaları ayır. Açık koşulları koru. Bilinmeyenleri [hedef kitle] gibi doldurulabilir alanlara dönüştür.\n'
         '2. Tek bir kopyalanabilir metin içinde görev, bağlam, girdiler, sınırlar, beklenen çıktı ve kontrol edilebilir kabul ölçütleri yaz. Kod için ilgili dosyalar ve test beklentisi, tasarım için ekran ve etkileşim ölçütleri gibi işe özgü ayrıntılar ekle.\n'
-        '3. Zincirde geçen işlemleri ve sayıları yazılacak prompta taşı. Görevi yürütme, kod değiştirme, commit veya push yapma. İstenmedikçe prompt dışında açıklama ekleme.\n'
+        '3. Üretilen nihai promptu mutlaka tek bir ```prompt ... ``` kod bloğu içine koy ki kullanıcı doğrudan Canvas balonu içinde düzenleyip tek tıkla kopyalayabilsin. Zincirde geçen işlemleri ve sayıları yazılacak prompta taşı. Görevi yürütme, kod değiştirme, commit veya push yapma. İstenmedikçe prompt bloğu dışında gereksiz açıklama ekleme.\n'
         '\n'
         'Örnek → `/prompt /bug Açılışta boş ekran sorununu incele`'
+    ),
+    'plan': (
+        'Etkileşimli sorularla aşamalı, esnek proje yol haritası oluştur', 0, 0, 0,
+        '1. Hedefi, mevcut durumu, kısıtları ve kapsamı netleştir. Kritik tasarım, teknoloji veya öncelik kararları belirsizse uzun metin duvarı yazmak yerine `ask_question` aracıyla tıklanabilir etkileşimli sorular sor ve kullanıcının seçimiyle planı oturt.\n'
+        '2. Planı katı ve değişmez bir emir listesi değil, ilerledikçe güncellenebilecek esnek ve detaylı bir yol haritası olarak hazırla. İşi mantıklı aşamalara (Fazlara) böl; her aşama için somut hedefi, üretilecek çıktıları/dosyaları, kabul ölçütlerini ve normal + köşe-durum test/doğrulama adımlarını belirt.\n'
+        '3. Riskleri, bağımlılıkları ve açık kararları kısa özetle. Kullanıcı açıkça onaylayıp uygulamayı başlatmadıkça planlama aşamasında kal; dosya veya kod değiştirme.\n'
+        '\n'
+        'Örnek → `/plan PolyOffice içine yerel video/ses kurgu modülü ekleyelim`'
     ),
     'tara': (
         'Proje yapısını salt okunur incele', 0, 0, 0,
@@ -205,8 +213,19 @@ def list_shared_commands(brain=None) -> list[dict]:
     return items
 
 
+_PROSE_LEAD_WORDS = frozenset({"ornek", "örnek", "example", "alinti", "alıntı"})
+_INLINE_CMD_RE = re.compile(
+    r"(?:^|(?<=\s))[/\$]([a-zçğıöşü]+)(?:[ \t]+([0-9]{1,2}(?:[ \t]*[-–—][ \t]*[0-9]{1,2})?))?(?=\s|[.,!?]|$)",
+    re.I,
+)
+
+
+def _strip_quoted_spans(s: str) -> str:
+    return re.sub(r"`[^`]*`|\"[^\"]*\"|'[^']*'", lambda m: " " * len(m.group(0)), s)
+
+
 def parse_chain(text: str) -> tuple[dict[str, str], str]:
-    """Parse the whole leading chain before performing any side effects."""
+    """Parse leading shortcut chain — plus safe inline/trailing commands in natural sentences."""
     rest = text.strip()
     commands = {}
     while rest:
@@ -246,6 +265,48 @@ def parse_chain(text: str) -> tuple[dict[str, str], str]:
                 raise ValueError("Geçersiz /git parametresi. /git veya /git durum kullan.")
             rest = rest[2:].lstrip()
             break
+
+    # Safe mid-sentence / trailing command support (e.g. "ne üzerinde çalışmak istersin /kısa" or "bunu incele /juri 5")
+    # Never triggers on prose examples ("örnek /bug"), quotes, URLs, paths, or /git!
+    if not commands and rest and "--" not in rest:
+        first_word = _fold_cmd_name(re.split(r"\s+", rest, maxsplit=1)[0].strip("\"'`.,:;!?"))
+        words_before_slash = [w for w in re.split(r"\s+", rest) if w and not w.startswith(("/", "$"))]
+        if first_word not in _PROSE_LEAD_WORDS and len(words_before_slash) >= 2:
+            masked = _strip_quoted_spans(rest)
+            spans_to_remove: list[tuple[int, int]] = []
+            for m in _INLINE_CMD_RE.finditer(masked):
+                # Ensure not part of path/file like "/kisa.md" or "/git/path"
+                end_pos = m.end()
+                if end_pos < len(rest) and rest[end_pos] in ("/", "\\", "."):
+                    continue
+                fname = _fold_cmd_name(m.group(1))
+                if fname not in COMMANDS or fname in ("git", "komut") or fname in commands:
+                    continue
+                _, default, low, high, _ = COMMANDS[fname]
+                raw_num = (m.group(2) or "").strip()
+                cnt = ""
+                span_end = m.end()
+                if raw_num:
+                    if default:
+                        nm = _NUMBER.fullmatch(raw_num)
+                        if nm:
+                            f1, f2 = nm.groups()
+                            if low <= int(f1) <= high and (not f2 or (fname == "konsey" and int(f1) <= int(f2) <= high)):
+                                cnt = str(int(f1)) + (f"–{int(f2)}" if f2 else "")
+                            else:
+                                span_end = m.start(2)
+                        else:
+                            span_end = m.start(2)
+                    else:
+                        span_end = m.start(2)
+                commands[fname] = cnt
+                spans_to_remove.append((m.start(), span_end))
+            if spans_to_remove:
+                cleaned = rest
+                for st_i, en_i in reversed(spans_to_remove):
+                    cleaned = (cleaned[:st_i] + " " + cleaned[en_i:]).strip()
+                rest = re.sub(r"\s{2,}", " ", cleaned).strip()
+
     if "git" in commands and not {"komut", "prompt"}.intersection(commands):
         if commands.keys() - {"git", "kisa", "otonom"} or rest.lower() not in ("", "durum", "--dry-run"):
             raise ValueError("Geçersiz /git kullanımı. Eşitleme için /git, önizleme için /git durum kullan. Yalnız /kisa ve /otonom eklenebilir.")

@@ -18,6 +18,79 @@ _SMALL_TALK_PROMPT_RE = re.compile(
     r"^(?:naber|nbr|selam\w*|merhaba|slm|sa|mrb|hey|hi|hello|g[üu]nayd[ıi]n|iyi\s+(?:geceler|ak[şs]amlar|g[üu]nler)|nas[ıi]ls[ıi]n\w*|ne\s+haber|tamam|ok|okay|te[şs]ekk[üu]r\w*|sa[ğg]\s*ol\w*|eyv\w*|harika|s[üu]per|thanks|thank\s+you)[\s!?.,]*$",
     re.IGNORECASE,
 )
+_NABER_QUOTA_CMD_RE = re.compile(r"^(?:naber|hi)[\s!?.,]*$", re.IGNORECASE)
+
+
+def is_naber_quota_command(prompt: str) -> bool:
+    """Return True when the user sent standalone 'naber' or 'hi' to start/check the 5-hour quota timer."""
+    return bool(_NABER_QUOTA_CMD_RE.match((prompt or "").strip()))
+
+
+def format_naber_quota_reply(
+    quota_snap: dict,
+    *,
+    account_id: str = "",
+    now_ts: float | None = None,
+) -> tuple[bool, bool, str]:
+    """Build an exact TSİ (UTC+3) quota timer reply directly from live quota rows.
+
+    Returns `(has_live_rows, timer_active, reply_markdown)`.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    tsi = timezone(timedelta(hours=3))
+    now_dt = datetime.fromtimestamp(float(now_ts if now_ts is not None else time.time()), tz=tsi)
+    accs = [a for a in (quota_snap.get("accounts") or []) if isinstance(a, dict)]
+    target = next((a for a in accs if account_id and a.get("account_id") == account_id), None)
+    if target is None and accs:
+        target = next((a for a in accs if a.get("usage")), accs[0])
+    usage_rows = list((target or {}).get("usage") or [])
+    if not usage_rows:
+        return False, False, ""
+
+    active_lines: list[str] = []
+    unstarted_pools: list[str] = []
+    for row in usage_rows:
+        if not isinstance(row, dict):
+            continue
+        win = str(row.get("window") or "")
+        win_l = win.lower()
+        is_5h = ("five hour" in win_l) or ("5 saat" in win_l) or ("5h" in win_l)
+        if not is_5h:
+            continue
+        bucket = str(row.get("bucket") or "Model").strip()
+        rem_raw = str(row.get("remaining") or "").strip()
+        rem_m = re.search(r"(\d+)", rem_raw)
+        rem_pct = int(rem_m.group(1)) if rem_m else None
+        reset_raw = str(row.get("reset_at") or "").strip()
+        reset_dt = None
+        if reset_raw:
+            try:
+                iso = reset_raw[:-1] + "+00:00" if reset_raw.endswith("Z") else reset_raw
+                reset_dt = datetime.fromisoformat(iso).astimezone(tsi)
+            except ValueError:
+                reset_dt = None
+        if reset_dt is not None and reset_dt > now_dt:
+            diff_min = max(1, int(round((reset_dt - now_dt).total_seconds() / 60.0)))
+            hrs, mins = divmod(diff_min, 60)
+            left_s = f"{hrs} sa {mins} dk" if hrs else f"{mins} dk"
+            pct_s = f"%{rem_pct}" if rem_pct is not None else rem_raw
+            active_lines.append(f"- **{bucket}:** {pct_s} kalan · **{reset_dt.strftime('%H:%M')} TSİ** ({left_s})")
+        elif rem_pct is not None and rem_pct < 100:
+            active_lines.append(f"- **{bucket}:** %{rem_pct} kalan")
+        else:
+            unstarted_pools.append(bucket)
+
+    if active_lines:
+        body = "Sayaçlar aktif:\n" + "\n".join(active_lines)
+        if unstarted_pools:
+            body += f"\n- **Henüz başlamayan:** {', '.join(unstarted_pools)} (%100)"
+        return True, True, body
+
+    if unstarted_pools:
+        est_dt = now_dt + timedelta(hours=5)
+        return True, False, f"Sayaç başladı — 5 saat sonra (~**{est_dt.strftime('%H:%M')} TSİ**) yenilenecek."
+    return False, False, ""
 
 
 def resolve_token_profile(raw_mode: str, *, prompt: str = "", effort: str = "default") -> dict:
