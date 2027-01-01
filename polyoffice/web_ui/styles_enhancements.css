@@ -3134,6 +3134,32 @@ html[data-theme="light"] .tlm-bar-val.tone-danger { color: #be123c; }
 .po-canvas-textarea:focus {
   background: rgba(99, 102, 241, 0.04);
 }
+.code-block-wrap > .po-canvas-card.is-code-canvas {
+  margin: 0;
+  border-color: rgba(56, 189, 248, 0.28);
+}
+.po-canvas-card.is-code-canvas .po-canvas-head {
+  background: rgba(56, 189, 248, 0.07);
+}
+[data-theme="light"] .po-canvas-card.is-code-canvas .po-canvas-head {
+  background: #f0f9ff;
+}
+.po-canvas-card.is-code-canvas .po-canvas-badge {
+  color: #7dd3fc;
+  text-transform: none;
+}
+[data-theme="light"] .po-canvas-card.is-code-canvas .po-canvas-badge {
+  color: #0369a1;
+}
+.po-canvas-textarea.is-code {
+  font-family: var(--font-mono);
+  font-variant-ligatures: none;
+  font-size: 12.5px;
+  line-height: 1.5;
+  tab-size: 2;
+  white-space: pre;
+  overflow-x: auto;
+}
 .po-ask-other {
   margin-top: 2px; padding: 7px 10px; border-radius: 8px; font-size: 12.5px;
   border: 1px solid var(--border-subtle); background: var(--bg-input, rgba(15, 23, 42, 0.5)); color: var(--text-primary);

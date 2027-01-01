@@ -1212,6 +1212,9 @@
       }
       const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 90;
       box.innerHTML = html;
+      if (window.POPromptCanvas) {
+        window.POPromptCanvas.wire(box, { toast, goalInput: $('observerInput') || $('goalInput'), curLang });
+      }
       if ($('btnCancelObserver')) {
         $('btnCancelObserver').onclick = cancelActiveObserver;
       }

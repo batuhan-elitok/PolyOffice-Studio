@@ -249,13 +249,31 @@
           const lang = langMatch ? langMatch[1] : '';
           const inner = langMatch ? part.slice(3 + langMatch[0].length, -3) : part.slice(3, -3);
           const lowLang = lang.toLowerCase();
-          if (lowLang === 'prompt' || lowLang === 'canvas') {
-            const cleanInner = inner.replace(/^\n+|\n+$/g, '');
-            const chars = cleanInner.length;
-            const words = cleanInner.trim() ? cleanInner.trim().split(/\s+/).length : 0;
-            return `<div class="po-canvas-card" data-po-canvas="1"><div class="po-canvas-head"><span class="po-canvas-badge">✦ Prompt Canvas</span><span class="po-canvas-stats mono">${chars} kar · ${words} kelime</span><div class="po-canvas-btns"><button type="button" class="po-canvas-btn" data-canvas-reset="1" title="İlk taslağa dön">↺ Sıfırla</button><button type="button" class="po-canvas-btn" data-canvas-send="1" title="Mesaj kutusuna aktar">▶ Gönder</button><button type="button" class="po-canvas-btn is-primary" data-canvas-copy="1">📋 Kopyala</button></div></div><textarea class="po-canvas-textarea" spellcheck="false" data-canvas-orig="${esc(cleanInner)}">${esc(cleanInner)}</textarea></div>`;
+          const cleanInner = inner.replace(/^\n+|\n+$/g, '');
+          const chars = cleanInner.length;
+          const words = cleanInner.trim() ? cleanInner.trim().split(/\s+/).length : 0;
+          const linesN = cleanInner ? cleanInner.split(/\r?\n/).length : 0;
+          const proseLabels = {
+            prompt: '✦ Prompt Canvas',
+            canvas: '✦ Canvas',
+            mesaj: '✦ Mesaj Taslağı',
+            message: '✦ Mesaj Taslağı',
+            whatsapp: '✦ WhatsApp Mesajı',
+            wp: '✦ WhatsApp Mesajı',
+            email: '✦ E-posta Taslağı',
+            mail: '✦ E-posta Taslağı',
+            duyuru: '✦ Duyuru Taslağı',
+            caption: '✦ Açıklama / Caption',
+            taslak: '✦ Metin Taslağı',
+            draft: '✦ Metin Taslağı',
+            text: '✦ Metin Canvas',
+            txt: '✦ Metin Canvas',
+          };
+          if (proseLabels[lowLang]) {
+            return `<div class="po-canvas-card" data-po-canvas="1"><div class="po-canvas-head"><span class="po-canvas-badge">${esc(proseLabels[lowLang])}</span><span class="po-canvas-stats mono">${chars} kar · ${words} kelime</span><div class="po-canvas-btns"><button type="button" class="po-canvas-btn" data-canvas-reset="1" title="İlk taslağa dön">↺ Sıfırla</button><button type="button" class="po-canvas-btn" data-canvas-send="1" title="Mesaj kutusuna aktar">▶ Gönder</button><button type="button" class="po-canvas-btn is-primary" data-canvas-copy="1">📋 Kopyala</button></div></div><textarea class="po-canvas-textarea" spellcheck="false" data-canvas-orig="${esc(cleanInner)}">${esc(cleanInner)}</textarea></div>`;
           }
-          return `<div class="code-block-wrap"><div class="code-copy-bar"><span class="code-lang-tag">${esc(lang || 'kod')}</span><div class="code-bar-actions"><button type="button" class="code-copy-btn" data-promote-canvas="1" title="Düzenlenebilir Canvas balonuna çevir">✦ Düzenle</button><button type="button" class="code-copy-btn" data-copy-code="1">Kopyala</button></div></div><pre><code>${esc(inner)}</code></pre></div>`;
+          const codeBadge = lang ? `✦ Kod · ${lang}` : '✦ Kod / Metin';
+          return `<div class="code-block-wrap"><div class="po-canvas-card is-code-canvas" data-po-canvas="1" data-canvas-kind="code"><div class="po-canvas-head"><span class="po-canvas-badge code-lang-tag">${esc(codeBadge)}</span><span class="po-canvas-stats mono">${linesN} satır · ${chars} kar</span><div class="po-canvas-btns"><button type="button" class="po-canvas-btn" data-canvas-reset="1" title="İlk haline dön">↺ Sıfırla</button><button type="button" class="po-canvas-btn" data-canvas-send="1" title="Mesaj kutusuna aktar">▶ Gönder</button><button type="button" class="po-canvas-btn is-primary code-copy-btn" data-canvas-copy="1">📋 Kopyala</button></div></div><textarea class="po-canvas-textarea is-code" spellcheck="false" data-canvas-orig="${esc(cleanInner)}">${esc(cleanInner)}</textarea></div></div>`;
         }
         return renderMarkdownSegment(part);
       })
