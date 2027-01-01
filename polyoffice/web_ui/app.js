@@ -7184,7 +7184,13 @@
   let _pluginsMod = null;
   function pluginsMod() {
     if (!_pluginsMod && window.POPluginsView) {
-      _pluginsMod = window.POPluginsView.create({ api, state, toast, openModal, curLang });
+      _pluginsMod = window.POPluginsView.create({
+        api,
+        state,
+        toast,
+        openModal,
+        curLang,
+      });
     }
     return _pluginsMod;
   }
@@ -7192,7 +7198,13 @@
   let _gitPanelMod = null;
   function gitPanelMod() {
     if (!_gitPanelMod && window.POGitPanelView) {
-      _gitPanelMod = window.POGitPanelView.create({ api, state, toast, openModal, curLang });
+      _gitPanelMod = window.POGitPanelView.create({
+        api,
+        state,
+        toast,
+        openModal,
+        curLang,
+      });
     }
     return _gitPanelMod;
   }
@@ -7200,7 +7212,13 @@
   let _mediaStudioMod = null;
   function mediaStudioMod() {
     if (!_mediaStudioMod && window.POMediaStudioView) {
-      _mediaStudioMod = window.POMediaStudioView.create({ api, state, toast, openModal, curLang });
+      _mediaStudioMod = window.POMediaStudioView.create({
+        api,
+        state,
+        toast,
+        openModal,
+        curLang,
+      });
     }
     return _mediaStudioMod;
   }
