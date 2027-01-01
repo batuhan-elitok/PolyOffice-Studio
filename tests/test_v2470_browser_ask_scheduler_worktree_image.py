@@ -804,6 +804,60 @@ class TestV2470ParityCapabilities(unittest.TestCase):
             finally:
                 server.stop()
 
+    def test_11_naber_live_tsi_quota_inline_commands_plan_and_prompt_canvas(self) -> None:
+        from datetime import datetime, timezone
+        from polyoffice.studio_realtime import format_naber_quota_reply, is_naber_quota_command
+
+        self.assertTrue(is_naber_quota_command("naber"))
+        self.assertTrue(is_naber_quota_command("Hi!"))
+        self.assertFalse(is_naber_quota_command("naber, projeyi kontrol et"))
+
+        now_ts = datetime(2027, 1, 1, 13, 0, tzinfo=timezone.utc).timestamp()  # 16:00 TSİ
+        snap_active = {
+            "accounts": [{
+                "account_id": "agy-1",
+                "usage": [
+                    {"bucket": "Gemini Models", "window": "Five Hour Limit Remaining", "remaining": "80%", "reset_at": "2027-01-01T16:30:00Z"},
+                    {"bucket": "Claude Models", "window": "Five Hour Limit Remaining", "remaining": "100%", "reset_at": ""},
+                ],
+            }]
+        }
+        has_r, active, md = format_naber_quota_reply(snap_active, account_id="agy-1", now_ts=now_ts)
+        self.assertTrue(has_r)
+        self.assertTrue(active)
+        self.assertIn("Sayaçlar aktif", md)
+        self.assertIn("19:30 TSİ", md)  # 16:30 UTC == 19:30 TSİ
+        self.assertIn("3 sa 30 dk", md)
+        self.assertIn("Claude Models", md)
+
+        snap_idle = {
+            "accounts": [{
+                "account_id": "agy-1",
+                "usage": [
+                    {"bucket": "Gemini Models", "window": "Five Hour Limit Remaining", "remaining": "100%", "reset_at": ""},
+                ],
+            }]
+        }
+        has_r2, active2, md2 = format_naber_quota_reply(snap_idle, account_id="agy-1", now_ts=now_ts)
+        self.assertTrue(has_r2)
+        self.assertFalse(active2)
+        self.assertIn("21:00 TSİ", md2)  # 16:00 + 5h = 21:00 TSİ
+
+        # Verify markdown.js renders ```prompt fence directly as editable .po-canvas-card with XSS escaping
+        md_js = pathlib.Path(__file__).resolve().parents[1] / "polyoffice" / "web_ui" / "markdown.js"
+        node_code = (
+            "const fs=require('fs'), vm=require('vm');"
+            "const sandbox={window:{}, document:{}};"
+            f"vm.runInNewContext(fs.readFileSync({json.dumps(str(md_js))},'utf8'), sandbox);"
+            "const html = sandbox.window.PolyOfficeMd.formatRichText('```prompt\\n<script>x</script> Merhaba prompt\\n```');"
+            "if (!html.includes('po-canvas-card') || !html.includes('po-canvas-textarea')) process.exit(2);"
+            "if (html.includes('<script>')) process.exit(3);"
+            "console.log('PROMPT_CANVAS_OK');"
+        )
+        proc = subprocess.run(["node", "-e", node_code], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout} stderr={proc.stderr}")
+        self.assertIn("PROMPT_CANVAS_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

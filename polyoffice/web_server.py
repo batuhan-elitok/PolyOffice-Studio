@@ -184,6 +184,8 @@ from .studio_realtime import (
     _is_lan_route_allowed,
     _sanitize_lan_sse_payload,
     collect_live_quotas,
+    format_naber_quota_reply,
+    is_naber_quota_command,
     resolve_token_profile,
     run_live_quota_refresh,
 )
@@ -1393,6 +1395,53 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
             daemon=True,
             name="polyoffice-quota-refresh",
         ).start()
+
+    def _try_live_naber_quota_reply(
+        self,
+        acc: AccountProfile,
+        model: str,
+        consent: ExecutionConsent,
+        *,
+        cancel_ev: threading.Event,
+    ) -> tuple[str, dict] | None:
+        """Directly check (and start if idle) the 5-hour quota timer via live CLI usage in TSİ (UTC+3)."""
+        if not self.enabled or acc.kind not in (ProviderKind.ANTIGRAVITY_CLI, ProviderKind.CODEX_CLI):
+            return None
+        if self._network_mode() == "offline":
+            return "Çevrimdışı modda canlı kota saati okunamadı.", {}
+        snap = self.refresh_live_quotas(account_ids=[acc.id], force=True, publish=True)
+        has_rows, timer_active, reply_md = format_naber_quota_reply(snap, account_id=acc.id)
+        if has_rows and timer_active:
+            return reply_md, {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+        usage_ping: dict = {}
+        try:
+            ping_req = TurnRequest(
+                account_id=acc.id,
+                model=model,
+                effort="low",
+                instruction="Reply with a single dot.",
+                prompt="ok",
+                max_output_tokens=16,
+                allow_native_tools=False,
+                metadata={"kind": "naber_timer_ping"},
+            )
+            ping_res = self.registry.execute_turn(
+                ping_req,
+                consent,
+                job_id=f"naber-{uuid4().hex[:6]}",
+                step_id="ping",
+                cancel_event=cancel_ev,
+            )
+            usage_ping = dict(ping_res.usage or {})
+        except Exception as _po_exc:
+            _po_log.debug("naber timer ping skipped: %s", _po_exc)
+        snap2 = self.refresh_live_quotas(account_ids=[acc.id], force=True, publish=True)
+        has_rows2, _, reply_md2 = format_naber_quota_reply(snap2, account_id=acc.id)
+        if has_rows2 and reply_md2:
+            return reply_md2, usage_ping
+        if reply_md:
+            return reply_md, usage_ping
+        return "Canlı kota çıktısı şu an okunamadı (CLI oturumu veya kullanım servisi yanıt vermedi).", usage_ping
 
     def suggest_next_prompt(
         self,
@@ -3403,8 +3452,20 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                 persist_flag = bool(can_reuse_cli)
                 used_resumed_session = False
                 res = None
+                if is_naber_quota_command(content) and not att_public and not mention_block:
+                    naber_out = self._try_live_naber_quota_reply(acc, model, consent, cancel_ev=cancel_ev)
+                    if naber_out is not None:
+                        nb_txt, nb_usage = naber_out
+                        res = TurnResult(
+                            text=nb_txt,
+                            usage=nb_usage,
+                            session_id=None,
+                            model=model,
+                            provider_kind=acc.kind,
+                            diagnostics={"engine": "naber_live_quota"},
+                        )
                 with ExitStack() as warm_stack:
-                    if can_reuse_cli and hasattr(self.registry, "adapter_for"):
+                    if res is None and can_reuse_cli and hasattr(self.registry, "adapter_for"):
                         try:
                             _ad = self.registry.adapter_for(acc.kind)
                             if hasattr(_ad, "warm_session"):
@@ -3412,7 +3473,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                                     _ad.warm_session(f"chat:{chat['id']}", acc, model=model, effort=eff_effort)
                                 )
                         except Exception as _po_exc: _po_log.debug('ignored %s', _po_exc)
-                    if reuse_entry is not None:
+                    if res is None and reuse_entry is not None:
                         resumed_parts: list[str] = []
                         if brain_block and brain_sig != reuse_entry.get("brain_sig"):
                             resumed_parts.append(brain_block)
@@ -3867,38 +3928,63 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
         ag_st_rule = self.brain.match_exact_small_talk_rule(content, project=proj) if (ag_small_talk and use_brain) else ""
         def worker():
             try:
-                res = self.agent_runner.run(
-                    account=acc,
-                    model=model,
-                    effort=eff_effort,
-                    project=proj,
-                    user_prompt=content,
-                    consent=consent,
-                    base_context="" if ag_small_talk else base_context,
-                    skills_notice="" if ag_small_talk else skills_notice,
-                    role_instruction=ag_st_rule,
-                    max_steps=1 if ag_small_talk else max_steps,
-                    run_id=run_id,
-                    on_event=on_agent_ev,
-                    cancel_event=cancel_ev,
-                    pause_event=pause_ev,
-                    language=language,
-                    use_brain=use_brain,
-                    allow_brain_write=allow_brain_write,
-                    allow_web=allow_web,
-                    allow_cmd=allow_cmd,
-                    allowed_root_ids=allowed_root_ids,
-                    full_access=full_access,
-                    offline_mode=(net_mode_ag in ("limit", "offline")),
-                    network_mode=net_mode_ag,
-                    policy_resolver=self._live_policy_snapshot,
-                    approval_gate=approval_gate,
-                    max_output_tokens=192 if ag_small_talk else tok_prof["agent_max_output"],
-                    start_step=1,
-                    attachments=att_model_images,
-                    synthesize_on_max_steps=not ag_small_talk,
-                    small_talk_fast_path=ag_small_talk,
+                naber_fast = (
+                    self._try_live_naber_quota_reply(acc, model, consent, cancel_ev=cancel_ev)
+                    if (is_naber_quota_command(content) and not att_public and not mention_block)
+                    else None
                 )
+                if naber_fast is not None:
+                    nb_txt, nb_usage = naber_fast
+                    from .agent_runtime import AgentRunResult
+                    res = AgentRunResult(
+                        run_id=run_id,
+                        text=nb_txt,
+                        thinking="",
+                        model=model,
+                        reported_model=model,
+                        usage=nb_usage,
+                        steps=[],
+                        backups=[],
+                        brain_notes_saved=[],
+                        workspace_files=[],
+                        scratchpad=[],
+                        stopped_reason="completed",
+                        next_step=2,
+                        steps_executed=1,
+                    )
+                else:
+                    res = self.agent_runner.run(
+                        account=acc,
+                        model=model,
+                        effort=eff_effort,
+                        project=proj,
+                        user_prompt=content,
+                        consent=consent,
+                        base_context="" if ag_small_talk else base_context,
+                        skills_notice="" if ag_small_talk else skills_notice,
+                        role_instruction=ag_st_rule,
+                        max_steps=1 if ag_small_talk else max_steps,
+                        run_id=run_id,
+                        on_event=on_agent_ev,
+                        cancel_event=cancel_ev,
+                        pause_event=pause_ev,
+                        language=language,
+                        use_brain=use_brain,
+                        allow_brain_write=allow_brain_write,
+                        allow_web=allow_web,
+                        allow_cmd=allow_cmd,
+                        allowed_root_ids=allowed_root_ids,
+                        full_access=full_access,
+                        offline_mode=(net_mode_ag in ("limit", "offline")),
+                        network_mode=net_mode_ag,
+                        policy_resolver=self._live_policy_snapshot,
+                        approval_gate=approval_gate,
+                        max_output_tokens=192 if ag_small_talk else tok_prof["agent_max_output"],
+                        start_step=1,
+                        attachments=att_model_images,
+                        synthesize_on_max_steps=not ag_small_talk,
+                        small_talk_fast_path=ag_small_talk,
+                    )
                 is_paused = res.stopped_reason in ("paused", "awaiting_user_answer")
                 clean_ag_text, ag_learned_items = extract_brain_learn_blocks(res.text)
                 res.text = clean_ag_text

@@ -20,11 +20,17 @@ class SharedCommandsTest(unittest.TestCase):
     def test_help_and_menu(self):
         js = (Path(__file__).parents[1] / "polyoffice/web_ui/app.js").read_text("utf8")
         menu = command_context("/komut")
-        self.assertEqual(len(COMMANDS), 15)
+        self.assertEqual(len(COMMANDS), 16)
         for name in COMMANDS:
             self.assertIn("/" + name, menu)
             self.assertEqual(js.lower().count("cmd: '/" + name + "'"), 1)
             self.assertTrue(command_context("/" + name))
+        self.assertIn("yol haritası", command_context("/plan Yeni modül tasarlayalım").lower())
+        self.assertIn("ask_question", command_context("/plan Yeni modül tasarlayalım"))
+        self.assertIn("Geçersiz", command_context("/plan 3 proje"))
+        self.assertIn("/kisa", command_context("ne üzerinde çalışmak istersin /kısa"))
+        self.assertIn("/juri (sayı 5)", command_context("bu sistemi incele /juri 5"))
+        self.assertIn("/plan", command_context("bu proje için harita çıkar /plan"))
         self.assertNotIn("/temizle", command_context("/komut git"))
         self.assertIn("insan", command_context("/humanize Şu metni düzelt").lower())
         self.assertIn("/humanize", command_context("/kisa 3 /humanize Rapor yaz"))

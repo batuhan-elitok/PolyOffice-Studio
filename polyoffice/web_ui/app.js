@@ -3745,6 +3745,9 @@
     if (window.POAskCard) {
       window.POAskCard.wireCards(list, { api, state, toast, loadChat: selectChat, curLang });
     }
+    if (window.POPromptCanvas) {
+      window.POPromptCanvas.wire(list, { toast, goalInput: $('goalInput'), autoSizeGoalInput, curLang });
+    }
     list.querySelectorAll('[data-close-agent]').forEach((btn) => {
       btn.onclick = () => closePausedAgent(btn.dataset.closeAgent);
     });
@@ -5610,6 +5613,7 @@
       { cmd: '/fikir', icon: '◈', desc_tr: 'Özgün fikirler üret ve ilk deneyi seç', desc_en: 'Generate ideas and select a first experiment' },
       { cmd: '/juri', icon: '◈', desc_tr: 'Projeyi jüri gibi puanla ve eksikleri sırala', desc_en: 'Score a project against a rubric' },
       { cmd: '/prompt', icon: '◈', desc_tr: 'İsteği kopyalanabilir bir prompta dönüştür', desc_en: 'Draft a ready-to-use prompt' },
+      { cmd: '/plan', icon: '🗺', desc_tr: 'Etkileşimli sorularla aşamalı, esnek proje yol haritası oluştur', desc_en: 'Build a phased, flexible roadmap with interactive questions' },
       { cmd: '/tara', icon: '◈', desc_tr: 'Proje yapısını salt okunur incele', desc_en: 'Map the project without editing it' },
       { cmd: '/bug', icon: '◈', desc_tr: 'Hatanın nedenini bul, düzelt ve doğrula', desc_en: 'Diagnose, fix and verify a bug' },
       { cmd: '/temizle', icon: '◈', desc_tr: 'Gereksiz kod ve bağımlılıkları raporla', desc_en: 'Audit unused code and dependencies' },
@@ -5737,7 +5741,7 @@
       const dynSharedSet = new Set(dynShared.map((c) => foldTrCmd(c.cmd)));
       const dynAll = getMergedSlashCommands();
 
-      // 1) Slash command palette when prompt starts with `/` (Turkish-diacritic & case tolerant: /Kisa, /kısa, /jüri)
+      // 1) Slash command palette at start OR anywhere mid-sentence after whitespace (e.g. "bunu açıkla /kısa")
       const chain = before.match(/^(.*\s)(\/[a-zçğıöşü0-9_-]*)$/is);
       const prefix = chain?.[1] || '';
       const tokens = prefix.trim() ? prefix.trim().split(/\s+/).map((tok) => foldTrCmd(tok)) : [];
@@ -5747,16 +5751,21 @@
           dynSharedSet.has(tokens[0]) &&
           tokens.every((tok) => dynSharedSet.has(tok) || /^[0-9–—-]+$/.test(tok))
       );
-      const slashMatch = inChain ? [before, chain[2]] : before.match(/^(\/(?:mode [a-zçğıöşü]*|[a-zçğıöşü0-9_-]*))$/i);
+      const midSentenceSlash = Boolean(chain && !inChain && !/[:."'\/\\]$/.test(prefix.trimEnd()));
+      const slashMatch = (inChain || midSentenceSlash)
+        ? [before, chain[2]]
+        : before.match(/^(\/(?:mode [a-zçğıöşü]*|[a-zçğıöşü0-9_-]*))$/i);
       if (slashMatch) {
         const q = foldTrCmd(slashMatch[1]).trim();
-        const choices = inChain ? dynShared.filter((c) => !tokens.includes(foldTrCmd(c.cmd))) : dynAll;
+        const choices = (inChain || midSentenceSlash)
+          ? dynShared.filter((c) => !tokens.includes(foldTrCmd(c.cmd)))
+          : dynAll;
         suggestItems = choices
           .filter((c) => foldTrCmd(c.cmd).includes(q) || foldTrCmd(isEn ? c.desc_en : c.desc_tr).includes(q.slice(1)))
           .sort((a, b) => Number(foldTrCmd(b.cmd).startsWith(q)) - Number(foldTrCmd(a.cmd).startsWith(q)))
           .map((c) => ({ icon: c.icon, label: c.cmd, value: c.cmd, desc: isEn ? c.desc_en : c.desc_tr }));
         suggestKind = 'slash';
-        suggestStart = inChain ? prefix.length : 0;
+        suggestStart = (inChain || midSentenceSlash) ? prefix.length : 0;
         suggestIdx = 0;
         renderComposerSuggest();
         return;
@@ -5802,7 +5811,8 @@
       const val = inp.value || '';
       const pos = typeof inp.selectionStart === 'number' ? inp.selectionStart : val.length;
       if (suggestKind === 'slash') {
-        if (sharedNames.has(it.value)) {
+        const isSharedChoice = getMergedSharedCommands().some((c) => foldTrCmd(c.cmd) === foldTrCmd(it.value));
+        if (isSharedChoice || suggestStart > 0) {
           const tail = val.slice(pos).trimStart();
           const head = val.slice(0, suggestStart) + it.value + ' ';
           inp.value = head + tail;
