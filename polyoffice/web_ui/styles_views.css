@@ -1036,6 +1036,7 @@
 .msg-attachments-row {
   display: flex;
   flex-wrap: wrap;
+  align-items: flex-start;
   gap: 6px;
   margin-top: 8px;
 }

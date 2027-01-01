@@ -605,14 +605,14 @@ html, body {
   position: absolute;
   left: 0;
   right: 0;
-  bottom: calc(100% + 6px);
+  bottom: calc(100% + 8px);
   max-height: 248px;
   overflow-y: auto;
-  background: rgba(11, 16, 27, 0.98);
+  background: #0b101b;
   border: 1px solid var(--border-strong);
   border-radius: 10px;
-  box-shadow: 0 -10px 32px rgba(0, 0, 0, 0.65);
-  z-index: 60;
+  box-shadow: 0 -10px 32px rgba(0, 0, 0, 0.68);
+  z-index: 80;
   padding: 4px;
 }
 .suggest-head {
