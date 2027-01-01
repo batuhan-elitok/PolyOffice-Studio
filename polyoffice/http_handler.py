@@ -2423,36 +2423,6 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                         }
                     )
                     return
-                if path == "/api/search":
-                    q_s = (query.get("q") or [""])[0]
-                    proj_s = (query.get("project") or [""])[0]
-                    lim_s = int((query.get("limit") or ["24"])[0]) if (query.get("limit") or ["24"])[0].isdigit() else 24
-                    allowed_s = self._lan_allowed_projects()
-                    if allowed_s is not None and proj_s and proj_s not in allowed_s:
-                        self._send_error_json("Bu cihaz oturumu belirtilen projede arama yapamaz.", 403)
-                        return
-                    self._send_json(
-                        backend.unified_search(q_s, project=proj_s, allowed_projects=allowed_s, limit=lim_s)
-                    )
-                    return
-                if path.startswith("/api/chats/") and path.endswith("/export"):
-                    cid = urllib.parse.unquote(path[len("/api/chats/") : -len("/export")])
-                    proj = (query.get("project") or [None])[0]
-                    chat_chk = backend.memory.get_chat(cid, project=proj, limit=1)
-                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(chat_chk.get("project")):
-                        self._send_error_json("Bu cihaz oturumu bu sohbeti dışa aktaramaz.", 403)
-                        return
-                    md_text, fname = backend.export_chat_md(cid, project=chat_chk.get("project"))
-                    if (query.get("json") or ["0"])[0] in ("1", "true"):
-                        self._send_json({"filename": fname, "markdown": md_text})
-                        return
-                    raw_md = md_text.encode("utf-8")
-                    self.send_response(200)
-                    self._send_common_headers("text/markdown; charset=utf-8", len(raw_md))
-                    self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
-                    self.end_headers()
-                    self.wfile.write(raw_md)
-                    return
                 if path.startswith("/api/chats/"):
                     cid = urllib.parse.unquote(path[len("/api/chats/"):])
                     proj = (query.get("project") or [None])[0]

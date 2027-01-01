@@ -23,7 +23,7 @@
         drafts = res.drafts || [];
       } catch (err) {
         if (window.poDiag) window.poDiag('connectors_view', err);
-        toast(err.message || 'Bağlayıcılar okunamadı.', 'err');
+        toast(err.message || (isEn ? 'Could not load connectors.' : 'Bağlayıcılar okunamadı.'), 'err');
         return;
       }
 
@@ -39,7 +39,7 @@
               <div class="po-auto-row" data-cid="${escHtml(c.id)}">
                 <div class="po-auto-info">
                   <div class="po-auto-title"><strong>${escHtml(c.name)}</strong> ${st}</div>
-                  <div class="po-auto-meta">${escHtml(c.kind)} · ${escHtml(modeLbl)} · <code>${escHtml(c.webhook_path)}</code> · ${Number(c.events_received || 0)} olay</div>
+                  <div class="po-auto-meta">${escHtml(c.kind)} · ${escHtml(modeLbl)} · <code>${escHtml(c.webhook_path)}</code> · ${Number(c.events_received || 0)} ${isEn ? 'events' : 'olay'}</div>
                 </div>
                 <div class="po-auto-btns">
                   <button type="button" class="btn btn-ghost po-conn-toggle" data-cid="${escHtml(c.id)}">${c.enabled ? (isEn ? 'Disable' : 'Kapat') : (isEn ? 'Enable' : 'Aç')}</button>
@@ -85,7 +85,7 @@
             <div class="po-auto-grid">
               <input id="_connName" class="input" placeholder="${isEn ? 'Connector name' : 'Bağlayıcı adı'}" />
               <select id="_connKind" class="input">
-                <option value="telegram_bot">Telegram Bot API (Resmi)</option>
+                <option value="telegram_bot">${isEn ? 'Telegram Bot API (Official)' : 'Telegram Bot API (Resmi)'}</option>
                 <option value="whatsapp_cloud">WhatsApp Business Cloud API (Meta)</option>
                 <option value="instagram_graph">Instagram Graph API (Meta)</option>
                 <option value="github_webhook">GitHub Webhook (HMAC-SHA256)</option>
@@ -117,25 +117,25 @@
             const e = document.getElementById('_connEnv');
             const pr = document.getElementById('_connPrompt');
             if (p === 'telegram') {
-              if (n) n.value = 'Telegram Asistan Bot';
+              if (n) n.value = isEn ? 'Telegram Assistant Bot' : 'Telegram Asistan Bot';
               if (k) k.value = 'telegram_bot';
               if (e) e.value = 'TELEGRAM_BOT_TOKEN';
-              if (pr) pr.value = 'Gelen Telegram mesajına kısa, doğal Türkçe cevap taslağı hazırla.';
+              if (pr) pr.value = isEn ? 'Draft a concise, natural reply to incoming Telegram messages.' : 'Gelen Telegram mesajına kısa, doğal Türkçe cevap taslağı hazırla.';
             } else if (p === 'whatsapp') {
-              if (n) n.value = 'WhatsApp Business Destek';
+              if (n) n.value = isEn ? 'WhatsApp Business Support' : 'WhatsApp Business Destek';
               if (k) k.value = 'whatsapp_cloud';
               if (e) e.value = 'WHATSAPP_CLOUD_TOKEN';
-              if (pr) pr.value = 'Resmi WhatsApp Business müşterisine nazik ve net Türkçe yanıt taslağı hazırla.';
+              if (pr) pr.value = isEn ? 'Draft a polite and clear reply for WhatsApp Business customers.' : 'Resmi WhatsApp Business müşterisine nazik ve net Türkçe yanıt taslağı hazırla.';
             } else if (p === 'instagram') {
-              if (n) n.value = 'Instagram DM Yanıtlayıcı';
+              if (n) n.value = isEn ? 'Instagram DM Responder' : 'Instagram DM Yanıtlayıcı';
               if (k) k.value = 'instagram_graph';
               if (e) e.value = 'INSTAGRAM_GRAPH_TOKEN';
-              if (pr) pr.value = 'Instagram DM/yorum sorusuna samimi ve kısa bir yanıt taslağı hazırla.';
+              if (pr) pr.value = isEn ? 'Draft a friendly and brief reply to Instagram DMs or comments.' : 'Instagram DM/yorum sorusuna samimi ve kısa bir yanıt taslağı hazırla.';
             } else if (p === 'github') {
-              if (n) n.value = 'GitHub Issue & PR Takip';
+              if (n) n.value = isEn ? 'GitHub Issue & PR Tracker' : 'GitHub Issue & PR Takip';
               if (k) k.value = 'github_webhook';
               if (e) e.value = '';
-              if (pr) pr.value = 'Gelen GitHub PR/Issue yorumunu özetle ve önerilen aksiyonu yaz.';
+              if (pr) pr.value = isEn ? 'Summarize incoming GitHub PR/Issue comments and suggest the next action.' : 'Gelen GitHub PR/Issue yorumunu özetle ve önerilen aksiyonu yaz.';
             }
           };
         });
@@ -156,9 +156,14 @@
             try {
               const r = await api(`/api/connectors/${encodeURIComponent(b.dataset.cid)}/test`, {
                 method: 'POST',
-                body: { sender: 'test_kullanici', text: 'Merhaba, son durum nedir?' },
+                body: { sender: isEn ? 'test_user' : 'test_kullanici', text: isEn ? 'Hello, what is the latest status?' : 'Merhaba, son durum nedir?' },
               });
-              toast(r?.draft ? 'Test mesajı işlendi ve taslak oluşturuldu.' : 'Test tamamlandı.', 'ok');
+              toast(
+                r?.draft
+                  ? (isEn ? 'Test message processed and draft created.' : 'Test mesajı işlendi ve taslak oluşturuldu.')
+                  : (isEn ? 'Test completed.' : 'Test tamamlandı.'),
+                'ok'
+              );
               openConnectorsModal();
             } catch (err) {
               if (window.poDiag) window.poDiag('connectors_view', err);
@@ -182,7 +187,7 @@
           b.onclick = async () => {
             try {
               const r = await api(`/api/connectors/drafts/${encodeURIComponent(b.dataset.did)}/decide`, { method: 'POST', body: { approve: true } });
-              toast(r?.draft?.delivery_note || 'Taslak onaylandı.', 'ok');
+              toast(r?.draft?.delivery_note || (isEn ? 'Draft approved.' : 'Taslak onaylandı.'), 'ok');
               openConnectorsModal();
             } catch (err) {
               if (window.poDiag) window.poDiag('connectors_view', err);
@@ -204,16 +209,21 @@
         const createBtn = document.getElementById('_connCreateBtn');
         if (createBtn) {
           createBtn.onclick = async () => {
+            const cname = (document.getElementById('_connName')?.value || '').trim();
+            if (!cname) {
+              toast(isEn ? 'Enter a connector name.' : 'Bağlayıcı adı girin.', 'err');
+              return;
+            }
             try {
               const r = await api('/api/connectors', {
                 method: 'POST',
                 body: {
-                  name: (document.getElementById('_connName')?.value || '').trim(),
+                  name: cname,
                   kind: document.getElementById('_connKind')?.value || 'generic_webhook',
                   approval_mode: document.getElementById('_connMode')?.value || 'draft_first',
                   outbound_token_env: (document.getElementById('_connEnv')?.value || '').trim(),
                   system_prompt: (document.getElementById('_connPrompt')?.value || '').trim(),
-                  project: state.project || 'Workspace',
+                  project: state.project || state.currentProject || 'Workspace',
                 },
               });
               toast(isEn ? `Connector created (${r?.connector?.webhook_path || ''}).` : `Bağlayıcı eklendi (${r?.connector?.webhook_path || ''}).`, 'ok');

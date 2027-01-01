@@ -8,11 +8,9 @@
     let mediaRec = null;
     let mediaChunks = [];
     let mediaStream = null;
+    let startingOffline = false;
 
-    const stopOffline = () => {
-      if (mediaRec && mediaRec.state !== 'inactive') {
-        try { mediaRec.stop(); } catch (err) { if (window.poDiag) window.poDiag('voice_recorder', err); }
-      }
+    const cleanupStream = () => {
       if (mediaStream) {
         try { mediaStream.getTracks().forEach((t) => t.stop()); } catch (err) { if (window.poDiag) window.poDiag('voice_recorder', err); }
       }
@@ -21,21 +19,42 @@
       btn.classList.remove('is-recording');
     };
 
+    const stopOffline = () => {
+      if (mediaRec && mediaRec.state !== 'inactive') {
+        try {
+          mediaRec.stop();
+          return;
+        } catch (err) {
+          if (window.poDiag) window.poDiag('voice_recorder', err);
+        }
+      }
+      cleanupStream();
+    };
+
     const startOfflineFallback = async (isEn) => {
+      if (startingOffline || mediaRec) return;
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === 'undefined') {
         toast(isEn ? 'Microphone recording is unavailable in this browser.' : 'Bu tarayıcıda mikrofon kaydı kullanılamıyor.', 'warn');
         return;
       }
+      startingOffline = true;
       try {
         mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
         mediaChunks = [];
-        mediaRec = new MediaRecorder(mediaStream);
-        mediaRec.ondataavailable = (ev) => {
+        const recInst = new MediaRecorder(mediaStream);
+        mediaRec = recInst;
+        recInst.ondataavailable = (ev) => {
           if (ev.data && ev.data.size > 0) mediaChunks.push(ev.data);
         };
-        mediaRec.onstop = async () => {
-          const blob = new Blob(mediaChunks, { type: mediaRec?.mimeType || 'audio/webm' });
-          stopOffline();
+        recInst.onerror = (ev) => {
+          if (window.poDiag) window.poDiag('voice_recorder', ev?.error || ev);
+          cleanupStream();
+          toast(isEn ? 'Audio recording error occurred.' : 'Ses kaydı sırasında hata oluştu.', 'err');
+        };
+        recInst.onstop = async () => {
+          const mime = recInst.mimeType || 'audio/webm';
+          const blob = new Blob(mediaChunks, { type: mime });
+          cleanupStream();
           if (!blob.size) return;
           toast(isEn ? 'Transcribing locally…' : 'Yerel ses çözümleniyor…', 'info', 2200);
           try {
@@ -45,9 +64,10 @@
               r.onerror = () => reject(new Error('FileReader error'));
               r.readAsDataURL(blob);
             });
+            const ext = mime.includes('ogg') ? 'ogg' : mime.includes('mp4') ? 'm4a' : 'webm';
             const res = await api('/api/voice/transcribe', {
               method: 'POST',
-              body: { audio_base64: b64, filename: 'voice.webm', lang: isEn ? 'en' : 'tr' },
+              body: { audio_base64: b64, filename: `voice.${ext}`, lang: isEn ? 'en' : 'tr' },
             });
             if (res && res.ok && res.text && input) {
               const prev = input.value.trim();
@@ -64,12 +84,14 @@
           }
         };
         btn.classList.add('is-recording');
-        mediaRec.start();
+        recInst.start();
         toast(isEn ? '🎙 Offline recording… click mic again to stop' : '🎙 Çevrimdışı kayıt… bitirmek için mikrofona tekrar tıkla', 'info', 3000);
       } catch (err) {
         if (window.poDiag) window.poDiag('voice_recorder', err);
-        stopOffline();
+        cleanupStream();
         toast(isEn ? 'Microphone permission denied.' : 'Mikrofon izni alınamadı.', 'warn');
+      } finally {
+        startingOffline = false;
       }
     };
 

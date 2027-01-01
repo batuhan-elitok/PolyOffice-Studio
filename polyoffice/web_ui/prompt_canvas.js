@@ -20,18 +20,34 @@
       return `\u0000HL${idx}\u0000`;
     };
     let s = src;
-    // Comments & strings first so keywords inside them are untouched
+    // Comments & strings tokenized in a single left-to-right pass so URLs (//), hex (#), decrements (--),
+    // and HTML comments inside attribute quotes are never corrupted or leaked as placeholders.
     if (lang === 'html' || lang === 'xml' || lang === 'svg') {
-      s = s.replace(/<!--[\s\S]*?-->/g, (m) => stash('cmt', m));
-      s = s.replace(/&lt;|<\/?[a-zA-Z][a-zA-Z0-9:-]*|\s[a-zA-Z_:][-a-zA-Z0-9_:.]*(?==)|"[^"]*"|'[^']*'/g, (m) => {
-        if (m.startsWith('<')) return stash('kw', m);
-        if (m.startsWith('"') || m.startsWith("'")) return stash('str', m);
-        if (m.startsWith(' ')) return ' ' + stash('attr', m.trim());
-        return m;
-      });
+      s = s.replace(
+        /(<!--[\s\S]*?-->)|(<\/?[a-zA-Z][a-zA-Z0-9:-]*)|(\s[a-zA-Z_:][-a-zA-Z0-9_:.]*(?==))|("[^"\r\n]*"|'[^'\r\n]*')/g,
+        (m, cmtTok, tagTok, attrTok, strTok) => {
+          if (cmtTok) return stash('cmt', m);
+          if (tagTok) return stash('kw', m);
+          if (strTok) return stash('str', m);
+          if (attrTok) return ' ' + stash('attr', m.trim());
+          return m;
+        }
+      );
     } else {
-      s = s.replace(/(\/\*[\s\S]*?\*\/|\/\/[^\n]*|#[^\n]*|--[^\n]*)/g, (m) => stash('cmt', m));
-      s = s.replace(/("""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)/g, (m) => stash('str', m));
+      const hashLangs = new Set(['py', 'python', 'sh', 'bash', 'zsh', 'shell', 'yaml', 'yml', 'toml', 'rb', 'ruby', 'perl', 'r', 'dockerfile', 'makefile', 'ini', 'conf', 'ps1', 'powershell']);
+      const dashLangs = new Set(['sql', 'lua', 'haskell', 'hs', 'vhdl']);
+      const cssLangs = new Set(['css', 'scss', 'less']);
+      const cStyleLangs = new Set(['js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'json', 'jsonc', 'c', 'cc', 'cpp', 'cxx', 'h', 'hpp', 'java', 'cs', 'go', 'rs', 'rust', 'swift', 'kt', 'kotlin', 'php', 'verilog', 'sv', 'systemverilog', 'v', 'dart']);
+      let cmtPat = '\\/\\*[\\s\\S]*?\\*\\/|\\/\\/[^\\n]*|^[ \\t]*#[^\\n]*';
+      if (hashLangs.has(lang)) cmtPat = '#[^\\n]*';
+      else if (dashLangs.has(lang)) cmtPat = '\\/\\*[\\s\\S]*?\\*\\/|--[^\\n]*';
+      else if (cssLangs.has(lang)) cmtPat = lang === 'css' ? '\\/\\*[\\s\\S]*?\\*\\/' : '\\/\\*[\\s\\S]*?\\*\\/|\\/\\/[^\\n]*';
+      else if (cStyleLangs.has(lang)) cmtPat = '\\/\\*[\\s\\S]*?\\*\\/|\\/\\/[^\\n]*';
+      const strOrCmtRe = new RegExp(
+        '("""[\\s\\S]*?"""|\'\'\'[\\s\\S]*?\'\'\'|"(?:\\\\.|[^"\\\\\\r\\n])*"|\'(?:\\\\.|[^\'\\\\\\r\\n])*\'|`(?:\\\\.|[^`\\\\])*`)|(' + cmtPat + ')',
+        'gm'
+      );
+      s = s.replace(strOrCmtRe, (m, strTok) => stash(strTok !== undefined ? 'str' : 'cmt', m));
       s = escHtml(s);
       s = s.replace(/\b(def|class|return|import|from|as|if|elif|else|for|while|try|except|finally|with|async|await|yield|pass|break|continue|raise|lambda|in|is|not|and|or|None|True|False|function|const|let|var|export|default|new|switch|case|throw|catch|typeof|null|undefined|true|false|module|endmodule|wire|reg|logic|input|output|always|posedge|negedge|begin|end|assign|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|CREATE|TABLE|JOIN|ORDER|BY|GROUP|LIMIT)\b/g, '<span class="po-hl-kw">$1</span>');
       s = s.replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="po-hl-num">$1</span>');
@@ -61,25 +77,33 @@
   function autoResize(ta) {
     if (!ta) return;
     ta.style.height = 'auto';
-    const next = Math.min(520, Math.max(88, ta.scrollHeight + 4));
+    const lineCount = String(ta.value || '').split(/\r?\n/).length;
+    const isCodeTa = ta.classList.contains('is-code');
+    const lineFloor = Math.min(520, lineCount * (isCodeTa ? 20 : 22) + (isCodeTa ? 34 : 28));
+    const extra = isCodeTa || ta.scrollWidth > ta.clientWidth ? 18 : 6;
+    const measured = ta.scrollHeight > 0 ? ta.scrollHeight + extra : 0;
+    const next = Math.min(520, Math.max(96, lineFloor, measured));
     ta.style.height = `${next}px`;
   }
 
-  function buildCanvasHtml(rawText, { isEn = false, title = '' } = {}) {
+  function buildCanvasHtml(rawText, { isEn = false, title = '', isCode = false } = {}) {
     const clean = String(rawText || '').replace(/^\n+|\n+$/g, '');
     const badge = title || (isEn ? 'Prompt Canvas' : 'Prompt Canvas');
+    const cardCls = isCode ? 'po-canvas-card is-code-canvas' : 'po-canvas-card';
+    const kindAttr = isCode ? ' data-canvas-kind="code"' : '';
+    const taCls = isCode ? 'po-canvas-textarea is-code' : 'po-canvas-textarea';
     return `
-      <div class="po-canvas-card" data-po-canvas="1">
+      <div class="${cardCls}" data-po-canvas="1"${kindAttr}>
         <div class="po-canvas-head">
           <span class="po-canvas-badge">✦ ${escHtml(badge)}</span>
-          <span class="po-canvas-stats mono">${escHtml(statsText(clean, isEn))}</span>
+          <span class="po-canvas-stats mono">${escHtml(statsText(clean, isEn, isCode))}</span>
           <div class="po-canvas-btns">
             <button type="button" class="po-canvas-btn" data-canvas-reset="1" title="${isEn ? 'Restore original' : 'İlk taslağa dön'}">↺ ${isEn ? 'Reset' : 'Sıfırla'}</button>
             <button type="button" class="po-canvas-btn" data-canvas-send="1" title="${isEn ? 'Insert into composer' : 'Mesaj kutusuna aktar'}">▶ ${isEn ? 'Use' : 'Gönder'}</button>
             <button type="button" class="po-canvas-btn is-primary" data-canvas-copy="1">📋 ${isEn ? 'Copy' : 'Kopyala'}</button>
           </div>
         </div>
-        <textarea class="po-canvas-textarea" spellcheck="false" data-canvas-orig="${escHtml(clean)}">${escHtml(clean)}</textarea>
+        <textarea class="${taCls}" spellcheck="false" data-canvas-orig="${escHtml(clean)}">${escHtml(clean)}</textarea>
       </div>`;
   }
 
@@ -117,6 +141,9 @@
     };
     ta.addEventListener('input', sync);
     autoResize(ta);
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => autoResize(ta));
+    }
     if (statsEl) statsEl.textContent = statsText(ta.value, isEn, isCode);
 
     // For code cards: add Syntax Highlight view toggle + sandboxed HTML/SVG Live Preview
@@ -193,6 +220,7 @@
     }
 
     if (resetBtn) {
+      resetBtn.textContent = `↺ ${isEn ? 'Reset' : 'Sıfırla'}`;
       resetBtn.onclick = () => {
         ta.value = orig;
         sync();
@@ -200,6 +228,7 @@
       };
     }
     if (sendBtn) {
+      sendBtn.textContent = `▶ ${isEn ? 'Use' : 'Gönder'}`;
       sendBtn.onclick = () => {
         if (!goalInput) return;
         goalInput.value = ta.value;
@@ -209,6 +238,7 @@
       };
     }
     if (copyBtn) {
+      copyBtn.textContent = `📋 ${isEn ? 'Copy' : 'Kopyala'}`;
       copyBtn.onclick = async () => {
         try {
           if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -296,7 +326,8 @@
         const lang = (wrap.querySelector('.code-lang-tag')?.textContent || '').trim();
         const raw = codeEl.textContent || '';
         const holder = document.createElement('div');
-        holder.innerHTML = buildCanvasHtml(raw, { isEn, title: lang && lang !== 'kod' ? `Canvas · ${lang}` : 'Prompt Canvas' });
+        const hasLang = Boolean(lang && lang !== 'kod');
+        holder.innerHTML = buildCanvasHtml(raw, { isEn, title: hasLang ? `Kod · ${lang}` : 'Prompt Canvas', isCode: hasLang });
         const card = holder.firstElementChild;
         wrap.replaceWith(card);
         wireOneCard(card, '', opts);

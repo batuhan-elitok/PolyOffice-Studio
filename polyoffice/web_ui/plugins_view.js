@@ -102,13 +102,39 @@
           }
         };
       });
+      const runnerSel = document.getElementById('_plugRunner');
+      const targetEl = document.getElementById('_plugTarget');
+      const syncPlugTarget = () => {
+        if (!runnerSel || !targetEl) return;
+        targetEl.placeholder = runnerSel.value === 'command_template'
+          ? (isEn ? 'Comma-separated argv (e.g. python,-c,print(1))' : 'Virgülle ayrılmış argv (ör. python,-c,print(1))')
+          : (isEn ? 'Endpoint URL (e.g. https://api.example.com/tool)' : 'Uç nokta URL (ör. https://api.ornek.com/arac)');
+      };
+      if (runnerSel) {
+        runnerSel.onchange = syncPlugTarget;
+        syncPlugTarget();
+      }
       const crBtn = document.getElementById('_plugCreateBtn');
       if (crBtn) {
         crBtn.onclick = async () => {
-          const runner = document.getElementById('_plugRunner')?.value || 'http_json';
-          const rawTarget = (document.getElementById('_plugTarget')?.value || '').trim();
+          const runner = runnerSel?.value || 'http_json';
+          const pid = (document.getElementById('_plugId')?.value || '').trim();
+          const rawTarget = (targetEl?.value || '').trim();
+          if (!pid) {
+            toast(isEn ? 'Enter a plugin ID (e.g. weather_api).' : 'Eklenti kimliği girin (ör. hava_durumu).', 'err');
+            return;
+          }
+          if (!rawTarget) {
+            toast(
+              runner === 'http_json'
+                ? (isEn ? 'Enter an HTTPS endpoint URL.' : 'Geçerli bir HTTPS uç nokta URL\'si girin.')
+                : (isEn ? 'Enter comma-separated command arguments.' : 'Virgülle ayrılmış komut argümanları girin.'),
+              'err'
+            );
+            return;
+          }
           const payload = {
-            id: (document.getElementById('_plugId')?.value || '').trim(),
+            id: pid,
             name: (document.getElementById('_plugName')?.value || '').trim(),
             description: (document.getElementById('_plugDesc')?.value || '').trim(),
             runner,

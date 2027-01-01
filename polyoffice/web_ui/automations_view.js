@@ -113,7 +113,7 @@
             b.disabled = true;
             try {
               const r = await api(`/api/automations/${encodeURIComponent(b.dataset.aid)}/run`, { method: 'POST', body: { async: false } });
-              toast(r?.result?.summary || 'Otomasyon çalıştırıldı.', r?.result?.ok ? 'ok' : 'err');
+              toast(r?.result?.summary || (isEn ? 'Automation executed.' : 'Otomasyon çalıştırıldı.'), r?.result?.ok ? 'ok' : 'err');
               openAutomationsModal();
             } catch (err) {
               if (window.poDiag) window.poDiag('automations_view', err);
@@ -133,6 +133,29 @@
             }
           };
         });
+        const schedEl = document.getElementById('_autoSched');
+        const timeEl = document.getElementById('_autoTime');
+        const syncSchedField = () => {
+          if (!schedEl || !timeEl) return;
+          const st = schedEl.value || 'daily_hhmm';
+          if (st === 'interval_min') {
+            timeEl.placeholder = isEn ? 'Minutes (5–10080, e.g. 30)' : 'Dakika (5–10080, ör. 30)';
+            if (!/^\d+$/.test(timeEl.value.trim())) timeEl.value = '60';
+          } else if (st === 'on_webhook') {
+            timeEl.placeholder = isEn ? 'Event filter (e.g. pull_request or empty)' : 'Olay filtresi (ör. pull_request veya boş)';
+            if (timeEl.value === '09:00' || /^\d+$/.test(timeEl.value.trim())) timeEl.value = '';
+          } else if (st === 'on_file_change') {
+            timeEl.placeholder = isEn ? 'Workspace path (e.g. src/app.py)' : 'Proje içi dosya/klasör (ör. src/app.py)';
+            if (timeEl.value === '09:00' || /^\d+$/.test(timeEl.value.trim())) timeEl.value = '';
+          } else {
+            timeEl.placeholder = isEn ? 'HH:MM (e.g. 09:00)' : 'SS:DD (ör. 09:00)';
+            if (!/^\d{2}:\d{2}$/.test(timeEl.value.trim())) timeEl.value = '09:00';
+          }
+        };
+        if (schedEl) {
+          schedEl.onchange = syncSchedField;
+          syncSchedField();
+        }
         const createBtn = document.getElementById('_autoCreateBtn');
         root.querySelectorAll('.po-auto-preset').forEach((pb) => {
           pb.onclick = () => {
@@ -165,6 +188,7 @@
                 ? 'Check git status and run targeted unit tests; report only failures concisely.'
                 : 'Git durumunu kontrol edip hedefli birim testlerini çalıştır; yalnız hata varsa kısa raporla.';
             }
+            syncSchedField();
           };
         });
         if (createBtn) {
@@ -174,20 +198,42 @@
             const timeVal = (document.getElementById('_autoTime')?.value || '').trim();
             const mode = document.getElementById('_autoMode')?.value || 'chat';
             const prompt = (document.getElementById('_autoPrompt')?.value || '').trim();
+            if (!name) {
+              toast(isEn ? 'Enter an automation name.' : 'Otomasyon adı girin.', 'err');
+              return;
+            }
+            if (mode !== 'brain_sync' && !prompt) {
+              toast(isEn ? 'Enter a prompt for this automation.' : 'Otomasyon için çalıştırılacak talimatı girin.', 'err');
+              return;
+            }
             const payload = {
               name,
               schedule_type,
               mode,
               prompt,
-              project: state.project || 'Workspace',
+              project: state.project || state.currentProject || 'Workspace',
               enabled: false,
             };
             if (schedule_type === 'interval_min') {
-              payload.interval_min = parseInt(timeVal, 10) || 60;
+              if (!/^\d+$/.test(timeVal)) {
+                toast(isEn ? 'Interval must be an integer between 5 and 10080 minutes.' : 'Aralık 5 ile 10080 dakika arasında tamsayı olmalıdır.', 'err');
+                return;
+              }
+              const mins = Number(timeVal);
+              if (mins < 5 || mins > 10080) {
+                toast(isEn ? 'Interval must be between 5 and 10080 minutes (7 days).' : 'Aralık 5 ile 10080 dakika (7 gün) arasında olmalıdır.', 'err');
+                return;
+              }
+              payload.interval_min = mins;
             } else if (schedule_type === 'on_webhook' || schedule_type === 'on_file_change') {
               payload.event_filter = timeVal;
             } else {
-              payload.hhmm = timeVal || '09:00';
+              const hhmm = timeVal || '09:00';
+              if (!/^([01]\d|2[0-3]):([0-5]\d)$/.test(hhmm)) {
+                toast(isEn ? 'Time must be in HH:MM format (e.g. 09:00).' : 'Saat biçimi SS:DD olmalıdır (ör. 09:00).', 'err');
+                return;
+              }
+              payload.hhmm = hhmm;
             }
             try {
               await api('/api/automations', { method: 'POST', body: payload });

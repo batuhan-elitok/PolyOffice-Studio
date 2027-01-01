@@ -311,3 +311,152 @@ class TestV2480FullRoadmapUpgrades(unittest.TestCase):
         html = (REPO_ROOT / "polyoffice" / "web_ui" / "index.html").read_text(encoding="utf-8")
         for asset in ("plugins_view.js", "git_panel_view.js", "media_studio_view.js", "voice_recorder.js"):
             self.assertIn(asset, html)
+
+    def test_06_verify_regressions_unicode_git_staged_diff_and_highlighter(self) -> None:
+        from polyoffice.studio_git_ops import get_git_diff, get_git_status, run_git_action
+
+        # 1. Unborn HEAD unstage + Turkish Unicode filename without octal escaping + staged diff accuracy
+        with tempfile.TemporaryDirectory(prefix="po_v248_trgit_") as td:
+            ws = pathlib.Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=str(ws), check=True)
+            subprocess.run(["git", "config", "user.email", "test@polyoffice.local"], cwd=str(ws), check=True)
+            subprocess.run(["git", "config", "user.name", "PolyOffice Test"], cwd=str(ws), check=True)
+
+            tr_name = "türkçe_not_şığüöç.txt"
+            (ws / tr_name).write_text("merhaba dünya\n", encoding="utf-8")
+            st_pre = get_git_status(ws)
+            self.assertIn(tr_name, [f["path"] for f in st_pre["files"]])
+
+            # Stage and unstage on unborn HEAD (0 commits) must succeed cleanly
+            run_git_action(ws, {"action": "stage", "path": tr_name})
+            run_git_action(ws, {"action": "unstage", "path": tr_name})
+
+            # Initial commit, then modify + stage tracked file and verify diff shows real -/+ hunk (not /dev/null)
+            (ws / "cfg.py").write_text("VER = '1.0'\n", encoding="utf-8")
+            subprocess.run(["git", "add", "cfg.py"], cwd=str(ws), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(ws), check=True)
+
+            (ws / "cfg.py").write_text("VER = '2.48.0'\n", encoding="utf-8")
+            run_git_action(ws, {"action": "stage", "path": "cfg.py"})
+            d_staged = get_git_diff(ws, "cfg.py", staged=False)
+            self.assertTrue(d_staged["ok"])
+            self.assertTrue(d_staged["staged"])
+            self.assertIn("-VER = '1.0'", d_staged["diff"])
+            self.assertIn("+VER = '2.48.0'", d_staged["diff"])
+            self.assertNotIn("--- /dev/null", d_staged["diff"])
+
+            # Worktree creation keeps .polyoffice_worktrees excluded in .git/info/exclude
+            run_git_action(ws, {"action": "worktree_create", "branch": "feat/wt-clean"})
+            excl = (ws / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+            self.assertIn(".polyoffice_worktrees/", excl)
+            run_git_action(ws, {"action": "worktree_remove", "name": "feat-wt-clean"})
+
+        # 2. Verify DELETE /api/search is not exposed (was dead duplicate in do_DELETE)
+        with tempfile.TemporaryDirectory(prefix="po_v248_del_") as td:
+            server = StudioServer(pathlib.Path(td), port=0, enabled=False)
+            server.start(background_discovery=False)
+            try:
+                hdrs = {"X-PolyOffice-Token": server.backend.token, "Origin": server.base_url}
+                st_del, _ = _req(f"{server.base_url}/api/search?q=test", method="DELETE", headers=hdrs)
+                self.assertEqual(st_del, 404)
+            finally:
+                server.stop()
+
+        # 3. Verify prompt_canvas.js syntax highlighter never corrupts URLs (//) or hex (#) inside strings
+        import shutil
+        if shutil.which("node"):
+            js_path = (REPO_ROOT / "polyoffice" / "web_ui" / "prompt_canvas.js").as_posix()
+            script = (
+                "const fs=require('fs');"
+                f"const src=fs.readFileSync({json.dumps(js_path)},'utf8');"
+                "const m=src.match(/function escHtml[\\s\\S]*?function detectCodeLang/);"
+                "if(!m) process.exit(2);"
+                "eval(m[0].replace(/function detectCodeLang$/,''));"
+                "const out=highlightCodeHtml('URL = \"https://api.example.com/v1//check\"\\nHEX = \"#ff00aa\"\\n# real comment','python');"
+                "if(out.includes('HL1')||out.includes('po-hl-cmt\">//')||out.includes('po-hl-cmt\">#ff00aa')){"
+                "  console.error('CORRUPTED:', out); process.exit(1);"
+                "}"
+                "if(!out.includes('po-hl-str')||!out.includes('po-hl-cmt\"># real comment')){"
+                "  console.error('MISSING:', out); process.exit(1);"
+                "}"
+            )
+            r = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 0, r.stderr or r.stdout)
+
+    def test_07_verify_r2_hardening_binary_git_media_ssrf_and_lang_highlight(self) -> None:
+        import shutil
+        from polyoffice.media_tool import find_media_binaries, run_media_action
+        from polyoffice.plugin_loader import DropInPluginRegistry, _PluginSSRFRedirectHandler
+        from polyoffice.studio_git_ops import get_git_diff, get_git_status
+
+        # 1. Unborn HEAD branch name resolved + untracked binary file diff does not dump raw NUL/mojibake
+        with tempfile.TemporaryDirectory(prefix="po_v248_r2git_") as td:
+            ws = pathlib.Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=str(ws), check=True)
+            st0 = get_git_status(ws)
+            self.assertTrue(bool(st0["branch"]))
+
+            (ws / "preview.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe\xfd" * 8)
+            d_bin = get_git_diff(ws, "preview.png")
+            self.assertTrue(d_bin["ok"])
+            self.assertNotIn("\x00", d_bin["diff"])
+            self.assertNotIn("\ufffd", d_bin["diff"])
+            self.assertIn("binary", d_bin["diff"].lower())
+
+        # 2. Media tool: trim rejects end_sec <= start_sec, extract_frame preserves at_sec=0
+        bins = find_media_binaries()
+        if bins["ffmpeg"]:
+            with tempfile.TemporaryDirectory(prefix="po_v248_r2med_") as td:
+                ws = pathlib.Path(td)
+                r_demo = run_media_action(ws, "generate_demo_av", {"duration_sec": 2, "output": "media/d.mp4"})
+                self.assertTrue(r_demo["ok"], r_demo)
+                r_bad = run_media_action(ws, "trim", {"input": "media/d.mp4", "start_sec": 1.5, "end_sec": 0.5})
+                self.assertFalse(r_bad["ok"])
+                r_f0 = run_media_action(ws, "extract_frame", {"input": "media/d.mp4", "at_sec": 0})
+                self.assertTrue(r_f0["ok"], r_f0)
+
+        # 3. Plugin loader survives bad timeout_sec JSON + redirect handler blocks SSRF redirect
+        with tempfile.TemporaryDirectory(prefix="po_v248_r2plug_") as td:
+            reg = DropInPluginRegistry(pathlib.Path(td))
+            (pathlib.Path(td) / "plugins").mkdir(parents=True, exist_ok=True)
+            (pathlib.Path(td) / "plugins" / "bad_to.json").write_text(
+                json.dumps({"id": "bad_to", "name": "BadTO", "runner": "http_json", "url": "https://example.com/ok", "timeout_sec": "oops"}),
+                encoding="utf-8",
+            )
+            found = reg.discover()
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0]["timeout_sec"], 20)
+
+            redir = _PluginSSRFRedirectHandler(initial_url="https://example.com/hook")
+            with self.assertRaises(ValueError):
+                redir.redirect_request(None, None, 302, "Found", {}, "http://169.254.169.254/latest/meta-data/")
+            with self.assertRaises(ValueError):
+                redir.redirect_request(None, None, 302, "Found", {}, "http://127.0.0.1:8080/internal")
+            with self.assertRaises(ValueError):
+                redir.redirect_request(None, None, 302, "Found", {}, "http://10.0.0.1/admin")
+
+        # 4. Language-aware syntax highlighter handles Python //, JS --/#, CSS #hex/var(--x), HTML attr with <!-- -->
+        if shutil.which("node"):
+            js_path = (REPO_ROOT / "polyoffice" / "web_ui" / "prompt_canvas.js").as_posix()
+            script = (
+                "const fs=require('fs');"
+                f"const src=fs.readFileSync({json.dumps(js_path)},'utf8');"
+                "const m=src.match(/function escHtml[\\s\\S]*?function detectCodeLang/);"
+                "eval(m[0].replace(/function detectCodeLang$/,''));"
+                "const checks=["
+                "  ['py //', highlightCodeHtml('x = total // 2 + 1', 'python')],"
+                "  ['js --', highlightCodeHtml('for (let i = 10; i > 0; i--) { sum += i; }', 'js')],"
+                "  ['js #priv', highlightCodeHtml('class A { #secret = 1; }', 'js')],"
+                "  ['css', highlightCodeHtml('body { color: #ff00aa; background: var(--bg-main); }', 'css')],"
+                "  ['html attr', highlightCodeHtml('<div title=\"<!-- not cmt -->\">ok</div>', 'html')]"
+                "];"
+                "for(const [name, out] of checks){"
+                "  if(out.includes('po-hl-cmt') || out.includes('HL0')){"
+                "    console.error('FAIL', name, out); process.exit(1);"
+                "  }"
+                "}"
+                "if(!highlightCodeHtml('SELECT 1 -- sql cmt', 'sql').includes('po-hl-cmt')) process.exit(2);"
+                "if(!highlightCodeHtml('<!-- real --><div>ok</div>', 'html').includes('po-hl-cmt')) process.exit(3);"
+            )
+            r = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 0, r.stderr or r.stdout)
