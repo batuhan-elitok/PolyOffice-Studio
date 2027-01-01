@@ -605,15 +605,25 @@ html, body {
   position: absolute;
   left: 0;
   right: 0;
-  bottom: calc(100% + 6px);
+  bottom: calc(100% + 8px);
   max-height: 248px;
   overflow-y: auto;
-  background: rgba(11, 16, 27, 0.98);
+  background: #0b101b;
   border: 1px solid var(--border-strong);
   border-radius: 10px;
-  box-shadow: 0 -10px 32px rgba(0, 0, 0, 0.65);
-  z-index: 60;
+  box-shadow: 0 -10px 32px rgba(0, 0, 0, 0.68);
+  z-index: 80;
   padding: 4px;
+}
+html[data-theme="light"] .composer-suggest-pop {
+  background: #ffffff;
+  border-color: #cbd5e1;
+  box-shadow: 0 -8px 26px rgba(15, 23, 42, 0.14);
+}
+html[data-theme="light"] .suggest-item:hover,
+html[data-theme="light"] .suggest-item.is-active {
+  background: rgba(37, 99, 235, 0.1);
+  color: #1d4ed8;
 }
 .suggest-head {
   display: flex;

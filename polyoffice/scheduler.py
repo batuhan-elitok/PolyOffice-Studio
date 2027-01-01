@@ -59,10 +59,14 @@ def _validate_job_payload(body: dict[str, Any], *, partial: bool = False) -> dic
         out["schedule_type"] = st
 
     st_eff = out.get("schedule_type") or str(body.get("schedule_type") or "interval_min").strip().lower()
-    if not partial or "interval_min" in body or st_eff == "interval_min":
-        if st_eff == "interval_min" or "interval_min" in body:
+    has_iv = "interval_min" in body or "interval_minutes" in body
+    if not partial or has_iv or st_eff == "interval_min":
+        if st_eff == "interval_min" or has_iv:
+            raw_iv = body.get("interval_min") if "interval_min" in body else body.get("interval_minutes")
+            if raw_iv is None or raw_iv == "":
+                raw_iv = 60
             try:
-                iv = int(body.get("interval_min") or 60)
+                iv = int(raw_iv)
             except (TypeError, ValueError) as exc:
                 raise ValueError("Aralık (dakika) tamsayı olmalıdır.") from exc
             if iv < 5 or iv > 10080:

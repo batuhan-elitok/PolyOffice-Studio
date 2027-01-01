@@ -204,6 +204,17 @@ class TestV2470ParityCapabilities(unittest.TestCase):
                         urllib.request.urlopen(req, timeout=5)
                     self.assertEqual(ctx.exception.code, 400)
 
+                # 1b. Boundary: interval_min=0 must be rejected (400), while interval_minutes=5 alias works
+                req_zero = urllib.request.Request(
+                    f"{base}/api/automations",
+                    data=json.dumps({"name": "Sıfır", "schedule_type": "interval_min", "interval_min": 0, "prompt": "x"}).encode("utf-8"),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_z:
+                    urllib.request.urlopen(req_zero, timeout=5)
+                self.assertEqual(ctx_z.exception.code, 400)
+
                 # 2. Scheduler normal create (starts disabled) -> toggle -> run_now -> delete
                 req_cr = urllib.request.Request(
                     f"{base}/api/automations",
