@@ -113,7 +113,7 @@ COMMANDS = {
         'Metni insan diline çevir veya baştan doğal yaz', 0, 0, 0,
         '1. İki modda çalışır: Kullanıcı hazır bir metin/taslak verirse anlamı, sayıları, tarihleri ve olguları değiştirmeden insan elinden çıkmış doğal dile çevir; doğrudan bir istek/görev verirse (rapor, mesaj, mail, duyuru, özet) metni baştan insan elinden çıkmış doğal ritimle üret.\n'
         '2. Tüm yapay zeka kalıplarını temizle: "Sadece X değil, aynı zamanda Y" negatif paralelliği, zoraki üçlü gruplama, cümle sonu boş -erek/-arak özet kuyrukları, şişirme kelimeler (çığır açan, ezber bozan, dönüm noktası, bütünsel, sinerji / delve, tapestry, testament, pivotal, landscape), "...olarak hizmet etmektedir" yerine düz fiil, çeviri kokan kalıplar ("Günümüzün hızla değişen dünyasında", "bir sonraki seviyeye taşımak"), peş peşe -mektedir ve robotik bağlaçlar, sohbet botu giriş/kapanışı, aşırı uzun tire (—), rastgele kalın vurgu ve gereksiz emoji.\n'
-        '3. Kısa ve orta cümleleri doğal karıştır, etken ve net özne kullan, abartmak yerine somut veriyi ver. Bağlama uygun tonda yaz. Metin dönüştürmede istenmedikçe ekstra açıklama ekleme, doğrudan temiz metni ver.\n'
+        '3. Kısa ve orta cümleleri doğal karıştır, etken ve net özne kullan, abartmak yerine somut veriyi ver. Bağlama uygun tonda yaz. Gönderilecek mesaj, e-posta, duyuru veya hazır metni doğrudan düzenlenip kopyalanabilmesi için ```mesaj bloğu içinde ver; istenmedikçe ekstra açıklama ekleme.\n'
         '\n'
         'Örnek → `/humanize Ekibe yarınki toplantının 15:00\'e alındığını bildiren kısa bir mesaj yaz`'
     ),

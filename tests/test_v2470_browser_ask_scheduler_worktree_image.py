@@ -849,8 +849,8 @@ class TestV2470ParityCapabilities(unittest.TestCase):
             "const fs=require('fs'), vm=require('vm');"
             "const sandbox={window:{}, document:{}};"
             f"vm.runInNewContext(fs.readFileSync({json.dumps(str(md_js))},'utf8'), sandbox);"
-            "const html = sandbox.window.PolyOfficeMd.formatRichText('```prompt\\n<script>x</script> Merhaba prompt\\n```');"
-            "if (!html.includes('po-canvas-card') || !html.includes('po-canvas-textarea')) process.exit(2);"
+            "const html = sandbox.window.PolyOfficeMd.formatRichText('```prompt\\n<script>x</script> Merhaba prompt\\n```\\n\\n```whatsapp\\nYarın 15:00 buluşuyoruz.\\n```\\n\\n```python\\nprint(42)\\n```');"
+            "if (!html.includes('po-canvas-card') || !html.includes('WhatsApp Mesajı') || !html.includes('Kod · python') || !html.includes('code-block-wrap')) process.exit(2);"
             "if (html.includes('<script>')) process.exit(3);"
             "console.log('PROMPT_CANVAS_OK');"
         )

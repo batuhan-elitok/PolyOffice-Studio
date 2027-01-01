@@ -3318,6 +3318,8 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
             instruction = (
                 "You are PolyOffice Studio's direct AI assistant. "
                 "Reply directly, concisely, and naturally in clear English Markdown. "
+                "Whenever the user asks for a ready-to-send message (WhatsApp, email, announcement, caption), prompt, or code snippet, "
+                "wrap the copyable content inside a fenced block (```message, ```whatsapp, ```email, ```prompt, or ```<lang>) so it opens directly as an inline editable Canvas card. "
                 "Previous chat history, Second Brain notes, or shared project memory may have been produced by another AI model or account — "
                 "continue seamlessly without redundant boilerplate."
                 + ultra_add
@@ -3332,6 +3334,8 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
             instruction = (
                 "Sen PolyOffice Studio'nun doğrudan yapay zeka asistanısın. "
                 "Kullanıcıya doğrudan, net, sohbet akıcılığında ve okunaklı Markdown ile Türkçe yanıt ver. "
+                "Kullanıcı gönderilecek/kopyalanacak bir mesaj (WhatsApp, e-posta, duyuru, açıklama), prompt veya kod parçası istediğinde "
+                "hazır metni mutlaka ```mesaj / ```whatsapp / ```mail / ```prompt veya ```<dil> bloğu içine koy ki doğrudan düzenlenip kopyalanabilen Canvas balonunda açılsın. "
                 "Önceki sohbet, 2. Beyin veya ortak proje hafızası farklı bir yapay zeka modeli ya da hesabı tarafından "
                 "üretilmiş olabilir; bağlamı kesintisiz sürdür, gereksiz tekrar ve şablon şişirmesi yapma."
                 + ultra_add
