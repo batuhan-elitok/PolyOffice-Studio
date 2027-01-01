@@ -40,7 +40,7 @@ TRUST_ROOT = frozenset({
     'mock.py', 'memory_store.py', 'model_policy.py', 'multimodel_panel.py', 'orchestrator.py', 'pc_fs_tool.py', 'profile_backup.py', 'provider_adapter.py', 'ollama_protocol.py', 'migrations.py', 'maintenance_ui.py', 'provider_center.py', 'provider_panel.py', 'remote_access.py', 'safe_cmd_tool.py', 'second_brain.py', 'skill_panel.py', 'studio_realtime.py',
     'tabs.py', 'team.py', 'team_handoff.py', 'test_plan.py', 'test_execution.py', 'ui_refresh.py', 'ui_widgets.py',
     'vault_v2.py', 'web_fetch_tool.py', 'web_server.py', 'worker.py',
-    'analytics_engine.py', 'draft_codec.py', 'folder_tree.py', 'http_handler.py', 'next_prompt_predictor.py', 'shared_commands.py', 'studio_brain_ops.py', 'studio_observer_ops.py', 'windows_tray.py',
+    'analytics_engine.py', 'browser_tool.py', 'connectors.py', 'draft_codec.py', 'folder_tree.py', 'http_handler.py', 'image_gen_tool.py', 'media_tool.py', 'next_prompt_predictor.py', 'plugin_loader.py', 'scheduler.py', 'shared_commands.py', 'studio_brain_ops.py', 'studio_observer_ops.py', 'windows_tray.py',
 })
 TOP_FILES = {'AGENTS.md','README.md','POLYOFFICE_MASTER_SPEC.md','START_CODEX.md',
              'KULLANICI_TESTI.md','requirements.txt','TEST.bat','BASLAT.bat',

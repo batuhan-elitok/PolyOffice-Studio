@@ -73,6 +73,9 @@ from .budget_guard import (
 )
 from .data_guard import reject_credentials
 from .demo import DemoOffice, TITLES
+from .connectors import ConnectorManager
+from .plugin_loader import DropInPluginRegistry
+from .scheduler import AutomationScheduler
 from .desktop_launcher import (
     DesktopWindowController,
     PyWebViewWindowBridge,
@@ -358,10 +361,23 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                 effort=eff or "default",
             ),
         )
-        self.agent_tools = AgentToolRegistry(self.pc_fs, self.brain, workspace=self.workspace, mcp=self.mcp)
+        self.plugins = DropInPluginRegistry(self.base_dir)
+        self.agent_tools = AgentToolRegistry(self.pc_fs, self.brain, workspace=self.workspace, mcp=self.mcp, plugins=self.plugins)
         self.agent_runner = UniversalAgentRunner(self.registry, self.agent_tools)
         self.orchestrator = MultiAgentOrchestrator(self.base_dir / "multimodel-office.sqlite", self.registry)
         self.orchestrator.recover()
+        self.tray_notify_hook = None
+        self.scheduler = AutomationScheduler(
+            self.base_dir / "automations.json",
+            self._run_scheduled_automation,
+            on_event=self._emit_automation_event,
+        )
+        self.scheduler.start()
+        self.connectors = ConnectorManager(
+            self.base_dir / "connectors.json",
+            reply_generator=self._generate_connector_reply,
+            on_event=self._emit_automation_event,
+        )
 
         self.sse = SSEHub()
         self.approvals = ToolApprovalBroker(self.sse)
@@ -938,6 +954,8 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
     def close(self) -> None:
         self.closed = True
         self._stop_event.set()
+        if hasattr(self, "scheduler"):
+            self.scheduler.stop()
         self.approvals.close()
         with self._lock:
             for ev in (
@@ -3881,7 +3899,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                     synthesize_on_max_steps=not ag_small_talk,
                     small_talk_fast_path=ag_small_talk,
                 )
-                is_paused = res.stopped_reason == "paused"
+                is_paused = res.stopped_reason in ("paused", "awaiting_user_answer")
                 clean_ag_text, ag_learned_items = extract_brain_learn_blocks(res.text)
                 res.text = clean_ag_text
                 distilled_ag = self._apply_distilled_brain_learnings(
@@ -3929,6 +3947,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                     "allow_brain_write": allow_brain_write,
                     "allowed_root_ids": allowed_root_ids,
                     "agent_paused": is_paused,
+                    "pending_questions": list(res.pending_questions or []),
                     "next_step": res.next_step,
                     "remaining_steps": remaining_budget,
                 }
@@ -4294,7 +4313,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                         attachments=att_model_images,
                         synthesize_on_max_steps=True,
                     )
-                    is_paused = res.stopped_reason == "paused"
+                    is_paused = res.stopped_reason in ("paused", "awaiting_user_answer")
                     clean_res_text, res_learned_items = extract_brain_learn_blocks(res.text)
                     res.text = clean_res_text
                     distilled_res = self._apply_distilled_brain_learnings(
@@ -4338,6 +4357,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                         "allow_brain_write": allow_brain_write,
                         "allowed_root_ids": allowed_root_ids,
                         "agent_paused": is_paused,
+                        "pending_questions": list(res.pending_questions or []),
                         "next_step": res.next_step,
                         "remaining_steps": new_remaining,
                         "resumed_from": target_id,
@@ -4448,6 +4468,109 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
             with self._lock:
                 self._resuming_messages.discard(target_id)
             raise
+
+    def answer_agent_question(self, chat_id: str, body: dict) -> dict:
+        """Submit interactive multiple-choice answers for a paused `ask_question` Agent turn and resume it."""
+        answers = body.get("answers")
+        if not isinstance(answers, list) or not answers:
+            raise ValueError("En az bir soru yanıtı gönderilmelidir.")
+        lines = ["Kullanıcının etkileşimli seçim yanıtları:"]
+        for idx, item in enumerate(answers, 1):
+            if isinstance(item, dict):
+                q = str(item.get("question") or f"Soru {idx}").strip()[:240]
+                ans = item.get("answer")
+                if isinstance(ans, list):
+                    ans_txt = ", ".join(str(x).strip() for x in ans if str(x).strip())
+                else:
+                    ans_txt = str(ans or "").strip()
+                if ans_txt:
+                    lines.append(f"- {q}: {ans_txt[:400]}")
+            else:
+                s = str(item or "").strip()
+                if s:
+                    lines.append(f"- Soru {idx}: {s[:400]}")
+        if len(lines) <= 1:
+            raise ValueError("Geçerli bir seçenek yanıtı bulunamadı.")
+        resume_body = dict(body)
+        resume_body["follow_up"] = "\n".join(lines)
+        return self.resume_agent_message(chat_id, resume_body)
+
+    def _emit_automation_event(self, ev: str, data: dict) -> None:
+        if hasattr(self, "sse"):
+            self.sse.publish(ev, data)
+        if ev == "automation_alert" and callable(self.tray_notify_hook):
+            try:
+                self.tray_notify_hook(str(data.get("title") or "PolyOffice"), str(data.get("summary") or ""))
+            except Exception as _po_exc:
+                _po_log.debug("tray notify hook skipped: %s", _po_exc)
+
+    def _generate_connector_reply(self, connector: dict, sender: str, text: str) -> str:
+        """Generate a concise AI reply draft for an inbound official webhook/messaging event."""
+        proj = self._ensure_project_exists(str(connector.get("project") or "Workspace"))
+        sys_prompt = str(connector.get("system_prompt") or "Kısa ve doğal Türkçe yanıt taslağı hazırla.")
+        acc_id = "mock-local"
+        model = "mock-coder"
+        if self.enabled:
+            live_accs = [a for a in self.all_accounts() if a.kind is not ProviderKind.MOCK]
+            if live_accs:
+                acc_id = live_accs[0].id
+                model = live_accs[0].default_model or "default"
+        try:
+            req = TurnRequest(
+                account_id=acc_id,
+                model=model,
+                effort="low",
+                instruction=sys_prompt,
+                prompt=f"[{connector.get('kind')} · {sender}]\n{text}",
+                max_output_tokens=512,
+                allow_native_tools=False,
+                metadata={"kind": "connector_draft", "project": proj, "connector_id": connector.get("id")},
+            )
+            consent = ExecutionConsent(
+                allowed_accounts=frozenset({acc_id}),
+                allow_paid_api=False,
+                allow_native_cli_tools=False,
+                max_calls=1,
+                expires_at=time.time() + 120,
+                confirmed_by_user=True,
+            )
+            res = self.registry.execute_turn(req, consent, job_id=f"conn-{uuid4().hex[:8]}", step_id="draft")
+            return (res.text or "").strip() or f"Merhaba {sender}, mesajınız alındı."
+        except Exception as exc:
+            _po_log.debug("connector reply fallback: %s", exc)
+            return f"Merhaba {sender}, mesajınız alındı; en kısa sürede dönüş yapılacaktır."
+
+    def _run_scheduled_automation(self, job: dict) -> dict:
+        """Execute one scheduled automation job (chat, agent, or brain_sync) safely inside StudioBackend."""
+        mode = str(job.get("mode") or "chat").strip().lower()
+        proj = str(job.get("project") or "Workspace").strip() or "Workspace"
+        prompt = str(job.get("prompt") or "").strip()
+        if mode == "brain_sync":
+            st = self.brain.stats(project=proj or None)
+            summ = f"2. Beyin kontrol edildi ({st.get('total_active', 0)} aktif not)."
+            self._emit_automation_event("automation_alert", {"source": "scheduler", "title": str(job.get("name") or "Otomasyon"), "summary": summ})
+            return {"ok": True, "summary": summ}
+        proj = self._ensure_project_exists(proj)
+        ch = self.memory.create_chat(proj, title=f"⏰ {str(job.get('name') or 'Otomasyon')[:48]}", mode=mode)
+        acc_id = str(job.get("account_id") or "mock-local").strip() or "mock-local"
+        model = str(job.get("model") or "mock-coder").strip() or "mock-coder"
+        payload = {
+            "project": proj,
+            "content": prompt,
+            "account_id": acc_id,
+            "model": model,
+            "use_brain": bool(job.get("use_brain", True)),
+            "confirmed": True,
+        }
+        if mode == "agent":
+            res = self.run_agent_message(ch["id"], payload)
+            summ = f"Agent otomasyonu başlatıldı ({res.get('run_id', '')})."
+            self._emit_automation_event("automation_alert", {"source": "scheduler", "title": str(job.get("name") or "Otomasyon"), "summary": summ, "chat_id": ch["id"]})
+            return {"ok": True, "chat_id": ch["id"], "summary": summ}
+        res = self.send_chat_message(ch["id"], payload)
+        summ = f"Sohbet otomasyonu başlatıldı ({res.get('ask_id', '')})."
+        self._emit_automation_event("automation_alert", {"source": "scheduler", "title": str(job.get("name") or "Otomasyon"), "summary": summ, "chat_id": ch["id"]})
+        return {"ok": True, "chat_id": ch["id"], "summary": summ}
 
     def close_paused_agent(self, chat_id: str, body: dict) -> dict:
         """Finalize and close a paused Agent checkpoint cleanly."""
@@ -4577,6 +4700,17 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
     # ---- Observer (Danışman) ----
 
 
+class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that suppresses harmless client-disconnect tracebacks (SSE/tab close)."""
+
+    def handle_error(self, request, client_address) -> None:  # noqa: D401
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutError)):
+            _po_log.debug("client socket closed (%s): %s", client_address, exc)
+            return
+        super().handle_error(request, client_address)
+
+
 class StudioServer:
     """Lifecycle wrapper around ThreadingHTTPServer + StudioBackend + optional opt-in LAN remote server."""
 
@@ -4584,7 +4718,7 @@ class StudioServer:
         self.backend = StudioBackend(base_dir, enabled=enabled, vault_dir=vault_dir)
         self.remote = RemoteAccessController(self.backend, make_handler)
         self.backend.remote_controller = self.remote
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(self.backend, lan_mode=False))
+        self.httpd = _QuietThreadingHTTPServer(("127.0.0.1", port), make_handler(self.backend, lan_mode=False))
         self.httpd.daemon_threads = True
         self.port = int(self.httpd.server_address[1])
         self._thread: threading.Thread | None = None
@@ -4681,14 +4815,16 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 pass
             else:
-                DesktopTrayHost(
+                tray_host = DesktopTrayHost(
                     server,
                     base,
                     disable_gpu=bool(args.disable_gpu),
                     start_hidden=bool(args.tray),
                     launch_fn=launch_desktop_window,
                     window_ctrl_cls=DesktopWindowController,
-                ).run_until_quit()
+                )
+                server.backend.tray_notify_hook = lambda title, msg: tray_host.notify(title, msg)
+                tray_host.run_until_quit()
         except KeyboardInterrupt:
             pass
         finally:

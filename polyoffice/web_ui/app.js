@@ -658,6 +658,8 @@
         toggleAutoFailover,
         renderArchFlowGraph,
         persistActiveObserverPrefs,
+        inferModelFamily,
+        effortLabel,
       });
     }
     return _modelPickerMod;
@@ -974,6 +976,16 @@
 
     es.addEventListener('chats_updated', async () => {
       await loadChats(state.activeChatId);
+    });
+
+    es.addEventListener('automation_alert', (e) => {
+      try {
+        const d = JSON.parse(e.data || '{}');
+        const msg = d.title ? `${d.title}: ${d.summary || ''}` : (d.summary || 'Otomasyon bildirimi');
+        toast(msg, 'ok', 6500);
+      } catch (_e) {
+        if (window.poDiag) window.poDiag('app', _e);
+      }
     });
 
     es.addEventListener('memory_updated', async (e) => {
@@ -3421,7 +3433,10 @@
             </div>`;
         }
         let agentPausedHtml = '';
-        if (agentPaused) {
+        const pendingQuestions = Array.isArray(m.meta?.pending_questions) ? m.meta.pending_questions : [];
+        if (agentPaused && pendingQuestions.length && window.POAskCard) {
+          agentPausedHtml = window.POAskCard.renderCardHtml(m.id, pendingQuestions, { isEn: curLang() === 'en' });
+        } else if (agentPaused) {
           agentPausedHtml = `
             <div class="paused-task-banner">
               <span class="paused-task-msg"><strong>${esc(t('turn.agent_paused_badge'))}</strong> — ${esc(t('turn.paused_agent_desc'))}</span>
@@ -3727,6 +3742,9 @@
     list.querySelectorAll('[data-resume-agent]').forEach((btn) => {
       btn.onclick = () => resumePausedAgent(btn.dataset.resumeAgent);
     });
+    if (window.POAskCard) {
+      window.POAskCard.wireCards(list, { api, state, toast, loadChat: selectChat, curLang });
+    }
     list.querySelectorAll('[data-close-agent]').forEach((btn) => {
       btn.onclick = () => closePausedAgent(btn.dataset.closeAgent);
     });
@@ -4611,6 +4629,27 @@
       $('btnRemoteAccess').onclick = () => {
         setTopbarMoreOpen(false);
         openRemoteAccessModal();
+      };
+    }
+    if ($('btnAutomations')) {
+      $('btnAutomations').onclick = () => {
+        setTopbarMoreOpen(false);
+        const mod = automationsMod();
+        if (mod) mod.openAutomationsModal();
+      };
+    }
+    if ($('btnConnectors')) {
+      $('btnConnectors').onclick = () => {
+        setTopbarMoreOpen(false);
+        const mod = connectorsMod();
+        if (mod) mod.openConnectorsModal();
+      };
+    }
+    if ($('btnOnboarding')) {
+      $('btnOnboarding').onclick = () => {
+        setTopbarMoreOpen(false);
+        const mod = onboardingMod();
+        if (mod) mod.openOnboardingModal();
       };
     }
 
@@ -7097,6 +7136,50 @@
     }
   }
 
+  let _automationsMod = null;
+  function automationsMod() {
+    if (!_automationsMod && window.POAutomationsView) {
+      _automationsMod = window.POAutomationsView.create({
+        api,
+        state,
+        toast,
+        openModal,
+        closeModal,
+        curLang,
+      });
+    }
+    return _automationsMod;
+  }
+
+  let _connectorsMod = null;
+  function connectorsMod() {
+    if (!_connectorsMod && window.POConnectorsView) {
+      _connectorsMod = window.POConnectorsView.create({
+        api,
+        state,
+        toast,
+        openModal,
+        curLang,
+      });
+    }
+    return _connectorsMod;
+  }
+
+  let _onboardingMod = null;
+  function onboardingMod() {
+    if (!_onboardingMod && window.POOnboardingWizard) {
+      _onboardingMod = window.POOnboardingWizard.create({
+        state,
+        openModal,
+        closeModal,
+        setView,
+        toast,
+        curLang,
+      });
+    }
+    return _onboardingMod;
+  }
+
   async function init() {
     window.addEventListener('unhandledrejection', (ev) => {
       const msg = ev?.reason?.message || String(ev?.reason || '');
@@ -7118,6 +7201,8 @@
           window.history.replaceState({}, '', window.location.pathname);
         } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
       }
+      const onb = onboardingMod();
+      if (onb) onb.maybeShowFirstRun();
     } catch (err) {
       toast(`Başlatma hatası: ${err.message}`, 'err', 8000);
     }

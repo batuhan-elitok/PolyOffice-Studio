@@ -22,9 +22,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 from typing import Callable
+import urllib.parse
 from uuid import uuid4
 
 from .budget_guard import AccountProfile, ExecutionConsent
@@ -52,18 +56,22 @@ from .providers.base import (
 from .providers.registry import ProviderRegistry
 from .safe_cmd_tool import run_bounded_argv, run_developer_command, run_git_readonly, validate_safe_command
 from .second_brain import BRAIN_FENCE_NOTICE, SecondBrain
+from .browser_tool import run_browser_verify
+from .image_gen_tool import generate_image_asset
+from .media_tool import run_media_action
 from .web_fetch_tool import DEFAULT_FETCH_TIMEOUT, download_public_file, fetch_web_page, search_web_public
 
 _MUTATING_TOOLS = frozenset({
     "ws_write", "ws_edit", "ws_mkdir", "ws_delete",
     "fs_write", "fs_edit", "fs_mkdir", "web_download",
+    "generate_image", "git_worktree", "media_edit",
 })
 _READ_ONLY_BATCH_TOOLS = frozenset({
     "ws_list", "ws_search", "ws_read", "ws_outline",
     "fs_roots", "fs_list", "fs_search", "fs_read",
     "git_status", "git_diff", "git_log",
     "brain_search", "brain_read",
-    "web_fetch", "web_search",
+    "web_fetch", "web_search", "browser_verify",
     "mcp_list_tools",
 })
 # Subscription CLIs that support stateful conversation resume (--conversation / resume / -r / --resume)
@@ -80,11 +88,11 @@ _CUMULATIVE_SESSION_USAGE_KINDS = frozenset({
     ProviderKind.CODEX_CLI,
 })
 
-DEFAULT_MAX_STEPS = 16
+DEFAULT_MAX_STEPS = 24
 HARD_MAX_STEPS = 60
 MAX_TOOLS_PER_TURN = 6
-MAX_TOOL_RESULT_BYTES = 14_000
-MAX_SCRATCHPAD_BYTES = 48_000
+MAX_TOOL_RESULT_BYTES = 28_000
+MAX_SCRATCHPAD_BYTES = 96_000
 
 _TOOL_BLOCK_RE = re.compile(r"<<<TOOL_CALL>>>\s*(\{.*?\})\s*<<<END_TOOL_CALL>>>", re.S)
 _TOOL_OPEN_TAG = "<<<TOOL_CALL>>>"
@@ -190,6 +198,17 @@ def format_tool_focus(tool_name: str, tool_args: dict | None = None, *, is_en: b
     if name == "web_download":
         fn = _short_path(args.get("filename") or args.get("url"))
         return f"Downloading: {fn}" if is_en else f"Dosya indiriyor: {fn}"
+    if name == "browser_verify":
+        url = _short_q(args.get("url"), 48)
+        return f"Verifying page in headless browser: {url}" if is_en else f"Arka plan tarayıcıda doğruluyor: {url}"
+    if name == "ask_question":
+        return "Waiting for your selection" if is_en else "Etkileşimli seçiminiz bekleniyor"
+    if name == "git_worktree":
+        act = _short_q(args.get("action") or "list", 20)
+        return f"Managing isolated Git worktree ({act})" if is_en else f"İzole Git worktree işlemi ({act})"
+    if name == "generate_image":
+        ttl = _short_q(args.get("title") or args.get("prompt"), 40)
+        return f"Generating visual: {ttl}" if is_en else f"Görsel üretiyor: {ttl}"
     if name.startswith("mcp_"):
         return f"Calling MCP tool: {tool_name}" if is_en else f"MCP aracı çağırıyor: {tool_name}"
     return f"Running {tool_name}" if is_en else f"Araç yürütülüyor: {tool_name}"
@@ -593,10 +612,23 @@ def _escape_windows_drive_paths(cand: str) -> str:
 
 
 def _parse_tool_json_object(cand: str) -> list[dict]:
-    """Parse one JSON object or JSON array of tool call dicts with Windows path escaping."""
+    """Parse one JSON object or JSON array of tool call dicts with Windows path & minor syntax repair."""
     obj = None
-    pre_fixed = _escape_windows_drive_paths(cand)
-    for attempt_str in (pre_fixed, cand):
+    cleaned = str(cand or "").strip()
+    # Unwrap accidental markdown code fence inside <<<TOOL_CALL>>> block
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    # Normalize smart quotes & trailing commas produced occasionally by LLMs
+    repaired = (
+        cleaned.replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+    )
+    repaired = re.sub(r",\s*([}\]])", r"\1", repaired)
+    pre_fixed = _escape_windows_drive_paths(repaired)
+    for attempt_str in (pre_fixed, repaired, cand):
         try:
             obj = json.loads(attempt_str)
             break
@@ -723,6 +755,7 @@ class AgentRunResult:
     failover_from: str = ""
     failover_to: str = ""
     failover_requested_model: str = ""
+    pending_questions: list[dict] = field(default_factory=list)
 
 
 class AgentToolRegistry:
@@ -734,11 +767,13 @@ class AgentToolRegistry:
         brain: SecondBrain,
         workspace=None,
         mcp: MCPRegistry | None = None,
+        plugins=None,
     ):
         self.pc_fs = pc_fs
         self.brain = brain
         self.workspace = workspace
         self.mcp = mcp
+        self.plugins = plugins
 
     def _ws_prepare_target(self, project: str, rel: str, *, create_parents: bool = False) -> tuple[str, Path]:
         if self.workspace is None:
@@ -899,6 +934,7 @@ class AgentToolRegistry:
                 '15. `git_status` — args: `{"path":"workspace|<allowed_dir>"}` — Read-only git status.\n'
                 '16. `git_diff` — args: `{"path":"workspace|<allowed_dir>","file":"","staged":false}` — Read-only git diff.\n'
                 '17. `git_log` — args: `{"path":"workspace|<allowed_dir>","limit":8}` — Read-only recent git commits.\n'
+                '17b. `git_worktree` — args: `{"action":"list|create|diff|remove","branch":"feat/x"}` — Isolated Git worktree.\n'
                 if has_git_repo
                 else ""
             )
@@ -947,6 +983,15 @@ class AgentToolRegistry:
                 if allow_cmd
                 else '(Command execution `cmd_run` is DISABLED for this task.)\n'
             )
+            advanced_lines_en = (
+                '25. `browser_verify` — args: `{"url":"http://127.0.0.1:PORT","actions":[...]}` — Headless check + PNG.\n'
+                '26. `ask_question` — args: `{"questions":[{"question":"?","options":["(Recommended) A","B"],"multi":false}]}` — Choice card.\n'
+                + (
+                    '27. `generate_image` / `media_edit` — Image/SVG (`prompt`) or local FFmpeg video/audio (`action:"probe|trim|audio_clean|extract_audio|extract_frame|reels_format"`, `input`).\n\n'
+                    if not read_only_tools
+                    else "\n"
+                )
+            )
             scope_en = f"External PC Access Scope:\n{roots_lines}\n" if has_external_fs else ""
             return (
                 "## AVAILABLE TOOLS (PolyOffice Universal Agent Protocol)\n"
@@ -962,6 +1007,7 @@ class AgentToolRegistry:
                 + web_line_en
                 + mcp_lines_en
                 + brain_lines
+                + advanced_lines_en
                 + scope_en
                 + f"Active Project: {project}\n\n"
                 + "Engineering & Evidence Rules:\n"
@@ -1000,6 +1046,7 @@ class AgentToolRegistry:
             '15. `git_status` — args: `{"path":"workspace|<izinli_klasör>"}` — Salt-okunur Git durumu.\n'
             '16. `git_diff` — args: `{"path":"workspace|<izinli_klasör>","file":"","staged":false}` — Salt-okunur Git farkı.\n'
             '17. `git_log` — args: `{"path":"workspace|<izinli_klasör>","limit":8}` — Salt-okunur son Git commit geçmişi.\n'
+            '17b. `git_worktree` — args: `{"action":"list|create|diff|remove","branch":"feat/x"}` — İzole Git worktree.\n'
             if has_git_repo
             else ""
         )
@@ -1032,12 +1079,21 @@ class AgentToolRegistry:
             '22. `brain_read` — args: `{"slug":"<not-slug>"}` — 2. Beyin notunun tam içeriğini oku.\n'
             + (
                 '23. `brain_capture` — args: `{"user_message":"<3. şahıs/kural diliyle tek kısa cümle (<=300B)>","scope":"global|project"}` — Kalıcı tercih, revize kuralı veya proje kararı kaydet.\n'
-                '24. `brain_save` — args: `{"title":"<başlık>","content":"<markdown + source_path>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<ipucu>","tags":["reusable-asset"]}` — Yeniden kullanılabilir varlık (`resources`) veya alan revize rehberi (`areas`) kaydet.\n\n'
+                '24. `brain_save` — args: `{"title":"<başlık>","content":"<markdown + source_path>","scope":"global|project","para":"inbox|projects|areas|resources","use_when":"<ipucu>","tags":["reusable-asset"]}` — Yeniden kullanılabilir varlık (`resources`) veya alan revize rehberi (`areas`) kaydet.\n'
                 if eff_brain_write
-                else "(Bu görevde 2. Beyin salt-okunurdur; yeni kayıt oluşturma.)\n\n"
+                else "(Bu görevde 2. Beyin salt-okunurdur; yeni kayıt oluşturma.)\n"
             )
             if use_brain
-            else "(Bu görev için 2. Beyin KAPALI — hafıza notlarını okuma veya kaydetme araçları devre dışıdır.)\n\n"
+            else "(Bu görev için 2. Beyin KAPALI — hafıza notlarını okuma veya kaydetme araçları devre dışıdır.)\n"
+        )
+        advanced_lines_tr = (
+            '25. `browser_verify` — args: `{"url":"http://127.0.0.1:PORT","actions":[...]}` — Headless tarayıcı + PNG.\n'
+            '26. `ask_question` — args: `{"questions":[{"question":"?","options":["(Önerilen) A","B"],"multi":false}]}` — Seçim kartı.\n'
+            + (
+                '27. `generate_image` / `media_edit` — Görsel/SVG (`prompt`) veya yerel FFmpeg video/ses (`action:"probe|trim|audio_clean|extract_audio|extract_frame|reels_format"`, `input`).\n\n'
+                if not read_only_tools
+                else "\n"
+            )
         )
         cmd_line_tr = (
             (
@@ -1063,6 +1119,7 @@ class AgentToolRegistry:
             + web_line_tr
             + mcp_lines_tr
             + brain_lines_tr
+            + advanced_lines_tr
             + scope_tr
             + f"Aktif Proje: {project}\n\n"
             + "Mühendislik ve Doğrulama Kuralları:\n"
@@ -1078,6 +1135,58 @@ class AgentToolRegistry:
             "- Kod düzenledikten sonra izinliyse `cmd_run` ile test et. Mevcut dosyayı düzenlemeden önce mutlaka oku.\n"
             "- Görev tamamlandığında `<<<TOOL_CALL>>>` OLMADAN, `dosya:satır` kanıtlarıyla net Türkçe Markdown yanıt ver."
         )
+
+    def native_tool_schemas(
+        self,
+        *,
+        allow_cmd: bool = False,
+        allow_web: bool = False,
+        use_brain: bool = True,
+        read_only_tools: bool = False,
+    ) -> list[dict]:
+        """Compact OpenAI/Gemini-compatible JSON tool declarations for API providers."""
+        def _fn(name: str, desc: str, props: dict, req: list[str] | None = None) -> dict:
+            schema: dict = {"type": "object", "properties": props}
+            if req:
+                schema["required"] = req
+            return {"type": "function", "function": {"name": name, "description": desc, "parameters": schema}}
+
+        tools: list[dict] = [
+            _fn("ws_list", "List project workspace files.", {"path": {"type": "string"}, "max_entries": {"type": "integer"}}),
+            _fn("ws_search", "Search text/files in project workspace.", {"query": {"type": "string"}, "glob": {"type": "string"}}, ["query"]),
+            _fn("ws_read", "Read lines from a project file.", {"path": {"type": "string"}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"}}, ["path"]),
+            _fn("ws_outline", "Fast class/function line map for a file or folder.", {"path": {"type": "string"}}, ["path"]),
+            _fn("browser_verify", "Open URL in isolated headless Chrome/Edge, run actions, inspect DOM/console/network, capture PNG.", {"url": {"type": "string"}, "actions": {"type": "array", "items": {"type": "object"}}, "viewport_width": {"type": "integer"}, "viewport_height": {"type": "integer"}}, ["url"]),
+            _fn("ask_question", "Pause and show interactive clickable multiple-choice card to user.", {"questions": {"type": "array", "items": {"type": "object"}}}, ["questions"]),
+            _fn("git_status", "Read-only git status.", {"path": {"type": "string"}}),
+            _fn("git_diff", "Read-only git diff.", {"path": {"type": "string"}, "file": {"type": "string"}}),
+            _fn("git_worktree", "Manage isolated git worktrees under .polyoffice_worktrees.", {"action": {"type": "string"}, "branch": {"type": "string"}, "name": {"type": "string"}}, ["action"]),
+        ]
+        if not read_only_tools:
+            tools.extend([
+                _fn("ws_write", "Create/overwrite a workspace file with Undo backup.", {"path": {"type": "string"}, "content": {"type": "string"}}, ["path", "content"]),
+                _fn("ws_edit", "Targeted edit in a workspace file with Undo backup.", {"path": {"type": "string"}, "target": {"type": "string"}, "replacement": {"type": "string"}}, ["path", "target", "replacement"]),
+                _fn("generate_image", "Generate diagram/illustration asset (PNG or SVG) into project.", {"prompt": {"type": "string"}, "title": {"type": "string"}, "style": {"type": "string"}}, ["prompt"]),
+                _fn("media_edit", "Local FFmpeg video/audio editor (probe, trim, audio_clean -14 LUFS, extract_audio, extract_frame, reels_format).", {"action": {"type": "string"}, "input": {"type": "string"}, "output": {"type": "string"}, "start_sec": {"type": "number"}, "end_sec": {"type": "number"}, "profile": {"type": "string"}}, ["action"]),
+            ])
+        if allow_cmd:
+            tools.append(_fn("cmd_run", "Run allowlisted dev/test/lint command.", {"command": {"type": "string"}, "cwd": {"type": "string"}, "timeout": {"type": "integer"}}, ["command"]))
+        if allow_web:
+            tools.extend([
+                _fn("web_search", "SSRF-protected web search.", {"query": {"type": "string"}, "max_results": {"type": "integer"}}, ["query"]),
+                _fn("web_fetch", "SSRF-protected read-only web page reader.", {"url": {"type": "string"}}, ["url"]),
+            ])
+        if use_brain:
+            tools.extend([
+                _fn("brain_search", "Search active 2nd Brain notes.", {"query": {"type": "string"}}),
+                _fn("brain_read", "Read full 2nd Brain note by slug.", {"slug": {"type": "string"}}, ["slug"]),
+            ])
+        if self.plugins is not None:
+            try:
+                tools.extend(self.plugins.native_schemas())
+            except Exception as _po_exc:
+                _po_log.debug("plugin native schemas skipped: %s", _po_exc)
+        return tools
 
     def _resolve_exec_dir(
         self,
@@ -1296,9 +1405,9 @@ class AgentToolRegistry:
                 lines = text.splitlines()
                 total = len(lines)
                 s_ln = max(1, int(a.get("start_line") or 1))
-                e_ln = min(total, max(s_ln, int(a.get("end_line") or (s_ln + 249))))
-                if e_ln - s_ln > 400:
-                    e_ln = s_ln + 400
+                e_ln = min(total, max(s_ln, int(a.get("end_line") or (s_ln + 399))))
+                if e_ln - s_ln > 800:
+                    e_ln = s_ln + 800
                 excerpt = "\n".join(f"{i}: {lines[i - 1]}" for i in range(s_ln, e_ln + 1)) if total else ""
                 if excerpt:
                     reject_credentials(excerpt)
@@ -1797,6 +1906,184 @@ class AgentToolRegistry:
                 )
                 return True, {"id": note["id"], "slug": note["slug"], "title": note["title"], "scope": note["scope"]}, f"2. Beyin'e kaydedildi: {note['title']}"
 
+            if t == "browser_verify":
+                url = str(a.get("url") or "").strip()
+                parsed_u = urllib.parse.urlparse(url) if "urllib" in globals() else None
+                if parsed_u is None:
+                    import urllib.parse as _up
+                    parsed_u = _up.urlparse(url)
+                is_loopback_u = (parsed_u.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+                if not is_loopback_u and (offline_mode or str(network_mode or "").lower() in ("offline", "limit")):
+                    return (
+                        False,
+                        {"error": "Çevrimdışı/limit modda yalnız localhost/127.0.0.1 tarayıcı doğrulamasına izin verilir."},
+                        "Engellendi: Dış URL tarayıcı erişimi çevrimdışı modda kapalı.",
+                    )
+                if not is_loopback_u and not allow_web:
+                    return (
+                        False,
+                        {"error": "Dış URL tarayıcı erişimi için web erişimi açık olmalıdır (localhost her zaman açıktır)."},
+                        "Engellendi: Web erişimi kapalı.",
+                    )
+                shot_path = None
+                if self.workspace is not None:
+                    try:
+                        ws_root = self.workspace.root(project)
+                        shot_path = ws_root / "artifacts" / f"browser_verify_{int(time.time() * 1000)}.png"
+                    except Exception as _po_exc:
+                        _po_log.debug("browser screenshot path fallback: %s", _po_exc)
+                res_b = run_browser_verify(
+                    url,
+                    actions=a.get("actions") if isinstance(a.get("actions"), list) else None,
+                    viewport_width=int(a.get("viewport_width") or 1280),
+                    viewport_height=int(a.get("viewport_height") or 800),
+                    wait_ms=int(a.get("wait_ms") or 600),
+                    capture_screenshot=bool(a.get("capture_screenshot", True)),
+                    screenshot_path=shot_path,
+                    timeout_sec=float(a.get("timeout_sec") or 25.0),
+                )
+                if not res_b.get("ok"):
+                    return False, res_b, f"Tarayıcı doğrulama hatası: {res_b.get('error', '')[:120]}"
+                if shot_path is not None and shot_path.is_file():
+                    res_b["workspace_path"] = f"artifacts/{shot_path.name}"
+                    res_b["preview_mime"] = "image/png"
+                n_ce = len(res_b.get("console_errors") or [])
+                n_pe = len(res_b.get("page_errors") or [])
+                n_ne = len(res_b.get("network_errors") or [])
+                ov = int(res_b.get("overflow_x_px") or 0)
+                return (
+                    True,
+                    res_b,
+                    f"Tarayıcı doğrulandı ({res_b.get('browser', 'headless')}): console={n_ce}, pageErr={n_pe}, netErr={n_ne}, overflow={ov}px, PNG={res_b.get('screenshot_bytes', 0)}B",
+                )
+
+            if t == "ask_question":
+                raw_qs = a.get("questions")
+                if not isinstance(raw_qs, list) or not raw_qs:
+                    return False, {"error": "ask_question en az 1 soru içeren 'questions' listesi bekler."}, "Geçersiz ask_question çağrısı"
+                cleaned_qs: list[dict] = []
+                for q_item in raw_qs[:5]:
+                    if not isinstance(q_item, dict):
+                        continue
+                    q_txt = str(q_item.get("question") or "").strip()[:300]
+                    raw_opts = q_item.get("options")
+                    if not q_txt or not isinstance(raw_opts, list):
+                        continue
+                    opts = [str(o).strip()[:160] for o in raw_opts if str(o).strip()][:6]
+                    if len(opts) < 2:
+                        continue
+                    cleaned_qs.append({
+                        "question": q_txt,
+                        "options": opts,
+                        "multi": bool(q_item.get("multi") or q_item.get("is_multi_select", False)),
+                    })
+                if not cleaned_qs:
+                    return False, {"error": "Her soruda metin ve en az 2 seçenek bulunmalıdır."}, "Geçersiz ask_question şeması"
+                return (
+                    True,
+                    {"awaiting_user_answer": True, "questions": cleaned_qs},
+                    f"Kullanıcıya {len(cleaned_qs)} etkileşimli soru yöneltildi",
+                )
+
+            if t == "git_worktree":
+                action = str(a.get("action") or "list").strip().lower()
+                if action not in ("list", "create", "diff", "remove"):
+                    return False, {"error": f"Geçersiz git_worktree işlemi: {action}"}, f"Geçersiz git_worktree: {action}"
+                if action in ("create", "remove") and read_only_tools:
+                    return False, {"error": "Salt-okunur modda worktree oluşturulamaz veya silinemez."}, "Engellendi: Salt-okunur mod"
+                repo_dir = self._resolve_exec_dir(
+                    str(a.get("path") or "workspace"),
+                    project,
+                    allowed_root_ids=allowed_root_ids,
+                    full_access=full_access,
+                )
+                git_bin = shutil.which("git")
+                if not git_bin:
+                    return False, {"error": "Sistemde git bulunamadı."}, "Git bulunamadı"
+                from polyoffice.providers.process_guard import silent_windows_popen_kwargs
+                kwargs: dict = {
+                    "capture_output": True,
+                    "text": True,
+                    "encoding": "utf-8",
+                    "errors": "replace",
+                    "timeout": 20,
+                    **silent_windows_popen_kwargs(),
+                }
+                wt_root = (repo_dir / ".polyoffice_worktrees").resolve()
+                if action == "list":
+                    p_wt = subprocess.run([git_bin, "-C", str(repo_dir), "worktree", "list", "--porcelain"], **kwargs)
+                    return (p_wt.returncode == 0), {"stdout": p_wt.stdout[:4000], "stderr": p_wt.stderr[:1000]}, f"Git worktree listesi (rc={p_wt.returncode})"
+                if action == "diff":
+                    wt_name = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(a.get("name") or "").strip()).strip("-")
+                    target_dir = (wt_root / wt_name).resolve() if wt_name else repo_dir
+                    if wt_name and not str(target_dir).startswith(str(wt_root)):
+                        return False, {"error": "Geçersiz worktree yolu."}, "Engellendi: Yol dışarı taşıyor"
+                    p_df = subprocess.run([git_bin, "-C", str(target_dir), "diff", "--stat"], **kwargs)
+                    return (p_df.returncode == 0), {"stdout": p_df.stdout[:4000], "stderr": p_df.stderr[:1000]}, f"Worktree diff (rc={p_df.returncode})"
+                if action == "create":
+                    branch = str(a.get("branch") or "").strip()
+                    if not branch or not re.match(r"^[a-zA-Z0-9._/-]{2,80}$", branch) or ".." in branch or branch.startswith("-"):
+                        return False, {"error": "Geçerli bir dal adı verin (ör. feat/yeni-ozellik)."}, "Geçersiz dal adı"
+                    wt_slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", branch).strip("-")[:48] or "wt"
+                    dest = (wt_root / wt_slug).resolve()
+                    if not str(dest).startswith(str(wt_root)):
+                        return False, {"error": "Geçersiz worktree hedef yolu."}, "Engellendi"
+                    wt_root.mkdir(parents=True, exist_ok=True)
+                    base_ref = str(a.get("base") or "HEAD").strip()
+                    if not re.match(r"^[a-zA-Z0-9._/^~-]{1,80}$", base_ref) or base_ref.startswith("-"):
+                        base_ref = "HEAD"
+                    p_cr = subprocess.run([git_bin, "-C", str(repo_dir), "worktree", "add", "-b", branch, str(dest), base_ref], **kwargs)
+                    ok_cr = p_cr.returncode == 0
+                    return ok_cr, {"worktree_path": str(dest), "branch": branch, "stdout": p_cr.stdout[:1000], "stderr": p_cr.stderr[:1000]}, (
+                        f"İzole worktree açıldı: {branch}" if ok_cr else f"Worktree açılamadı: {p_cr.stderr[:120]}"
+                    )
+                # action == "remove"
+                wt_name = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(a.get("name") or a.get("branch") or "").strip()).strip("-")
+                if not wt_name:
+                    return False, {"error": "Silinecek worktree adı/dalı belirtilmeli."}, "Eksik worktree adı"
+                dest = (wt_root / wt_name).resolve()
+                if not str(dest).startswith(str(wt_root)) or dest == wt_root:
+                    return False, {"error": "Yalnız .polyoffice_worktrees altındaki izole dizinler kaldırılabilir."}, "Engellendi"
+                p_rm = subprocess.run([git_bin, "-C", str(repo_dir), "worktree", "remove", "--force", str(dest)], **kwargs)
+                ok_rm = p_rm.returncode == 0
+                return ok_rm, {"removed": str(dest), "stdout": p_rm.stdout[:1000], "stderr": p_rm.stderr[:1000]}, (
+                    f"Worktree temizlendi: {wt_name}" if ok_rm else f"Worktree silinemedi: {p_rm.stderr[:120]}"
+                )
+
+            if t == "generate_image":
+                if read_only_tools:
+                    return False, {"error": "Salt-okunur modda görsel dosyası yazılamaz."}, "Engellendi: Salt-okunur mod"
+                out_dir = self.workspace.root(project) / "generated_images" if self.workspace is not None else Path(tempfile.gettempdir()) / "polyoffice_generated"
+                res_img = generate_image_asset(
+                    str(a.get("prompt") or ""),
+                    out_dir,
+                    title=str(a.get("title") or ""),
+                    style=str(a.get("style") or "diagram"),
+                    width=int(a.get("width") or 960),
+                    height=int(a.get("height") or 540),
+                )
+                if not res_img.get("ok"):
+                    return False, res_img, f"Görsel üretilemedi: {res_img.get('error', '')}"
+                rel_ws = f"generated_images/{res_img['filename']}"
+                res_img["workspace_path"] = rel_ws
+                res_img["preview_mime"] = "image/png" if str(res_img.get("filename", "")).lower().endswith(".png") else "image/svg+xml"
+                return True, res_img, f"Görsel üretildi ({res_img.get('provider')}): {rel_ws}"
+
+            if t == "media_edit":
+                act_m = str(a.get("action") or "probe").strip().lower()
+                if act_m != "probe" and read_only_tools:
+                    return False, {"error": "Salt-okunur modda medya dosyası üretilemez/düzenlenemez."}, "Engellendi: Salt-okunur mod"
+                ws_dir = self.workspace.root(project) if self.workspace is not None else Path(tempfile.gettempdir()) / "polyoffice_media"
+                ws_dir.mkdir(parents=True, exist_ok=True)
+                res_m = run_media_action(ws_dir, act_m, a)
+                if not res_m.get("ok"):
+                    return False, res_m, f"Medya hatası ({act_m}): {res_m.get('error', '')[:140]}"
+                return True, res_m, f"Medya işlemi tamamlandı ({act_m}): {res_m.get('workspace_path', '')}"
+
+            if t.startswith("plugin_") and self.plugins is not None:
+                ws_dir = self.workspace.root(project) if self.workspace is not None else None
+                return self.plugins.execute(t, a, workspace_root=ws_dir)
+
             return False, {"error": f"Bilinmeyen araç: {t}"}, f"Bilinmeyen araç: {t}"
         except Exception as exc:
             return False, {"error": str(exc)}, f"Engellendi / Hata: {exc}"
@@ -1827,6 +2114,11 @@ def classify_tool_risk(
         if full_access:
             return "high", f"Tam Yetki ile PC dosyası düzenleme ({str(a.get('path') or '')[:90]})"
         return "medium", f"Harici PC dosyası düzenleme ({str(a.get('path') or '')[:90]})"
+    if t == "git_worktree":
+        act = str(a.get("action") or "list").strip().lower()
+        if act in ("create", "remove"):
+            return "medium", f"İzole Git worktree işlemi ({act}: {str(a.get('branch') or a.get('name') or '')[:60]})"
+        return "low", "Salt-okunur Git worktree sorgusu"
     if t == "mcp_call":
         srv_key = str(a.get("server") or "").strip()
         is_mut = True
@@ -2049,6 +2341,8 @@ class UniversalAgentRunner:
         repeat_fail_count = 0
         failed_sig_counts: dict[tuple[str, str], int] = {}
         cmd_timeout_count = 0
+        pending_questions: list[dict] = []
+        pending_visual_attachments: list[dict] = []
         read_cache_sigs: set[tuple[str, str]] = set()
         last_policy_sig: tuple | None = None
         protocol_err_count = 0
@@ -2228,8 +2522,36 @@ class UniversalAgentRunner:
                 return sf, _on_ev
 
             stream_filter, on_turn_ev = _make_turn_hooks()
-            out_cap = max(128 if small_talk_fast_path else 512, min(16384, int(max_output_tokens or 8192)))
+            out_cap = max(128 if small_talk_fast_path else 512, min(32768, int(max_output_tokens or 16384)))
             used_session_id = req_session_id or ""
+            turn_attachments = (
+                tuple(attachments) + tuple(pending_visual_attachments)
+                if step_idx == eff_start_step
+                else tuple(pending_visual_attachments)
+            )
+            pending_visual_attachments = []
+            # When returning fresh visual screenshots to the model, hint clearly in prompt so vision models inspect them
+            if turn_attachments and step_idx > eff_start_step:
+                vis_names = ", ".join(str(a.get("name") or "screenshot.png") for a in turn_attachments)
+                req_prompt += (
+                    f"\n\n[ATTACHED VISUAL EVIDENCE: {vis_names} — Inspect the attached screenshot(s) for layout, overflow, contrast, or visual defects before concluding.]"
+                    if is_en
+                    else f"\n\n[EKLİ GÖRSEL KANIT: {vis_names} — Sonuç vermeden önce ekli ekran görüntüsünü düzen, taşma, kontrast ve görsel hatalar açısından doğrudan incele.]"
+                )
+            req_meta: dict = {
+                "kind": "universal_agent",
+                "project": project,
+                "run_id": rid,
+                "step": step_idx,
+                "persist_session": bool(can_reuse_session and limit > 1),
+            }
+            if account.kind in (ProviderKind.OPENAI_COMPAT, ProviderKind.OPENAI_API, ProviderKind.GEMINI_API) and not small_talk_fast_path:
+                req_meta["native_tools_schema"] = self.tools.native_tool_schemas(
+                    allow_cmd=allow_cmd,
+                    allow_web=allow_web,
+                    use_brain=use_brain,
+                    read_only_tools=read_only_tools,
+                )
             req = TurnRequest(
                 account_id=account.id,
                 model=model,
@@ -2239,14 +2561,8 @@ class UniversalAgentRunner:
                 session_id=req_session_id,
                 max_output_tokens=out_cap,
                 allow_native_tools=False,
-                metadata={
-                    "kind": "universal_agent",
-                    "project": project,
-                    "run_id": rid,
-                    "step": step_idx,
-                    "persist_session": bool(can_reuse_session and limit > 1),
-                },
-                attachments=attachments if step_idx == eff_start_step else (),
+                metadata=req_meta,
+                attachments=turn_attachments,
             )
             exec_extra: dict = {}
             if use_session:
@@ -2286,7 +2602,7 @@ class UniversalAgentRunner:
                         max_output_tokens=out_cap,
                         allow_native_tools=False,
                         metadata={"kind": "universal_agent", "project": project, "run_id": rid, "step": step_idx, "session_fallback": True},
-                        attachments=(),
+                        attachments=turn_attachments,
                     )
                     try:
                         res = self.registry.execute_turn(
@@ -2656,6 +2972,7 @@ class UniversalAgentRunner:
 
             current_batch_entries: list[str] = []
             abort_repeated_tool: tuple[str, str] | None = None
+            pending_questions: list[dict] = []
             for item, ok, tool_res, human_summary, measured_ms in executed_results:
                 tool_name = item["tool"]
                 args_preview = item["args_preview"]
@@ -2673,6 +2990,8 @@ class UniversalAgentRunner:
                     "backup_id": tool_res.get("backup_id", ""),
                     "path": tool_res.get("path", ""),
                     "workspace_path": tool_res.get("workspace_path", ""),
+                    "preview_path": tool_res.get("workspace_path", "") if tool_res.get("preview_mime") else "",
+                    "preview_mime": str(tool_res.get("preview_mime") or ""),
                     "diff": (tool_res.get("diff") or "")[:3000],
                     "isolation_backend": str(tool_res.get("isolation_backend") or ""),
                     "isolated": tool_res.get("isolated") if "isolated" in tool_res else None,
@@ -2697,6 +3016,29 @@ class UniversalAgentRunner:
                             "diff": (tool_res.get("diff") or "")[:4000],
                         }
                     )
+                if ok and tool_name.lower() == "ask_question" and tool_res.get("awaiting_user_answer"):
+                    pending_questions = list(tool_res.get("questions") or [])
+                    emit({"kind": "agent_question", "run_id": rid, "questions": pending_questions})
+
+                # Feed browser_verify / generate_image / media_edit(extract_frame) PNGs directly into next ReAct turn!
+                if ok and tool_name.lower() in ("browser_verify", "generate_image", "media_edit") and len(pending_visual_attachments) < 2:
+                    raw_img_p = str(tool_res.get("screenshot_path") or tool_res.get("path") or "").strip()
+                    if raw_img_p:
+                        try:
+                            import base64
+                            p_img = Path(raw_img_p)
+                            ext_l = p_img.suffix.lower()
+                            mime_map = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+                            if ext_l in mime_map and p_img.is_file() and p_img.stat().st_size <= 2_500_000:
+                                pending_visual_attachments.append({
+                                    "mime": mime_map[ext_l],
+                                    "data_b64": base64.b64encode(p_img.read_bytes()).decode("ascii"),
+                                    "name": p_img.name,
+                                    "path": str(p_img),
+                                })
+                        except Exception as _po_exc:
+                            _po_log.debug("visual attachment encode skipped: %s", _po_exc)
+
                 if ok and tool_name.lower() in ("brain_save", "brain_capture"):
                     if tool_res.get("id"):
                         brain_saved.append(tool_res)
@@ -2785,6 +3127,15 @@ class UniversalAgentRunner:
             steps_executed += 1
             emit({"kind": "step_reset", "step": step_idx + 1, "max_steps": end_step})
 
+            if pending_questions:
+                stopped_reason = "awaiting_user_answer"
+                q_preview = "\n".join(f"- {q.get('question', '')}" for q in pending_questions)
+                final_text = (
+                    f"Devam etmek için aşağıdaki seçenekleri işaretle:\n\n{q_preview}"
+                    if not is_en
+                    else f"Please select your preferences below to continue:\n\n{q_preview}"
+                )
+                break
             if interrupted_mid_batch:
                 stopped_reason = "paused" if pause_ev.is_set() else "cancelled"
                 final_text = _paused_or_cancelled_text(stopped_reason)
@@ -2831,7 +3182,7 @@ class UniversalAgentRunner:
                         syn_req = TurnRequest(
                             account_id=account.id,
                             model=model,
-                            effort="medium" if effort in ("high", "xhigh", "max", "ultra") else effort,
+                            effort=effort,
                             instruction=syn_inst,
                             prompt=syn_prompt,
                             session_id=None,
@@ -2889,4 +3240,5 @@ class UniversalAgentRunner:
             failover_from=failover_from,
             failover_to=failover_to,
             failover_requested_model=failover_requested_model,
+            pending_questions=pending_questions,
         )

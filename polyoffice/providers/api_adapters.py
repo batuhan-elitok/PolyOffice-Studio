@@ -48,6 +48,26 @@ def _opener():
     return build_opener(ProxyHandler({}), NoRedirect())
 
 
+def _format_native_tool_call_block(tool_name: str, raw_args) -> str:
+    """Convert provider-native JSON tool_call / functionCall into unified PolyOffice tool block."""
+    name = str(tool_name or "").strip()
+    if not name:
+        return ""
+    if isinstance(raw_args, dict):
+        args_obj = raw_args
+    elif isinstance(raw_args, str):
+        s = raw_args.strip()
+        try:
+            parsed = json.loads(s) if s else {}
+            args_obj = parsed if isinstance(parsed, dict) else {"value": parsed}
+        except ValueError:
+            args_obj = {"raw": s[:2000]}
+    else:
+        args_obj = {}
+    payload = json.dumps({"tool": name, "args": args_obj}, ensure_ascii=False)
+    return f"\n<<<TOOL_CALL>>>\n{payload}\n<<<END_TOOL_CALL>>>\n"
+
+
 class _AbortTracker:
     """Tracks active HTTPConnection and response sockets so cancel_event aborts blocking reads in ~30ms."""
 
@@ -410,6 +430,19 @@ class GeminiApiAdapter:
         if request.effort in ("low", "medium", "high"):
             budgets = {"low": 1024, "medium": 4096, "high": 12288}
             body["generationConfig"]["thinkingConfig"] = {"thinkingBudget": budgets[request.effort]}
+        native_schemas = (request.metadata or {}).get("native_tools_schema")
+        if isinstance(native_schemas, list) and native_schemas:
+            decls = []
+            for item in native_schemas:
+                fn = item.get("function") if isinstance(item, dict) else None
+                if isinstance(fn, dict) and fn.get("name"):
+                    decls.append({
+                        "name": fn["name"],
+                        "description": str(fn.get("description") or "")[:300],
+                        "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
+                    })
+            if decls:
+                body["tools"] = [{"functionDeclarations": decls}]
 
         req = Request(
             url,
@@ -441,7 +474,15 @@ class GeminiApiAdapter:
                             continue
                         content = cand.get("content") if isinstance(cand.get("content"), dict) else {}
                         for p in content.get("parts") or []:
-                            if not isinstance(p, dict) or not isinstance(p.get("text"), str):
+                            if not isinstance(p, dict):
+                                continue
+                            if isinstance(p.get("functionCall"), dict):
+                                fc = p["functionCall"]
+                                blk = _format_native_tool_call_block(fc.get("name", ""), fc.get("args"))
+                                if blk:
+                                    parts.append(blk)
+                                continue
+                            if not isinstance(p.get("text"), str):
                                 continue
                             if p.get("thought") is True:
                                 thinking_parts.append(p["text"])
@@ -783,6 +824,20 @@ class OpenAiApiAdapter:
             body["instructions"] = request.instruction
         if request.effort != "default":
             body["reasoning"] = {"effort": request.effort}
+        native_schemas = (request.metadata or {}).get("native_tools_schema")
+        if isinstance(native_schemas, list) and native_schemas:
+            oai_tools = []
+            for item in native_schemas:
+                fn = item.get("function") if isinstance(item, dict) else None
+                if isinstance(fn, dict) and fn.get("name"):
+                    oai_tools.append({
+                        "type": "function",
+                        "name": fn["name"],
+                        "description": str(fn.get("description") or "")[:300],
+                        "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
+                    })
+            if oai_tools:
+                body["tools"] = oai_tools
 
         req = Request(
             f"{self.base_url}/responses",
@@ -814,6 +869,12 @@ class OpenAiApiAdapter:
                     elif etype == "response.reasoning_summary_text.delta" and isinstance(ev.get("delta"), str):
                         thinking_parts.append(ev["delta"])
                         safe_emit(on_event, TurnEvent("thinking_delta", text=ev["delta"]))
+                    elif etype == "response.output_item.done":
+                        item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
+                        if item.get("type") == "function_call" and item.get("name"):
+                            blk = _format_native_tool_call_block(item.get("name", ""), item.get("arguments"))
+                            if blk:
+                                parts.append(blk)
                     elif etype == "response.completed":
                         completed = resp.get("status") == "completed"
                         if isinstance(resp.get("model"), str) and resp["model"]:
@@ -1001,6 +1062,10 @@ class OpenAiCompatAdapter:
         }
         if request.effort in ("low", "medium", "high"):
             body["reasoning_effort"] = request.effort
+        native_schemas = (request.metadata or {}).get("native_tools_schema")
+        if isinstance(native_schemas, list) and native_schemas:
+            body["tools"] = native_schemas
+            body["tool_choice"] = "auto"
 
         req = Request(
             f"{base}/chat/completions",
@@ -1011,6 +1076,7 @@ class OpenAiCompatAdapter:
         deadline = time.monotonic() + request.timeout_seconds
         parts: list[str] = []
         thinking_parts: list[str] = []
+        streamed_tool_calls: dict[int, dict[str, str]] = {}
         usage: dict = {}
         actual_model = model
         finish_reason = ""
@@ -1046,6 +1112,12 @@ class OpenAiCompatAdapter:
                             if isinstance(txt, str) and txt:
                                 parts.append(txt)
                                 safe_emit(on_event, TurnEvent("text_delta", text=txt))
+                            for tc in msg.get("tool_calls") or []:
+                                if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
+                                    fn = tc["function"]
+                                    blk = _format_native_tool_call_block(fn.get("name", ""), fn.get("arguments"))
+                                    if blk:
+                                        parts.append(blk)
                         if isinstance(ch, dict) and ch.get("finish_reason"):
                             finish_reason = str(ch["finish_reason"]).lower()
                             saw_finish = True
@@ -1087,6 +1159,16 @@ class OpenAiCompatAdapter:
                             if isinstance(txt, str) and txt:
                                 parts.append(txt)
                                 safe_emit(on_event, TurnEvent("text_delta", text=txt))
+                            for tc in delta.get("tool_calls") or []:
+                                if not isinstance(tc, dict):
+                                    continue
+                                idx_tc = int(tc.get("index") or 0)
+                                slot = streamed_tool_calls.setdefault(idx_tc, {"name": "", "arguments": ""})
+                                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                                if isinstance(fn.get("name"), str) and fn["name"]:
+                                    slot["name"] += fn["name"]
+                                if isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                                    slot["arguments"] += fn["arguments"]
                             if ch.get("finish_reason"):
                                 finish_reason = str(ch["finish_reason"]).lower()
                                 saw_finish = True
@@ -1129,6 +1211,12 @@ class OpenAiCompatAdapter:
             )
         if not finish_reason:
             finish_reason = "completed"
+        if streamed_tool_calls:
+            for idx_tc in sorted(streamed_tool_calls):
+                slot = streamed_tool_calls[idx_tc]
+                blk = _format_native_tool_call_block(slot["name"], slot["arguments"])
+                if blk:
+                    parts.append(blk)
 
         final_text = check_output_safety("".join(parts))
         if usage:

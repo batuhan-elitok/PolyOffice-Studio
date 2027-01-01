@@ -16,6 +16,8 @@
       toggleAutoFailover,
       renderArchFlowGraph,
       persistActiveObserverPrefs,
+      inferModelFamily,
+      effortLabel,
     } = ctx;
 
   const EFFORT_LABELS_TR = {
