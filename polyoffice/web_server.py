@@ -374,6 +374,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
             self._run_scheduled_automation,
             on_event=self._emit_automation_event,
         )
+        self.scheduler._workspace_resolver = self.workspace.root
         self.scheduler.start()
         self.connectors = ConnectorManager(
             self.base_dir / "connectors.json",
@@ -4588,6 +4589,8 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
     def _emit_automation_event(self, ev: str, data: dict) -> None:
         if hasattr(self, "sse"):
             self.sse.publish(ev, data)
+        if ev in ("connector_inbound", "connector_draft") and hasattr(self, "scheduler"):
+            self.scheduler.trigger_event("webhook", data, async_run=True)
         if ev == "automation_alert" and callable(self.tray_notify_hook):
             try:
                 self.tray_notify_hook(str(data.get("title") or "PolyOffice"), str(data.get("summary") or ""))

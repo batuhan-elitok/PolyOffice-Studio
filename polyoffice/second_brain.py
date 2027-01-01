@@ -2426,6 +2426,58 @@ class SecondBrain:
             ).fetchall()
             return [self._serialize_note(r, include_links=True, conn=self.db, visible_project=project) for r in rows]
 
+    def hybrid_search(
+        self,
+        query: str,
+        *,
+        project: str | None = None,
+        active_only: bool = False,
+        limit: int = 12,
+        ollama_url: str = "http://127.0.0.1:11434",
+        query_vector: list[float] | None = None,
+    ) -> list[dict]:
+        """Hybrid FTS5 + optional local Ollama semantic RRF search (graceful FTS5 fallback)."""
+        q = str(query or "").strip()
+        if not q:
+            return self.list_notes(project=project, active_only=active_only, limit=limit)
+        fts_hits = self.list_notes(project=project, query=q, active_only=active_only, limit=max(limit * 2, 20))
+        try:
+            from polyoffice.brain_embeddings import (
+                detect_ollama_embed_model,
+                fetch_ollama_embedding,
+                rrf_blend,
+                semantic_rank_slugs,
+            )
+        except Exception as exc:
+            _po_log.debug("brain_embeddings unavailable: %s", exc)
+            return fts_hits[:limit]
+
+        q_vec = query_vector
+        if q_vec is None:
+            model = detect_ollama_embed_model(ollama_url)
+            if not model:
+                return fts_hits[:limit]
+            q_vec = fetch_ollama_embedding(q, model, base_url=ollama_url)
+            if not q_vec:
+                return fts_hits[:limit]
+
+        visible = self.list_notes(project=project, active_only=active_only, limit=300)
+        by_slug = {n["slug"]: n for n in visible if n.get("slug")}
+        with self._lock:
+            sem_ranked = semantic_rank_slugs(self.db, q_vec, allowed_slugs=set(by_slug.keys()), top_k=max(limit * 2, 20))
+        if not sem_ranked:
+            return fts_hits[:limit]
+
+        merged_slugs = rrf_blend([n["slug"] for n in fts_hits if n.get("slug")], sem_ranked)
+        out: list[dict] = []
+        for sl in merged_slugs:
+            note = by_slug.get(sl)
+            if note is not None:
+                out.append(note)
+                if len(out) >= limit:
+                    break
+        return out
+
     def list_model_visible_notes(
         self,
         *,

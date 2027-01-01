@@ -1,4 +1,4 @@
-# PolyOffice Studio — Architecture & Security Specification (`v2.47.0`, evolved from `v2.45.0`)
+# PolyOffice Studio — Architecture & Security Specification (`v2.48.0`, evolved from `v2.45.0`)
 
 ## 1. High-Level Overview
 
@@ -6,17 +6,21 @@ PolyOffice Studio is a **local-first, zero-dependency Python 3.11+ desktop works
 
 ```text
 Desktop App Window (Chromium --app / WebView2, Win32 Aero Snap + WM_SETICON)
-  └── web_ui/ (Zero-build Vanilla HTML + 3 Modular CSS + 23 Modular JS Files + TR/EN i18n)
+  └── web_ui/ (Zero-build Vanilla HTML + 3 Modular CSS + 29 Modular JS Files + TR/EN i18n)
         ↕ JSON REST + Server-Sent Events (/api/events)
   ├── polyoffice/http_handler.py          (HTTP/1.1, Cookie/Token/Origin CSRF/CSP, /api/files/raw sandbox, LAN & Tunnel Gates)
   ├── polyoffice/web_server.py            (Quiet ThreadingHTTPServer, StudioBackend: Projects, Accounts, Planning, DAG, Agent)
   │     ├── polyoffice/studio_brain_ops.py     (StudioBrainAndSkillsMixin: 2nd Brain vault/harvest/graph & Skills)
+  │     ├── polyoffice/studio_git_ops.py       (Safe Git status, colorized diff, stage/commit, branch & worktree ops)
   │     ├── polyoffice/studio_observer_ops.py  (StudioObserverMixin: Multi-Advisor read-only snapshot & delta sync)
   │     ├── polyoffice/studio_realtime.py      (SSEHub, ToolApprovalBroker, Token Profiles, Deduplicated Live Quotas)
+  │     ├── polyoffice/brain_embeddings.py     (Optional Local Ollama Embeddings + RRF Hybrid Semantic 2nd Brain Search)
   │     ├── polyoffice/browser_tool.py         (Pure-stdlib RFC 6455 CDP Headless Edge/Chrome Verifier + SSRF Guards)
-  │     ├── polyoffice/media_tool.py           (Local FFmpeg/FFprobe Media Studio: probe, trim, -14 LUFS clean, extract_audio/frame, 9:16 Reels)
+  │     ├── polyoffice/media_tool.py           (Local FFmpeg/FFprobe Media Studio + UI Mini-Panel: probe, trim, -14 LUFS, 9:16 Reels)
+  │     ├── polyoffice/voice_transcriber.py    (Offline MediaRecorder + Local whisper-cli/whisper Transcription Fallback)
+  │     ├── polyoffice/updater.py              (Cached Opt-in GitHub Releases Update Checker)
   │     ├── polyoffice/connectors.py           (Official Webhooks & Messaging Bots: Telegram, WhatsApp Cloud, Instagram Graph, GitHub HMAC + Draft-First)
-  │     ├── polyoffice/scheduler.py            (Persistent Background Automation Scheduler, disabled-by-default, 5m–7d + Tray/SSE alerts)
+  │     ├── polyoffice/scheduler.py            (Persistent Background Scheduler + Event-Driven on_webhook/on_file_change Triggers)
   │     ├── polyoffice/image_gen_tool.py       (Optional Authorized Image API + XML/XSS-safe Local SVG Diagram Generator)
   │     ├── polyoffice/desktop_launcher.py     (Chromium --app / WebView2 bridge, DPI-aware WM_SETICON, Aero Snap)
   │     ├── polyoffice/windows_tray.py         (Native Win32 System Tray, Custom Dark Popup Menu, HKCU Startup, Idle Trim)

@@ -4648,6 +4648,49 @@
         if (mod) mod.openConnectorsModal();
       };
     }
+    if ($('btnGitPanel')) {
+      $('btnGitPanel').onclick = () => {
+        setTopbarMoreOpen(false);
+        const mod = gitPanelMod();
+        if (mod) mod.openGitModal();
+      };
+    }
+    if ($('btnPlugins')) {
+      $('btnPlugins').onclick = () => {
+        setTopbarMoreOpen(false);
+        const mod = pluginsMod();
+        if (mod) mod.openPluginsModal();
+      };
+    }
+    if ($('btnMediaStudio')) {
+      $('btnMediaStudio').onclick = () => {
+        setTopbarMoreOpen(false);
+        const mod = mediaStudioMod();
+        if (mod) mod.openMediaStudioModal();
+      };
+    }
+    if ($('btnCheckUpdates')) {
+      $('btnCheckUpdates').onclick = async () => {
+        setTopbarMoreOpen(false);
+        const isEn = curLang() === 'en';
+        try {
+          const r = await api('/api/update/check?force=1');
+          const lbl = $('tmmUpdateState');
+          if (r.update_available) {
+            if (lbl) lbl.textContent = `v${r.latest_version}`;
+            toast(`${isEn ? 'Update available:' : 'Yeni sürüm hazır:'} v${r.latest_version}`, 'ok', 4500);
+          } else if (r.ok) {
+            if (lbl) lbl.textContent = isEn ? 'Up to date' : 'Güncel';
+            toast(`${isEn ? 'Up to date' : 'Güncel sürüm:'} v${r.current_version}`, 'ok', 2800);
+          } else {
+            toast(r.error || (isEn ? 'Update check failed.' : 'Güncelleme kontrol edilemedi.'), 'warn');
+          }
+        } catch (err) {
+          if (window.poDiag) window.poDiag('app', err);
+          toast(err.message || 'Güncelleme kontrolü başarısız.', 'warn');
+        }
+      };
+    }
     if ($('btnOnboarding')) {
       $('btnOnboarding').onclick = () => {
         setTopbarMoreOpen(false);
@@ -6034,53 +6077,16 @@
         toast(lbls[next] || next, 'info', 1800);
       };
     }
-    // Voice Dictation (Web Speech API — works on Desktop Chrome/Edge & Mobile Chrome, 0 API cost!)
-    let voiceRec = null;
-    if ($('btnVoiceInput')) {
-      $('btnVoiceInput').onclick = () => {
-        const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-        const isEn = curLang() === 'en';
-        if (!SpeechRec) {
-          return toast(isEn ? 'Speech recognition is not supported in this browser.' : 'Bu tarayıcıda sesli dikte desteklenmiyor.', 'warn');
-        }
-        if (voiceRec) {
-          try { voiceRec.stop(); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
-          voiceRec = null;
-          $('btnVoiceInput').classList.remove('is-recording');
-          return;
-        }
-        const rec = new SpeechRec();
-        rec.lang = isEn ? 'en-US' : 'tr-TR';
-        rec.interimResults = false;
-        rec.continuous = false;
-        rec.onstart = () => {
-          $('btnVoiceInput').classList.add('is-recording');
-          toast(isEn ? '🎙 Listening… speak now' : '🎙 Dinleniyor… konuşabilirsiniz', 'info', 2200);
-        };
-        rec.onresult = (ev) => {
-          const transcript = Array.from(ev.results || [])
-            .map((r) => r[0]?.transcript || '')
-            .join(' ')
-            .trim();
-          if (transcript && $('goalInput')) {
-            const prev = $('goalInput').value;
-            $('goalInput').value = prev ? `${prev.trimEnd()} ${transcript}` : transcript;
-            autoSizeGoalInput();
-            syncComposerLinkChips();
-            $('goalInput').focus();
-          }
-        };
-        rec.onerror = () => {
-          $('btnVoiceInput').classList.remove('is-recording');
-          voiceRec = null;
-        };
-        rec.onend = () => {
-          $('btnVoiceInput').classList.remove('is-recording');
-          voiceRec = null;
-        };
-        voiceRec = rec;
-        try { rec.start(); } catch { voiceRec = null; $('btnVoiceInput').classList.remove('is-recording'); }
-      };
+    // Voice Dictation (Web Speech API online + MediaRecorder -> /api/voice/transcribe offline fallback)
+    if ($('btnVoiceInput') && window.POVoiceRecorder) {
+      window.POVoiceRecorder.bind({
+        btn: $('btnVoiceInput'),
+        input: $('goalInput'),
+        api,
+        toast,
+        autoSize: () => { autoSizeGoalInput(); syncComposerLinkChips(); },
+        curLang,
+      });
     }
     // Drag & Drop ANY supported file onto the chat composer dock
     const composerDockEl = document.querySelector('.chat-composer-dock');
@@ -7173,6 +7179,30 @@
       });
     }
     return _connectorsMod;
+  }
+
+  let _pluginsMod = null;
+  function pluginsMod() {
+    if (!_pluginsMod && window.POPluginsView) {
+      _pluginsMod = window.POPluginsView.create({ api, state, toast, openModal, curLang });
+    }
+    return _pluginsMod;
+  }
+
+  let _gitPanelMod = null;
+  function gitPanelMod() {
+    if (!_gitPanelMod && window.POGitPanelView) {
+      _gitPanelMod = window.POGitPanelView.create({ api, state, toast, openModal, curLang });
+    }
+    return _gitPanelMod;
+  }
+
+  let _mediaStudioMod = null;
+  function mediaStudioMod() {
+    if (!_mediaStudioMod && window.POMediaStudioView) {
+      _mediaStudioMod = window.POMediaStudioView.create({ api, state, toast, openModal, curLang });
+    }
+    return _mediaStudioMod;
   }
 
   let _onboardingMod = null;

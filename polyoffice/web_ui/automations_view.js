@@ -31,7 +31,11 @@
               ? (isEn ? `Every ${j.interval_min} min` : `Her ${j.interval_min} dk`)
               : j.schedule_type === 'daily_hhmm'
                 ? (isEn ? `Daily @ ${j.hhmm}` : `Her gün ${j.hhmm}`)
-                : (isEn ? `Weekly @ ${j.hhmm}` : `Haftalık ${j.hhmm}`);
+                : j.schedule_type === 'on_webhook'
+                  ? (isEn ? `On Webhook (${j.event_filter || 'any'})` : `Webhook Olayı (${j.event_filter || 'tümü'})`)
+                  : j.schedule_type === 'on_file_change'
+                    ? (isEn ? `On File Change (${j.event_filter || 'workspace'})` : `Dosya Değişince (${j.event_filter || 'proje'})`)
+                    : (isEn ? `Weekly @ ${j.hhmm}` : `Haftalık ${j.hhmm}`);
             const stBadge = j.enabled
               ? `<span class="pill ok">${isEn ? 'ENABLED' : 'AKTİF'}</span>`
               : `<span class="pill">${isEn ? 'DISABLED' : 'KAPALI'}</span>`;
@@ -71,6 +75,8 @@
                 <option value="daily_hhmm">${isEn ? 'Daily at HH:MM' : 'Her gün (SS:DD)'}</option>
                 <option value="interval_min">${isEn ? 'Interval (minutes)' : 'Aralıklı (dakika)'}</option>
                 <option value="weekly">${isEn ? 'Weekdays at HH:MM' : 'Hafta içi (SS:DD)'}</option>
+                <option value="on_webhook">${isEn ? 'On Webhook Event' : 'Webhook Olayı Gelince'}</option>
+                <option value="on_file_change">${isEn ? 'On File Change' : 'Dosya Değişince'}</option>
               </select>
               <input id="_autoTime" class="input" value="09:00" placeholder="09:00 / 60" />
               <select id="_autoMode" class="input">
@@ -178,6 +184,8 @@
             };
             if (schedule_type === 'interval_min') {
               payload.interval_min = parseInt(timeVal, 10) || 60;
+            } else if (schedule_type === 'on_webhook' || schedule_type === 'on_file_change') {
+              payload.event_filter = timeVal;
             } else {
               payload.hhmm = timeVal || '09:00';
             }

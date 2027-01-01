@@ -1082,6 +1082,41 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                     ws_dir = backend.workspace.root(proj) if proj else None
                     self._send_json({"plugins": backend.plugins.discover(ws_dir)})
                     return
+                if path == "/api/git/status":
+                    proj = (query.get("project") or ["Workspace"])[0] or "Workspace"
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj):
+                        self._send_error_json("Bu cihaz oturumu belirtilen projeye erişemez.", 403)
+                        return
+                    from polyoffice.studio_git_ops import get_git_status
+                    self._send_json(get_git_status(backend.workspace.root(proj)))
+                    return
+                if path == "/api/git/diff":
+                    proj = (query.get("project") or ["Workspace"])[0] or "Workspace"
+                    rel = (query.get("path") or [""])[0]
+                    staged_flag = (query.get("staged") or ["0"])[0] in ("1", "true", "yes")
+                    if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj):
+                        self._send_error_json("Bu cihaz oturumu belirtilen projeye erişemez.", 403)
+                        return
+                    from polyoffice.studio_git_ops import get_git_diff
+                    self._send_json(get_git_diff(backend.workspace.root(proj), rel, staged=staged_flag))
+                    return
+                if path == "/api/update/check":
+                    force_upd = (query.get("force") or ["0"])[0] in ("1", "true", "yes")
+                    offline_upd = (query.get("offline") or ["0"])[0] in ("1", "true", "yes")
+                    from polyoffice.updater import check_for_updates
+                    self._send_json(
+                        check_for_updates(
+                            backend.base_dir / "update_check_cache.json",
+                            force=force_upd,
+                            offline=offline_upd,
+                        )
+                    )
+                    return
+                if path == "/api/media/capabilities":
+                    from polyoffice.media_tool import find_media_binaries
+                    from polyoffice.voice_transcriber import detect_local_stt_engine
+                    self._send_json({"media": find_media_binaries(), "voice_stt": detect_local_stt_engine()})
+                    return
                 if path == "/api/profile/export":
                     if lan_mode:
                         self._send_error_json("Güvenlik gereği profil yedeği yalnızca bilgisayardan (localhost) indirilebilir.", 403)
@@ -2211,6 +2246,14 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                     self._send_json({"draft": dec, "drafts": backend.connectors.list_drafts()})
                     return
 
+                if path == "/api/plugins":
+                    if lan_mode:
+                        self._send_error_json("Eklenti ekleme yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    pl = backend.plugins.create_plugin(body)
+                    self._send_json({"plugin": pl, "plugins": backend.plugins.discover()})
+                    return
+
                 if path.startswith("/api/plugins/") and path.endswith("/toggle"):
                     if lan_mode:
                         self._send_error_json("Eklenti etkinleştirme yalnızca bilgisayar ekranından yapılabilir.", 403)
@@ -2218,6 +2261,52 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                     pid = urllib.parse.unquote(path[len("/api/plugins/") : -len("/toggle")])
                     st_p = backend.plugins.set_enabled(pid, bool(body.get("enabled", True)))
                     self._send_json({"plugin": st_p, "plugins": backend.plugins.discover()})
+                    return
+
+                if path == "/api/git/action":
+                    if lan_mode:
+                        self._send_error_json("Git işlemleri güvenlik gereği yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    proj = str(body.get("project") or "Workspace").strip() or "Workspace"
+                    from polyoffice.studio_git_ops import get_git_status, run_git_action
+                    ws_dir = backend.workspace.root(proj)
+                    res_g = run_git_action(ws_dir, body)
+                    self._send_json({"result": res_g, "status": get_git_status(ws_dir)})
+                    return
+
+                if path == "/api/media/run":
+                    if lan_mode:
+                        self._send_error_json("Medya işleme yalnızca bilgisayar ekranından çalıştırılabilir.", 403)
+                        return
+                    proj = str(body.get("project") or "Workspace").strip() or "Workspace"
+                    from polyoffice.media_tool import run_media_action
+                    data_m = run_media_action(
+                        backend.workspace.root(proj),
+                        str(body.get("action") or "probe"),
+                        body,
+                    )
+                    self._send_json(data_m, status=200 if data_m.get("ok") else 400)
+                    return
+
+                if path == "/api/voice/transcribe":
+                    if lan_mode:
+                        self._send_error_json("Yerel ses çözümleme yalnızca bilgisayar ekranından çalıştırılabilir.", 403)
+                        return
+                    import base64 as _b64
+                    b64_data = str(body.get("audio_base64") or "").strip()
+                    if "," in b64_data:
+                        b64_data = b64_data.split(",", 1)[1]
+                    try:
+                        raw_audio = _b64.b64decode(b64_data) if b64_data else b""
+                    except Exception as exc:
+                        raise ValueError(f"Geçersiz ses verisi: {exc}") from exc
+                    from polyoffice.voice_transcriber import transcribe_audio_bytes
+                    res_v = transcribe_audio_bytes(
+                        raw_audio,
+                        filename=str(body.get("filename") or "voice.webm"),
+                        lang=str(body.get("lang") or "tr"),
+                    )
+                    self._send_json(res_v)
                     return
 
                 if path == "/api/mcp/servers":
@@ -2404,6 +2493,14 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                     cid = urllib.parse.unquote(path[len("/api/connectors/"):])
                     backend.connectors.delete_connector(cid)
                     self._send_json({"deleted": cid, "connectors": backend.connectors.list_connectors()})
+                    return
+                if path.startswith("/api/plugins/"):
+                    if lan_mode:
+                        self._send_error_json("Eklenti silme yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    pid = urllib.parse.unquote(path[len("/api/plugins/"):])
+                    removed = backend.plugins.delete_plugin(pid)
+                    self._send_json({"deleted": removed, "plugins": backend.plugins.discover()})
                     return
                 if path.startswith("/api/mcp/servers/"):
                     if lan_mode:
