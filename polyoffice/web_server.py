@@ -74,6 +74,7 @@ from .budget_guard import (
 from .data_guard import reject_credentials
 from .demo import DemoOffice, TITLES
 from .connectors import ConnectorManager
+from .plugin_loader import DropInPluginRegistry
 from .scheduler import AutomationScheduler
 from .desktop_launcher import (
     DesktopWindowController,
@@ -360,7 +361,8 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                 effort=eff or "default",
             ),
         )
-        self.agent_tools = AgentToolRegistry(self.pc_fs, self.brain, workspace=self.workspace, mcp=self.mcp)
+        self.plugins = DropInPluginRegistry(self.base_dir)
+        self.agent_tools = AgentToolRegistry(self.pc_fs, self.brain, workspace=self.workspace, mcp=self.mcp, plugins=self.plugins)
         self.agent_runner = UniversalAgentRunner(self.registry, self.agent_tools)
         self.orchestrator = MultiAgentOrchestrator(self.base_dir / "multimodel-office.sqlite", self.registry)
         self.orchestrator.recover()

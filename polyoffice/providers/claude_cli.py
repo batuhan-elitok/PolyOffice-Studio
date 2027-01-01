@@ -163,8 +163,10 @@ class ClaudeCliAdapter:
             argv += ["--tools", "", "--max-turns", "1"]
         if request.model and request.model != "default":
             argv += ["--model", request.model]
-        if request.effort and request.effort in ("low", "medium", "high", "max"):
-            argv += ["--effort", request.effort]
+        if request.effort and request.effort != "default":
+            eff_cl = "max" if request.effort in ("xhigh", "ultra", "persistent") else request.effort
+            if eff_cl in ("low", "medium", "high", "max"):
+                argv += ["--effort", eff_cl]
         if request.session_id:
             argv += ["--resume", request.session_id]
         return argv

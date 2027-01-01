@@ -233,19 +233,105 @@
       </div>`;
   }
 
-  function renderToolStepsTimeline(steps, { isLive = false, title = '' } = {}) {
+  function conciseActivityPhrase(steps, { isLive = false, fallbackFocus = '' } = {}) {
+    const isEn = curLang() === 'en';
+    const list = Array.isArray(steps) ? steps : [];
+    const runningStep = [...list].reverse().find((s) => s && s.running);
+    const active = runningStep || (isLive ? list[list.length - 1] : null);
+    if (isLive && active) {
+      const k = String(active.tool || '').toLowerCase();
+      const mapTr = {
+        ws_list: 'Dosyalar taranıyor…',
+        fs_list: 'Dosyalar taranıyor…',
+        fs_roots: 'Klasörler kontrol ediliyor…',
+        ws_search: 'Kod içinde aranıyor…',
+        fs_search: 'Kod içinde aranıyor…',
+        ws_read: 'Dosya inceleniyor…',
+        fs_read: 'Dosya inceleniyor…',
+        ws_outline: 'Kod yapısı çıkarılıyor…',
+        ws_write: 'Dosya oluşturuluyor…',
+        fs_write: 'Dosya oluşturuluyor…',
+        ws_edit: 'Dosya düzenleniyor…',
+        fs_edit: 'Dosya düzenleniyor…',
+        ws_mkdir: 'Klasör oluşturuluyor…',
+        brain_search: '2. Beyin inceleniyor…',
+        brain_read: '2. Beyin okunuyor…',
+        brain_save: '2. Beyin güncelleniyor…',
+        brain_capture: '2. Beyin güncelleniyor…',
+        cmd_run: 'Komut çalıştırılıyor…',
+        browser_verify: 'Tarayıcıda doğrulanıyor…',
+        media_edit: 'Medya işleniyor…',
+        generate_image: 'Görsel üretiliyor…',
+        web_search: 'Web araştırılıyor…',
+        web_fetch: 'Web sayfası okunuyor…',
+        git_status: 'Git kontrol ediliyor…',
+        git_diff: 'Git farkı inceleniyor…',
+        git_log: 'Git geçmişi okunuyor…',
+        git_worktree: 'Git worktree yönetiliyor…',
+        ask_question: 'Seçiminiz bekleniyor…',
+      };
+      const mapEn = {
+        ws_list: 'Scanning files…',
+        fs_list: 'Scanning files…',
+        fs_roots: 'Checking folders…',
+        ws_search: 'Searching codebase…',
+        fs_search: 'Searching codebase…',
+        ws_read: 'Reading file…',
+        fs_read: 'Reading file…',
+        ws_outline: 'Mapping code structure…',
+        ws_write: 'Creating file…',
+        fs_write: 'Creating file…',
+        ws_edit: 'Editing file…',
+        fs_edit: 'Editing file…',
+        ws_mkdir: 'Creating folder…',
+        brain_search: 'Checking 2nd Brain…',
+        brain_read: 'Reading 2nd Brain…',
+        brain_save: 'Updating 2nd Brain…',
+        brain_capture: 'Updating 2nd Brain…',
+        cmd_run: 'Running command…',
+        browser_verify: 'Verifying in browser…',
+        media_edit: 'Processing media…',
+        generate_image: 'Generating visual…',
+        web_search: 'Searching web…',
+        web_fetch: 'Reading web page…',
+        git_status: 'Checking Git…',
+        git_diff: 'Inspecting Git diff…',
+        git_log: 'Reading Git log…',
+        git_worktree: 'Managing Git worktree…',
+        ask_question: 'Waiting for your selection…',
+      };
+      return (isEn ? mapEn[k] : mapTr[k]) || (active.focus || (isEn ? 'Working…' : 'Çalışıyor…'));
+    }
+    if (isLive) {
+      return fallbackFocus || (isEn ? 'Thinking…' : 'Düşünüyor…');
+    }
+    // Completed summary: concise natural action recap
+    const tools = new Set(list.map((s) => String(s.tool || '').toLowerCase()));
+    const tags = [];
+    if ([...tools].some((x) => x.startsWith('brain_'))) tags.push(isEn ? '2nd Brain checked' : '2. Beyin incelendi');
+    if ([...tools].some((x) => x.endsWith('_list') || x.endsWith('_search') || x.endsWith('_read') || x === 'ws_outline')) tags.push(isEn ? 'files inspected' : 'dosyalar incelendi');
+    if ([...tools].some((x) => x.endsWith('_write') || x.endsWith('_edit'))) tags.push(isEn ? 'files updated' : 'dosyalar düzenlendi');
+    if (tools.has('browser_verify')) tags.push(isEn ? 'browser verified' : 'tarayıcıda doğrulandı');
+    if (tools.has('media_edit')) tags.push(isEn ? 'media processed' : 'medya işlendi');
+    if (tools.has('generate_image')) tags.push(isEn ? 'visual created' : 'görsel üretildi');
+    if (tools.has('cmd_run')) tags.push(isEn ? 'commands run' : 'komut çalıştırıldı');
+    if (tools.has('ask_question')) tags.push(isEn ? 'awaiting selection' : 'seçim bekleniyor');
+    const summaryCore = tags.length ? tags.slice(0, 3).join(', ') : (isEn ? 'Completed' : 'Tamamlandı');
+    return summaryCore.charAt(0).toUpperCase() + summaryCore.slice(1);
+  }
+
+  function renderToolStepsTimeline(steps, { isLive = false, title = '', fallbackFocus = '' } = {}) {
     if (!Array.isArray(steps) || !steps.length) return '';
     const isEn = curLang() === 'en';
     const doneCount = steps.filter((s) => !s.running).length;
-    const headTitle =
-      title ||
-      (isLive
-        ? isEn
-          ? `Live Action Steps (${doneCount}/${steps.length})`
-          : `Canlı Çalışma Adımları (${doneCount}/${steps.length})`
-        : isEn
-        ? `Tool Steps (${steps.length})`
-        : `Çalışma Adımları (${steps.length})`);
+    const totalMs = steps.reduce((acc, s) => acc + (typeof s.duration_ms === 'number' ? s.duration_ms : 0), 0);
+    const durStr = totalMs >= 1000 ? `${(totalMs / 1000).toFixed(1)}s` : totalMs > 0 ? `${totalMs}ms` : '';
+    const conciseLabel = title || conciseActivityPhrase(steps, { isLive, fallbackFocus });
+    const countLabel = isLive
+      ? `${doneCount}/${steps.length} ${isEn ? 'steps' : 'adım'}`
+      : `${steps.length} ${isEn ? (steps.length === 1 ? 'step' : 'steps') : 'adım'}${durStr ? ` · ${durStr}` : ''}`;
+
+    const mediaPreviews = [];
     const rowsHtml = steps
       .map((st) => {
         const isCmd = String(st.tool || '').toLowerCase() === 'cmd_run';
@@ -276,9 +362,10 @@
           } else {
             prevHtml = `<div class="po-inline-preview"><img class="po-inline-preview-img" src="${rawUrl}" alt="${esc(prevPath)}" loading="lazy" /><div class="po-inline-preview-cap">${esc(prevPath)}</div></div>`;
           }
+          mediaPreviews.push(prevHtml);
         }
         return `
-          <details class="ag-tool-row ${statusCls}" ${prevHtml ? 'open' : ''}>
+          <details class="ag-tool-row ${statusCls}">
             <summary class="ag-tool-summary">
               <span class="ag-tool-status ${statusCls}">${statusIcon}</span>
               <span class="ag-tool-icon">${toolIconFor(st.tool)}</span>
@@ -292,17 +379,29 @@
             </summary>
             <div class="ag-tool-detail">
               ${detailSummary ? `<div class="ag-tool-res">${esc(detailSummary)}</div>` : ''}
-              ${prevHtml}
               ${argsTxt ? `<pre class="ag-tool-args">${esc(argsTxt)}</pre>` : ''}
             </div>
           </details>`;
       })
       .join('');
+
+    const mediaStripHtml = mediaPreviews.length
+      ? `<div class="po-activity-media-strip">${mediaPreviews.join('')}</div>`
+      : '';
+
     return `
-      <div class="ag-timeline-box">
-        <div class="ag-timeline-head">${esc(headTitle)}</div>
-        <div class="ag-timeline-list">${rowsHtml}</div>
-      </div>`;
+      <details class="po-activity-drawer ${isLive ? 'is-live' : ''}">
+        <summary class="po-activity-summary">
+          <span class="po-activity-dot ${isLive ? 'is-running' : 'is-done'}" aria-hidden="true">${isLive ? '' : '✓'}</span>
+          <span class="po-activity-verb">${esc(conciseLabel)}</span>
+          <span class="po-activity-meta mono">${esc(countLabel)}</span>
+          <span class="po-activity-caret" aria-hidden="true">▸</span>
+        </summary>
+        <div class="po-activity-body">
+          <div class="ag-timeline-list">${rowsHtml}</div>
+        </div>
+      </details>
+      ${mediaStripHtml}`;
   }
 
   function formatQaVerdictPill(verdict) {
@@ -504,10 +603,18 @@
       }
       const stepsWrap = card.querySelector('.live-agent-steps-slot');
       if (stepsWrap) {
+        const wasDrawerOpen = Boolean(stepsWrap.querySelector('details.po-activity-drawer[open]'));
         const openSteps = new Set(
           Array.from(stepsWrap.querySelectorAll('details.ag-tool-row[open]')).map((el) => el.querySelector('.muted-sm.mono')?.textContent || '')
         );
-        stepsWrap.innerHTML = renderToolStepsTimeline(agentStream.steps, { isLive: true });
+        stepsWrap.innerHTML = renderToolStepsTimeline(agentStream.steps, {
+          isLive: true,
+          fallbackFocus: agentStream.focus || extractThoughtHeadline(agentStream.thinking),
+        });
+        if (wasDrawerOpen) {
+          const dr = stepsWrap.querySelector('details.po-activity-drawer');
+          if (dr) dr.open = true;
+        }
         if (openSteps.size) {
           stepsWrap.querySelectorAll('details.ag-tool-row').forEach((el) => {
             const key = el.querySelector('.muted-sm.mono')?.textContent || '';
@@ -523,8 +630,8 @@
         } else {
           const det = document.createElement('details');
           det.className = 'thinking-details';
-          det.style.margin = '10px 16px 0';
-          det.open = true;
+          det.style.margin = '8px 16px 0';
+          det.open = false;
           det.innerHTML = `<summary>💭 ${esc(t('turn.thinking_live'))}</summary><pre>${esc(agentStream.thinking)}</pre>`;
           if (bodyEl) card.insertBefore(det, bodyEl);
         }

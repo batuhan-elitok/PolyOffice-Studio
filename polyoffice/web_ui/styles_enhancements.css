@@ -2970,6 +2970,96 @@ html[data-theme="light"] .tlm-bar-val.tone-danger { color: #be123c; }
   display: block;
 }
 .po-conn-drafts { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
+
+/* Antigravity-Style Calm Collapsible Single-Line Activity Bar */
+.po-activity-drawer {
+  margin: 8px 16px 6px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(15, 23, 42, 0.42);
+  overflow: hidden;
+}
+[data-theme="light"] .po-activity-drawer {
+  background: #f8fafc;
+}
+.po-activity-drawer.is-live {
+  border-color: rgba(56, 189, 248, 0.35);
+}
+.po-activity-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 12px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  transition: background 0.14s ease;
+}
+.po-activity-summary::-webkit-details-marker { display: none; }
+.po-activity-summary:hover { background: rgba(148, 163, 184, 0.08); }
+.po-activity-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 800;
+  flex-shrink: 0;
+}
+.po-activity-dot.is-running {
+  width: 8px;
+  height: 8px;
+  margin: 0 3px;
+  background: #38bdf8;
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.22);
+  animation: poActPulse 1.4s ease-in-out infinite;
+}
+.po-activity-dot.is-done {
+  background: rgba(16, 185, 129, 0.18);
+  color: #34d399;
+}
+[data-theme="light"] .po-activity-dot.is-done { color: #059669; }
+@keyframes poActPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.85); }
+}
+.po-activity-verb {
+  font-weight: 600;
+  color: var(--text-primary);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.po-activity-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.po-activity-caret {
+  font-size: 11px;
+  color: var(--text-muted);
+  transition: transform 0.16s ease;
+  flex-shrink: 0;
+}
+.po-activity-drawer[open] > .po-activity-summary .po-activity-caret {
+  transform: rotate(90deg);
+}
+.po-activity-body {
+  padding: 6px 10px 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+.po-activity-media-strip {
+  margin: 4px 16px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
 .po-ask-other {
   margin-top: 2px; padding: 7px 10px; border-radius: 8px; font-size: 12.5px;
   border: 1px solid var(--border-subtle); background: var(--bg-input, rgba(15, 23, 42, 0.5)); color: var(--text-primary);

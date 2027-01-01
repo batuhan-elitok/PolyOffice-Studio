@@ -88,11 +88,11 @@ _CUMULATIVE_SESSION_USAGE_KINDS = frozenset({
     ProviderKind.CODEX_CLI,
 })
 
-DEFAULT_MAX_STEPS = 16
+DEFAULT_MAX_STEPS = 24
 HARD_MAX_STEPS = 60
 MAX_TOOLS_PER_TURN = 6
-MAX_TOOL_RESULT_BYTES = 14_000
-MAX_SCRATCHPAD_BYTES = 48_000
+MAX_TOOL_RESULT_BYTES = 28_000
+MAX_SCRATCHPAD_BYTES = 96_000
 
 _TOOL_BLOCK_RE = re.compile(r"<<<TOOL_CALL>>>\s*(\{.*?\})\s*<<<END_TOOL_CALL>>>", re.S)
 _TOOL_OPEN_TAG = "<<<TOOL_CALL>>>"
@@ -767,11 +767,13 @@ class AgentToolRegistry:
         brain: SecondBrain,
         workspace=None,
         mcp: MCPRegistry | None = None,
+        plugins=None,
     ):
         self.pc_fs = pc_fs
         self.brain = brain
         self.workspace = workspace
         self.mcp = mcp
+        self.plugins = plugins
 
     def _ws_prepare_target(self, project: str, rel: str, *, create_parents: bool = False) -> tuple[str, Path]:
         if self.workspace is None:
@@ -1179,6 +1181,11 @@ class AgentToolRegistry:
                 _fn("brain_search", "Search active 2nd Brain notes.", {"query": {"type": "string"}}),
                 _fn("brain_read", "Read full 2nd Brain note by slug.", {"slug": {"type": "string"}}, ["slug"]),
             ])
+        if self.plugins is not None:
+            try:
+                tools.extend(self.plugins.native_schemas())
+            except Exception as _po_exc:
+                _po_log.debug("plugin native schemas skipped: %s", _po_exc)
         return tools
 
     def _resolve_exec_dir(
@@ -1398,9 +1405,9 @@ class AgentToolRegistry:
                 lines = text.splitlines()
                 total = len(lines)
                 s_ln = max(1, int(a.get("start_line") or 1))
-                e_ln = min(total, max(s_ln, int(a.get("end_line") or (s_ln + 249))))
-                if e_ln - s_ln > 400:
-                    e_ln = s_ln + 400
+                e_ln = min(total, max(s_ln, int(a.get("end_line") or (s_ln + 399))))
+                if e_ln - s_ln > 800:
+                    e_ln = s_ln + 800
                 excerpt = "\n".join(f"{i}: {lines[i - 1]}" for i in range(s_ln, e_ln + 1)) if total else ""
                 if excerpt:
                     reject_credentials(excerpt)
@@ -2073,6 +2080,10 @@ class AgentToolRegistry:
                     return False, res_m, f"Medya hatası ({act_m}): {res_m.get('error', '')[:140]}"
                 return True, res_m, f"Medya işlemi tamamlandı ({act_m}): {res_m.get('workspace_path', '')}"
 
+            if t.startswith("plugin_") and self.plugins is not None:
+                ws_dir = self.workspace.root(project) if self.workspace is not None else None
+                return self.plugins.execute(t, a, workspace_root=ws_dir)
+
             return False, {"error": f"Bilinmeyen araç: {t}"}, f"Bilinmeyen araç: {t}"
         except Exception as exc:
             return False, {"error": str(exc)}, f"Engellendi / Hata: {exc}"
@@ -2511,7 +2522,7 @@ class UniversalAgentRunner:
                 return sf, _on_ev
 
             stream_filter, on_turn_ev = _make_turn_hooks()
-            out_cap = max(128 if small_talk_fast_path else 512, min(16384, int(max_output_tokens or 8192)))
+            out_cap = max(128 if small_talk_fast_path else 512, min(32768, int(max_output_tokens or 16384)))
             used_session_id = req_session_id or ""
             turn_attachments = (
                 tuple(attachments) + tuple(pending_visual_attachments)
@@ -3171,7 +3182,7 @@ class UniversalAgentRunner:
                         syn_req = TurnRequest(
                             account_id=account.id,
                             model=model,
-                            effort="medium" if effort in ("high", "xhigh", "max", "ultra") else effort,
+                            effort=effort,
                             instruction=syn_inst,
                             prompt=syn_prompt,
                             session_id=None,

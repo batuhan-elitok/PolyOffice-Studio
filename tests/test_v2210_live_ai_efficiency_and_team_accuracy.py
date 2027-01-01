@@ -304,6 +304,9 @@ class LiveAiEfficiencyAndAccuracyTests(unittest.TestCase):
                 self.assertEqual(stub.requests[1].session_id, "agy-conv-1")
                 self.assertIsNone(stub.requests[2].session_id)
                 self.assertFalse(ev2["message"]["meta"]["session_reused"])
+                dl = time.monotonic() + 2.0
+                while chat["id"] in be.chat_cancels and time.monotonic() < dl:
+                    time.sleep(0.02)
             finally:
                 be.close()
 

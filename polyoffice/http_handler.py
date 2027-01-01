@@ -1077,6 +1077,11 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                         "drafts": backend.connectors.list_drafts(),
                     })
                     return
+                if path == "/api/plugins":
+                    proj = (query.get("project") or [""])[0]
+                    ws_dir = backend.workspace.root(proj) if proj else None
+                    self._send_json({"plugins": backend.plugins.discover(ws_dir)})
+                    return
                 if path == "/api/profile/export":
                     if lan_mode:
                         self._send_error_json("Güvenlik gereği profil yedeği yalnızca bilgisayardan (localhost) indirilebilir.", 403)
@@ -2204,6 +2209,15 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                     did = urllib.parse.unquote(path[len("/api/connectors/drafts/") : -len("/decide")])
                     dec = backend.connectors.decide_draft(did, approve=bool(body.get("approve", False)))
                     self._send_json({"draft": dec, "drafts": backend.connectors.list_drafts()})
+                    return
+
+                if path.startswith("/api/plugins/") and path.endswith("/toggle"):
+                    if lan_mode:
+                        self._send_error_json("Eklenti etkinleştirme yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    pid = urllib.parse.unquote(path[len("/api/plugins/") : -len("/toggle")])
+                    st_p = backend.plugins.set_enabled(pid, bool(body.get("enabled", True)))
+                    self._send_json({"plugin": st_p, "plugins": backend.plugins.discover()})
                     return
 
                 if path == "/api/mcp/servers":

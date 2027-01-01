@@ -737,6 +737,73 @@ class TestV2470ParityCapabilities(unittest.TestCase):
             finally:
                 server.stop()
 
+    def test_10_dropin_plugin_system_and_model_fidelity_caps(self) -> None:
+        import sys
+        from polyoffice.providers.claude_cli import ClaudeCliAdapter
+        from polyoffice.studio_realtime import resolve_token_profile
+
+        # 1. Verify full model fidelity caps & Claude xhigh -> max mapping
+        p_def = resolve_token_profile("default", prompt="Mimariyi kur", effort="high")
+        p_ult = resolve_token_profile("ultra", prompt="Mimariyi kur", effort="xhigh")
+        self.assertGreaterEqual(p_def["chat_max_output"], 8192)
+        self.assertGreaterEqual(p_def["agent_max_output"], 16384)
+        self.assertGreaterEqual(p_ult["chat_max_output"], 16384)
+        self.assertGreaterEqual(p_ult["agent_max_output"], 32768)
+
+        argv_cl = ClaudeCliAdapter().build_argv(
+            ["claude"],
+            TurnRequest(account_id="c1", model="claude-opus-5-5", effort="xhigh", prompt="hi"),
+        )
+        self.assertIn("--effort", argv_cl)
+        self.assertEqual(argv_cl[argv_cl.index("--effort") + 1], "max")
+
+        # 2. Verify ws_read supports 600+ lines in a single turn (up to 800) + drop-in plugin lifecycle
+        with tempfile.TemporaryDirectory(prefix="po_plug_") as td:
+            server = StudioServer(pathlib.Path(td), port=0, enabled=False)
+            server.start(background_discovery=False)
+            try:
+                ws = server.backend.workspace.root("Workspace")
+                ws.mkdir(parents=True, exist_ok=True)
+                (ws / "big.py").write_text("\n".join(f"x_{i} = {i}" for i in range(1, 701)), encoding="utf-8")
+                kw_exec = {"run_id": "r1", "model": "mock-coder", "account_label": "Mock"}
+                ok_r, res_r, _ = server.backend.agent_tools.execute(
+                    "ws_read", {"path": "big.py", "start_line": 1, "end_line": 650}, project="Workspace", **kw_exec
+                )
+                self.assertTrue(ok_r)
+                self.assertEqual(res_r["end_line"], 650)
+
+                # Drop-in plugin starts DISABLED -> fails safely until enabled -> executes safely when enabled
+                pdir = pathlib.Path(td) / "plugins"
+                pdir.mkdir(parents=True, exist_ok=True)
+                (pdir / "echo_tool.json").write_text(json.dumps({
+                    "id": "echo_tool",
+                    "name": "Echo Plugin",
+                    "description": "Echoes message safely",
+                    "runner": "command_template",
+                    "argv": [sys.executable, "-c", "import sys; print('PLUGIN_OK:' + sys.argv[1])", "{{msg}}"],
+                }), encoding="utf-8")
+                (pdir / "ssrf_tool.json").write_text(json.dumps({
+                    "id": "ssrf_tool",
+                    "name": "SSRF Test",
+                    "runner": "http_json",
+                    "url": "http://169.254.169.254/latest/meta-data",
+                }), encoding="utf-8")
+
+                ok_off, _, _ = server.backend.agent_tools.execute("plugin_echo_tool", {"msg": "hi"}, project="Workspace", **kw_exec)
+                self.assertFalse(ok_off)
+
+                server.backend.plugins.set_enabled("echo_tool", True)
+                server.backend.plugins.set_enabled("ssrf_tool", True)
+
+                ok_on, res_on, _ = server.backend.agent_tools.execute("plugin_echo_tool", {"msg": "selam"}, project="Workspace", **kw_exec)
+                self.assertTrue(ok_on, res_on)
+                self.assertIn("PLUGIN_OK:selam", res_on["stdout"])
+
+                ok_ssrf, _, _ = server.backend.agent_tools.execute("plugin_ssrf_tool", {}, project="Workspace", **kw_exec)
+                self.assertFalse(ok_ssrf)
+            finally:
+                server.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
