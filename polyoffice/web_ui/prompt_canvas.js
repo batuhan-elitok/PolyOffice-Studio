@@ -10,6 +10,43 @@
       .replace(/"/g, '&quot;');
   }
 
+  function highlightCodeHtml(rawCode, langRaw) {
+    const lang = String(langRaw || '').toLowerCase();
+    const src = String(rawCode || '');
+    const tokens = [];
+    const stash = (cls, txt) => {
+      const idx = tokens.length;
+      tokens.push(`<span class="po-hl-${cls}">${escHtml(txt)}</span>`);
+      return `\u0000HL${idx}\u0000`;
+    };
+    let s = src;
+    // Comments & strings first so keywords inside them are untouched
+    if (lang === 'html' || lang === 'xml' || lang === 'svg') {
+      s = s.replace(/<!--[\s\S]*?-->/g, (m) => stash('cmt', m));
+      s = s.replace(/&lt;|<\/?[a-zA-Z][a-zA-Z0-9:-]*|\s[a-zA-Z_:][-a-zA-Z0-9_:.]*(?==)|"[^"]*"|'[^']*'/g, (m) => {
+        if (m.startsWith('<')) return stash('kw', m);
+        if (m.startsWith('"') || m.startsWith("'")) return stash('str', m);
+        if (m.startsWith(' ')) return ' ' + stash('attr', m.trim());
+        return m;
+      });
+    } else {
+      s = s.replace(/(\/\*[\s\S]*?\*\/|\/\/[^\n]*|#[^\n]*|--[^\n]*)/g, (m) => stash('cmt', m));
+      s = s.replace(/("""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)/g, (m) => stash('str', m));
+      s = escHtml(s);
+      s = s.replace(/\b(def|class|return|import|from|as|if|elif|else|for|while|try|except|finally|with|async|await|yield|pass|break|continue|raise|lambda|in|is|not|and|or|None|True|False|function|const|let|var|export|default|new|switch|case|throw|catch|typeof|null|undefined|true|false|module|endmodule|wire|reg|logic|input|output|always|posedge|negedge|begin|end|assign|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|CREATE|TABLE|JOIN|ORDER|BY|GROUP|LIMIT)\b/g, '<span class="po-hl-kw">$1</span>');
+      s = s.replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="po-hl-num">$1</span>');
+      return s.replace(/\u0000HL(\d+)\u0000/g, (_, i) => tokens[Number(i)] || '');
+    }
+    s = escHtml(s);
+    return s.replace(/\u0000HL(\d+)\u0000/g, (_, i) => tokens[Number(i)] || '');
+  }
+
+  function detectCodeLang(card) {
+    const badge = (card?.querySelector('.po-canvas-badge')?.textContent || '').trim();
+    const m = badge.match(/·\s*([a-zA-Z0-9_+-]+)/);
+    return m ? m[1].toLowerCase() : '';
+  }
+
   function statsText(val, isEn, isCode = false) {
     const s = String(val || '');
     const chars = s.length;
@@ -81,6 +118,79 @@
     ta.addEventListener('input', sync);
     autoResize(ta);
     if (statsEl) statsEl.textContent = statsText(ta.value, isEn, isCode);
+
+    // For code cards: add Syntax Highlight view toggle + sandboxed HTML/SVG Live Preview
+    if (isCode) {
+      const lang = detectCodeLang(card);
+      const btnsBar = card.querySelector('.po-canvas-btns');
+      if (btnsBar && !btnsBar.querySelector('[data-canvas-hl]')) {
+        const hlBtn = document.createElement('button');
+        hlBtn.type = 'button';
+        hlBtn.className = 'po-canvas-btn';
+        hlBtn.setAttribute('data-canvas-hl', '1');
+        hlBtn.textContent = isEn ? '🎨 Highlight' : '🎨 Renkli';
+        btnsBar.insertBefore(hlBtn, btnsBar.firstChild);
+
+        const hlPre = document.createElement('pre');
+        hlPre.className = 'po-canvas-hl-view hidden';
+        card.appendChild(hlPre);
+
+        let previewFrame = null;
+        let previewBtn = null;
+        if (lang === 'html' || lang === 'svg') {
+          previewBtn = document.createElement('button');
+          previewBtn.type = 'button';
+          previewBtn.className = 'po-canvas-btn';
+          previewBtn.setAttribute('data-canvas-preview', '1');
+          previewBtn.textContent = isEn ? '▶ Preview' : '▶ Önizle';
+          btnsBar.insertBefore(previewBtn, hlBtn.nextSibling);
+
+          previewFrame = document.createElement('iframe');
+          previewFrame.className = 'po-canvas-preview-frame hidden';
+          previewFrame.setAttribute('sandbox', '');
+          previewFrame.setAttribute('title', isEn ? 'Sandboxed Preview' : 'Korumalı Önizleme');
+          card.appendChild(previewFrame);
+
+          previewBtn.onclick = () => {
+            const show = previewFrame.classList.contains('hidden');
+            hlPre.classList.add('hidden');
+            hlBtn.textContent = isEn ? '🎨 Highlight' : '🎨 Renkli';
+            if (show) {
+              const docHtml = lang === 'svg'
+                ? `<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#0f172a;">${ta.value}</body></html>`
+                : ta.value;
+              previewFrame.setAttribute('srcdoc', docHtml);
+              previewFrame.classList.remove('hidden');
+              ta.classList.add('hidden');
+              previewBtn.textContent = isEn ? '✎ Code' : '✎ Kod';
+            } else {
+              previewFrame.classList.add('hidden');
+              ta.classList.remove('hidden');
+              previewBtn.textContent = isEn ? '▶ Preview' : '▶ Önizle';
+            }
+          };
+        }
+
+        hlBtn.onclick = () => {
+          const show = hlPre.classList.contains('hidden');
+          if (previewFrame) {
+            previewFrame.classList.add('hidden');
+            if (previewBtn) previewBtn.textContent = isEn ? '▶ Preview' : '▶ Önizle';
+          }
+          if (show) {
+            hlPre.innerHTML = `<code>${highlightCodeHtml(ta.value, lang)}</code>`;
+            hlPre.classList.remove('hidden');
+            ta.classList.add('hidden');
+            hlBtn.textContent = isEn ? '✎ Edit' : '✎ Düzenle';
+          } else {
+            hlPre.classList.add('hidden');
+            ta.classList.remove('hidden');
+            hlBtn.textContent = isEn ? '🎨 Highlight' : '🎨 Renkli';
+            ta.focus();
+          }
+        };
+      }
+    }
 
     if (resetBtn) {
       resetBtn.onclick = () => {

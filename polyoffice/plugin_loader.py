@@ -120,6 +120,60 @@ class DropInPluginRegistry:
             self._save_state()
         return {"id": pid, "enabled": bool(enabled)}
 
+    def create_plugin(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Create a new declarative global drop-in JSON plugin (starts DISABLED by default)."""
+        if not isinstance(body, dict):
+            raise ValueError("Eklenti verisi JSON nesnesi olmalıdır.")
+        pid = str(body.get("id") or "").strip().lower()
+        if not _PLUGIN_ID_RE.match(pid):
+            raise ValueError("Eklenti kimliği küçük harfle başlamalı ve 2–41 [a-z0-9_-] karakter olmalıdır.")
+        runner = str(body.get("runner") or "http_json").strip().lower()
+        if runner not in VALID_PLUGIN_RUNNERS:
+            raise ValueError("Runner yalnızca `http_json` veya `command_template` olabilir.")
+        name = str(body.get("name") or pid).strip()[:80] or pid
+        desc = str(body.get("description") or "Özel eklenti").strip()[:220]
+        manifest: dict[str, Any] = {
+            "id": pid,
+            "name": name,
+            "description": desc,
+            "runner": runner,
+            "timeout_sec": max(3, min(60, int(body.get("timeout_sec") or 20))),
+            "parameters": body.get("parameters") if isinstance(body.get("parameters"), dict) else {"type": "object", "properties": {}},
+        }
+        if runner == "http_json":
+            url = str(body.get("url") or "").strip()
+            ok_u, why = validate_browser_url(url)
+            if not ok_u:
+                raise ValueError(f"Eklenti URL geçersiz: {why}")
+            manifest["url"] = url
+            manifest["method"] = "GET" if str(body.get("method") or "POST").upper() == "GET" else "POST"
+        else:
+            raw_argv = body.get("argv")
+            if not isinstance(raw_argv, list) or not raw_argv or not all(isinstance(x, str) and x.strip() for x in raw_argv):
+                raise ValueError("`command_template` için geçerli `argv` dizisi gereklidir.")
+            manifest["argv"] = [str(x)[:300] for x in raw_argv[:32]]
+
+        self.plugins_dir.mkdir(parents=True, exist_ok=True)
+        out_path = self.plugins_dir / f"{pid}.json"
+        _atomic_write_text(out_path, json.dumps(manifest, ensure_ascii=False, indent=2))
+        with self._lock:
+            self._enabled.setdefault(pid, False)
+            self._save_state()
+        return {**manifest, "tool_name": f"plugin_{pid}", "scope": "global", "enabled": bool(self._enabled.get(pid, False))}
+
+    def delete_plugin(self, plugin_id: str) -> str:
+        pid = str(plugin_id or "").strip().lower()
+        if not _PLUGIN_ID_RE.match(pid):
+            raise ValueError("Geçersiz eklenti kimliği.")
+        target = self.plugins_dir / f"{pid}.json"
+        if not target.is_file():
+            raise LookupError(f"Global eklenti bulunamadı: {pid}")
+        target.unlink()
+        with self._lock:
+            self._enabled.pop(pid, None)
+            self._save_state()
+        return pid
+
     def native_schemas(self, workspace_root: Path | None = None) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for pl in self.discover(workspace_root):

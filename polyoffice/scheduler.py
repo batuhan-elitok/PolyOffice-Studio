@@ -29,7 +29,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 MAX_AUTOMATIONS = 64
 MAX_HISTORY_PER_JOB = 20
-VALID_SCHEDULE_TYPES = frozenset({"interval_min", "daily_hhmm", "weekly"})
+VALID_SCHEDULE_TYPES = frozenset({"interval_min", "daily_hhmm", "weekly", "on_webhook", "on_file_change"})
 VALID_MODES = frozenset({"chat", "agent", "brain_sync"})
 
 
@@ -92,6 +92,13 @@ def _validate_job_payload(body: dict[str, Any], *, partial: bool = False) -> dic
             if st_eff == "weekly" and not days:
                 raise ValueError("Haftalık zamanlamada en az 1 gün seçilmelidir.")
             out["weekdays"] = days
+
+    if not partial or "event_filter" in body or st_eff in ("on_webhook", "on_file_change"):
+        if st_eff in ("on_webhook", "on_file_change") or "event_filter" in body:
+            ef = str(body.get("event_filter") or "").strip()[:200]
+            if ".." in ef:
+                raise ValueError("Olay filtresi '..' içeremez.")
+            out["event_filter"] = ef
 
     if not partial or "mode" in body:
         mode = str(body.get("mode") or "chat").strip().lower()
@@ -235,6 +242,10 @@ class AutomationScheduler:
         now_ts = now_dt.timestamp()
         last_ts = float(job.get("last_run_at") or 0.0)
         st = str(job.get("schedule_type") or "interval_min")
+        if st == "on_webhook":
+            return False
+        if st == "on_file_change":
+            return self._check_file_change_due(job)
         if st == "interval_min":
             iv = max(5, int(job.get("interval_min") or 60)) * 60.0
             return (now_ts - last_ts) >= iv
@@ -248,6 +259,67 @@ class AutomationScheduler:
                 return False
         target_h, target_m = int(hhmm[:2]), int(hhmm[3:5])
         return (now_dt.hour, now_dt.minute) >= (target_h, target_m)
+
+    def _check_file_change_due(self, job: dict[str, Any]) -> bool:
+        """Detect file mtime advance for `on_file_change` automations on the existing tick loop."""
+        ws_resolver = getattr(self, "_workspace_resolver", None)
+        if not callable(ws_resolver):
+            return False
+        ws_root = ws_resolver(str(job.get("project") or "Workspace"))
+        if not ws_root or not Path(ws_root).is_dir():
+            return False
+        flt = str(job.get("event_filter") or "").strip()
+        target = (Path(ws_root) / flt).resolve() if flt else Path(ws_root).resolve()
+        try:
+            target.relative_to(Path(ws_root).resolve())
+        except ValueError:
+            return False
+        max_mtime = 0.0
+        if target.is_file():
+            max_mtime = target.stat().st_mtime
+        elif target.is_dir():
+            for p in list(target.glob("*"))[:120]:
+                if p.is_file():
+                    try:
+                        max_mtime = max(max_mtime, p.stat().st_mtime)
+                    except OSError as exc:
+                        _po_log.debug("file watcher stat skipped: %s", exc)
+        last_seen = float(job.get("last_watch_mtime") or 0.0)
+        if last_seen <= 0.0:
+            job["last_watch_mtime"] = max_mtime
+            return False
+        if max_mtime > last_seen:
+            job["last_watch_mtime"] = max_mtime
+            return True
+        return False
+
+    def trigger_event(self, event_kind: str, payload: dict[str, Any] | None = None, *, async_run: bool = True) -> list[str]:
+        """Fire enabled event-driven automations (`on_webhook`) matching `event_kind`/`payload`."""
+        kind = str(event_kind or "").strip().lower()
+        data = payload or {}
+        hay = json.dumps(data, ensure_ascii=False).lower()
+        fired: list[str] = []
+        to_run: list[dict[str, Any]] = []
+        with self._lock:
+            for j in self._jobs.values():
+                if not j.get("enabled") or j["id"] in self._running_ids:
+                    continue
+                if str(j.get("schedule_type") or "") != "on_webhook":
+                    continue
+                flt = str(j.get("event_filter") or "").strip().lower()
+                if flt and flt not in hay and flt != kind:
+                    continue
+                self._running_ids.add(j["id"])
+                snap = dict(j)
+                snap["event_payload"] = data
+                to_run.append(snap)
+                fired.append(j["id"])
+        for snap in to_run:
+            if async_run:
+                threading.Thread(target=self._execute_one, args=(snap,), daemon=True).start()
+            else:
+                self._execute_one(snap)
+        return fired
 
     def run_now(self, job_id: str, *, async_run: bool = False) -> dict[str, Any]:
         with self._lock:

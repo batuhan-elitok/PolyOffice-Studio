@@ -230,7 +230,8 @@ class TestV2450TraySilentCodexAndBgWork(unittest.TestCase):
         self.assertIn("v2.45.0", arch)
         for mod in ("windows_tray.py", "studio_brain_ops.py", "brain_mcp_server.py", "remote_access.py"):
             self.assertIn(mod, arch)
-        self.assertEqual(__version__, "2.45.0-dev.1")
+        ver = tuple(int(x) for x in __version__.split("-")[0].split(".")[:3])
+        self.assertGreaterEqual(ver, (2, 45, 0), msg=__version__)
         self.assertTrue(default_icon_path().is_file())
 
     def test_codex_app_server_uses_ephemeral_threads_and_clean_tool_prompt(self):

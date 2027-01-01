@@ -104,11 +104,28 @@
             </button>
             <button type="button" id="btnAutomations" class="tmm-item" role="menuitem" title="Zamanlanmış Arka Plan Otomasyonları">
               <span class="tmm-ico">⏰</span>
-              <span class="tmm-lbl">Otomasyonlar</span>
+              <span class="tmm-lbl" data-i18n="menu.automations">Otomasyonlar</span>
             </button>
             <button type="button" id="btnConnectors" class="tmm-item" role="menuitem" title="Resmi Webhook, Telegram, WhatsApp Business ve Instagram Bağlayıcıları">
               <span class="tmm-ico">🔗</span>
-              <span class="tmm-lbl">Bot &amp; Webhook</span>
+              <span class="tmm-lbl" data-i18n="menu.connectors">Bot &amp; Webhook</span>
+            </button>
+            <button type="button" id="btnGitPanel" class="tmm-item" role="menuitem" title="Git Değişiklikleri, Renkli Diff, Commit, Dal ve Worktree Yönetimi">
+              <span class="tmm-ico">🔀</span>
+              <span class="tmm-lbl" data-i18n="menu.git_panel">Git &amp; Değişiklikler</span>
+            </button>
+            <button type="button" id="btnPlugins" class="tmm-item" role="menuitem" title="Drop-in JSON Araç Eklentileri (Aç/Kapat, Ekle, Sil)">
+              <span class="tmm-ico">🧩</span>
+              <span class="tmm-lbl" data-i18n="menu.plugins">Eklentiler</span>
+            </button>
+            <button type="button" id="btnMediaStudio" class="tmm-item" role="menuitem" title="Yerel FFmpeg Video &amp; Ses Stüdyosu (-14 LUFS, 9:16 Reels, Kırp)">
+              <span class="tmm-ico">🎬</span>
+              <span class="tmm-lbl" data-i18n="menu.media_studio">Medya Stüdyo</span>
+            </button>
+            <button type="button" id="btnCheckUpdates" class="tmm-item" role="menuitem" title="GitHub Releases Üzerinden Yeni Sürüm Kontrolü">
+              <span class="tmm-ico">🔄</span>
+              <span class="tmm-lbl" data-i18n="menu.check_updates">Güncelleme Kontrolü</span>
+              <span class="tmm-state" id="tmmUpdateState"></span>
             </button>
             <button type="button" id="btnOnboarding" class="tmm-item" role="menuitem" title="3 Adımlı Hızlı Kurulum Sihirbazı">
               <span class="tmm-ico">✨</span>
@@ -1195,6 +1212,10 @@
   <script src="/assets/prompt_canvas.js"></script>
   <script src="/assets/automations_view.js"></script>
   <script src="/assets/connectors_view.js"></script>
+  <script src="/assets/plugins_view.js"></script>
+  <script src="/assets/git_panel_view.js"></script>
+  <script src="/assets/media_studio_view.js"></script>
+  <script src="/assets/voice_recorder.js"></script>
   <script src="/assets/onboarding_wizard.js"></script>
   <script src="/assets/app.js"></script>
 </body>
