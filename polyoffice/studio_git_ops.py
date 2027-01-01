@@ -27,7 +27,7 @@ def _run_git(cwd: Path, args: list[str], *, timeout: int = 20) -> tuple[bool, st
         return False, "", "Sistemde git bulunamadı."
     try:
         r = subprocess.run(
-            [git_exe, *args],
+            [git_exe, "-c", "core.quotepath=false", *args],
             cwd=str(cwd),
             capture_output=True,
             text=True,
@@ -87,6 +87,10 @@ def get_git_status(workspace_dir: Path) -> dict[str, Any]:
 
     ok_b, out_b, _ = _run_git(root, ["rev-parse", "--abbrev-ref", "HEAD"])
     branch = out_b.strip() if ok_b else ""
+    if not branch:
+        ok_sym, out_sym, _ = _run_git(root, ["symbolic-ref", "--short", "HEAD"], timeout=8)
+        if ok_sym and out_sym.strip():
+            branch = out_sym.strip()
 
     ahead = 0
     behind = 0
@@ -165,20 +169,35 @@ def get_git_diff(workspace_dir: Path, rel_path: str = "", *, staged: bool = Fals
         args.extend(["--", clean_rel])
 
     ok, out, err = _run_git(root, args, timeout=15)
-    # If untracked file, synthesize added-lines preview so user still sees its diff
+    effective_staged = staged
+    # If unstaged diff is empty for a specific file, check staged index diff before untracked fallback
+    if ok and not out.strip() and clean_rel and not staged:
+        ok_c, out_c, _ = _run_git(root, ["diff", "--no-color", "--unified=3", "--cached", "--", clean_rel], timeout=15)
+        if ok_c and out_c.strip():
+            out = out_c
+            effective_staged = True
+    # If still empty and file is untracked, synthesize added-lines preview so user still sees its diff
     if ok and not out.strip() and clean_rel:
+        is_tracked, _, _ = _run_git(root, ["ls-files", "--error-unmatch", "--", clean_rel], timeout=8)
         target = root / clean_rel
-        if target.is_file():
+        if not is_tracked and target.is_file():
             try:
-                raw = target.read_text(encoding="utf-8", errors="replace")[:MAX_DIFF_BYTES]
-                lines = [f"+{ln}" for ln in raw.splitlines()]
-                out = f"--- /dev/null\n+++ b/{clean_rel}\n@@ -0,0 +1,{len(lines)} @@\n" + "\n".join(lines)
+                raw_bytes = target.read_bytes()
+                if b"\x00" in raw_bytes[:8192]:
+                    out = (
+                        f"--- /dev/null\n+++ b/{clean_rel}\n"
+                        f"(İkili / binary dosya — {len(raw_bytes)} bayt, metin diff önizlemesi atlandı)"
+                    )
+                else:
+                    raw = raw_bytes[:MAX_DIFF_BYTES].decode("utf-8", errors="replace")
+                    lines = [f"+{ln}" for ln in raw.splitlines()]
+                    out = f"--- /dev/null\n+++ b/{clean_rel}\n@@ -0,0 +1,{len(lines)} @@\n" + "\n".join(lines)
             except OSError as exc:
                 _po_log.debug("untracked diff read failed: %s", exc)
 
     if len(out) > MAX_DIFF_BYTES:
         out = out[:MAX_DIFF_BYTES] + "\n... (diff kesildi)"
-    return {"ok": ok, "path": clean_rel, "staged": staged, "diff": out, "error": "" if ok else err.strip()}
+    return {"ok": ok, "path": clean_rel, "staged": effective_staged, "diff": out, "error": "" if ok else err.strip()}
 
 
 def run_git_action(workspace_dir: Path, body: dict[str, Any]) -> dict[str, Any]:
@@ -203,6 +222,11 @@ def run_git_action(workspace_dir: Path, body: dict[str, Any]) -> dict[str, Any]:
     if action == "unstage":
         rel = _safe_rel_path(root, str(body.get("path") or ""))
         ok, out, err = _run_git(root, ["reset", "HEAD", "--", rel])
+        if not ok:
+            # Handle unborn HEAD (brand-new repo with zero commits)
+            has_head, _, _ = _run_git(root, ["rev-parse", "--verify", "HEAD"], timeout=8)
+            if not has_head:
+                ok, out, err = _run_git(root, ["rm", "--cached", "--", rel])
         if not ok:
             raise ValueError(err.strip() or "Sahneleme geri alınamadı.")
         return {"ok": True, "action": action, "path": rel, "message": f"Sahnelemeden çıkarıldı: {rel}"}
@@ -232,6 +256,16 @@ def run_git_action(workspace_dir: Path, body: dict[str, Any]) -> dict[str, Any]:
         slug = re.sub(r"[^A-Za-z0-9._-]+", "-", br).strip("-")[:48] or "wt"
         wt_root = root / ".polyoffice_worktrees"
         wt_root.mkdir(parents=True, exist_ok=True)
+        # Keep local worktrees folder ignored in .git/info/exclude so git status stays clean
+        try:
+            excl = root / ".git" / "info" / "exclude"
+            if excl.parent.is_dir():
+                cur_ex = excl.read_text(encoding="utf-8", errors="replace") if excl.is_file() else ""
+                if ".polyoffice_worktrees/" not in cur_ex:
+                    sep = "" if (not cur_ex or cur_ex.endswith("\n")) else "\n"
+                    excl.write_text(cur_ex + sep + ".polyoffice_worktrees/\n", encoding="utf-8")
+        except OSError as exc:
+            _po_log.debug("git exclude update skipped: %s", exc)
         wt_dir = (wt_root / slug).resolve()
         wt_dir.relative_to(root)
         ok, out, err = _run_git(root, ["worktree", "add", "-b", br, str(wt_dir)])

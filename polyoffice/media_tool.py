@@ -182,13 +182,20 @@ def run_media_action(
         ts = int(time.time() * 1000)
 
         if act == "trim":
-            start_s = max(0.0, float(args.get("start_sec") or 0.0))
-            end_s = float(args.get("end_sec") or 0.0)
+            raw_start = args.get("start_sec")
+            start_s = float(raw_start) if raw_start not in (None, "") else 0.0
+            if start_s < 0:
+                return {"ok": False, "error": "Başlangıç saniyesi 0 veya daha büyük olmalıdır."}
+            raw_end = args.get("end_sec")
+            has_end = raw_end not in (None, "")
+            end_s = float(raw_end) if has_end else 0.0
+            if has_end and end_s <= start_s:
+                return {"ok": False, "error": "Bitiş saniyesi başlangıç saniyesinden büyük olmalıdır."}
             out_rel = str(args.get("output") or f"media/{stem}_trim_{ts}{src.suffix.lower()}")
             dst = _safe_workspace_path(ws_root, out_rel, must_exist=False)
             dst.parent.mkdir(parents=True, exist_ok=True)
             cmd = [ffmpeg, "-y", "-ss", str(start_s), "-i", str(src)]
-            if end_s > start_s:
+            if has_end and end_s > start_s:
                 cmd.extend(["-t", str(round(end_s - start_s, 3))])
             if dst.suffix.lower() in (".mp4", ".mov", ".webm"):
                 cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart"])
@@ -258,7 +265,10 @@ def run_media_action(
             }
 
         if act == "extract_frame":
-            at_s = max(0.0, float(args.get("at_sec") or 0.5))
+            raw_at = args.get("at_sec")
+            at_s = float(raw_at) if raw_at not in (None, "") else 0.5
+            if at_s < 0:
+                return {"ok": False, "error": "Kare zamanı (at_sec) 0 veya daha büyük olmalıdır."}
             out_rel = str(args.get("output") or f"artifacts/{stem}_frame_{ts}.png")
             dst = _safe_workspace_path(ws_root, out_rel, must_exist=False)
             dst.parent.mkdir(parents=True, exist_ok=True)

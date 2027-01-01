@@ -506,8 +506,15 @@
     syncMobileNavActive(view);
     if (view === 'live') loadJobs(state.currentJobId);
     if (view === 'files') {
+      if (window.innerWidth > 768 && $('explorerPane')) {
+        $('explorerPane').classList.remove('hidden');
+        if ($('btnToggleExplorer')) $('btnToggleExplorer').classList.add('active');
+      }
+      setLeftPanel('files');
       loadFiles();
       if (state.filesMode === 'artifacts') renderArtifactsWorkbench();
+    } else if (state.leftPanel === 'files') {
+      setLeftPanel('chats');
     }
     if (view === 'skills') loadSkills();
     if (view === 'brain') loadBrain();
@@ -5311,6 +5318,9 @@
         try { renderAgentAudit(); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
         try { updateAgentCounters(); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
         try { renderLiveView(); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
+        try { syncTopbarMoreStates(); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
+        try { applyTheme(document.documentElement.getAttribute('data-theme') || 'dark'); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
+        try { if (_limitsGhostMod?.renderDesktopSettingsUI) _limitsGhostMod.renderDesktopSettingsUI(); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
       };
     });
     if ($('btnOpenHelp')) {
@@ -6059,21 +6069,25 @@
     // Theme Cycling (Dark / Light / High Contrast — persisted in localStorage)
     const THEME_ORDER = ['dark', 'light', 'contrast'];
     const THEME_ICONS = { dark: '🌙', light: '☀', contrast: '◐' };
-    const THEME_NAMES = { dark: 'Koyu', light: 'Açık', contrast: 'Kontrast' };
+    const themeLabel = (th) => (curLang() === 'en'
+      ? { dark: 'Dark', light: 'Light', contrast: 'Contrast' }
+      : { dark: 'Koyu', light: 'Açık', contrast: 'Kontrast' })[th] || (curLang() === 'en' ? 'Dark' : 'Koyu');
     function applyTheme(theme) {
       const th = THEME_ORDER.includes(theme) ? theme : 'dark';
       document.documentElement.setAttribute('data-theme', th);
       try { localStorage.setItem('po_theme', th); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); }
       if ($('themeCycleIcon')) $('themeCycleIcon').textContent = THEME_ICONS[th] || '🌙';
-      if ($('themeCycleLabel')) $('themeCycleLabel').textContent = THEME_NAMES[th] || 'Koyu';
+      if ($('themeCycleLabel')) $('themeCycleLabel').textContent = themeLabel(th);
     }
-    try { applyTheme(localStorage.getItem('po_theme') || 'dark'); } catch { applyTheme('dark'); }
+    try { applyTheme(localStorage.getItem('po_theme') || 'dark'); } catch (_e) { if (window.poDiag) window.poDiag('app', _e); applyTheme('dark'); }
     if ($('btnThemeCycle')) {
       $('btnThemeCycle').onclick = () => {
         const cur = document.documentElement.getAttribute('data-theme') || 'dark';
         const next = THEME_ORDER[(THEME_ORDER.indexOf(cur) + 1) % THEME_ORDER.length];
         applyTheme(next);
-        const lbls = { dark: '🌙 Koyu Tema', light: '☀ Açık Tema', contrast: '◐ Yüksek Kontrast' };
+        const lbls = curLang() === 'en'
+          ? { dark: '🌙 Dark Theme', light: '☀ Light Theme', contrast: '◐ High Contrast' }
+          : { dark: '🌙 Koyu Tema', light: '☀ Açık Tema', contrast: '◐ Yüksek Kontrast' };
         toast(lbls[next] || next, 'info', 1800);
       };
     }

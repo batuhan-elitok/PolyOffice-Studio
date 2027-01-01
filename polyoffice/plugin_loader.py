@@ -13,6 +13,7 @@ Security invariants:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging as _po_logging
 import os
@@ -20,6 +21,7 @@ import re
 import subprocess
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -33,6 +35,41 @@ _po_log = _po_logging.getLogger(__name__)
 _PLUGIN_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,40}$")
 VALID_PLUGIN_RUNNERS = frozenset({"http_json", "command_template"})
 MAX_PLUGINS = 48
+
+
+def _safe_timeout(val: Any, default: int = 20) -> int:
+    try:
+        return max(3, min(60, int(val if val not in (None, "") else default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _is_loopback_url(url: str) -> bool:
+    host = (urllib.parse.urlparse(str(url or "")).hostname or "").strip().lower().strip("[]")
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class _PluginSSRFRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validates every HTTP redirect target against SSRF guards (max 3 hops)."""
+
+    max_redirections = 3
+
+    def __init__(self, initial_url: str = "") -> None:
+        super().__init__()
+        self._allow_loopback = _is_loopback_url(initial_url)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        ok_u, why = validate_browser_url(newurl)
+        if not ok_u:
+            raise ValueError(f"Eklenti yönlendirmesi reddedildi (SSRF): {why}")
+        if not self._allow_loopback and _is_loopback_url(newurl):
+            raise ValueError("Eklenti yönlendirmesi yerel loopback adresine dönemez (SSRF).")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -107,7 +144,7 @@ class DropInPluginRegistry:
                     "url": str(data.get("url") or "").strip(),
                     "method": str(data.get("method") or "POST").strip().upper(),
                     "argv": data.get("argv") if isinstance(data.get("argv"), list) else [],
-                    "timeout_sec": max(3, min(60, int(data.get("timeout_sec") or 20))),
+                    "timeout_sec": _safe_timeout(data.get("timeout_sec"), 20),
                 }
         return list(found.values())
 
@@ -215,8 +252,13 @@ class DropInPluginRegistry:
                 headers={"Content-Type": "application/json", "Accept": "application/json"},
                 method=method,
             )
+            opener = urllib.request.build_opener(_PluginSSRFRedirectHandler(initial_url=url))
             try:
-                with urllib.request.urlopen(req, timeout=pl["timeout_sec"]) as resp:
+                with opener.open(req, timeout=pl["timeout_sec"]) as resp:
+                    final_url = resp.geturl() or url
+                    ok_f, why_f = validate_browser_url(final_url)
+                    if not ok_f or (not _is_loopback_url(url) and _is_loopback_url(final_url)):
+                        return False, {"error": f"Eklenti yönlendirmesi reddedildi: {why_f or 'loopback SSRF'}"}, "SSRF engeli"
                     raw = resp.read(256 * 1024).decode("utf-8", errors="replace")
                     try:
                         parsed = json.loads(raw)

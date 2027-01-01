@@ -491,6 +491,7 @@
 
     return {
       bindUI,
+      renderDesktopSettingsUI,
       renderLimitsPopover,
       syncTopbarLimitsTrigger,
       applyQuotaSnapshot,

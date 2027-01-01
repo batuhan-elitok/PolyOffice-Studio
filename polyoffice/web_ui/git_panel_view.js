@@ -30,7 +30,7 @@
   function create(ctx) {
     const { api, state, toast, openModal, curLang } = ctx;
 
-    async function openGitModal(selectedPath = '') {
+    async function openGitModal(selectedPath = '', diffScope = 'auto') {
       const isEn = curLang() === 'en';
       const proj = state.project || state.currentProject || 'Workspace';
       let st = null;
@@ -38,7 +38,7 @@
         st = await api(`/api/git/status?project=${encodeURIComponent(proj)}`);
       } catch (err) {
         if (window.poDiag) window.poDiag('git_panel_view', err);
-        toast(err.message || 'Git durumu okunamadı.', 'err');
+        toast(err.message || (isEn ? 'Could not read Git status.' : 'Git durumu okunamadı.'), 'err');
         return;
       }
 
@@ -52,11 +52,22 @@
       }
 
       const files = st.files || [];
+      const stagedCount = files.filter((f) => f.staged).length;
+      const unstagedCount = files.filter((f) => f.unstaged || f.untracked).length;
       const activeFile = selectedPath || (files[0]?.path || '');
-      let diffData = { diff: '' };
+      const activeRec = files.find((f) => f.path === activeFile) || null;
+      const isBoth = Boolean(activeRec && activeRec.staged && activeRec.unstaged);
+      const useStagedDiff = diffScope === 'staged'
+        ? true
+        : diffScope === 'unstaged'
+          ? false
+          : Boolean(activeRec && activeRec.staged && !activeRec.unstaged);
+      let diffData = { diff: '', staged: useStagedDiff };
       if (activeFile || files.length) {
         try {
-          diffData = await api(`/api/git/diff?project=${encodeURIComponent(proj)}&path=${encodeURIComponent(activeFile)}`);
+          diffData = await api(
+            `/api/git/diff?project=${encodeURIComponent(proj)}&path=${encodeURIComponent(activeFile)}${useStagedDiff ? '&staged=1' : ''}`
+          );
         } catch (err) {
           if (window.poDiag) window.poDiag('git_panel_view', err);
         }
@@ -66,14 +77,45 @@
         ? files.map((f) => {
             const isSel = f.path === activeFile ? ' is-selected' : '';
             const badge = f.untracked ? '?' : (f.xy || 'M').trim();
+            const both = Boolean(f.staged && f.unstaged);
+            const stateCls = f.untracked ? 'is-untracked' : (f.staged && !f.unstaged ? 'is-staged' : 'is-unstaged');
+            const stateTip = f.untracked
+              ? (isEn ? 'Untracked file' : 'İzlenmeyen dosya')
+              : both
+                ? (isEn ? 'Staged + Unstaged changes' : 'Sahneli + Çalışma ağacı değişikliği')
+                : (f.staged ? (isEn ? 'Staged' : 'Sahnelendi') : (isEn ? 'Modified' : 'Değiştirildi'));
+            const stageBtns = both
+              ? `<button type="button" class="btn btn-ghost po-git-stage-btn" data-gact="stage" data-gpath="${escHtml(f.path)}" title="${isEn ? 'Stage remaining changes' : 'Kalan değişiklikleri sahnele'}">+</button>`
+                + `<button type="button" class="btn btn-ghost po-git-stage-btn" data-gact="unstage" data-gpath="${escHtml(f.path)}" title="${isEn ? 'Unstage' : 'Sahnelemeden çıkar'}">−</button>`
+              : `<button type="button" class="btn btn-ghost po-git-stage-btn" data-gact="${f.staged ? 'unstage' : 'stage'}" data-gpath="${escHtml(f.path)}" title="${f.staged ? (isEn ? 'Unstage' : 'Sahnelemeden çıkar') : (isEn ? 'Stage' : 'Sahnele')}">${f.staged ? '−' : '+'}</button>`;
             return `
               <div class="po-git-file${isSel}" data-gpath="${escHtml(f.path)}">
-                <span class="po-git-xy mono">${escHtml(badge)}</span>
+                <span class="po-git-xy ${stateCls} mono" title="${escHtml(stateTip)}">${escHtml(badge)}</span>
                 <span class="po-git-fname mono" title="${escHtml(f.path)}">${escHtml(f.path)}</span>
-                <button type="button" class="btn btn-ghost po-git-stage-btn" data-gact="${f.staged ? 'unstage' : 'stage'}" data-gpath="${escHtml(f.path)}">${f.staged ? '−' : '+'}</button>
+                <span class="po-git-row-btns">${stageBtns}</span>
               </div>`;
           }).join('')
         : `<div class="empty-hint">${isEn ? 'Working tree clean.' : 'Çalışma ağacı temiz.'}</div>`;
+
+      const diffModeLbl = activeRec?.untracked
+        ? (isEn ? 'Untracked' : 'İzlenmeyen')
+        : (diffData.staged ? (isEn ? 'Staged' : 'Sahneli') : (isEn ? 'Unstaged' : 'Çalışma'));
+      const diffHeaderHtml = activeFile
+        ? `<div class="po-git-diff-hdr">
+            <span class="mono po-git-diff-path" title="${escHtml(activeFile)}">${escHtml(activeFile)}</span>
+            ${isBoth
+              ? `<span class="po-git-diff-tabs">
+                  <button type="button" class="btn btn-ghost po-git-scope-btn${!diffData.staged ? ' active' : ''}" data-gscope="unstaged">${isEn ? 'Unstaged' : 'Çalışma'}</button>
+                  <button type="button" class="btn btn-ghost po-git-scope-btn${diffData.staged ? ' active' : ''}" data-gscope="staged">${isEn ? 'Staged' : 'Sahneli'}</button>
+                </span>`
+              : `<span class="pill mono">${escHtml(diffModeLbl)}</span>`}
+          </div>`
+        : '';
+
+      const commitsHtml = (st.recent_commits || []).map((c) => `<div class="po-git-commit-row mono">${escHtml(c)}</div>`).join('');
+      const commitLabel = stagedCount > 0
+        ? (isEn ? `Commit Staged (${stagedCount})` : `Sahnelenenleri Commit (${stagedCount})`)
+        : (isEn ? 'Commit All' : 'Tümünü Commit At');
 
       const wtHtml = (st.worktrees || []).map((w) => {
         const isSub = String(w.path || '').includes('.polyoffice_worktrees');
@@ -90,9 +132,9 @@
         <div class="po-git-wrap">
           <div class="po-git-topbar">
             <span class="pill ok mono">⎇ ${escHtml(st.branch || 'HEAD')}</span>
-            <span class="muted-sm mono">↑${st.ahead || 0} ↓${st.behind || 0} · ${files.length} ${isEn ? 'changed' : 'değişiklik'}</span>
+            <span class="muted-sm mono">↑${st.ahead || 0} ↓${st.behind || 0} · ${files.length} ${isEn ? 'changed' : 'değişiklik'}${stagedCount ? ` (${stagedCount} ${isEn ? 'staged' : 'sahneli'})` : ''}</span>
             <div class="po-git-top-actions">
-              <input id="_gitNewBranch" class="input po-git-sm-input" placeholder="feat/yeni-dal" />
+              <input id="_gitNewBranch" class="input po-git-sm-input" placeholder="${isEn ? 'feat/new-branch' : 'feat/yeni-dal'}" />
               <button type="button" id="_gitBtnBranch" class="btn btn-ghost">${isEn ? '+ Branch' : '+ Dal'}</button>
               <button type="button" id="_gitBtnWt" class="btn btn-ghost">${isEn ? '+ Worktree' : '+ Worktree'}</button>
             </div>
@@ -100,16 +142,17 @@
 
           <div class="po-git-split">
             <div class="po-git-list">${filesHtml}</div>
-            <div class="po-git-diff-box">${renderColoredDiff(diffData.diff, isEn)}</div>
+            <div class="po-git-diff-box">${diffHeaderHtml}${renderColoredDiff(diffData.diff, isEn)}</div>
           </div>
 
           <div class="po-git-commit-bar">
             <input id="_gitCommitMsg" class="input" placeholder="${isEn ? 'Commit message (e.g. feat: add git panel)' : 'Commit mesajı (ör. feat: git diff paneli eklendi)'}" />
-            <button type="button" id="_gitStageAllBtn" class="btn btn-ghost">${isEn ? 'Stage All' : 'Tümünü Ekle'}</button>
-            <button type="button" id="_gitCommitBtn" class="btn btn-primary">${isEn ? 'Commit' : 'Commit At'}</button>
+            <button type="button" id="_gitStageAllBtn" class="btn btn-ghost" ${unstagedCount ? '' : 'disabled'}>${isEn ? 'Stage All' : 'Tümünü Ekle'}</button>
+            <button type="button" id="_gitCommitBtn" class="btn btn-primary" ${files.length ? '' : 'disabled'}>${escHtml(commitLabel)}</button>
           </div>
 
           ${wtHtml ? `<details class="po-git-wt-det"><summary>${isEn ? 'Worktrees' : 'İzole Worktree\'ler'} (${(st.worktrees || []).length})</summary><div class="po-git-wt-list">${wtHtml}</div></details>` : ''}
+          ${commitsHtml ? `<details class="po-git-wt-det"><summary>${isEn ? 'Recent Commits' : 'Son Commit\'ler'} (${(st.recent_commits || []).length})</summary><div class="po-git-wt-list">${commitsHtml}</div></details>` : ''}
         </div>`;
 
       openModal(isEn ? '🔀 Git Changes & Diff' : '🔀 Git & Değişiklikler', html, []);
@@ -119,8 +162,11 @@
       root.querySelectorAll('.po-git-file').forEach((row) => {
         row.onclick = (e) => {
           if (e.target.closest('button')) return;
-          openGitModal(row.dataset.gpath || '');
+          openGitModal(row.dataset.gpath || '', 'auto');
         };
+      });
+      root.querySelectorAll('.po-git-scope-btn').forEach((b) => {
+        b.onclick = () => openGitModal(activeFile, b.dataset.gscope || 'auto');
       });
       root.querySelectorAll('.po-git-stage-btn').forEach((b) => {
         b.onclick = async () => {
@@ -155,7 +201,7 @@
             return;
           }
           try {
-            await api('/api/git/action', { method: 'POST', body: { project: proj, action: 'commit', message: msg, stage_all: true } });
+            await api('/api/git/action', { method: 'POST', body: { project: proj, action: 'commit', message: msg, stage_all: stagedCount === 0 } });
             toast(isEn ? 'Commit created.' : 'Commit kaydedildi.', 'ok');
             openGitModal('');
           } catch (err) {
@@ -168,6 +214,10 @@
       if (brBtn) {
         brBtn.onclick = async () => {
           const br = (document.getElementById('_gitNewBranch')?.value || '').trim();
+          if (!br) {
+            toast(isEn ? 'Enter a branch name (e.g. feat/demo).' : 'Önce bir dal adı yazın (ör. feat/demo).', 'err');
+            return;
+          }
           try {
             await api('/api/git/action', { method: 'POST', body: { project: proj, action: 'create_branch', branch: br } });
             toast(`${isEn ? 'Switched to' : 'Yeni dal:'} ${br}`, 'ok');
@@ -182,6 +232,10 @@
       if (wtBtn) {
         wtBtn.onclick = async () => {
           const br = (document.getElementById('_gitNewBranch')?.value || '').trim();
+          if (!br) {
+            toast(isEn ? 'Enter a branch name for the new worktree.' : 'Yeni worktree için dal adı yazın.', 'err');
+            return;
+          }
           try {
             await api('/api/git/action', { method: 'POST', body: { project: proj, action: 'worktree_create', branch: br } });
             toast(`${isEn ? 'Worktree created:' : 'Worktree açıldı:'} ${br}`, 'ok');

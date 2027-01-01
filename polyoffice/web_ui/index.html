@@ -68,27 +68,27 @@
           </button>
 
           <div id="topbarMoreMenu" class="topbar-more-menu" role="menu" aria-hidden="true">
-            <div class="tmm-section-label">Paneller</div>
+            <div class="tmm-section-label" data-i18n="menu.sec_panels">Paneller</div>
             <button type="button" id="btnToggleExplorer" class="tmm-item active" role="menuitem" title="Sol Paneli Aç/Kapat" data-i18n-title="topbar.toggle_left" aria-label="Sol Panel">
               <span class="tmm-ico"><svg viewBox="0 0 18 18" fill="none"><rect x="2" y="3" width="14" height="12" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M6.5 3v12" stroke="currentColor" stroke-width="1.4"/></svg></span>
-              <span class="tmm-lbl">Sol Panel</span>
+              <span class="tmm-lbl" data-i18n="menu.left_panel">Sol Panel</span>
               <span class="tmm-state" id="tmmExplorerState">Açık</span>
             </button>
             <button type="button" id="btnToggleObserver" class="tmm-item active" role="menuitem" title="Sağ Danışman Panelini Aç/Kapat" data-i18n-title="topbar.toggle_obs" aria-label="Danışman Paneli">
               <span class="tmm-ico"><svg viewBox="0 0 18 18" fill="none"><rect x="2" y="3" width="14" height="12" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M11.5 3v12" stroke="currentColor" stroke-width="1.4"/></svg></span>
-              <span class="tmm-lbl">Danışman Paneli</span>
+              <span class="tmm-lbl" data-i18n="menu.advisor_panel">Danışman Paneli</span>
               <span class="tmm-state" id="tmmObserverState">Açık</span>
             </button>
 
             <div class="tmm-divider"></div>
 
-            <div class="tmm-section-label">Klasör &amp; Erişim</div>
+            <div class="tmm-section-label" data-i18n="menu.sec_folder_access">Klasör &amp; Erişim</div>
             <button type="button" id="btnLinkProjectFolder" class="tmm-item" role="menuitem" title="Projeyi PC Klasörüne Bağla" data-i18n-title="topbar.link_folder_title">
               <span class="tmm-ico" id="linkFolderIcon">📁</span>
               <span class="tmm-lbl" id="linkFolderText" data-i18n="topbar.link_folder">Klasör Bağla</span>
             </button>
             <div class="tmm-row-control" id="tmmAccessRow">
-              <span class="tmm-row-lbl">Erişim</span>
+              <span class="tmm-row-lbl" data-i18n="menu.access_lbl">Erişim</span>
               <select id="accessModeSelect" class="select-compact access-mode-select tmm-select" title="Masaüstü Erişim Modu (Korumalı / Proje Geliştirme / Tam Yetki)" data-i18n-title="topbar.access_mode_title" aria-label="Erişim Modu">
                 <option value="safe" data-i18n="access.safe">🛡 Korumalı</option>
                 <option value="project" data-i18n="access.project">🛠 Proje Geliştirme</option>
@@ -100,7 +100,7 @@
 
             <button type="button" id="btnRemoteAccess" class="tmm-item" role="menuitem" title="Telefondan Bağlan (Wi-Fi / LAN QR Kod &amp; Ev Dışı)">
               <span class="remote-pill-dot"></span>
-              <span class="tmm-lbl" id="remoteBtnText">📱 Telefon</span>
+              <span class="tmm-lbl" id="remoteBtnText" data-i18n="menu.phone">📱 Telefon</span>
             </button>
             <button type="button" id="btnAutomations" class="tmm-item" role="menuitem" title="Zamanlanmış Arka Plan Otomasyonları">
               <span class="tmm-ico">⏰</span>
@@ -129,26 +129,26 @@
             </button>
             <button type="button" id="btnOnboarding" class="tmm-item" role="menuitem" title="3 Adımlı Hızlı Kurulum Sihirbazı">
               <span class="tmm-ico">✨</span>
-              <span class="tmm-lbl">Hızlı Başlangıç</span>
+              <span class="tmm-lbl" data-i18n="menu.onboarding">Hızlı Başlangıç</span>
             </button>
             <button type="button" id="btnCompareModels" class="tmm-item" role="menuitem" title="Aynı soruyu 2 farklı yapay zeka modelinde yan yana karşılaştır">
               <span class="tmm-ico">⚖</span>
-              <span class="tmm-lbl">Modelleri Karşılaştır</span>
+              <span class="tmm-lbl" data-i18n="menu.compare_models">Modelleri Karşılaştır</span>
             </button>
             <button type="button" id="quotaMiniBtn" class="tmm-item hidden" role="menuitem" title="Canlı Kota Detayları">
               <span class="quota-mini-dot"></span>
-              <span class="tmm-lbl" id="quotaMiniText">Kota</span>
+              <span class="tmm-lbl" id="quotaMiniText" data-i18n="menu.quota">Kota</span>
             </button>
 
             <div class="tmm-divider"></div>
 
             <button type="button" id="btnThemeCycle" class="tmm-item" role="menuitem" title="Tema Değiştir (Koyu / Açık / Yüksek Kontrast)" aria-label="Tema Değiştir">
               <span class="tmm-ico" id="themeCycleIcon">🌙</span>
-              <span class="tmm-lbl">Tema</span>
+              <span class="tmm-lbl" data-i18n="menu.theme">Tema</span>
               <span class="tmm-state" id="themeCycleLabel">Koyu</span>
             </button>
             <div class="tmm-row-control">
-              <span class="tmm-row-lbl">Dil</span>
+              <span class="tmm-row-lbl" data-i18n="menu.lang">Dil</span>
               <div id="langToggle" class="lang-toggle" role="group" aria-label="Language / Dil">
                 <button type="button" class="lang-btn active" data-lang="tr">TR</button>
                 <button type="button" class="lang-btn" data-lang="en">EN</button>
@@ -156,27 +156,27 @@
             </div>
             <div class="tmm-divider"></div>
 
-            <div class="tmm-section-label">Masaüstü &amp; Başlangıç</div>
+            <div class="tmm-section-label" data-i18n="menu.sec_desktop">Masaüstü &amp; Başlangıç</div>
             <button type="button" id="btnToggleCloseToTray" class="tmm-item" role="menuitem" title="Sağ üstten kapatınca sağ alt sistem tepsisinde düşük RAM ile açık kalır">
               <span class="tmm-ico">🗕</span>
-              <span class="tmm-lbl">Kapatınca Tepsiye Küçült</span>
+              <span class="tmm-lbl" data-i18n="menu.close_to_tray">Kapatınca Tepsiye Küçült</span>
               <span class="tmm-state" id="tmmCloseTrayState">Açık</span>
             </button>
             <button type="button" id="btnToggleStartWithWindows" class="tmm-item" role="menuitem" title="Bilgisayar açıldığında arka planda sistem tepsisinde başlasın">
               <span class="tmm-ico">🚀</span>
-              <span class="tmm-lbl">Windows ile Başlat</span>
+              <span class="tmm-lbl" data-i18n="menu.start_with_windows">Windows ile Başlat</span>
               <span class="tmm-state" id="tmmStartupState">Kapalı</span>
             </button>
             <button type="button" id="btnDesktopQuit" class="tmm-item" role="menuitem" title="PolyOffice'i sistem tepsisinden tamamen kapat">
               <span class="tmm-ico">⏻</span>
-              <span class="tmm-lbl">Tamamen Kapat</span>
+              <span class="tmm-lbl" data-i18n="menu.quit_app">Tamamen Kapat</span>
             </button>
 
             <div class="tmm-divider"></div>
 
             <button type="button" id="btnOpenHelp" class="tmm-item" role="menuitem" title="Hızlı Başlangıç Rehberi &amp; Kısayollar" data-i18n-title="topbar.help_title" aria-label="Help">
               <span class="tmm-ico" style="font-weight:700;">?</span>
-              <span class="tmm-lbl">Yardım &amp; Kısayollar</span>
+              <span class="tmm-lbl" data-i18n="menu.help_shortcuts">Yardım &amp; Kısayollar</span>
             </button>
           </div>
         </div>

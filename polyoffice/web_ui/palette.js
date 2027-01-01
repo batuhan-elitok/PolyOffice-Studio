@@ -241,6 +241,11 @@
         }
       });
       document.addEventListener('keydown', (e) => {
+        if (open && e.key === 'Escape') {
+          e.preventDefault();
+          close();
+          return;
+        }
         if ((e.ctrlKey || e.metaKey) && String(e.key || '').toLowerCase() === 'k') {
           e.preventDefault();
           if (open) close();
