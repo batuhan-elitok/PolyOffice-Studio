@@ -362,3 +362,40 @@ class TestV2500StudioControlTeamSkillsAndHub(unittest.TestCase):
                 self.assertEqual(final_state, "completed")
             finally:
                 server.stop()
+
+    def test_04_process_wide_silent_popen_guard_zero_cmd_flash(self) -> None:
+        """Importing polyoffice installs a Windows Popen guard so non-interactive subprocesses never flash CMD."""
+        import os
+        import subprocess
+        import sys
+
+        if os.name != "nt":
+            self.skipTest("Windows-only console flash guard")
+
+        import polyoffice  # noqa: F401
+        self.assertTrue(getattr(subprocess.Popen.__init__, "_po_silent_guard", False))
+
+        # Spawn a windowless pythonw.exe child (host_console == 0) that imports polyoffice and runs plain
+        # subprocess.run() WITHOUT explicit creationflags -> child MUST still have GetConsoleWindow() == 0!
+        pythonw = pathlib.Path(sys.executable).with_name("pythonw.exe")
+        if not pythonw.is_file():
+            self.skipTest("pythonw.exe not available")
+
+        with tempfile.TemporaryDirectory(prefix="po_silent_guard_") as td:
+            out_file = pathlib.Path(td) / "probe.json"
+            repo_root = str(pathlib.Path(__file__).resolve().parent.parent)
+            probe = (
+                "import ctypes, json, pathlib, subprocess, sys\n"
+                f"sys.path.insert(0, {repo_root!r})\n"
+                "import polyoffice\n"
+                "host_hwnd = int(ctypes.windll.kernel32.GetConsoleWindow())\n"
+                "r = subprocess.run([sys.executable, '-B', '-c', 'import ctypes; print(ctypes.windll.kernel32.GetConsoleWindow())'], capture_output=True, text=True, timeout=15)\n"
+                "child_hwnd = int((r.stdout or '0').strip() or '0')\n"
+                f"pathlib.Path({str(out_file)!r}).write_text(json.dumps({{'host': host_hwnd, 'child': child_hwnd, 'rc': r.returncode}}), encoding='utf-8')\n"
+            )
+            p = subprocess.run([str(pythonw), "-B", "-c", probe], capture_output=True, timeout=25)
+            self.assertEqual(p.returncode, 0)
+            data = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertEqual(data["host"], 0, data)
+            self.assertEqual(data["child"], 0, f"Plain subprocess leaked a visible console HWND: {data}")
+            self.assertEqual(data["rc"], 0, data)

@@ -177,8 +177,10 @@
           setTimeout(() => { if (!inputEl.value.trim()) clearStrip(); }, 60);
         }
       });
-      document.getElementById('btnSend')?.addEventListener('click', () => {
-        setTimeout(() => { if (!inputEl.value.trim()) clearStrip(); }, 60);
+      ['btnSendDirectChat', 'btnSendAgent', 'btnQuickPlan', 'btnAutoPlan'].forEach((bid) => {
+        document.getElementById(bid)?.addEventListener('click', () => {
+          setTimeout(() => { if (!inputEl.value.trim()) clearStrip(); }, 80);
+        });
       });
     }
 

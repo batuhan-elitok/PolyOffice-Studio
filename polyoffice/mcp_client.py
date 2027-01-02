@@ -323,6 +323,12 @@ class MCPStdioSession:
 
     def __enter__(self) -> "MCPStdioSession":
         resolved = _resolve_command_binary(self.command)
+        argv = [resolved, *self.args]
+        if os.name == "nt" and resolved.lower().endswith((".cmd", ".bat")):
+            from .providers.process_guard import _resolve_cmd_shim
+            unwrapped = _resolve_cmd_shim(Path(resolved))
+            if unwrapped:
+                argv = [*unwrapped, *self.args]
         env = sanitized_cli_env(strip_api_keys=True)
         for ek, ev in self.extra_env.items():
             env[ek] = ev
@@ -340,7 +346,7 @@ class MCPStdioSession:
             kwargs["start_new_session"] = True
 
         self._guard.__enter__()
-        self._proc = subprocess.Popen([resolved, *self.args], **kwargs)
+        self._proc = subprocess.Popen(argv, **kwargs)
         self._guard.assign(self._proc)
 
         def _drain_stderr():
