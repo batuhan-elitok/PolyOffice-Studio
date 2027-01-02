@@ -190,7 +190,8 @@ from .studio_realtime import (
     run_live_quota_refresh,
 )
 from .team import ROLE_DEPARTMENTS
-from .vault_v2 import ProviderVault, validate_cli_path
+from .vault_v2 import NamedSecretVault, ProviderVault, validate_cli_path
+from .local_model_hub import LocalModelHub
 from .workspace import Workspace
 
 WEB_UI_DIR = Path(__file__).resolve().parent / "web_ui"
@@ -342,11 +343,12 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
             else (self.base_dir / "vault_test")
         )
         self.vault = ProviderVault(resolved_vault, cipher=cipher)
+        self.secrets = NamedSecretVault(resolved_vault, cipher=cipher)
         self.policy_store = ModelPolicyStore(self.base_dir / "model_policy.json")
         self.memory = MemoryStore(self.base_dir / "studio-memory.sqlite")
         self.brain = SecondBrain(self.base_dir / "second_brain")
         self.attachments = AttachmentStore(self.base_dir)
-        self.mcp = MCPRegistry(self.base_dir)
+        self.mcp = MCPRegistry(self.base_dir, secret_resolver=self.secrets.get_secret)
         self.pc_fs = PCFilesystemGuard(
             self.base_dir,
             extra_forbidden=(resolved_vault,),
@@ -363,7 +365,8 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
                 effort=eff or "default",
             ),
         )
-        self.plugins = DropInPluginRegistry(self.base_dir)
+        self.plugins = DropInPluginRegistry(self.base_dir, secret_resolver=self.secrets.get_secret)
+        self.model_hub = LocalModelHub(self.base_dir / "local_model_hub.json")
         self.agent_tools = AgentToolRegistry(self.pc_fs, self.brain, workspace=self.workspace, mcp=self.mcp, plugins=self.plugins)
         self.agent_runner = UniversalAgentRunner(self.registry, self.agent_tools)
         self.orchestrator = MultiAgentOrchestrator(self.base_dir / "multimodel-office.sqlite", self.registry)

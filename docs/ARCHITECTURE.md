@@ -1,4 +1,4 @@
-# PolyOffice Studio — Architecture & Security Specification (`v2.48.0`, evolved from `v2.45.0`)
+# PolyOffice Studio — Architecture & Security Specification (`v2.49.0`, evolved from `v2.45.0`)
 
 ## 1. High-Level Overview
 

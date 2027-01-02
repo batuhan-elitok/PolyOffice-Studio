@@ -3356,6 +3356,67 @@ html[data-theme="light"] .tlm-bar-val.tone-danger { color: #be123c; }
 .po-git-wt-row, .po-git-commit-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 8px; border: 1px solid var(--border-subtle); border-radius: 6px; font-size: 11.5px; }
 .po-media-caps { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .po-media-result { display: flex; flex-direction: column; gap: 8px; }
+
+/* Zero-Friction 1-Click Capability Resolver Strip */
+.po-cap-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.po-cap-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(99, 102, 241, 0.35);
+  background: rgba(79, 70, 229, 0.11);
+}
+[data-theme="light"] .po-cap-card {
+  background: #eef2ff;
+  border-color: rgba(79, 70, 229, 0.3);
+}
+.po-cap-main { display: flex; flex-direction: column; gap: 2px; min-width: 180px; flex: 1; }
+.po-cap-title { font-size: 12.5px; font-weight: 700; color: var(--text-primary); }
+.po-cap-desc { font-size: 11.5px; color: var(--text-secondary); }
+.po-cap-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.po-cap-sec-input {
+  width: 210px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(15, 23, 42, 0.75);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+}
+[data-theme="light"] .po-cap-sec-input {
+  background: #ffffff;
+  color: #0f172a;
+}
+
+/* Creative Studio Gallery */
+.po-cre-gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+.po-cre-item {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  overflow: hidden;
+  background: rgba(15, 23, 42, 0.45);
+  display: flex;
+  flex-direction: column;
+}
+[data-theme="light"] .po-cre-item { background: #f8fafc; }
+.po-cre-thumb { width: 100%; height: 108px; object-fit: cover; display: block; background: #0f172a; }
+.po-cre-cap { padding: 5px 7px; font-size: 11px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .po-media-meta-grid { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
 @media (max-width: 640px) {
   .po-git-split { grid-template-columns: 1fr; max-height: none; }

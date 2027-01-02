@@ -130,11 +130,13 @@ def generate_image_asset(
     style: str = "diagram",
     width: int = 960,
     height: int = 540,
+    provider_preference: str = "auto",
     openai_api_key: str = "",
     gemini_api_key: str = "",
+    comfyui_url: str = "",
     allow_paid_api: bool = False,
 ) -> dict[str, Any]:
-    """Generate an image via OpenAI/Gemini API (when authorized) or clean local SVG."""
+    """Generate an image via Nano Banana (Gemini Native Image), Imagen, OpenAI, local ComfyUI/A1111, or clean local SVG."""
     clean_prompt = str(prompt or "").strip()
     if not clean_prompt:
         return {"ok": False, "error": "Görsel açıklaması (prompt) boş olamaz."}
@@ -144,9 +146,86 @@ def generate_image_asset(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     slug = _safe_slug(title or clean_prompt)
+    pref = str(provider_preference or "auto").strip().lower()
 
-    # 1. Optional live OpenAI Images API when key + explicit paid permission are enabled
-    if allow_paid_api and openai_api_key.strip() and style.lower() not in ("svg", "diagram"):
+    # 0. Optional Local Automatic1111 / Forge / ComfyUI loopback GPU generation (0 API cost)
+    if pref in ("a1111", "local_gpu") and style.lower() not in ("svg", "diagram"):
+        base_local = (comfyui_url or "http://127.0.0.1:7860").rstrip("/")
+        if base_local.startswith(("http://127.0.0.1:", "http://localhost:")):
+            try:
+                body_l = json.dumps({
+                    "prompt": clean_prompt,
+                    "width": max(512, min(1024, int(width or 768))),
+                    "height": max(512, min(1024, int(height or 768))),
+                    "steps": 20,
+                }).encode("utf-8")
+                req_l = urllib.request.Request(
+                    f"{base_local}/sdapi/v1/txt2img",
+                    data=body_l,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                opener_l = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener_l.open(req_l, timeout=90) as resp:
+                    dl = json.loads(resp.read().decode("utf-8", errors="replace"))
+                imgs = dl.get("images") or []
+                if imgs:
+                    png_bytes = base64.b64decode(imgs[0].split(",", 1)[-1])
+                    dest = out_dir / f"{slug}.png"
+                    dest.write_bytes(png_bytes)
+                    return {
+                        "ok": True,
+                        "provider": "local_sd_webui",
+                        "path": str(dest),
+                        "filename": dest.name,
+                        "mime": "image/png",
+                        "bytes": len(png_bytes),
+                    }
+            except Exception as exc:
+                _po_log.debug("local SD WebUI image gen skipped: %s", exc)
+
+    # 1. Nano Banana (Gemini Native Image: gemini-2.5-flash-image / gemini-3-pro-image-preview)
+    if (
+        allow_paid_api
+        and gemini_api_key.strip()
+        and style.lower() not in ("svg", "diagram")
+        and pref in ("auto", "nano_banana", "gemini_native", "gemini")
+    ):
+        nb_model = "gemini-2.5-flash-image"
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{nb_model}:generateContent?key={gemini_api_key.strip()}"
+            body = json.dumps({
+                "contents": [{"parts": [{"text": clean_prompt}]}],
+                "generationConfig": {"responseModalities": ["IMAGE", "TEXT"]},
+            }).encode("utf-8")
+            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            for cand in (data.get("candidates") or []):
+                parts = ((cand.get("content") or {}).get("parts") or [])
+                for part in parts:
+                    inline = part.get("inlineData") or part.get("inline_data") or {}
+                    b64 = inline.get("data") or ""
+                    mime = str(inline.get("mimeType") or inline.get("mime_type") or "image/png")
+                    if b64:
+                        raw_img = base64.b64decode(b64)
+                        ext = ".jpg" if "jpeg" in mime else ".webp" if "webp" in mime else ".png"
+                        dest = out_dir / f"{slug}{ext}"
+                        dest.write_bytes(raw_img)
+                        return {
+                            "ok": True,
+                            "provider": "nano_banana_gemini",
+                            "model": nb_model,
+                            "path": str(dest),
+                            "filename": dest.name,
+                            "mime": mime,
+                            "bytes": len(raw_img),
+                        }
+        except Exception as exc:
+            _po_log.debug("nano banana image gen fallback: %s", exc)
+
+    # 2. Optional live OpenAI Images API when key + explicit paid permission are enabled
+    if allow_paid_api and openai_api_key.strip() and style.lower() not in ("svg", "diagram") and pref in ("auto", "openai"):
         try:
             body = json.dumps({
                 "model": "gpt-image-1",

@@ -387,58 +387,110 @@
 
     function openAddMcpModal(preset) {
       const p = preset || {};
+      const isEn = curLang() === 'en';
+      const defTransport = (p.transport || 'stdio').toLowerCase() === 'http' ? 'http' : 'stdio';
       const defArgs = Array.isArray(p.args) ? p.args.join(' ') : '';
+      const reqEnv = Array.isArray(p.required_env) ? p.required_env : [];
+      const envPlaceholder = reqEnv.length
+        ? reqEnv.map((k) => `${k}=`).join('\n')
+        : 'GITHUB_PERSONAL_ACCESS_TOKEN=';
       openModal(
-        '🔌 MCP Sunucusu Ekle (Stdio)',
+        isEn ? '🔌 Add MCP Server (Stdio / Remote HTTP)' : '🔌 MCP Sunucusu Ekle (Stdio / Uzak HTTP)',
         `<div class="form-field">
-          <label>Sunucu Adı</label>
-          <input id="mcpAddName" class="input-dark" value="${esc(p.name || '')}" placeholder="Sunucu adı" />
+          <label>${isEn ? 'Server Name' : 'Sunucu Adı'}</label>
+          <input id="mcpAddName" class="input-dark" value="${esc(p.name || '')}" placeholder="${isEn ? 'e.g. Google Drive MCP' : 'ör. Google Drive MCP'}" />
         </div>
         <div class="form-field">
-          <label>Komut (Executable)</label>
-          <input id="mcpAddCmd" class="input-dark mono" value="${esc(p.command || 'npx')}" placeholder="npx / uvx / python / node" />
+          <label>${isEn ? 'Transport' : 'Bağlantı Türü'}</label>
+          <select id="mcpAddTransport" class="input-dark">
+            <option value="stdio" ${defTransport === 'stdio' ? 'selected' : ''}>${isEn ? 'Local Stdio (npx / uvx / python / node)' : 'Yerel Stdio (npx / uvx / python / node)'}</option>
+            <option value="http" ${defTransport === 'http' ? 'selected' : ''}>${isEn ? 'Remote Streamable HTTP (HTTPS)' : 'Uzak Streamable HTTP (HTTPS)'}</option>
+          </select>
+        </div>
+        <div id="mcpStdioFields" class="${defTransport === 'http' ? 'hidden' : ''}">
+          <div class="form-field">
+            <label>${isEn ? 'Command (Executable)' : 'Komut (Executable)'}</label>
+            <input id="mcpAddCmd" class="input-dark mono" value="${esc(p.command || 'npx')}" placeholder="npx / uvx / python / node" />
+          </div>
+          <div class="form-field">
+            <label>${isEn ? 'Arguments (space-separated)' : 'Argümanlar (boşlukla ayrılmış)'}</label>
+            <input id="mcpAddArgs" class="input-dark mono" value="${esc(defArgs)}" placeholder="-y @modelcontextprotocol/server-memory" />
+          </div>
+          <div class="form-field">
+            <label>🔐 ${isEn ? 'Encrypted Env Secrets (KEY=VALUE per line, saved in DPAPI vault)' : 'Şifreli Ortam Anahtarları (her satır KEY=DEĞER, DPAPI kasasında saklanır)'}</label>
+            <textarea id="mcpAddEnvSecrets" class="input-dark mono" rows="2" placeholder="${esc(envPlaceholder)}">${reqEnv.length ? esc(reqEnv.map((k) => `${k}=`).join('\n')) : ''}</textarea>
+          </div>
+        </div>
+        <div id="mcpHttpFields" class="${defTransport === 'http' ? '' : 'hidden'}">
+          <div class="form-field">
+            <label>${isEn ? 'Remote MCP URL (HTTPS)' : 'Uzak MCP Adresi (HTTPS)'}</label>
+            <input id="mcpAddUrl" class="input-dark mono" value="${esc(p.url || '')}" placeholder="https://mcp.example.com/mcp" />
+          </div>
+          <div class="form-field">
+            <label>🔐 ${isEn ? 'Bearer Token (optional, saved in DPAPI vault)' : 'Bearer Token (isteğe bağlı, DPAPI kasasında saklanır)'}</label>
+            <input id="mcpAddAuthToken" type="password" class="input-dark mono" placeholder="sk-... / ghp_..." />
+          </div>
         </div>
         <div class="form-field">
-          <label>Argümanlar (boşlukla ayrılmış)</label>
-          <input id="mcpAddArgs" class="input-dark mono" value="${esc(defArgs)}" placeholder="-y @modelcontextprotocol/server-memory" />
-        </div>
-        <div class="form-field">
-          <label>Açıklama (isteğe bağlı)</label>
-          <input id="mcpAddDesc" class="input-dark" value="${esc(p.description || '')}" placeholder="Ne işe yarar?" />
+          <label>${isEn ? 'Description (optional)' : 'Açıklama (isteğe bağlı)'}</label>
+          <input id="mcpAddDesc" class="input-dark" value="${esc(p.description || '')}" placeholder="${isEn ? 'What does this MCP provide?' : 'Ne işe yarar?'}" />
         </div>
         <label class="chip-toggle chip-compact" style="margin-top:6px;">
           <input type="checkbox" id="mcpAddReadOnly" checked />
-          <span>Salt-Okunur Başlat (Önerilen · yazma/silme araçlarını kilitler)</span>
+          <span>${isEn ? 'Start Read-Only (Recommended · locks write/delete tools)' : 'Salt-Okunur Başlat (Önerilen · yazma/silme araçlarını kilitler)'}</span>
         </label>`,
-        `<button type="button" class="btn btn-ghost" id="_mcpCancel">Vazgeç</button><button type="button" class="btn btn-primary" id="_mcpSave">Ekle</button>`
+        `<button type="button" class="btn btn-ghost" id="_mcpCancel">${isEn ? 'Cancel' : 'Vazgeç'}</button><button type="button" class="btn btn-primary" id="_mcpSave">${isEn ? 'Add' : 'Ekle'}</button>`
       );
+      const trSel = $('mcpAddTransport');
+      if (trSel) {
+        trSel.onchange = () => {
+          const isHttp = trSel.value === 'http';
+          $('mcpStdioFields')?.classList.toggle('hidden', isHttp);
+          $('mcpHttpFields')?.classList.toggle('hidden', !isHttp);
+        };
+      }
       $('mcpAddName')?.focus();
       if ($('_mcpCancel')) $('_mcpCancel').onclick = closeModal;
       const submitMcp = async () => {
-        const name = $('mcpAddName').value.trim();
-        const command = $('mcpAddCmd').value.trim();
-        const args = $('mcpAddArgs').value.trim();
-        const description = $('mcpAddDesc').value.trim();
-        const read_only = Boolean($('mcpAddReadOnly').checked);
-        if (!name || !command) {
-          toast('Sunucu adı ve komut zorunludur.', 'warn');
+        const name = ($('mcpAddName')?.value || '').trim();
+        const transport = ($('mcpAddTransport')?.value || 'stdio').trim();
+        const command = ($('mcpAddCmd')?.value || '').trim();
+        const args = ($('mcpAddArgs')?.value || '').trim();
+        const url = ($('mcpAddUrl')?.value || '').trim();
+        const auth_token = ($('mcpAddAuthToken')?.value || '').trim();
+        const description = ($('mcpAddDesc')?.value || '').trim();
+        const read_only = Boolean($('mcpAddReadOnly')?.checked);
+        const env_secrets = {};
+        const rawEnv = ($('mcpAddEnvSecrets')?.value || '').trim();
+        if (rawEnv) {
+          rawEnv.split(/\r?\n/).forEach((ln) => {
+            const idx = ln.indexOf('=');
+            if (idx > 0) {
+              const k = ln.slice(0, idx).trim();
+              const v = ln.slice(idx + 1).trim();
+              if (k && v) env_secrets[k] = v;
+            }
+          });
+        }
+        if (!name || (transport === 'stdio' && !command) || (transport === 'http' && !url)) {
+          toast(isEn ? 'Server name and command/URL are required.' : 'Sunucu adı ve komut/URL zorunludur.', 'warn');
           return;
         }
         try {
           const res = await api('/api/mcp/servers', {
             method: 'POST',
-            body: { name, command, args, description, read_only, enabled: true },
+            body: { name, transport, command, args, url, auth_token, env_secrets, description, read_only, enabled: true },
           });
           closeModal();
           state.mcpServers = res.servers || [];
           renderMcpServers();
-          toast(`MCP sunucusu eklendi: ${name}`, 'ok');
+          toast(`${isEn ? 'MCP server added:' : 'MCP sunucusu eklendi:'} ${name}`, 'ok');
         } catch (err) {
           toast(err.message, 'err', 6000);
         }
       };
       if ($('_mcpSave')) $('_mcpSave').onclick = submitMcp;
-      ['mcpAddName', 'mcpAddCmd', 'mcpAddArgs', 'mcpAddDesc'].forEach((fid) => {
+      ['mcpAddName', 'mcpAddCmd', 'mcpAddArgs', 'mcpAddUrl', 'mcpAddDesc'].forEach((fid) => {
         if ($(fid)) {
           $(fid).onkeydown = (e) => {
             if (e.key === 'Enter') {
@@ -493,12 +545,18 @@
                 )
                 .join('')}${tools.length > 12 ? `<span class="muted-sm">+${tools.length - 12}</span>` : ''}</div>`
             : `<div class="muted-sm" style="margin-top:6px;">${s.last_error ? `⚠ ${esc(s.last_error)}` : 'Araçları görmek için "🔍 Araçları Tara"ya tıkla.'}</div>`;
-          const cmdLine = `${s.command} ${(s.args || []).join(' ')}`.trim();
+          const isHttpSrv = (s.transport || 'stdio') === 'http';
+          const cmdLine = isHttpSrv ? (s.url || '') : `${s.command} ${(s.args || []).join(' ')}`.trim();
+          const secCount = Object.keys(s.env_secret_refs || {}).length + (s.auth_secret_ref ? 1 : 0);
+          const secBadge = secCount ? `<span class="pill pill-emerald">🔐 ${secCount}</span>` : '';
+          const trBadge = isHttpSrv ? `<span class="pill pill-sky">HTTP</span>` : '';
           return `
             <div class="agent-root-card">
               <div class="agent-root-head">
                 <span class="agent-root-title">🔌 ${esc(s.name)}</span>
                 <div style="display:inline-flex;gap:5px;flex-wrap:wrap;">
+                  ${trBadge}
+                  ${secBadge}
                   <span class="pill ${s.enabled ? 'pill-emerald' : 'pill-muted'}">${s.enabled ? 'AKTİF' : 'PASİF'}</span>
                   <span class="pill ${s.read_only ? 'pill-amber' : 'pill-sky'}">${s.read_only ? 'SALT-OKUNUR' : 'YAZMA AÇIK'}</span>
                 </div>
