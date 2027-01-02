@@ -17,9 +17,11 @@
       const isEn = curLang() === 'en';
       const proj = state.project || state.currentProject || 'Workspace';
       let plugins = [];
+      let presets = [];
       try {
         const res = await api(`/api/plugins?project=${encodeURIComponent(proj)}`);
         plugins = res.plugins || [];
+        presets = res.presets || [];
       } catch (err) {
         if (window.poDiag) window.poDiag('plugins_view', err);
         toast(err.message || (isEn ? 'Could not load plugins.' : 'Eklentiler okunamadı.'), 'err');
@@ -50,8 +52,13 @@
           }).join('')
         : `<div class="empty-hint">${isEn ? 'No drop-in plugins yet. Add a JSON tool below (starts disabled by default, SSRF & argv guarded).' : 'Henüz ekli eklenti yok. Aşağıdan yeni JSON araç eklentisi ekleyebilirsin (güvenlik gereği kapalı başlar, SSRF ve argv korumalıdır).'}</div>`;
 
+      const presetsHtml = presets.length
+        ? `<div class="po-auto-presets">${presets.map((pr) => `<button type="button" class="btn btn-ghost po-plug-preset" data-prid="${escHtml(pr.id)}" title="${escHtml(pr.description || '')}">+ ${escHtml(pr.name)}</button>`).join('')}</div>`
+        : '';
+
       const html = `
         <div class="po-auto-wrap">
+          ${presetsHtml}
           <div class="po-auto-list">${listHtml}</div>
           <hr class="po-auto-sep" />
           <div class="po-auto-form">
@@ -65,11 +72,20 @@
               </select>
               <input id="_plugTarget" class="input" placeholder="${isEn ? 'https://api.example.com/tool or python,-c,print(1)' : 'https://api.ornek.com/arac veya python,-c,print(1)'}" />
             </div>
+            <input id="_plugAuthHdr" class="input mono" placeholder="${isEn ? 'Optional Auth Header (e.g. Bearer {{secret:GITHUB_PERSONAL_ACCESS_TOKEN}})' : 'İsteğe bağlı Yetki Başlığı (ör. Bearer {{secret:GITHUB_PERSONAL_ACCESS_TOKEN}})'}" />
             <input id="_plugDesc" class="input" placeholder="${isEn ? 'Short description for AI Agent…' : 'AI Ajanı için kısa açıklama…'}" />
             <div class="po-auto-form-actions">
               <button type="button" id="_plugCreateBtn" class="btn btn-primary">${isEn ? '+ Add Plugin (Disabled)' : '+ Eklenti Ekle (Kapalı Başlar)'}</button>
             </div>
           </div>
+          <details class="po-git-wt-det">
+            <summary>🔐 ${isEn ? 'Save Secret Key to DPAPI Vault (for {{secret:NAME}})' : 'DPAPI Kasasına Gizli Anahtar Kaydet ({{secret:AD}} için)'}</summary>
+            <div class="po-git-commit-bar" style="margin-top:6px;">
+              <input id="_plugSecName" class="input mono" placeholder="GITHUB_PERSONAL_ACCESS_TOKEN" />
+              <input id="_plugSecVal" type="password" class="input mono" placeholder="ghp_... / sk-..." />
+              <button type="button" id="_plugSecSave" class="btn btn-ghost">${isEn ? 'Save' : 'Kaydet'}</button>
+            </div>
+          </details>
         </div>`;
 
       openModal(isEn ? '🧩 Drop-in Tool Plugins' : '🧩 Eklenti Yöneticisi', html, []);
@@ -139,9 +155,11 @@
             description: (document.getElementById('_plugDesc')?.value || '').trim(),
             runner,
           };
+          const authHdr = (document.getElementById('_plugAuthHdr')?.value || '').trim();
           if (runner === 'http_json') {
             payload.url = rawTarget;
             payload.method = 'POST';
+            if (authHdr) payload.headers = { Authorization: authHdr };
           } else {
             payload.argv = rawTarget.split(',').map((x) => x.trim()).filter(Boolean);
           }
@@ -149,6 +167,39 @@
             await api('/api/plugins', { method: 'POST', body: payload });
             toast(isEn ? 'Plugin added (disabled by default).' : 'Eklenti eklendi (varsayılan kapalı).', 'ok');
             openPluginsModal();
+          } catch (err) {
+            if (window.poDiag) window.poDiag('plugins_view', err);
+            toast(err.message, 'err');
+          }
+        };
+      }
+      root.querySelectorAll('.po-plug-preset').forEach((b) => {
+        b.onclick = async () => {
+          const pr = presets.find((x) => x.id === b.dataset.prid);
+          if (!pr) return;
+          try {
+            await api('/api/plugins', { method: 'POST', body: pr });
+            toast(isEn ? 'Preset plugin added.' : 'Hazır eklenti eklendi.', 'ok');
+            openPluginsModal();
+          } catch (err) {
+            if (window.poDiag) window.poDiag('plugins_view', err);
+            toast(err.message, 'err');
+          }
+        };
+      });
+      const secSave = document.getElementById('_plugSecSave');
+      if (secSave) {
+        secSave.onclick = async () => {
+          const name = (document.getElementById('_plugSecName')?.value || '').trim();
+          const value = (document.getElementById('_plugSecVal')?.value || '').trim();
+          if (!name || !value) {
+            toast(isEn ? 'Enter secret name and value.' : 'Anahtar adı ve değerini girin.', 'warn');
+            return;
+          }
+          try {
+            await api('/api/secrets', { method: 'POST', body: { name, value, description: 'Plugin secret' } });
+            toast(isEn ? 'Secret saved in DPAPI vault.' : 'Anahtar DPAPI kasasına şifreli kaydedildi.', 'ok');
+            if (document.getElementById('_plugSecVal')) document.getElementById('_plugSecVal').value = '';
           } catch (err) {
             if (window.poDiag) window.poDiag('plugins_view', err);
             toast(err.message, 'err');

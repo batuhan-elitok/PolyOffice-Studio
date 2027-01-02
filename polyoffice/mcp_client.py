@@ -21,8 +21,12 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
+from typing import Any, Callable
 from uuid import uuid4
 
+from .browser_tool import validate_browser_url
 from .data_guard import reject_credentials
 from .providers.process_guard import ProcessTreeGuard, sanitized_cli_env, silent_windows_popen_kwargs
 
@@ -45,43 +49,180 @@ _FORBIDDEN_SHELL_EXES = frozenset({
 })
 
 MCP_PRESETS = (
+    # Google Workspace
+    {
+        "id": "gdrive",
+        "category": "Google Workspace",
+        "name": "Google Drive MCP",
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-gdrive"],
+        "required_env": ["GDRIVE_CREDENTIALS_PATH"],
+        "description": "Google Drive dosya arama, okuma ve klasör yönetimi (OAuth JSON yolu DPAPI kasasında saklanır).",
+        "read_only": True,
+    },
+    {
+        "id": "gmail",
+        "category": "Google Workspace",
+        "name": "Gmail MCP (E-posta Okuma)",
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@gongrzhe/server-gmail-autoauth-mcp"],
+        "required_env": [],
+        "description": "Gmail gelen kutusu arama, özetleme ve taslak hazırlama.",
+        "read_only": True,
+    },
+    {
+        "id": "gcalendar",
+        "category": "Google Workspace",
+        "name": "Google Calendar MCP",
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@cocal/google-calendar-mcp"],
+        "required_env": ["GOOGLE_OAUTH_CREDENTIALS"],
+        "description": "Google Takvim etkinlik okuma ve planlama.",
+        "read_only": True,
+    },
+    # Geliştirici & Bilgi
+    {
+        "id": "github",
+        "category": "Geliştirici",
+        "name": "GitHub MCP (Repo, PR & Issue)",
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-github"],
+        "required_env": ["GITHUB_PERSONAL_ACCESS_TOKEN"],
+        "description": "GitHub depoları, PR'lar, issue'lar ve dosya tarama (PAT DPAPI kasasında şifrelenir).",
+        "read_only": True,
+    },
+    {
+        "id": "context7",
+        "category": "Geliştirici",
+        "name": "Context7 MCP (Güncel Dokümantasyon)",
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@upstash/context7-mcp"],
+        "required_env": [],
+        "description": "Kütüphane ve framework'ler için güncel API dokümantasyonu sorgulama.",
+        "read_only": True,
+    },
+    {
+        "id": "notion",
+        "category": "Geliştirici",
+        "name": "Notion MCP (Sayfa & Veritabanı)",
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@notionhq/notion-mcp-server"],
+        "required_env": ["OPENAPI_MCP_HEADERS"],
+        "description": "Notion çalışma alanı arama, sayfa okuma ve görev takibi.",
+        "read_only": True,
+    },
+    {
+        "id": "playwright",
+        "category": "Geliştirici",
+        "name": "Playwright Tarayıcı MCP",
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@playwright/mcp@latest"],
+        "required_env": [],
+        "description": "Canlı web sayfalarını gezme, tıklama ve test etme.",
+        "read_only": True,
+    },
+    {
+        "id": "sqlite",
+        "category": "Geliştirici",
+        "name": "SQLite Veritabanı MCP",
+        "transport": "stdio",
+        "command": "uvx",
+        "args": ["mcp-server-sqlite", "--db-path", "data.db"],
+        "required_env": [],
+        "description": "Yerel SQLite veritabanı şema ve sorgu inceleme.",
+        "read_only": True,
+    },
+    {
+        "id": "cloudflare",
+        "category": "Geliştirici",
+        "name": "Cloudflare Uzak MCP (HTTP)",
+        "transport": "http",
+        "url": "https://docs.mcp.cloudflare.com/mcp",
+        "required_env": [],
+        "description": "Cloudflare dokümantasyon ve Workers uzak HTTP MCP sunucusu.",
+        "read_only": True,
+    },
+    # Tasarım & İletişim
+    {
+        "id": "figma",
+        "category": "Tasarım & İletişim",
+        "name": "Figma MCP (Tasarım -> Kod)",
+        "transport": "http",
+        "url": "https://mcp.figma.com/mcp",
+        "required_env": [],
+        "description": "Figma tasarımlarını okuyup arayüz koduna dönüştürmek için uzak HTTP MCP.",
+        "read_only": True,
+    },
+    {
+        "id": "canva",
+        "category": "Tasarım & İletişim",
+        "name": "Canva MCP (Tasarım Stüdyo)",
+        "transport": "http",
+        "url": "https://mcp.canva.com/mcp",
+        "required_env": [],
+        "description": "Canva şablonları, sunum ve sosyal medya tasarımları için uzak HTTP MCP.",
+        "read_only": True,
+    },
+    {
+        "id": "slack",
+        "category": "Tasarım & İletişim",
+        "name": "Slack MCP (Kanal & Mesaj)",
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-slack"],
+        "required_env": ["SLACK_BOT_TOKEN", "SLACK_TEAM_ID"],
+        "description": "Slack kanal geçmişi okuma ve mesajlaşma.",
+        "read_only": True,
+    },
+    # Sistem & Yerel
     {
         "id": "filesystem",
+        "category": "Sistem",
         "name": "Filesystem MCP (Salt-Okunur Klasör)",
+        "transport": "stdio",
         "command": "npx",
         "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+        "required_env": [],
         "description": "Standart MCP dosya sistemi sunucusu (args içindeki klasör yolunu özelleştirin).",
         "read_only": True,
     },
     {
         "id": "memory",
+        "category": "Sistem",
         "name": "Knowledge Graph Memory MCP",
+        "transport": "stdio",
         "command": "npx",
         "args": ["-y", "@modelcontextprotocol/server-memory"],
+        "required_env": [],
         "description": "Standart yerel MCP bilgi grafiği sunucusu.",
         "read_only": True,
     },
     {
-        "id": "github",
-        "name": "GitHub MCP (Repo & Issue Okuma)",
-        "command": "npx",
-        "args": ["-y", "@modelcontextprotocol/server-github"],
-        "description": "GitHub depo, issue ve PR inceleme sunucusu.",
-        "read_only": True,
-    },
-    {
         "id": "fetch",
+        "category": "Sistem",
         "name": "Official Fetch MCP (uvx)",
+        "transport": "stdio",
         "command": "uvx",
         "args": ["mcp-server-fetch"],
+        "required_env": [],
         "description": "Resmî MCP web sayfası okuma sunucusu (uvx gerekir).",
         "read_only": True,
     },
     {
         "id": "custom_py",
+        "category": "Sistem",
         "name": "Özel Yerel Python MCP Sunucusu",
+        "transport": "stdio",
         "command": "python",
         "args": ["-B", "path/to/my_mcp_server.py"],
+        "required_env": [],
         "description": "Kendi yazdığınız veya indirdiğiniz yerel Python MCP stdio sunucusu.",
         "read_only": True,
     },
@@ -167,12 +308,14 @@ class MCPStdioSession:
         cwd: Path | None = None,
         timeout: int = DEFAULT_MCP_TIMEOUT,
         cancel_event: threading.Event | None = None,
+        extra_env: dict[str, str] | None = None,
     ):
         self.command = command
         self.args = list(args)
         self.cwd = cwd
         self.timeout = max(3, min(MAX_MCP_TIMEOUT, int(timeout or DEFAULT_MCP_TIMEOUT)))
         self.cancel_event = cancel_event
+        self.extra_env = {str(k): str(v) for k, v in (extra_env or {}).items() if k and v is not None}
         self._guard = ProcessTreeGuard()
         self._proc: subprocess.Popen | None = None
         self._next_id = 1
@@ -181,6 +324,8 @@ class MCPStdioSession:
     def __enter__(self) -> "MCPStdioSession":
         resolved = _resolve_command_binary(self.command)
         env = sanitized_cli_env(strip_api_keys=True)
+        for ek, ev in self.extra_env.items():
+            env[ek] = ev
         kwargs: dict = {
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
@@ -366,13 +511,175 @@ class MCPStdioSession:
         }
 
 
+class MCPHttpSession:
+    """Pure-stdlib Streamable HTTP / JSON-RPC 2.0 MCP client with SSRF protection."""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        timeout: int = DEFAULT_MCP_TIMEOUT,
+        auth_token: str = "",
+        extra_headers: dict[str, str] | None = None,
+    ):
+        ok_u, why = validate_browser_url(url)
+        if not ok_u:
+            raise PermissionError(f"MCP HTTP URL reddedildi (SSRF): {why}")
+        self.url = str(url).strip()
+        self.timeout = max(3, min(MAX_MCP_TIMEOUT, int(timeout or DEFAULT_MCP_TIMEOUT)))
+        self.auth_token = str(auth_token or "").strip()
+        self.extra_headers = dict(extra_headers or {})
+        self._session_id = ""
+        self._next_id = 1
+
+    def __enter__(self) -> "MCPHttpSession":
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def _post_rpc(self, payload: dict, *, expect_reply: bool = True) -> dict:
+        from .plugin_loader import _PluginSSRFRedirectHandler, _is_loopback_url
+
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if self.auth_token:
+            headers["Authorization"] = (
+                self.auth_token if self.auth_token.lower().startswith("bearer ") else f"Bearer {self.auth_token}"
+            )
+        if self._session_id:
+            headers["Mcp-Session-Id"] = self._session_id
+        for hk, hv in self.extra_headers.items():
+            if hk and hv and "\n" not in hk and "\r" not in hk and "\n" not in hv and "\r" not in hv:
+                headers[hk] = hv
+
+        req = urllib.request.Request(
+            self.url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        opener = urllib.request.build_opener(_PluginSSRFRedirectHandler(initial_url=self.url))
+        try:
+            with opener.open(req, timeout=self.timeout) as resp:
+                final_url = resp.geturl() or self.url
+                ok_f, why_f = validate_browser_url(final_url)
+                if not ok_f or (not _is_loopback_url(self.url) and _is_loopback_url(final_url)):
+                    raise PermissionError(f"MCP HTTP yönlendirmesi reddedildi: {why_f or 'loopback SSRF'}")
+                sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
+                if sid:
+                    self._session_id = sid.strip()
+                if not expect_reply:
+                    return {}
+                raw = resp.read(MAX_MCP_LINE_BYTES).decode("utf-8", errors="replace").strip()
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+        except urllib.error.HTTPError as exc:
+            body_err = ""
+            try:
+                body_err = exc.read(512).decode("utf-8", errors="replace").strip()
+            except OSError:
+                body_err = ""
+            raise RuntimeError(f"MCP HTTP {exc.code}: {body_err or exc.reason}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise RuntimeError(f"MCP HTTP bağlantı hatası: {exc}") from exc
+
+        if not raw:
+            return {}
+        msg = None
+        if "text/event-stream" in ctype or raw.startswith("data:") or raw.startswith("event:"):
+            for ln in raw.splitlines():
+                s = ln.strip()
+                if s.startswith("data:"):
+                    cand = s[5:].strip()
+                    if cand.startswith("{"):
+                        try:
+                            msg = json.loads(cand)
+                        except ValueError:
+                            continue
+        else:
+            msg = json.loads(raw)
+
+        if not isinstance(msg, dict):
+            raise RuntimeError("MCP HTTP sunucusundan geçerli JSON-RPC yanıtı alınamadı.")
+        if "error" in msg and msg["error"] is not None:
+            err_obj = msg["error"]
+            emsg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+            raise RuntimeError(f"MCP HTTP hatası: {emsg}")
+        return msg.get("result") if isinstance(msg.get("result"), dict) else {"value": msg.get("result")}
+
+    def handshake(self) -> dict:
+        rid = self._next_id
+        self._next_id += 1
+        res = self._post_rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "PolyOfficeStudio", "version": "2.49.0"},
+                },
+            },
+            expect_reply=True,
+        )
+        try:
+            self._post_rpc({"jsonrpc": "2.0", "method": "notifications/initialized"}, expect_reply=False)
+        except Exception as _po_exc:
+            _po_log.debug("mcp http initialized notify optional: %s", _po_exc)
+        return res
+
+    def list_tools(self) -> list[dict]:
+        rid = self._next_id
+        self._next_id += 1
+        res = self._post_rpc({"jsonrpc": "2.0", "id": rid, "method": "tools/list", "params": {}})
+        raw_tools = res.get("tools") if isinstance(res, dict) else []
+        out: list[dict] = []
+        for item in (raw_tools or []):
+            if not isinstance(item, dict) or not item.get("name"):
+                continue
+            name = str(item["name"]).strip()[:100]
+            desc = str(item.get("description") or "").strip()[:300]
+            schema = item.get("inputSchema") if isinstance(item.get("inputSchema"), dict) else {}
+            out.append({
+                "name": name,
+                "description": desc,
+                "mutating": is_mutating_mcp_tool(name, desc),
+                "input_schema": schema,
+                "schema_digest": compute_tool_schema_digest(name, desc, schema),
+            })
+        return out
+
+    def call_tool(self, tool_name: str, arguments: dict | None = None) -> dict:
+        rid = self._next_id
+        self._next_id += 1
+        res = self._post_rpc(
+            {"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": tool_name, "arguments": arguments or {}}}
+        )
+        is_err = bool(res.get("isError", False)) if isinstance(res, dict) else False
+        blocks = res.get("content") if isinstance(res, dict) and isinstance(res.get("content"), list) else []
+        text_parts: list[str] = []
+        for b in blocks:
+            if isinstance(b, dict):
+                if b.get("type") == "text" and isinstance(b.get("text"), str):
+                    text_parts.append(b["text"])
+                else:
+                    text_parts.append(json.dumps(b, ensure_ascii=False)[:1000])
+        if not text_parts and isinstance(res, dict):
+            text_parts.append(json.dumps(res, ensure_ascii=False))
+        return {"ok": not is_err, "is_error": is_err, "output": _scrub_mcp_text("\n".join(text_parts).strip())}
+
+
 class MCPRegistry:
     """Thread-safe local registry of configured MCP servers with read-only policy enforcement."""
 
-    def __init__(self, base_dir: Path | str):
+    def __init__(self, base_dir: Path | str, *, secret_resolver: Callable[[str], str | None] | None = None):
         self.base_dir = Path(base_dir).resolve()
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self.config_path = self.base_dir / "mcp_servers.json"
+        self._secret_resolver = secret_resolver
         self._lock = threading.RLock()
         self._servers: dict[str, dict] = {}
         self._load()
@@ -412,22 +719,48 @@ class MCPRegistry:
         self,
         *,
         name: str,
-        command: str,
+        command: str = "",
         args: list[str] | None = None,
         read_only: bool = True,
         enabled: bool = True,
         description: str = "",
+        transport: str = "stdio",
+        url: str = "",
+        env_secret_refs: dict[str, str] | None = None,
+        auth_secret_ref: str = "",
     ) -> dict:
         clean_name = " ".join(str(name or "").split()).strip()[:64]
         if not clean_name:
             raise ValueError("MCP sunucu adı boş olamaz.")
-        cmd, clean_args = _validate_server_command(command, list(args or []))
+        tr = str(transport or "stdio").strip().lower()
+        if tr not in ("stdio", "http"):
+            raise ValueError("MCP transport yalnızca 'stdio' veya 'http' olabilir.")
+        cmd, clean_args, clean_url = "", [], ""
+        if tr == "http":
+            clean_url = str(url or "").strip()
+            ok_u, why = validate_browser_url(clean_url)
+            if not ok_u:
+                raise ValueError(f"MCP HTTP URL geçersiz: {why}")
+        else:
+            cmd, clean_args = _validate_server_command(command, list(args or []))
+
+        clean_env_refs: dict[str, str] = {}
+        for ek, ev in (env_secret_refs or {}).items():
+            k = str(ek or "").strip()
+            v = str(ev or "").strip()
+            if k and v and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", k):
+                clean_env_refs[k] = v[:80]
+
         sid = "mcp-" + uuid4().hex[:10]
         rec = {
             "id": sid,
             "name": clean_name,
+            "transport": tr,
             "command": cmd,
             "args": clean_args,
+            "url": clean_url,
+            "env_secret_refs": clean_env_refs,
+            "auth_secret_ref": str(auth_secret_ref or "").strip()[:80],
             "description": str(description or "").strip()[:240],
             "read_only": bool(read_only),
             "enabled": bool(enabled),
@@ -440,6 +773,29 @@ class MCPRegistry:
             self._servers[sid] = rec
             self._save()
         return dict(rec)
+
+    def _open_session(self, srv: dict, *, cwd: Path | None = None, timeout: int = DEFAULT_MCP_TIMEOUT, cancel_event: threading.Event | None = None):
+        tr = str(srv.get("transport") or "stdio").lower()
+        if tr == "http":
+            auth_tok = ""
+            ref = str(srv.get("auth_secret_ref") or "").strip()
+            if ref and self._secret_resolver is not None:
+                auth_tok = self._secret_resolver(ref) or ""
+            return MCPHttpSession(str(srv.get("url") or ""), timeout=timeout, auth_token=auth_tok)
+        extra_env: dict[str, str] = {}
+        for env_key, sec_ref in (srv.get("env_secret_refs") or {}).items():
+            if self._secret_resolver is not None:
+                val = self._secret_resolver(sec_ref)
+                if val is not None:
+                    extra_env[env_key] = val
+        return MCPStdioSession(
+            srv["command"],
+            srv["args"],
+            cwd=cwd,
+            timeout=timeout,
+            cancel_event=cancel_event,
+            extra_env=extra_env,
+        )
 
     def update_server(self, server_id: str, **changes) -> dict:
         with self._lock:
@@ -479,7 +835,7 @@ class MCPRegistry:
         srv = self.get_server(server_id)
         now = int(time.time())
         try:
-            with MCPStdioSession(srv["command"], srv["args"], cwd=cwd, timeout=timeout) as sess:
+            with self._open_session(srv, cwd=cwd, timeout=timeout) as sess:
                 info = sess.handshake()
                 tools = sess.list_tools()
             with self._lock:
@@ -525,6 +881,11 @@ class MCPRegistry:
             raise ValueError("Çalıştırılacak MCP aracı adı boş olamaz.")
 
         if block_network:
+            tr_net = str(srv.get("transport") or "stdio").lower()
+            if tr_net == "http":
+                raise PermissionError(
+                    f"İnternet/Çevrimdışı politika engeli: '{srv['name']}' uzak HTTP MCP sunucusu bu modda kapalı."
+                )
             cmd_exe = Path(str(srv.get("command") or "")).name.lower()
             cmd_stem = cmd_exe.rsplit(".", 1)[0] if cmd_exe.endswith((".exe", ".cmd", ".bat")) else cmd_exe
             srv_blob = f"{srv.get('name', '')} {' '.join(srv.get('args') or [])} {tname}".lower()
@@ -572,9 +933,8 @@ class MCPRegistry:
                 )
             expected_digest = str(approved_map.get(tname) or "")
 
-        with MCPStdioSession(
-            srv["command"],
-            srv["args"],
+        with self._open_session(
+            srv,
             cwd=cwd,
             timeout=timeout,
             cancel_event=cancel_event,

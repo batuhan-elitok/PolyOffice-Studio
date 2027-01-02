@@ -434,3 +434,166 @@ class ProviderVault:
             kwargs = {"base_url": path_or_url} if kind is ProviderKind.OLLAMA_LOCAL else {"cli_path": path_or_url}
             added.append(self.add_account(labels[kind], kind, **kwargs))
         return added
+
+
+SECRETS_FILENAME = "secrets.dpapi"
+SECRETS_LOCK_FILENAME = "secrets.lock"
+MAX_NAMED_SECRETS = 128
+
+
+class NamedSecretVault:
+    """General-purpose Windows DPAPI encrypted key-value store for MCP env, plugins & media APIs.
+
+    Never returns plaintext values in list APIs; values are only resolved inside local backend
+    processes when invoking an authorized MCP server, plugin, or image/video tool.
+    """
+
+    def __init__(self, root: Path | str, *, cipher=None):
+        self.root = Path(root).absolute()
+        if cipher is None:
+            if os.name != "nt":
+                raise RuntimeError("Windows DPAPI veya açık şifreleyici gerekli.")
+            self._cipher = _DPAPICipher()
+        else:
+            self._cipher = cipher
+
+    @staticmethod
+    def validate_name(name: str) -> str:
+        import re as _re
+        clean = str(name or "").strip()
+        if not _re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{1,63}", clean):
+            raise ValueError("Anahtar adı harfle başlamalı ve 2–64 [A-Za-z0-9_.-] karakter olmalıdır.")
+        return clean
+
+    @staticmethod
+    def validate_value(value: str) -> str:
+        raw = str(value or "").strip()
+        if not 1 <= len(raw) <= 8192:
+            raise ValueError("Gizli değer 1–8192 karakter arasında olmalıdır.")
+        if any(ord(c) < 32 and c not in ("\t", "\n", "\r") for c in raw):
+            raise ValueError("Gizli değer geçersiz kontrol karakteri içeriyor.")
+        return raw
+
+    @contextmanager
+    def _locked_map(self):
+        _check_ancestors(self.root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        if not stat.S_ISDIR(_check(self.root).st_mode):
+            raise OSError("secret_vault_unsafe_path")
+        path = self.root / SECRETS_FILENAME
+        lock_path = self.root / SECRETS_LOCK_FILENAME
+        _normal_file(lock_path)
+        with lock_path.open("a+b") as lock:
+            locked_file = os.fstat(lock.fileno())
+            visible = _normal_file(lock_path)
+            if visible is None or (locked_file.st_dev, locked_file.st_ino) != (visible.st_dev, visible.st_ino):
+                raise OSError("secret_vault_unsafe_path")
+            if os.name == "nt":
+                import msvcrt
+                _acquire_lock(lock, msvcrt)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                state: dict[str, dict] = {}
+                if _normal_file(path) is not None:
+                    blob = path.read_bytes()
+                    if len(blob) > MAX_VAULT_BYTES:
+                        raise ValueError("Gizli kasa boyutu sınırı aşıldı.")
+                    if blob:
+                        raw = self._cipher.unseal(blob).decode("utf-8")
+                        parsed = json.loads(raw)
+                        if isinstance(parsed, dict):
+                            state = parsed
+                before = json.dumps(state, sort_keys=True, ensure_ascii=False)
+                yield state
+                after = json.dumps(state, sort_keys=True, ensure_ascii=False)
+                if after != before:
+                    sealed = self._cipher.seal(after.encode("utf-8"))
+                    fd, tmp_name = tempfile.mkstemp(dir=str(self.root), prefix=".sec_", suffix=".tmp")
+                    try:
+                        os.write(fd, sealed)
+                        os.close(fd)
+                        os.replace(tmp_name, path)
+                    except Exception:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                        raise
+            finally:
+                if os.name == "nt":
+                    import msvcrt
+                    lock.seek(0)
+                    try:
+                        msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                else:
+                    import fcntl
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def set_secret(self, name: str, value: str, *, description: str = "") -> dict:
+        key = self.validate_name(name)
+        val = self.validate_value(value)
+        with self._locked_map() as state:
+            if key not in state and len(state) >= MAX_NAMED_SECRETS:
+                raise ValueError(f"En fazla {MAX_NAMED_SECRETS} gizli anahtar saklanabilir.")
+            state[key] = {
+                "value": val,
+                "description": str(description or "").strip()[:160],
+                "updated_at": int(time.time()),
+            }
+        return {"name": key, "description": str(description or "").strip()[:160], "saved": True}
+
+    def get_secret(self, name: str) -> str | None:
+        key = str(name or "").strip()
+        if not key:
+            return None
+        if key.startswith("vault:"):
+            key = key[6:].strip()
+        with self._locked_map() as state:
+            rec = state.get(key)
+            if isinstance(rec, dict) and isinstance(rec.get("value"), str):
+                return rec["value"]
+        return None
+
+    def list_names(self) -> list[dict]:
+        with self._locked_map() as state:
+            out = [
+                {
+                    "name": k,
+                    "description": str(v.get("description") or "") if isinstance(v, dict) else "",
+                    "updated_at": int(v.get("updated_at") or 0) if isinstance(v, dict) else 0,
+                }
+                for k, v in state.items()
+            ]
+        out.sort(key=lambda x: x["name"].lower())
+        return out
+
+    def delete_secret(self, name: str) -> bool:
+        key = str(name or "").strip()
+        with self._locked_map() as state:
+            if key not in state:
+                return False
+            del state[key]
+            return True
+
+    def resolve_template(self, text: str) -> str:
+        """Replace `{{secret:NAME}}` placeholders with DPAPI-unsealed values."""
+        import re as _re
+        raw = str(text or "")
+        if "{{secret:" not in raw:
+            return raw
+
+        def _sub(m) -> str:
+            val = self.get_secret(m.group(1))
+            if val is None:
+                raise ValueError(f"Kasada kayıtlı gizli anahtar bulunamadı: '{m.group(1)}'")
+            return val
+
+        return _re.sub(r"\{\{secret:([A-Za-z][A-Za-z0-9_.-]{1,63})\}\}", _sub, raw)
