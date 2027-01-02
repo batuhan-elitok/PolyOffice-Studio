@@ -481,6 +481,45 @@ def silent_windows_popen_kwargs() -> dict:
     }
 
 
+_SILENT_GUARD_INSTALLED = False
+
+
+def install_windows_silent_popen_guard() -> bool:
+    """Install a process-wide idempotent Windows Popen guard so non-interactive subprocesses NEVER flash CMD.
+
+    Explicitly preserves callers that request `CREATE_NEW_CONSOLE` (interactive CLI OAuth login)
+    or a visible `startupinfo.wShowWindow != 0` (standalone desktop app window).
+    """
+    global _SILENT_GUARD_INSTALLED
+    if os.name != "nt" or _SILENT_GUARD_INSTALLED:
+        return False
+    orig_init = subprocess.Popen.__init__
+    if getattr(orig_init, "_po_silent_guard", False):
+        _SILENT_GUARD_INSTALLED = True
+        return False
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    new_con = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+    show_flag = getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
+
+    def _guarded_popen_init(self, args, *a, **kw):
+        cf = int(kw.get("creationflags", 0) or 0)
+        si = kw.get("startupinfo")
+        explicit_visible = bool(si is not None and (getattr(si, "dwFlags", 0) & show_flag) and getattr(si, "wShowWindow", 0) != 0)
+        if not (cf & new_con) and not explicit_visible:
+            kw["creationflags"] = cf | no_win
+            if si is None:
+                si_new = subprocess.STARTUPINFO()
+                si_new.dwFlags |= show_flag
+                si_new.wShowWindow = 0
+                kw["startupinfo"] = si_new
+        return orig_init(self, args, *a, **kw)
+
+    _guarded_popen_init._po_silent_guard = True  # type: ignore[attr-defined]
+    subprocess.Popen.__init__ = _guarded_popen_init  # type: ignore[assignment]
+    _SILENT_GUARD_INSTALLED = True
+    return True
+
+
 def probe_cli_version(cmd_prefix: list[str], *, timeout: float = 8.0) -> str:
     try:
         kwargs = {

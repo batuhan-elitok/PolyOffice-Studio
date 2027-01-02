@@ -77,6 +77,7 @@ class TestV2460ModularUiDiagPackagingAndE2E(unittest.TestCase):
             self.assertIn(asset, html)
 
     def test_portable_zip_excludes_all_legacy_tkinter_modules(self) -> None:
+        from polyoffice.providers.process_guard import silent_windows_popen_kwargs
         script = REPO_ROOT / "scripts" / "build_portable_zip.ps1"
         with tempfile.TemporaryDirectory(prefix="po_zip_test_") as td:
             proc = subprocess.run(
@@ -93,6 +94,7 @@ class TestV2460ModularUiDiagPackagingAndE2E(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 timeout=120,
+                **silent_windows_popen_kwargs(),
             )
             self.assertEqual(proc.returncode, 0, f"build_portable_zip failed: {proc.stderr}\n{proc.stdout}")
             zips = list(pathlib.Path(td).glob("PolyOffice-Studio-*-portable.zip"))
