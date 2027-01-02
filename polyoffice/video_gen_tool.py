@@ -60,6 +60,97 @@ def list_generated_gallery(ws_root: Path, *, limit: int = 24) -> list[dict[str, 
     return items[: max(1, min(60, int(limit)))]
 
 
+def delete_gallery_item(ws_root: Path, workspace_path: str) -> bool:
+    """Safely delete a generated image/video inside generated_images/ or generated_media/."""
+    ws = Path(ws_root).resolve()
+    rel = str(workspace_path or "").strip().replace("\\", "/").lstrip("/")
+    if not rel or ".." in Path(rel).parts:
+        raise ValueError("Geçersiz galeri dosya yolu.")
+    top = rel.split("/", 1)[0]
+    if top not in ("generated_images", "generated_media", "media"):
+        raise ValueError("Yalnız üretilen medya klasörlerindeki dosyalar silinebilir.")
+    target = (ws / rel).resolve()
+    if ws not in target.parents or target.is_symlink() or not target.is_file():
+        raise LookupError("Galeri dosyası bulunamadı.")
+    if target.suffix.lower() not in GALLERY_EXTS:
+        raise ValueError("Desteklenmeyen medya uzantısı.")
+    target.unlink()
+    return True
+
+
+def poll_veo_operation(
+    operation_name: str,
+    ws_root: Path,
+    *,
+    gemini_api_key: str,
+    api_base: str = "https://generativelanguage.googleapis.com/v1beta",
+) -> dict[str, Any]:
+    """Poll a queued Google Veo long-running operation and download the finished MP4 into generated_media/."""
+    op = str(operation_name or "").strip().lstrip("/")
+    if not op or ".." in op or not re.fullmatch(r"[a-zA-Z0-9_./:-]{4,220}", op):
+        return {"ok": False, "error": "Geçersiz Veo işlem kimliği."}
+    key = str(gemini_api_key or "").strip()
+    if not key:
+        return {"ok": False, "error": "GEMINI_API_KEY tanımlı değil."}
+    base = api_base.rstrip("/")
+    url = f"{base}/{op}?key={key}"
+    try:
+        with urllib.request.urlopen(url, timeout=25) as resp:
+            data = json.loads(resp.read(524288).decode("utf-8", errors="replace"))
+    except Exception as exc:
+        return {"ok": False, "error": f"Veo durum sorgusu başarısız: {exc}"}
+
+    if not data.get("done"):
+        return {"ok": True, "status": "running", "operation": op, "done": False}
+    if data.get("error"):
+        return {"ok": False, "status": "error", "operation": op, "error": str(data["error"])[:300]}
+
+    resp_obj = data.get("response") or {}
+    samples = (
+        (resp_obj.get("generateVideoResponse") or {}).get("generatedSamples")
+        or resp_obj.get("generatedVideos")
+        or resp_obj.get("predictions")
+        or []
+    )
+    dl_uri = ""
+    b64_vid = ""
+    for smp in samples:
+        if not isinstance(smp, dict):
+            continue
+        vid = smp.get("video") if isinstance(smp.get("video"), dict) else smp
+        dl_uri = str(vid.get("uri") or vid.get("downloadUri") or "").strip()
+        b64_vid = str(vid.get("bytesBase64Encoded") or "").strip()
+        if dl_uri or b64_vid:
+            break
+
+    out_dir = Path(ws_root).resolve() / "generated_media"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dest = out_dir / f"veo-{_safe_slug(op.rsplit('/', 1)[-1])}.mp4"
+    if b64_vid:
+        import base64
+        dest.write_bytes(base64.b64decode(b64_vid))
+    elif dl_uri:
+        sep = "&" if "?" in dl_uri else "?"
+        dl_full = f"{dl_uri}{sep}key={key}" if "key=" not in dl_uri and dl_uri.startswith("https://generativelanguage.googleapis.com/") else dl_uri
+        with urllib.request.urlopen(dl_full, timeout=60) as vr:
+            dest.write_bytes(vr.read(64 * 1024 * 1024))
+    else:
+        return {"ok": False, "status": "error", "operation": op, "error": "Veo tamamlandı ancak video dosyası bulunamadı."}
+
+    return {
+        "ok": True,
+        "status": "completed",
+        "done": True,
+        "provider": "google_veo",
+        "operation": op,
+        "workspace_path": dest.relative_to(Path(ws_root).resolve()).as_posix(),
+        "path": str(dest),
+        "filename": dest.name,
+        "mime": "video/mp4",
+        "bytes": dest.stat().st_size,
+    }
+
+
 def generate_video_asset(
     prompt: str,
     ws_root: Path,

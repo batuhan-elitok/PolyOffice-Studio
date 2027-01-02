@@ -108,6 +108,10 @@ def _validate_job_payload(body: dict[str, Any], *, partial: bool = False) -> dic
 
     if not partial or "project" in body:
         out["project"] = str(body.get("project") or "Workspace").strip()[:120] or "Workspace"
+    if not partial or "chat_id" in body:
+        out["chat_id"] = str(body.get("chat_id") or "").strip()[:80]
+    if not partial or "parent_chat_id" in body:
+        out["parent_chat_id"] = str(body.get("parent_chat_id") or "").strip()[:80]
     if not partial or "account_id" in body:
         out["account_id"] = str(body.get("account_id") or "mock-local").strip()[:120] or "mock-local"
     if not partial or "model" in body:
@@ -216,6 +220,17 @@ class AutomationScheduler:
             self._jobs[job_id] = job
             self._save()
             return dict(job, is_running=False)
+
+    def update_job(self, job_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            j = self._jobs.get(str(job_id))
+            if not j:
+                raise LookupError("Otomasyon bulunamadı.")
+            clean = _validate_job_payload(patch, partial=True)
+            j.update(clean)
+            j["updated_at"] = _now_ts()
+            self._save()
+            return dict(j, is_running=job_id in self._running_ids)
 
     def toggle_job(self, job_id: str, enabled: bool | None = None) -> dict[str, Any]:
         with self._lock:
@@ -373,7 +388,14 @@ class AutomationScheduler:
                 self._on_event("automation_run", {"id": job_id, "name": snapshot.get("name"), **entry})
             except Exception as _po_exc:
                 _po_log.debug("automation event publish failed: %s", _po_exc)
-        return {"ok": ok, "id": job_id, "status": status, "summary": summary, "elapsed_ms": elapsed_ms}
+        return {
+            "ok": ok,
+            "id": job_id,
+            "status": status,
+            "summary": summary,
+            "elapsed_ms": elapsed_ms,
+            "chat_id": str(res.get("chat_id") or snapshot.get("chat_id") or ""),
+        }
 
     def _loop(self) -> None:
         while not self._stop_ev.wait(self._tick_sec):

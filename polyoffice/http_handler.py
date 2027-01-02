@@ -1100,6 +1100,22 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                     from polyoffice.video_gen_tool import list_generated_gallery
                     self._send_json({"items": list_generated_gallery(backend.workspace.root(proj))})
                     return
+                if path == "/api/creative/video-status":
+                    if lan_mode:
+                        self._send_error_json("Video durum sorgusu yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    proj = (query.get("project") or ["Workspace"])[0] or "Workspace"
+                    op = (query.get("operation") or [""])[0]
+                    from polyoffice.video_gen_tool import poll_veo_operation
+                    res_v = poll_veo_operation(op, backend.workspace.root(proj), gemini_api_key=backend.secrets.get_secret("GEMINI_API_KEY") or "")
+                    self._send_json(res_v, status=200 if res_v.get("ok") else 400)
+                    return
+                if path == "/api/oauth/google/status":
+                    if lan_mode:
+                        self._send_error_json("OAuth durumu yalnızca bilgisayar ekranından görüntülenebilir.", 403)
+                        return
+                    self._send_json(backend.google_oauth.status())
+                    return
                 if path == "/api/git/status":
                     proj = (query.get("project") or ["Workspace"])[0] or "Workspace"
                     if self._lan_allowed_projects() is not None and not self._lan_project_ok(proj):
@@ -2371,6 +2387,34 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                     self._send_json({"routing": rt, **backend.model_hub.snapshot()})
                     return
 
+                if path.startswith("/api/model-hub/models/") and path.endswith("/activate"):
+                    if lan_mode:
+                        self._send_error_json("Yerel model etkinleştirme yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    mid = urllib.parse.unquote(path[len("/api/model-hub/models/") : -len("/activate")])
+                    act_res = backend.model_hub.activate_in_vault(mid, backend.vault)
+                    backend.sse.publish("providers_updated", {"activated": act_res["account_id"]})
+                    self._send_json({
+                        "activated": act_res,
+                        "model_pool": backend.serialize_model_pool(),
+                        **backend.model_hub.snapshot(),
+                    })
+                    return
+
+                if path == "/api/oauth/google/start":
+                    if lan_mode:
+                        self._send_error_json("Google OAuth girişi yalnızca bilgisayar ekranından başlatılabilir.", 403)
+                        return
+                    res_o = backend.google_oauth.start_flow(
+                        client_id=str(body.get("client_id") or ""),
+                        client_secret=str(body.get("client_secret") or ""),
+                        credentials_json=str(body.get("credentials_json") or ""),
+                        services=body.get("services") if isinstance(body.get("services"), list) else None,
+                        open_browser=bool(body.get("open_browser", backend.enabled)),
+                    )
+                    self._send_json(res_o)
+                    return
+
                 if path == "/api/model-hub/pull":
                     if lan_mode:
                         self._send_error_json("Model indirme yalnızca bilgisayar ekranından başlatılabilir.", 403)
@@ -2479,6 +2523,16 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                             changes["args"] = _shlex.split(ra, posix=(os.name != "nt"))
                         elif isinstance(ra, list):
                             changes["args"] = [str(x) for x in ra]
+                    if isinstance(body.get("env_secrets"), dict):
+                        env_refs = {}
+                        for ek, sv in body["env_secrets"].items():
+                            eks = str(ek or "").strip()
+                            svs = str(sv or "").strip()
+                            if eks and svs:
+                                backend.secrets.set_secret(eks, svs, description=f"MCP: {sid}")
+                                env_refs[eks] = eks
+                        if env_refs:
+                            changes["env_secret_refs"] = env_refs
                     srv = backend.mcp.update_server(sid, **changes)
                     backend.sse.publish("mcp_updated", {"server_id": sid})
                     self._send_json({"server": srv, "servers": backend.mcp.list_servers()})
@@ -2610,6 +2664,16 @@ def make_handler(backend: StudioBackend, *, lan_mode: bool = False, tunnel_mode:
                     if not backend.secrets.delete_secret(sname):
                         raise LookupError("Gizli anahtar bulunamadı.")
                     self._send_json({"deleted": sname, "secrets": backend.secrets.list_names()})
+                    return
+                if path == "/api/creative/gallery":
+                    if lan_mode:
+                        self._send_error_json("Galeri silme yalnızca bilgisayar ekranından yapılabilir.", 403)
+                        return
+                    proj = (query.get("project") or ["Workspace"])[0] or "Workspace"
+                    rel = (query.get("path") or [""])[0]
+                    from polyoffice.video_gen_tool import delete_gallery_item, list_generated_gallery
+                    delete_gallery_item(backend.workspace.root(proj), rel)
+                    self._send_json({"deleted": rel, "items": list_generated_gallery(backend.workspace.root(proj))})
                     return
                 if path.startswith("/api/model-hub/models/"):
                     if lan_mode:

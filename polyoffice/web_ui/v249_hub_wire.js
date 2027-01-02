@@ -4,7 +4,7 @@
 
   async function localApi(path, opts = {}) {
     const method = opts.method || 'GET';
-    const headers = {};
+    const headers = { 'X-PolyOffice-Client': 'studio' };
     let body;
     if (opts.body !== undefined) {
       headers['Content-Type'] = 'application/json';
@@ -93,7 +93,16 @@
         toast: localToast,
         curLang,
         onOpenConnectors: () => document.getElementById('btnConnectors')?.click(),
-        onOpenCreativeStudio: () => creativeStudio && creativeStudio.openCreativeStudioModal('image'),
+        onOpenCreativeStudio: (tab) => creativeStudio && creativeStudio.openCreativeStudioModal(tab || 'image'),
+        onOpenAutomations: (seedPrompt) => {
+          document.getElementById('btnAutomations')?.click();
+          if (seedPrompt) {
+            setTimeout(() => {
+              const p = document.getElementById('_autoPrompt');
+              if (p && !p.value.trim()) p.value = seedPrompt;
+            }, 180);
+          }
+        },
         onMcpUpdated: () => {
           const agBtn = document.querySelector('[data-view="agent"].active');
           if (agBtn) agBtn.click();

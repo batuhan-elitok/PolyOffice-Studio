@@ -820,6 +820,16 @@ class MCPRegistry:
                 rec["enabled"] = bool(changes["enabled"])
             if "description" in changes:
                 rec["description"] = str(changes["description"] or "").strip()[:240]
+            if isinstance(changes.get("env_secret_refs"), dict):
+                cur_refs = dict(rec.get("env_secret_refs") or {})
+                for ek, sv in changes["env_secret_refs"].items():
+                    eks = str(ek or "").strip()
+                    svs = str(sv or "").strip()
+                    if eks and svs and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", eks):
+                        cur_refs[eks] = svs[:80]
+                rec["env_secret_refs"] = cur_refs
+            if "auth_secret_ref" in changes:
+                rec["auth_secret_ref"] = str(changes["auth_secret_ref"] or "").strip()[:64]
             self._save()
             return dict(rec)
 

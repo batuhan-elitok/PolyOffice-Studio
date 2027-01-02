@@ -92,6 +92,17 @@ _CAPABILITY_RULES: tuple[dict[str, Any], ...] = (
         "pattern": re.compile(r"(?:^|\W)(?:nano\s*banana|g[öo]rsel\s+[üu]ret|resim\s+[üu]ret|video\s+[üu]ret|veo|kling|comfyui)(?:\W|$)", re.I),
         "match_names": ("creative_studio",),
     },
+    {
+        "id": "automation_branch",
+        "kind": "automation_modal",
+        "preset_id": "automation_branch",
+        "title_tr": "Proje Sohbet Dalı Otomasyonu Kur",
+        "title_en": "Create Project Chat Sub-Branch Automation",
+        "desc_tr": "Bu işi PolyOffice içinde tekrarlı çalışan bir proje sohbet otomasyonuna çevirip sohbetten özelleştirebilirsin.",
+        "desc_en": "Turn this into a recurring PolyOffice project chat sub-branch automation you can refine right in chat.",
+        "pattern": re.compile(r"(?:^|\W)(?:otomatize|otomasyon\w*|her\s+\d+\s*(?:dk|dakika\w*|saat\w*)|her\s+g[üu]n\s+saat|otomatik\s+(?:kontrol|çalış|calis|rapor|gönder|gonder)|zamanlanm[ıi][şs]\s+g[öo]rev|automate|schedule\s+(?:this|every)|every\s+\d+\s*(?:min\w*|hour\w*))(?:\W|$)", re.I),
+        "match_names": ("automation_branch",),
+    },
 )
 
 
@@ -170,10 +181,10 @@ def resolve_capabilities_for_prompt(
                 "desc_tr": rule["desc_tr"],
                 "desc_en": rule["desc_en"],
             })
-        elif kind == "studio_modal":
+        elif kind in ("studio_modal", "automation_modal"):
             suggestions.append({
                 "id": rule["id"],
-                "kind": "studio_modal",
+                "kind": kind,
                 "status": "ready",
                 "preset_id": rule["preset_id"],
                 "title_tr": rule["title_tr"],

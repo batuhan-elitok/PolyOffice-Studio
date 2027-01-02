@@ -18,10 +18,15 @@
       const proj = state.project || state.currentProject || 'Workspace';
       let plugins = [];
       let presets = [];
+      let secrets = [];
       try {
-        const res = await api(`/api/plugins?project=${encodeURIComponent(proj)}`);
+        const [res, sRes] = await Promise.all([
+          api(`/api/plugins?project=${encodeURIComponent(proj)}`),
+          api('/api/secrets').catch(() => ({ secrets: [] })),
+        ]);
         plugins = res.plugins || [];
         presets = res.presets || [];
+        secrets = sRes.secrets || [];
       } catch (err) {
         if (window.poDiag) window.poDiag('plugins_view', err);
         toast(err.message || (isEn ? 'Could not load plugins.' : 'Eklentiler okunamadı.'), 'err');
@@ -79,7 +84,8 @@
             </div>
           </div>
           <details class="po-git-wt-det">
-            <summary>🔐 ${isEn ? 'Save Secret Key to DPAPI Vault (for {{secret:NAME}})' : 'DPAPI Kasasına Gizli Anahtar Kaydet ({{secret:AD}} için)'}</summary>
+            <summary>🔐 ${isEn ? `DPAPI Secret Vault (${secrets.length} saved · {{secret:NAME}})` : `DPAPI Gizli Anahtar Kasası (${secrets.length} kayıt · {{secret:AD}})`}</summary>
+            ${secrets.length ? `<div class="po-media-caps" style="margin-top:6px;">${secrets.map((s) => `<span class="pill ok">🔐 ${escHtml(s.name)} <button type="button" class="btn btn-sm btn-ghost po-sec-del" data-sk="${escHtml(s.name)}" title="${isEn ? 'Delete' : 'Sil'}" style="padding:0 4px;min-height:0;">✕</button></span>`).join('')}</div>` : ''}
             <div class="po-git-commit-bar" style="margin-top:6px;">
               <input id="_plugSecName" class="input mono" placeholder="GITHUB_PERSONAL_ACCESS_TOKEN" />
               <input id="_plugSecVal" type="password" class="input mono" placeholder="ghp_... / sk-..." />
@@ -199,13 +205,25 @@
           try {
             await api('/api/secrets', { method: 'POST', body: { name, value, description: 'Plugin secret' } });
             toast(isEn ? 'Secret saved in DPAPI vault.' : 'Anahtar DPAPI kasasına şifreli kaydedildi.', 'ok');
-            if (document.getElementById('_plugSecVal')) document.getElementById('_plugSecVal').value = '';
+            openPluginsModal();
           } catch (err) {
             if (window.poDiag) window.poDiag('plugins_view', err);
             toast(err.message, 'err');
           }
         };
       }
+      root.querySelectorAll('.po-sec-del').forEach((b) => {
+        b.onclick = async () => {
+          try {
+            await api(`/api/secrets/${encodeURIComponent(b.dataset.sk)}`, { method: 'DELETE' });
+            toast(isEn ? 'Secret deleted.' : 'Gizli anahtar silindi.', 'ok');
+            openPluginsModal();
+          } catch (err) {
+            if (window.poDiag) window.poDiag('plugins_view', err);
+            toast(err.message, 'err');
+          }
+        };
+      });
     }
 
     return { openPluginsModal };

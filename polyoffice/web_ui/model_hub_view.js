@@ -56,6 +56,7 @@
                   <div class="po-auto-meta mono">${escHtml(m.engine)} · ${escHtml(target)}</div>
                 </div>
                 <div class="po-auto-btns">
+                  ${m.engine !== 'comfyui' && m.engine !== 'whisper_cli' ? `<button type="button" class="btn btn-primary btn-sm po-mhub-act" data-mid="${escHtml(m.id)}">▶ ${isEn ? 'Use in Chat' : 'Sohbette Kullan'}</button>` : ''}
                   <button type="button" class="btn btn-ghost po-mhub-route" data-mid="${escHtml(m.id)}" data-role="${escHtml(m.role)}">${isDefault ? (isEn ? 'Unset' : 'Kaldır') : (isEn ? 'Set Default' : 'Varsayılan Yap')}</button>
                   <button type="button" class="btn btn-ghost po-mhub-del" data-mid="${escHtml(m.id)}">✕</button>
                 </div>
@@ -76,7 +77,7 @@
                 <option value="ollama">Ollama (127.0.0.1:11434)</option>
                 <option value="openai_local">LM Studio / llama-server / vLLM</option>
                 <option value="gguf_file">${isEn ? 'Local .gguf File' : 'Yerel .gguf Dosyası'}</option>
-                <option value="comfyui">ComfyUI / Local GPU (Görsel)</option>
+                <option value="comfyui">${isEn ? 'ComfyUI / Local GPU (Image)' : 'ComfyUI / Yerel GPU (Görsel)'}</option>
               </select>
               <select id="_mhRole" class="input">
                 <option value="general">${escHtml(rl.general)}</option>
@@ -105,6 +106,26 @@
 
       const root = document.getElementById('modalBody');
       if (!root) return;
+      root.querySelectorAll('.po-mhub-act').forEach((b) => {
+        b.onclick = async () => {
+          b.disabled = true;
+          try {
+            const res = await api(`/api/model-hub/models/${encodeURIComponent(b.dataset.mid)}/activate`, { method: 'POST', body: {} });
+            toast(
+              isEn
+                ? `${res.activated?.label || 'Local model'} added to Chat & Team model picker!`
+                : `${res.activated?.label || 'Yerel model'} Sohbet ve Ekip model seçicisine eklendi!`,
+              'ok',
+              3600
+            );
+            openModelHubModal();
+          } catch (err) {
+            if (window.poDiag) window.poDiag('model_hub_view', err);
+            toast(err.message, 'err');
+            b.disabled = false;
+          }
+        };
+      });
       root.querySelectorAll('.po-mhub-route').forEach((b) => {
         b.onclick = async () => {
           const isSet = routing[b.dataset.role] === b.dataset.mid;

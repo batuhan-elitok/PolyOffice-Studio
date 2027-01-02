@@ -148,7 +148,60 @@ def generate_image_asset(
     slug = _safe_slug(title or clean_prompt)
     pref = str(provider_preference or "auto").strip().lower()
 
-    # 0. Optional Local Automatic1111 / Forge / ComfyUI loopback GPU generation (0 API cost)
+    # 0a. Optional Local ComfyUI loopback workflow execution (:8188, 0 API cost)
+    if pref in ("comfyui", "local_gpu") and style.lower() not in ("svg", "diagram"):
+        base_cf = (comfyui_url or "http://127.0.0.1:8188").rstrip("/")
+        if base_cf.startswith(("http://127.0.0.1:", "http://localhost:")) and (pref == "comfyui" or ":8188" in base_cf or not comfyui_url):
+            try:
+                opener_c = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                wf = {
+                    "3": {"class_type": "KSampler", "inputs": {"seed": int(time.time()) % 2147483647, "steps": 20, "cfg": 7.0, "sampler_name": "euler", "scheduler": "normal", "denoise": 1.0, "model": ["4", 0], "positive": ["6", 0], "negative": ["7", 0], "latent_image": ["5", 0]}},
+                    "4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "v1-5-pruned-emaonly.safetensors"}},
+                    "5": {"class_type": "EmptyLatentImage", "inputs": {"width": max(512, min(1024, int(width or 768))), "height": max(512, min(1024, int(height or 768))), "batch_size": 1}},
+                    "6": {"class_type": "CLIPTextEncode", "inputs": {"text": clean_prompt, "clip": ["4", 1]}},
+                    "7": {"class_type": "CLIPTextEncode", "inputs": {"text": "blurry, watermark, low quality", "clip": ["4", 1]}},
+                    "8": {"class_type": "VAEDecode", "inputs": {"samples": ["3", 0], "vae": ["4", 2]}},
+                    "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "polyoffice", "images": ["8", 0]}},
+                }
+                req_c = urllib.request.Request(
+                    f"{base_cf}/prompt",
+                    data=json.dumps({"prompt": wf}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener_c.open(req_c, timeout=8) as resp:
+                    queued = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
+                pid = str(queued.get("prompt_id") or "")
+                if pid:
+                    deadline = time.time() + 75.0
+                    while time.time() < deadline:
+                        time.sleep(0.5)
+                        with opener_c.open(f"{base_cf}/history/{pid}", timeout=6) as hr:
+                            hist = json.loads(hr.read(262144).decode("utf-8", errors="replace"))
+                        entry = hist.get(pid) if isinstance(hist, dict) else None
+                        if isinstance(entry, dict) and entry.get("outputs"):
+                            for out_node in entry["outputs"].values():
+                                imgs = out_node.get("images") or []
+                                if imgs:
+                                    im = imgs[0]
+                                    qs = f"filename={im['filename']}&subfolder={im.get('subfolder','')}&type={im.get('type','output')}"
+                                    with opener_c.open(f"{base_cf}/view?{qs}", timeout=15) as vr:
+                                        png_bytes = vr.read(16 * 1024 * 1024)
+                                    dest = out_dir / f"{slug}.png"
+                                    dest.write_bytes(png_bytes)
+                                    return {
+                                        "ok": True,
+                                        "provider": "local_comfyui",
+                                        "path": str(dest),
+                                        "filename": dest.name,
+                                        "mime": "image/png",
+                                        "bytes": len(png_bytes),
+                                    }
+                            break
+            except Exception as exc:
+                _po_log.debug("local ComfyUI image gen skipped: %s", exc)
+
+    # 0b. Optional Local Automatic1111 / Forge loopback GPU generation (:7860, 0 API cost)
     if pref in ("a1111", "local_gpu") and style.lower() not in ("svg", "diagram"):
         base_local = (comfyui_url or "http://127.0.0.1:7860").rstrip("/")
         if base_local.startswith(("http://127.0.0.1:", "http://localhost:")):

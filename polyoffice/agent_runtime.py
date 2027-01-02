@@ -59,12 +59,14 @@ from .second_brain import BRAIN_FENCE_NOTICE, SecondBrain
 from .browser_tool import run_browser_verify
 from .image_gen_tool import generate_image_asset
 from .media_tool import run_media_action
+from .studio_control_tool import execute_studio_control, host_identity_block
+from .video_gen_tool import generate_video_asset
 from .web_fetch_tool import DEFAULT_FETCH_TIMEOUT, download_public_file, fetch_web_page, search_web_public
 
 _MUTATING_TOOLS = frozenset({
     "ws_write", "ws_edit", "ws_mkdir", "ws_delete",
     "fs_write", "fs_edit", "fs_mkdir", "web_download",
-    "generate_image", "git_worktree", "media_edit",
+    "generate_image", "generate_video", "git_worktree", "media_edit",
 })
 _READ_ONLY_BATCH_TOOLS = frozenset({
     "ws_list", "ws_search", "ws_read", "ws_outline",
@@ -209,6 +211,12 @@ def format_tool_focus(tool_name: str, tool_args: dict | None = None, *, is_en: b
     if name == "generate_image":
         ttl = _short_q(args.get("title") or args.get("prompt"), 40)
         return f"Generating visual: {ttl}" if is_en else f"Görsel üretiyor: {ttl}"
+    if name == "generate_video":
+        ttl = _short_q(args.get("prompt"), 40)
+        return f"Generating video: {ttl}" if is_en else f"Video üretiyor: {ttl}"
+    if name == "studio_control":
+        act = _short_q(args.get("action") or "info", 28)
+        return f"PolyOffice Studio action ({act})" if is_en else f"PolyOffice kontrolü ({act})"
     if name.startswith("mcp_"):
         return f"Calling MCP tool: {tool_name}" if is_en else f"MCP aracı çağırıyor: {tool_name}"
     return f"Running {tool_name}" if is_en else f"Araç yürütülüyor: {tool_name}"
@@ -768,12 +776,16 @@ class AgentToolRegistry:
         workspace=None,
         mcp: MCPRegistry | None = None,
         plugins=None,
+        secret_resolver=None,
+        backend=None,
     ):
         self.pc_fs = pc_fs
         self.brain = brain
         self.workspace = workspace
         self.mcp = mcp
         self.plugins = plugins
+        self._secret_resolver = secret_resolver
+        self._backend = backend
 
     def _ws_prepare_target(self, project: str, rel: str, *, create_parents: bool = False) -> tuple[str, Path]:
         if self.workspace is None:
@@ -987,13 +999,15 @@ class AgentToolRegistry:
                 '25. `browser_verify` — args: `{"url":"http://127.0.0.1:PORT","actions":[...]}` — Headless check + PNG.\n'
                 '26. `ask_question` — args: `{"questions":[{"question":"?","options":["(Recommended) A","B"],"multi":false}]}` — Choice card.\n'
                 + (
-                    '27. `generate_image` / `media_edit` — Image/SVG (`prompt`) or local FFmpeg video/audio (`action:"probe|trim|audio_clean|extract_audio|extract_frame|reels_format"`, `input`).\n\n'
+                    '27. `generate_image`/`generate_video`/`media_edit` — Image, video (Veo/FFmpeg), or FFmpeg edit.\n'
+                    '28. `studio_control` — PolyOffice app control (`action:"list_settings_map|create_chat|create_automation|update_automation|run_automation|update_setting"`).\n\n'
                     if not read_only_tools
-                    else "\n"
+                    else '28. `studio_control` — Read PolyOffice settings/automations (`action:"list_settings_map|list_capabilities|list_automations"`).\n\n'
                 )
             )
             scope_en = f"External PC Access Scope:\n{roots_lines}\n" if has_external_fs else ""
             return (
+                host_identity_block(lang="en") + "\n\n"
                 "## AVAILABLE TOOLS (PolyOffice Universal Agent Protocol)\n"
                 f"To invoke tools, emit 1 to {MAX_TOOLS_PER_TURN} consecutive blocks in a SINGLE turn "
                 "(read-only calls run in parallel — batch reads/searches to save turns & tokens):\n"
@@ -1090,9 +1104,10 @@ class AgentToolRegistry:
             '25. `browser_verify` — args: `{"url":"http://127.0.0.1:PORT","actions":[...]}` — Headless tarayıcı + PNG.\n'
             '26. `ask_question` — args: `{"questions":[{"question":"?","options":["(Önerilen) A","B"],"multi":false}]}` — Seçim kartı.\n'
             + (
-                '27. `generate_image` / `media_edit` — Görsel/SVG (`prompt`) veya yerel FFmpeg video/ses (`action:"probe|trim|audio_clean|extract_audio|extract_frame|reels_format"`, `input`).\n\n'
+                '27. `generate_image`/`generate_video`/`media_edit` — Görsel, video (Veo/FFmpeg) veya FFmpeg düzenleme.\n'
+                '28. `studio_control` — PolyOffice ayar/sohbet/otomasyon (`action:"list_settings_map|create_chat|create_automation|update_automation|run_automation|update_setting"`).\n\n'
                 if not read_only_tools
-                else "\n"
+                else '28. `studio_control` — PolyOffice ayar/otomasyon oku (`action:"list_settings_map|list_capabilities|list_automations"`).\n\n'
             )
         )
         cmd_line_tr = (
@@ -1106,6 +1121,7 @@ class AgentToolRegistry:
         )
         scope_tr = f"Harici PC Erişim Kapsamı:\n{roots_lines}\n" if has_external_fs else ""
         return (
+            host_identity_block(lang="tr") + "\n\n"
             "## KULLANABİLECEĞİN ARAÇLAR (PolyOffice Evrensel Agent Protokolü)\n"
             f"Tek adımda 1 ile {MAX_TOOLS_PER_TURN} arası bağımsız bloğu art arda gönderebilirsin "
             "(salt-okunur çağrılar paralel çalışır — okuma/aramaları toplu göndererek tur ve token kazan):\n"
@@ -1161,12 +1177,14 @@ class AgentToolRegistry:
             _fn("git_status", "Read-only git status.", {"path": {"type": "string"}}),
             _fn("git_diff", "Read-only git diff.", {"path": {"type": "string"}, "file": {"type": "string"}}),
             _fn("git_worktree", "Manage isolated git worktrees under .polyoffice_worktrees.", {"action": {"type": "string"}, "branch": {"type": "string"}, "name": {"type": "string"}}, ["action"]),
+            _fn("studio_control", "Control PolyOffice Studio itself: list exact settings/menus, create chats, create/update/run project chat-linked automations, or adjust safe settings.", {"action": {"type": "string"}, "project": {"type": "string"}, "title": {"type": "string"}, "name": {"type": "string"}, "prompt": {"type": "string"}, "chat_id": {"type": "string"}, "parent_chat_id": {"type": "string"}, "job_id": {"type": "string"}, "schedule_type": {"type": "string"}, "interval_min": {"type": "integer"}, "hhmm": {"type": "string"}, "mode": {"type": "string"}, "enabled": {"type": "boolean"}, "auto_failover": {"type": "boolean"}, "network_mode": {"type": "string"}, "max_effort": {"type": "string"}}, ["action"]),
         ]
         if not read_only_tools:
             tools.extend([
                 _fn("ws_write", "Create/overwrite a workspace file with Undo backup.", {"path": {"type": "string"}, "content": {"type": "string"}}, ["path", "content"]),
                 _fn("ws_edit", "Targeted edit in a workspace file with Undo backup.", {"path": {"type": "string"}, "target": {"type": "string"}, "replacement": {"type": "string"}}, ["path", "target", "replacement"]),
-                _fn("generate_image", "Generate diagram/illustration asset (PNG or SVG) into project.", {"prompt": {"type": "string"}, "title": {"type": "string"}, "style": {"type": "string"}}, ["prompt"]),
+                _fn("generate_image", "Generate image/diagram (Nano Banana, OpenAI, local GPU or SVG) into project.", {"prompt": {"type": "string"}, "title": {"type": "string"}, "style": {"type": "string"}, "provider": {"type": "string"}}, ["prompt"]),
+                _fn("generate_video", "Generate video clip (Google Veo when DPAPI GEMINI_API_KEY saved, or local FFmpeg preview) into project.", {"prompt": {"type": "string"}, "duration_sec": {"type": "integer"}, "aspect_ratio": {"type": "string"}, "provider": {"type": "string"}}, ["prompt"]),
                 _fn("media_edit", "Local FFmpeg video/audio editor (probe, trim, audio_clean -14 LUFS, extract_audio, extract_frame, reels_format).", {"action": {"type": "string"}, "input": {"type": "string"}, "output": {"type": "string"}, "start_sec": {"type": "number"}, "end_sec": {"type": "number"}, "profile": {"type": "string"}}, ["action"]),
             ])
         if allow_cmd:
@@ -2054,20 +2072,46 @@ class AgentToolRegistry:
                 if read_only_tools:
                     return False, {"error": "Salt-okunur modda görsel dosyası yazılamaz."}, "Engellendi: Salt-okunur mod"
                 out_dir = self.workspace.root(project) / "generated_images" if self.workspace is not None else Path(tempfile.gettempdir()) / "polyoffice_generated"
+                gem_key = self._secret_resolver("GEMINI_API_KEY") if callable(self._secret_resolver) else ""
+                oai_key = self._secret_resolver("OPENAI_API_KEY") if callable(self._secret_resolver) else ""
+                pref_p = str(a.get("provider") or "auto").strip().lower()
                 res_img = generate_image_asset(
                     str(a.get("prompt") or ""),
                     out_dir,
                     title=str(a.get("title") or ""),
-                    style=str(a.get("style") or "diagram"),
+                    style=str(a.get("style") or ("photo" if pref_p in ("nano_banana", "openai", "local_gpu") else "diagram")),
                     width=int(a.get("width") or 960),
                     height=int(a.get("height") or 540),
+                    provider_preference=pref_p,
+                    gemini_api_key=gem_key or "",
+                    openai_api_key=oai_key or "",
+                    allow_paid_api=bool(gem_key or oai_key),
                 )
                 if not res_img.get("ok"):
                     return False, res_img, f"Görsel üretilemedi: {res_img.get('error', '')}"
                 rel_ws = f"generated_images/{res_img['filename']}"
                 res_img["workspace_path"] = rel_ws
-                res_img["preview_mime"] = "image/png" if str(res_img.get("filename", "")).lower().endswith(".png") else "image/svg+xml"
+                res_img["preview_mime"] = res_img.get("mime") or ("image/png" if str(res_img.get("filename", "")).lower().endswith(".png") else "image/svg+xml")
                 return True, res_img, f"Görsel üretildi ({res_img.get('provider')}): {rel_ws}"
+
+            if t == "generate_video":
+                if read_only_tools:
+                    return False, {"error": "Salt-okunur modda video dosyası yazılamaz."}, "Engellendi: Salt-okunur mod"
+                ws_dir = self.workspace.root(project) if self.workspace is not None else Path(tempfile.gettempdir()) / "polyoffice_media"
+                ws_dir.mkdir(parents=True, exist_ok=True)
+                gem_key = self._secret_resolver("GEMINI_API_KEY") if callable(self._secret_resolver) else ""
+                res_vid = generate_video_asset(
+                    str(a.get("prompt") or ""),
+                    ws_dir,
+                    provider=str(a.get("provider") or "auto"),
+                    duration_sec=int(a.get("duration_sec") or 4),
+                    aspect_ratio=str(a.get("aspect_ratio") or "16:9"),
+                    gemini_api_key=gem_key or "",
+                    allow_paid_api=bool(gem_key),
+                )
+                if not res_vid.get("ok"):
+                    return False, res_vid, f"Video üretilemedi: {res_vid.get('error', '')}"
+                return True, res_vid, f"Video üretildi ({res_vid.get('provider')}): {res_vid.get('workspace_path') or res_vid.get('operation', '')}"
 
             if t == "media_edit":
                 act_m = str(a.get("action") or "probe").strip().lower()
@@ -2079,6 +2123,15 @@ class AgentToolRegistry:
                 if not res_m.get("ok"):
                     return False, res_m, f"Medya hatası ({act_m}): {res_m.get('error', '')[:140]}"
                 return True, res_m, f"Medya işlemi tamamlandı ({act_m}): {res_m.get('workspace_path', '')}"
+
+            if t == "studio_control":
+                return execute_studio_control(
+                    self._backend,
+                    a,
+                    project=project,
+                    chat_id=str(a.get("chat_id") or ""),
+                    read_only_tools=read_only_tools,
+                )
 
             if t.startswith("plugin_") and self.plugins is not None:
                 ws_dir = self.workspace.root(project) if self.workspace is not None else None
@@ -2114,6 +2167,11 @@ def classify_tool_risk(
         if full_access:
             return "high", f"Tam Yetki ile PC dosyası düzenleme ({str(a.get('path') or '')[:90]})"
         return "medium", f"Harici PC dosyası düzenleme ({str(a.get('path') or '')[:90]})"
+    if t == "studio_control":
+        act = str(a.get("action") or "list_settings_map").strip().lower()
+        if act in ("list_settings_map", "list_capabilities", "list_automations"):
+            return "low", f"PolyOffice bilgi okuma ({act})"
+        return "medium", f"PolyOffice uygulama işlemi ({act})"
     if t == "git_worktree":
         act = str(a.get("action") or "list").strip().lower()
         if act in ("create", "remove"):

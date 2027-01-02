@@ -31,13 +31,17 @@
 
       const hasGem = secNames.has('GEMINI_API_KEY');
       const hasOai = secNames.has('OPENAI_API_KEY');
+      const savedDelHtml = ['GEMINI_API_KEY', 'OPENAI_API_KEY']
+        .filter((k) => secNames.has(k))
+        .map((k) => `<button type="button" class="btn btn-sm btn-ghost po-cr-sec-del" data-sk="${escHtml(k)}">✕ ${escHtml(k)}</button>`)
+        .join('');
       const keyBar = `
         <div class="po-media-caps">
           <span class="pill ${hasGem ? 'ok' : ''}">Nano Banana / Veo (GEMINI_API_KEY): ${hasGem ? (isEn ? 'Saved in DPAPI' : 'Kasada Hazır') : (isEn ? 'Not set' : 'Tanımsız')}</span>
           <span class="pill ${hasOai ? 'ok' : ''}">OpenAI Image: ${hasOai ? (isEn ? 'Saved' : 'Hazır') : (isEn ? 'Not set' : 'Yok')}</span>
         </div>
         <details class="po-git-wt-det">
-          <summary>🔐 ${isEn ? 'Save API Key to DPAPI Vault (Nano Banana / Veo / OpenAI)' : 'DPAPI Kasasına Görsel/Video API Anahtarı Kaydet'}</summary>
+          <summary>🔐 ${isEn ? 'Manage API Keys in DPAPI Vault (Nano Banana / Veo / OpenAI)' : 'DPAPI Kasasındaki Görsel/Video API Anahtarlarını Yönet'}</summary>
           <div class="po-git-commit-bar" style="margin-top:6px;">
             <select id="_crKeyName" class="input" style="max-width:190px;">
               <option value="GEMINI_API_KEY">GEMINI_API_KEY (Nano Banana / Veo)</option>
@@ -46,6 +50,7 @@
             <input id="_crKeyVal" type="password" class="input mono" placeholder="AIza... / sk-..." />
             <button type="button" id="_crKeySave" class="btn btn-ghost">${isEn ? 'Save' : 'Kaydet'}</button>
           </div>
+          ${savedDelHtml ? `<div class="po-media-caps" style="margin-top:6px;">${savedDelHtml}</div>` : ''}
         </details>`;
 
       const galleryHtml = gallery.length
@@ -56,7 +61,7 @@
               : it.kind === 'audio'
                 ? `<audio class="msg-media-audio" controls preload="metadata" src="${url}"></audio>`
                 : `<img class="po-cre-thumb" src="${url}" alt="${escHtml(it.name)}" />`;
-            return `<div class="po-cre-item">${thumb}<div class="po-cre-cap mono" title="${escHtml(it.workspace_path)}">${escHtml(it.name)}</div></div>`;
+            return `<div class="po-cre-item">${thumb}<div class="po-cre-cap mono" title="${escHtml(it.workspace_path)}">${escHtml(it.name)}</div><div class="po-auto-btns" style="margin-top:4px;"><button type="button" class="btn btn-sm btn-ghost po-cre-attach" data-cpath="${escHtml(it.workspace_path)}">📎 ${isEn ? 'Use in Chat' : 'Sohbete Ekle'}</button><button type="button" class="btn btn-sm btn-ghost po-cre-del" data-cpath="${escHtml(it.workspace_path)}" title="${isEn ? 'Delete' : 'Sil'}">✕</button></div></div>`;
           }).join('')}</div>`
         : `<div class="empty-hint">${isEn ? 'No generated media in this project yet.' : 'Bu projede henüz üretilen görsel/video yok.'}</div>`;
 
@@ -75,7 +80,8 @@
                 <option value="nano_banana">Nano Banana (Gemini Native Image)</option>
                 <option value="auto">${isEn ? 'Auto (API -> Local SVG)' : 'Otomatik (API -> Yerel SVG)'}</option>
                 <option value="openai">OpenAI gpt-image-1</option>
-                <option value="local_gpu">${isEn ? 'Local GPU (SD WebUI / Forge :7860)' : 'Yerel GPU (SD WebUI / Forge :7860)'}</option>
+                <option value="comfyui">${isEn ? 'Local GPU (ComfyUI :8188)' : 'Yerel GPU (ComfyUI :8188)'}</option>
+                <option value="local_gpu">${isEn ? 'Local GPU (ComfyUI / SD Forge)' : 'Yerel GPU (ComfyUI / SD Forge)'}</option>
                 <option value="svg">${isEn ? 'Local Vector SVG Diagram (0 API)' : 'Yerel Vektör SVG Diyagram (0 API)'}</option>
               </select>
               <label class="chip-toggle chip-compact">
@@ -97,9 +103,9 @@
                 <option value="local">${isEn ? 'Local FFmpeg Preview Clip (0 API)' : 'Yerel FFmpeg Önizleme Klibi (0 API)'}</option>
               </select>
               <select id="_crVidRatio" class="input">
-                <option value="16:9">16:9 (YouTube / Yatay)</option>
-                <option value="9:16">9:16 (Reels / Dikey)</option>
-                <option value="1:1">1:1 (Kare)</option>
+                <option value="16:9">${isEn ? '16:9 (YouTube / Landscape)' : '16:9 (YouTube / Yatay)'}</option>
+                <option value="9:16">${isEn ? '9:16 (Reels / Vertical)' : '9:16 (Reels / Dikey)'}</option>
+                <option value="1:1">${isEn ? '1:1 (Square)' : '1:1 (Kare)'}</option>
               </select>
               <input id="_crVidDur" class="input" type="number" min="1" max="10" value="3" />
               <label class="chip-toggle chip-compact">
@@ -143,6 +149,43 @@
           }
         };
       }
+      root.querySelectorAll('.po-cr-sec-del').forEach((b) => {
+        b.onclick = async () => {
+          try {
+            await api(`/api/secrets/${encodeURIComponent(b.dataset.sk)}`, { method: 'DELETE' });
+            toast(isEn ? 'API key deleted from DPAPI vault.' : 'API anahtarı DPAPI kasasından silindi.', 'ok');
+            openCreativeStudioModal(activeTab);
+          } catch (err) {
+            if (window.poDiag) window.poDiag('creative_studio_view', err);
+            toast(err.message, 'err');
+          }
+        };
+      });
+      root.querySelectorAll('.po-cre-del').forEach((b) => {
+        b.onclick = async () => {
+          try {
+            await api(`/api/creative/gallery?project=${encodeURIComponent(proj)}&path=${encodeURIComponent(b.dataset.cpath)}`, { method: 'DELETE' });
+            toast(isEn ? 'Deleted from gallery.' : 'Galeriden silindi.', 'ok');
+            openCreativeStudioModal('gallery');
+          } catch (err) {
+            if (window.poDiag) window.poDiag('creative_studio_view', err);
+            toast(err.message, 'err');
+          }
+        };
+      });
+      root.querySelectorAll('.po-cre-attach').forEach((b) => {
+        b.onclick = () => {
+          const inp = document.getElementById('goalInput');
+          const ref = `@${b.dataset.cpath}`;
+          if (inp) {
+            inp.value = inp.value.trim() ? `${inp.value.trim()} ${ref}` : `${ref} `;
+            inp.dispatchEvent(new Event('input', { bubbles: true }));
+            inp.focus();
+          }
+          document.getElementById('modalBackdrop')?.classList.add('hidden');
+          toast(isEn ? `Referenced in chat: ${ref}` : `Sohbete eklendi: ${ref}`, 'ok');
+        };
+      });
       const imgBtn = document.getElementById('_crImgGo');
       if (imgBtn) {
         imgBtn.onclick = async () => {
@@ -193,8 +236,32 @@
               },
             });
             const url = r.workspace_path ? `/api/files/raw?project=${encodeURIComponent(proj)}&path=${encodeURIComponent(r.workspace_path)}` : '';
+            const pollHtml = r.status === 'queued' && r.operation
+              ? `<button type="button" id="_crVeoPoll" class="btn btn-sm btn-secondary" data-op="${escHtml(r.operation)}" style="margin-top:6px;">↻ ${isEn ? 'Check Veo Video Status' : 'Veo Video Durumunu Kontrol Et'}</button>`
+              : '';
             if (out) {
-              out.innerHTML = `<div class="po-auto-row"><div class="po-auto-info"><div class="po-auto-title"><strong>✓ ${escHtml(r.provider || 'video')}</strong> <code class="mono">${escHtml(r.filename || r.operation || '')}</code></div>${r.note ? `<div class="po-auto-meta">${escHtml(r.note)}</div>` : ''}${url ? `<video class="msg-media-video" controls preload="metadata" src="${url}"></video>` : ''}</div></div>`;
+              out.innerHTML = `<div class="po-auto-row"><div class="po-auto-info"><div class="po-auto-title"><strong>✓ ${escHtml(r.provider || 'video')}</strong> <code class="mono">${escHtml(r.filename || r.operation || '')}</code></div>${r.note ? `<div class="po-auto-meta">${escHtml(r.note)}</div>` : ''}${pollHtml}${url ? `<video class="msg-media-video" controls preload="metadata" src="${url}"></video>` : ''}</div></div>`;
+              const pollBtn = document.getElementById('_crVeoPoll');
+              if (pollBtn) {
+                pollBtn.onclick = async () => {
+                  pollBtn.disabled = true;
+                  try {
+                    const pr = await api(`/api/creative/video-status?project=${encodeURIComponent(proj)}&operation=${encodeURIComponent(pollBtn.dataset.op)}`);
+                    if (pr.done && pr.workspace_path) {
+                      const vu = `/api/files/raw?project=${encodeURIComponent(proj)}&path=${encodeURIComponent(pr.workspace_path)}`;
+                      out.innerHTML = `<div class="po-auto-row"><div class="po-auto-info"><div class="po-auto-title"><strong>✓ Google Veo</strong> <code class="mono">${escHtml(pr.filename || '')}</code></div><video class="msg-media-video" controls preload="metadata" src="${vu}"></video></div></div>`;
+                      toast(isEn ? 'Veo video ready!' : 'Veo videosu hazır ve indirildi!', 'ok');
+                    } else {
+                      toast(isEn ? 'Still rendering on Veo… try again in a few seconds.' : 'Veo üzerinde hâlâ işleniyor… birkaç saniye sonra tekrar dene.', 'info');
+                      pollBtn.disabled = false;
+                    }
+                  } catch (perr) {
+                    if (window.poDiag) window.poDiag('creative_studio_view', perr);
+                    toast(perr.message, 'err');
+                    pollBtn.disabled = false;
+                  }
+                };
+              }
             }
             toast(isEn ? 'Video generated.' : 'Video üretildi.', 'ok');
           } catch (err) {
