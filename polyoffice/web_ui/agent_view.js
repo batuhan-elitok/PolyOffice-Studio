@@ -508,19 +508,70 @@
       const pill = $('mcpServersCountPill');
       if (pill) pill.textContent = curLang() === 'en' ? `${state.mcpServers.length} Servers` : `${state.mcpServers.length} Sunucu`;
       if (preRow) {
+        const isEnPr = curLang() === 'en';
         const presets = state.mcpPresets || [];
-        preRow.innerHTML = presets
-          .map(
-            (pr) =>
-              `<button type="button" class="mcp-preset-btn" data-mcp-preset="${esc(pr.id)}" title="${esc(pr.description || '')}">+ ${esc(pr.name)}</button>`
-          )
-          .join('');
+        preRow.innerHTML =
+          `<button type="button" class="mcp-preset-btn" id="_btnGoogleOAuthWiz" title="${isEnPr ? 'Guided loopback OAuth setup for Gmail, Drive & Calendar (DPAPI)' : 'Gmail, Drive ve Takvim için tarayıcıdan rehberli OAuth kurulumu (DPAPI)'}">🔑 ${isEnPr ? 'Google OAuth Wizard' : 'Google OAuth Sihirbazı'}</button>` +
+          presets
+            .map(
+              (pr) =>
+                `<button type="button" class="mcp-preset-btn" data-mcp-preset="${esc(pr.id)}" title="${esc(pr.description || '')}">+ ${esc(pr.name)}</button>`
+            )
+            .join('');
         preRow.querySelectorAll('[data-mcp-preset]').forEach((b) => {
           b.onclick = () => {
             const pr = presets.find((x) => x.id === b.dataset.mcpPreset);
             if (pr) openAddMcpModal(pr);
           };
         });
+        const goBtn = $('_btnGoogleOAuthWiz');
+        if (goBtn) {
+          goBtn.onclick = async () => {
+            const st = await api('/api/oauth/google/status').catch(() => ({}));
+            openModal(
+              isEnPr ? '🔑 Google Workspace OAuth Wizard (Gmail / Drive / Calendar)' : '🔑 Google Workspace OAuth Sihirbazı (Gmail / Drive / Takvim)',
+              `<div class="po-auto-wrap">
+                 <div class="po-media-caps">
+                   <span class="pill ${st.has_client ? 'ok' : ''}">Client ID/Secret: ${st.has_client ? (isEnPr ? 'Saved (DPAPI)' : 'Kasada Hazır') : (isEnPr ? 'Not set' : 'Tanımsız')}</span>
+                   <span class="pill ${st.has_refresh_token ? 'ok' : ''}">Refresh Token: ${st.has_refresh_token ? (isEnPr ? 'Connected' : 'Bağlı') : (isEnPr ? 'Not connected' : 'Bağlı değil')}</span>
+                 </div>
+                 <p class="hint-text" style="margin:6px 0;">${isEnPr
+                   ? 'Paste your Google Cloud Desktop OAuth credentials.json (or Client ID + Secret once). PolyOffice opens Google login in your browser, catches the local callback, and encrypts the token in Windows DPAPI.'
+                   : 'Google Cloud Desktop OAuth <code>credentials.json</code> içeriğini (veya Client ID + Secret) bir kez yapıştır. PolyOffice tarayıcıda Google girişini açar, yerel dönüşü yakalar ve tokenı Windows DPAPI kasasına şifreli kaydeder.'}</p>
+                 <textarea id="_goCredJson" class="input mono" rows="4" placeholder='{"installed":{"client_id":"...","client_secret":"..."}}'></textarea>
+                 <div class="po-auto-grid" style="margin-top:6px;">
+                   <input id="_goCid" class="input mono" placeholder="Client ID (opsiyonel)" />
+                   <input id="_goCsec" type="password" class="input mono" placeholder="Client Secret (opsiyonel)" />
+                 </div>
+                 <div class="po-auto-form-actions" style="margin-top:8px;">
+                   <button type="button" id="_goStartBtn" class="btn btn-primary">🌐 ${isEnPr ? 'Start Google Browser Sign-In' : 'Tarayıcıdan Google Girişini Başlat'}</button>
+                 </div>
+               </div>`,
+              []
+            );
+            const sb = $('_goStartBtn');
+            if (sb) {
+              sb.onclick = async () => {
+                sb.disabled = true;
+                try {
+                  const res = await api('/api/oauth/google/start', {
+                    method: 'POST',
+                    body: {
+                      credentials_json: ($('_goCredJson')?.value || '').trim(),
+                      client_id: ($('_goCid')?.value || '').trim(),
+                      client_secret: ($('_goCsec')?.value || '').trim(),
+                      services: ['gmail', 'gdrive', 'gcalendar'],
+                    },
+                  });
+                  toast(res.status?.message || (isEnPr ? 'Browser OAuth opened!' : 'Tarayıcıda Google girişi açıldı!'), 'ok', 5000);
+                } catch (err) {
+                  toast(err.message, 'err');
+                  sb.disabled = false;
+                }
+              };
+            }
+          };
+        }
       }
       if (!grid) return;
       if (!state.mcpServers.length) {

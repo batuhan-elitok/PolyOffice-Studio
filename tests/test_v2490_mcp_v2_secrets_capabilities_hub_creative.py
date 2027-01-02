@@ -333,3 +333,69 @@ class TestV2490WorkspaceUpgrades(unittest.TestCase):
                 self.assertGreaterEqual(len(d_gal["items"]), 1)
             finally:
                 server.stop()
+
+    def test_05_verify_audit_fixes_cookie_delete_mcp_env_and_agent_video(self) -> None:
+        from polyoffice import __version__
+
+        self.assertEqual(__version__, "2.49.0")
+        with tempfile.TemporaryDirectory(prefix="po_v249_fix_") as td:
+            server = StudioServer(pathlib.Path(td), port=0, enabled=False)
+            server.start(background_discovery=False)
+            try:
+                base = server.base_url
+                # Simulate browser cookie auth + X-PolyOffice-Client header (as v249_hub_wire.js sends)
+                cookie_hdrs = {
+                    "Cookie": f"po_session={server.backend.token}",
+                    "Origin": base,
+                    "X-PolyOffice-Client": "studio",
+                }
+                st_add, d_add = _req(
+                    f"{base}/api/model-hub/models",
+                    method="POST",
+                    headers=cookie_hdrs,
+                    body={"name": "LocalTest", "engine": "ollama", "role": "general", "model_id": "llama3.2"},
+                )
+                self.assertEqual(st_add, 200)
+                mid = d_add["model"]["id"]
+                st_del, _ = _req(f"{base}/api/model-hub/models/{mid}", method="DELETE", headers=cookie_hdrs)
+                self.assertEqual(st_del, 200)
+
+                # MCP update stores env_secrets encrypted into DPAPI vault
+                st_m, d_m = _req(
+                    f"{base}/api/mcp/servers",
+                    method="POST",
+                    headers=cookie_hdrs,
+                    body={"name": "DisabledSrv", "transport": "stdio", "command": sys.executable, "args": ["-V"], "enabled": False},
+                )
+                self.assertEqual(st_m, 200)
+                sid = d_m["server"]["id"]
+                st_u, d_u = _req(
+                    f"{base}/api/mcp/servers/{sid}/update",
+                    method="POST",
+                    headers=cookie_hdrs,
+                    body={"enabled": True, "env_secrets": {"UPD_TOK": "dpapi_upd_val_99"}},
+                )
+                self.assertEqual(st_u, 200)
+                self.assertEqual(server.backend.secrets.get_secret("UPD_TOK"), "dpapi_upd_val_99")
+                self.assertEqual((d_u["server"].get("env_secret_refs") or {}).get("UPD_TOK"), "UPD_TOK")
+
+                # Universal Agent tool registry exposes generate_video & wires secret_resolver
+                self.assertIsNotNone(server.backend.agent_tools._secret_resolver)
+                schemas = server.backend.agent_tools.native_tool_schemas(read_only_tools=False, allow_cmd=False, allow_web=False, use_brain=False)
+                names = {s["function"]["name"] for s in schemas}
+                self.assertIn("generate_image", names)
+                self.assertIn("generate_video", names)
+                if find_media_binaries().get("ffmpeg"):
+                    ok_v, res_v, _ = server.backend.agent_tools.execute(
+                        "generate_video",
+                        {"prompt": "Test agent video", "provider": "local", "duration_sec": 1, "aspect_ratio": "16:9"},
+                        project="Workspace",
+                        run_id="test-vid-1",
+                        model="mock",
+                        account_label="mock",
+                        read_only_tools=False,
+                    )
+                    self.assertTrue(ok_v, res_v)
+                    self.assertTrue(str(res_v.get("filename", "")).endswith(".mp4"))
+            finally:
+                server.stop()

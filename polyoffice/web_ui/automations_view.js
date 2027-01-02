@@ -42,10 +42,13 @@
             const lastInfo = j.last_summary
               ? `<div class="po-auto-last">${escHtml(j.last_status || '')}: ${escHtml(j.last_summary)}</div>`
               : '';
+            const chatPill = j.chat_id
+              ? `<span class="pill ok">↳ ${isEn ? 'Chat Branch' : 'Sohbet Dalı'}</span>`
+              : '';
             return `
               <div class="po-auto-row" data-aid="${escHtml(j.id)}">
                 <div class="po-auto-info">
-                  <div class="po-auto-title"><strong>${escHtml(j.name)}</strong> ${stBadge}</div>
+                  <div class="po-auto-title"><strong>${escHtml(j.name)}</strong> ${stBadge} ${chatPill}</div>
                   <div class="po-auto-meta">${escHtml(schedTxt)} · ${escHtml(j.mode || 'chat')} · ${escHtml(j.project || 'Workspace')}</div>
                   ${lastInfo}
                 </div>
@@ -86,6 +89,10 @@
               </select>
             </div>
             <textarea id="_autoPrompt" class="input" rows="3" placeholder="${isEn ? 'Self-contained prompt to execute on schedule…' : 'Zamanı geldiğinde çalıştırılacak talimat…'}"></textarea>
+            <label class="chip-toggle chip-compact" style="margin-top:4px;">
+              <input type="checkbox" id="_autoBindChat" ${state.activeChatId ? 'checked' : ''} />
+              <span>↳ ${isEn ? 'Bind as a sub-branch of current project chat (refine directly in chat)' : 'Aktif proje sohbetinin alt dalı olarak bağla (sohbetten özelleştir)'}</span>
+            </label>
             <div class="po-auto-form-actions">
               <button type="button" id="_autoCreateBtn" class="btn btn-primary">${isEn ? '+ Create (Disabled)' : '+ Oluştur (Kapalı Başlar)'}</button>
             </div>
@@ -206,12 +213,15 @@
               toast(isEn ? 'Enter a prompt for this automation.' : 'Otomasyon için çalıştırılacak talimatı girin.', 'err');
               return;
             }
+            const bindChat = Boolean(document.getElementById('_autoBindChat')?.checked && state.activeChatId);
             const payload = {
               name,
               schedule_type,
               mode,
               prompt,
               project: state.project || state.currentProject || 'Workspace',
+              chat_id: bindChat ? String(state.activeChatId) : '',
+              parent_chat_id: bindChat ? String(state.activeChatId) : '',
               enabled: false,
             };
             if (schedule_type === 'interval_min') {

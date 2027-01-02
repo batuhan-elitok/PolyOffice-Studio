@@ -10,7 +10,7 @@
       .replace(/"/g, '&quot;');
   }
 
-  function create({ api, toast, curLang, onOpenConnectors, onOpenCreativeStudio, onMcpUpdated }) {
+  function create({ api, toast, curLang, onOpenConnectors, onOpenCreativeStudio, onOpenAutomations, onMcpUpdated }) {
     let timer = null;
     let dismissed = new Set();
     let lastPrompt = '';
@@ -44,9 +44,9 @@
           ? (s.status === 'disabled' ? (isEn ? 'Enable Now' : 'Şimdi Aç') : (isEn ? '1-Click Setup' : 'Tek Tıkla Kur'))
           : (isEn ? 'Open' : 'Aç');
         const missing = Array.isArray(s.missing_secrets) ? s.missing_secrets : [];
-        const secInputHtml = missing.length
-          ? `<input type="password" class="input po-cap-sec-input" data-cap-sec-key="${escHtml(missing[0])}" placeholder="🔐 ${escHtml(missing[0])}" />`
-          : '';
+        const secInputHtml = missing.slice(0, 2).map((k) =>
+          `<input type="password" class="input po-cap-sec-input" data-cap-sec-key="${escHtml(k)}" placeholder="🔐 ${escHtml(k)}" />`
+        ).join('');
         return `
           <div class="po-cap-card" data-cap-id="${escHtml(s.id)}">
             <div class="po-cap-main">
@@ -79,25 +79,34 @@
             if (onOpenConnectors) onOpenConnectors();
             return;
           }
+          if (item.kind === 'automation_modal') {
+            dismissed.add(item.id);
+            const seedPrompt = lastPrompt;
+            render([]);
+            if (onOpenAutomations) onOpenAutomations(seedPrompt);
+            return;
+          }
           if (item.kind === 'studio_modal') {
             dismissed.add(item.id);
             render([]);
-            if (onOpenCreativeStudio) onOpenCreativeStudio();
+            const wantVideo = /(?:video|veo|kling|klip)/i.test(lastPrompt);
+            if (onOpenCreativeStudio) onOpenCreativeStudio(wantVideo ? 'video' : 'image');
             return;
           }
           if (item.kind === 'mcp') {
             b.disabled = true;
             try {
               const cardEl = b.closest('.po-cap-card');
-              const secIn = cardEl?.querySelector('.po-cap-sec-input');
               const env_secrets = {};
-              if (secIn && secIn.value.trim()) {
-                env_secrets[secIn.dataset.capSecKey] = secIn.value.trim();
-              }
+              cardEl?.querySelectorAll('.po-cap-sec-input').forEach((secIn) => {
+                if (secIn && secIn.value.trim() && secIn.dataset.capSecKey) {
+                  env_secrets[secIn.dataset.capSecKey] = secIn.value.trim();
+                }
+              });
               if (item.status === 'disabled' && item.server_id) {
                 await api(`/api/mcp/servers/${encodeURIComponent(item.server_id)}/update`, {
                   method: 'POST',
-                  body: { enabled: true },
+                  body: { enabled: true, env_secrets },
                 });
               } else {
                 const pr = item.preset || {};
@@ -149,14 +158,27 @@
     function bindInput(inputEl) {
       if (!inputEl || inputEl.dataset.poCapBound) return;
       inputEl.dataset.poCapBound = '1';
+      const clearStrip = () => {
+        if (timer) clearTimeout(timer);
+        lastPrompt = '';
+        render([]);
+      };
       inputEl.addEventListener('input', () => {
         if (timer) clearTimeout(timer);
         const val = inputEl.value;
         if (val.trim().length < 5) {
-          render([]);
+          clearStrip();
           return;
         }
         timer = setTimeout(() => inspect(val), 420);
+      });
+      inputEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          setTimeout(() => { if (!inputEl.value.trim()) clearStrip(); }, 60);
+        }
+      });
+      document.getElementById('btnSend')?.addEventListener('click', () => {
+        setTimeout(() => { if (!inputEl.value.trim()) clearStrip(); }, 60);
       });
     }
 

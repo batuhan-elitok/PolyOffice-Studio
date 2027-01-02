@@ -48,6 +48,7 @@ def serialize_draft(draft: PlanDraft) -> dict:
         "reference": draft.reference,
         "max_revisions": draft.max_revisions,
         "complexity": dict(draft.complexity or {}),
+        "domain": dict(draft.domain or {}),
     }
 
 
@@ -72,6 +73,7 @@ def deserialize_draft(raw: dict, fallback_project: str = "") -> PlanDraft:
             skills=[str(s).strip() for s in (item.get("skills") or []) if str(s).strip()],
             locked=bool(item.get("locked", False)),
             rationale=str(item.get("rationale") or ""),
+            task_skill_brief=str(item.get("task_skill_brief") or "").strip()[:1200],
         )
 
     members = [_mk_member(x) for x in (raw.get("members") or []) if isinstance(x, dict)]
@@ -100,6 +102,7 @@ def deserialize_draft(raw: dict, fallback_project: str = "") -> PlanDraft:
         source=str(raw.get("source") or "manual"),
         reference=str(raw.get("reference") or ""),
         max_revisions=max(0, min(5, int(raw.get("max_revisions", 2)))),
+        domain=dict(raw.get("domain") or {}) if isinstance(raw.get("domain"), dict) else {},
     )
     draft.validate()
     return draft

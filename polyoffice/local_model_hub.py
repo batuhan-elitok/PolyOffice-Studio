@@ -88,6 +88,7 @@ class LocalModelHub:
         self._lock = threading.RLock()
         self._models: dict[str, dict[str, Any]] = {}
         self._routing: dict[str, str] = {}
+        self._gguf_procs: dict[str, dict[str, Any]] = {}
         self._load()
 
     def _load(self) -> None:
@@ -187,6 +188,7 @@ class LocalModelHub:
             return dict(self._routing)
 
     def delete_model(self, model_entry_id: str) -> str:
+        self.stop_gguf_server(model_entry_id)
         with self._lock:
             if model_entry_id not in self._models:
                 raise LookupError("Özel yerel model bulunamadı.")
@@ -196,6 +198,124 @@ class LocalModelHub:
                     del self._routing[rk]
             self._save()
             return model_entry_id
+
+    def get_model(self, model_entry_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            rec = self._models.get(model_entry_id)
+            return dict(rec) if rec else None
+
+    def resolve_for_role(self, role: str) -> dict[str, Any] | None:
+        """Return the active default local model entry assigned to `role`, if any."""
+        r = str(role or "").strip().lower()
+        with self._lock:
+            mid = self._routing.get(r)
+            if mid and mid in self._models:
+                return dict(self._models[mid])
+            return None
+
+    def start_gguf_server(self, model_entry_id: str) -> dict[str, Any]:
+        """Launch loopback `llama-server` for a registered `.gguf` model on an ephemeral local port."""
+        rec = self.get_model(model_entry_id)
+        if not rec:
+            raise LookupError("Özel yerel model bulunamadı.")
+        if rec.get("engine") != "gguf_file":
+            return {"ok": True, "endpoint": rec.get("endpoint", ""), "already_http": True}
+        gguf = Path(str(rec.get("gguf_path") or "")).expanduser()
+        if not gguf.is_file():
+            raise ValueError(f"GGUF dosyası diskte bulunamadı: {gguf}")
+        exe = shutil.which("llama-server")
+        if not exe:
+            raise ValueError("Sistemde `llama-server` (llama.cpp) kurulu değil. Ollama/LM Studio veya llama.cpp kurabilirsin.")
+        with self._lock:
+            cur = self._gguf_procs.get(model_entry_id)
+            if cur and cur["proc"].poll() is None:
+                return {"ok": True, "endpoint": cur["endpoint"], "pid": cur["proc"].pid, "running": True}
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+            proc = subprocess.Popen(
+                [exe, "-m", str(gguf), "--host", "127.0.0.1", "--port", str(port)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **silent_windows_popen_kwargs(),
+            )
+            endpoint = f"http://127.0.0.1:{port}"
+            self._gguf_procs[model_entry_id] = {"proc": proc, "endpoint": endpoint, "port": port}
+            self._models[model_entry_id]["endpoint"] = endpoint
+            self._save()
+            return {"ok": True, "endpoint": endpoint, "pid": proc.pid, "running": True}
+
+    def stop_gguf_server(self, model_entry_id: str) -> bool:
+        with self._lock:
+            cur = self._gguf_procs.pop(model_entry_id, None)
+        if not cur:
+            return False
+        proc = cur.get("proc")
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception as exc:
+                _po_log.debug("gguf terminate fallback to kill: %s", exc)
+                try:
+                    proc.kill()
+                except Exception as kexc:
+                    _po_log.debug("gguf kill ignored: %s", kexc)
+        return True
+
+    def shutdown_all(self) -> None:
+        with self._lock:
+            ids = list(self._gguf_procs.keys())
+        for mid in ids:
+            self.stop_gguf_server(mid)
+
+    def activate_in_vault(self, model_entry_id: str, vault) -> dict[str, Any]:
+        """Sync a registered local model into ProviderVault so Chat / Agent / Team can run it directly."""
+        from .budget_guard import AccountProfile, ProviderKind, default_billing_mode
+        rec = self.get_model(model_entry_id)
+        if not rec:
+            raise LookupError("Özel yerel model bulunamadı.")
+        eng = rec.get("engine")
+        endpoint = str(rec.get("endpoint") or "").strip()
+        if eng == "gguf_file":
+            st = self.start_gguf_server(model_entry_id)
+            endpoint = st["endpoint"]
+        if eng == "ollama":
+            kind = ProviderKind.OLLAMA_LOCAL
+            base_url = validate_loopback_url(endpoint or "http://127.0.0.1:11434")
+        elif eng in ("openai_local", "gguf_file"):
+            kind = ProviderKind.OPENAI_COMPAT
+            base_url = validate_loopback_url(endpoint or "http://127.0.0.1:1234").rstrip("/")
+            if not base_url.endswith("/v1"):
+                base_url = f"{base_url}/v1"
+        else:
+            raise ValueError(f"{eng} motoru sohbet modeli değil (görsel/ses motorudur).")
+
+        marker = f"hub:{rec['id']}"
+        existing = next((a for a in vault.list_accounts() if a.notes == marker), None)
+        if existing:
+            acc = vault.update_account(
+                existing.id,
+                label=f"Yerel · {rec['name']}",
+                default_model=rec["model_id"],
+                base_url=base_url,
+                enabled=True,
+            )
+        else:
+            acc = vault.add_account(
+                f"Yerel · {rec['name']}",
+                kind,
+                billing_mode=default_billing_mode(kind),
+                secret="local-no-key" if kind is ProviderKind.OPENAI_COMPAT else None,
+                base_url=base_url,
+                default_model=rec["model_id"],
+                default_effort="default",
+                max_concurrency=1,
+                enabled=True,
+                notes=marker,
+            )
+        return {"account_id": acc.id, "model": rec["model_id"], "label": acc.label, "endpoint": base_url}
 
     @staticmethod
     def pull_ollama_model(model_tag: str, *, timeout_sec: int = 300) -> dict[str, Any]:

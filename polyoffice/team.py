@@ -8,16 +8,19 @@ ROLE_DEPARTMENTS = {
 }
 # Explicit Turkish/English stems: only a test fixture for team-selection behavior.
 RULES = (
-    ('Researcher', r'arastir|kaynak|research|benchmark|karsilastir'),
+    ('Researcher', r'arastir|kaynak|research|benchmark|karsilastir|literatur|rapor'),
     (
         'Developer',
-        r'\bkod|gelistir|verilog|\brtl\b|fpga|vivado|python|yazilim|uygula|modul|module|implement|\bcode\b|develop|web sitesi'
+        r'\bkod|gelistir|verilog|systemverilog|\bsv\b|\brtl\b|fpga|asic|vivado|keccak|kyber|dilithium|pqc'
+        r'|python|yazilim|uygula|modul|module|implement|\bcode\b|develop|web sitesi|html|css|\bjs\b|javascript|typescript|react|vue|svelte|frontend|dashboard'
+        r'|unity|unreal|godot|roblox|luau|oyun|game|shader|dst\s+mod|mod\s+yap'
+        r'|ffmpeg|otomasyon|scheduler|webhook|mcp|eklenti|plugin'
         r'|fonksiyon|function|\bsinif\b|\bclass\b|metod|method|endpoint|\bapi\b|script|refactor|duzelt|\bfix\b|veritabani|backend|\bcli\b'
-        r'|[a-z0-9_/-]+\.(?:py|js|ts|tsx|jsx|cs|rs|go|java|cpp|c|h|html|css|sql|sh)\b',
+        r'|[a-z0-9_/-]+\.(?:py|js|ts|tsx|jsx|cs|rs|go|java|cpp|c|h|html|css|sql|sh|v|sv|lua)\b',
     ),
-    ('UX', r'arayuz|tasarim|kullanici deneyimi|\bux\b|\bui\b|cursor|frontend|web sitesi'),
-    ('QA', r'test|dogrula|simulat|simulasyon|hata|debug|verification'),
-    ('Critic', r'elestir|denet|audit|critic|guvenlik|mimari|architecture'),
+    ('UX', r'arayuz|tasarim|kullanici deneyimi|\bux\b|\bui\b|cursor|frontend|web sitesi|reels|video|altyazi|afis|poster|hud|oyun'),
+    ('QA', r'test|testbench|dogrula|simulat|simulasyon|hata|debug|verification|verify'),
+    ('Critic', r'elestir|denet|audit|critic|guvenlik|mimari|architecture|kripto|pqc|asic'),
 )
 
 def plan_roles(prompt):

@@ -32,6 +32,7 @@ from .orchestrator import AgentBinding, REVIEW_ROLES, ROLES, _check_acyclic
 from .providers.base import EventCallback, TurnRequest
 from .providers.registry import ProviderRegistry
 from .team import ROLE_DEPARTMENTS, plan_roles, suggested_skill_names
+from .team_skill_router import build_task_skill_brief, detect_project_domain, domain_skill_suggestions
 
 
 @dataclass(frozen=True)
@@ -60,6 +61,7 @@ class DraftMember:
     employee_id: str | None = None
     locked: bool = False
     rationale: str = ""
+    task_skill_brief: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -75,6 +77,7 @@ class DraftMember:
             "skills": list(self.skills),
             "locked": self.locked,
             "rationale": self.rationale,
+            "task_skill_brief": self.task_skill_brief,
         }
 
 
@@ -110,6 +113,7 @@ class PlanDraft:
     reference: str = ""
     max_revisions: int = 2
     complexity: dict = field(default_factory=dict)
+    domain: dict = field(default_factory=dict)
 
     def validate(self) -> None:
         if self.manager.role != "Manager":
@@ -929,6 +933,8 @@ def plan_deterministic(
     acc_map = {a.id: a for a in accounts}
     skills_catalog = approved_skills_catalog(office, project=project)
     skills_by_name = {s["name"]: s for s in skills_catalog}
+    skill_name_set = set(skills_by_name.keys())
+    domain = detect_project_domain(project, goal, reference)
     chat_preferred = [n for n in (preferred_skills or []) if n in skills_by_name][:MAX_AGENT_SKILLS]
     custom_matched = match_custom_skills(goal, skills_catalog, exclude=set(chat_preferred), limit=2)
     existing_agents = office.agents(project)
@@ -954,7 +960,11 @@ def plan_deterministic(
         m_acc, m_model, m_eff = acc_map[cand.account_id], cand.model, cand.effort
 
     mgr_skills = list(
-        dict.fromkeys([*chat_preferred, *[n for n in suggested_skill_names("Manager", goal) if n in skills_by_name]])
+        dict.fromkeys([
+            *chat_preferred,
+            *domain_skill_suggestions("Manager", domain["id"], skill_name_set),
+            *[n for n in suggested_skill_names("Manager", goal) if n in skills_by_name],
+        ])
     )[:MAX_AGENT_SKILLS]
     manager = DraftMember(
         temp_id="mgr",
@@ -969,6 +979,7 @@ def plan_deterministic(
         skills=mgr_skills,
         locked=bool(existing_mgr["locked"]) if existing_mgr else False,
         rationale=m_why,
+        task_skill_brief=build_task_skill_brief(role="Manager", domain=domain, project=project, goal=goal, matched_skills=mgr_skills),
     )
 
     # 2) Specialists with cross-model diversity, difficulty scaling & skill matching
@@ -1022,10 +1033,11 @@ def plan_deterministic(
             acc = acc_map[cand.account_id]
             chosen_model, chosen_effort = cand.model, cand.effort
             base_suggested = [n for n in suggested_skill_names(role, goal) if n in skills_by_name]
+            dom_suggested = domain_skill_suggestions(role, domain["id"], skill_name_set)
             if role in REVIEW_ROLES:
-                skill_names = list(dict.fromkeys([*base_suggested, *chat_preferred]))[:MAX_AGENT_SKILLS]
+                skill_names = list(dict.fromkeys([*dom_suggested, *base_suggested, *chat_preferred]))[:MAX_AGENT_SKILLS]
             else:
-                skill_names = list(dict.fromkeys([*chat_preferred, *base_suggested, *custom_matched]))[:MAX_AGENT_SKILLS]
+                skill_names = list(dict.fromkeys([*chat_preferred, *dom_suggested, *base_suggested, *custom_matched]))[:MAX_AGENT_SKILLS]
 
         fam = infer_model_family(chosen_model, acc.kind)
         used_families.add(fam)
@@ -1048,6 +1060,7 @@ def plan_deterministic(
                 skills=skill_names,
                 locked=locked,
                 rationale=why,
+                task_skill_brief=build_task_skill_brief(role=role, domain=domain, project=project, goal=goal, matched_skills=skill_names),
             )
         )
 
@@ -1095,6 +1108,7 @@ def plan_deterministic(
         reference=reference,
         max_revisions=effective_max_revisions,
         complexity=complexity,
+        domain=domain,
     )
     draft.validate()
     return draft
@@ -1132,7 +1146,10 @@ def plan_with_manager_ai(
     acc_map = {a.id: a for a in accounts}
     skills_catalog = approved_skills_catalog(office, project=project)
     skills_by_name = {s["name"]: s for s in skills_catalog}
+    skill_name_set = set(skills_by_name.keys())
+    domain = detect_project_domain(project, goal, reference)
     chat_preferred = [n for n in (preferred_skills or []) if n in skills_by_name][:MAX_AGENT_SKILLS]
+    custom_matched = match_custom_skills(goal, skills_catalog, exclude=set(chat_preferred), limit=2)
     existing_agents = office.agents(project)
 
     m_acc_id, m_model, m_effort = manager_choice
@@ -1229,6 +1246,7 @@ def plan_with_manager_ai(
         skills=mgr_skills,
         locked=bool(existing_mgr["locked"]) if existing_mgr else False,
         rationale="Yönetici AI planlayıcısı",
+        task_skill_brief=build_task_skill_brief(role="Manager", domain=domain, project=project, goal=goal, matched_skills=mgr_skills),
     )
 
     members: list[DraftMember] = []
@@ -1269,8 +1287,14 @@ def plan_with_manager_ai(
         if locked and reused["id"] in bindings and bindings[reused["id"]][0] in acc_map:
             acc_id, model, effort = bindings[reused["id"]]
             req_skills = [s["name"] for s in office.assigned(reused["id"]) if s["name"] in skills_by_name][:MAX_AGENT_SKILLS]
-        elif chat_preferred and role not in REVIEW_ROLES:
-            req_skills = list(dict.fromkeys([*chat_preferred, *req_skills]))[:MAX_AGENT_SKILLS]
+        else:
+            # Backfill domain-matched & suggested approved skills when Manager AI omits them
+            dom_s = domain_skill_suggestions(role, domain["id"], skill_name_set)
+            base_s = [n for n in suggested_skill_names(role, goal) if n in skills_by_name]
+            if role in REVIEW_ROLES:
+                req_skills = list(dict.fromkeys([*req_skills, *dom_s, *base_s, *chat_preferred]))[:MAX_AGENT_SKILLS]
+            else:
+                req_skills = list(dict.fromkeys([*chat_preferred, *req_skills, *dom_s, *base_s, *custom_matched]))[:MAX_AGENT_SKILLS]
 
         acc = acc_map[acc_id]
         dm = DraftMember(
@@ -1286,6 +1310,7 @@ def plan_with_manager_ai(
             skills=req_skills,
             locked=locked,
             rationale="Yönetici AI seçimi",
+            task_skill_brief=build_task_skill_brief(role=role, domain=domain, project=project, goal=goal, matched_skills=req_skills),
         )
         members.append(dm)
         member_by_id[mid] = dm
@@ -1320,6 +1345,7 @@ def plan_with_manager_ai(
         reference=reference,
         max_revisions=eff_max_rev,
         complexity=complexity,
+        domain=domain,
     )
     draft.validate()
     return draft
@@ -1424,6 +1450,7 @@ def materialize_plan(office, project: str, draft: PlanDraft) -> tuple[list[Agent
                     model=m.model,
                     effort=m.effort,
                     skills=tuple(pinned_skills),
+                    task_skill_brief=m.task_skill_brief,
                 )
             )
 

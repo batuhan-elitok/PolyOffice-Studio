@@ -192,6 +192,8 @@ from .studio_realtime import (
 from .team import ROLE_DEPARTMENTS
 from .vault_v2 import NamedSecretVault, ProviderVault, validate_cli_path
 from .local_model_hub import LocalModelHub
+from .google_oauth_helper import GoogleOAuthWizard
+from .studio_control_tool import host_identity_block
 from .workspace import Workspace
 
 WEB_UI_DIR = Path(__file__).resolve().parent / "web_ui"
@@ -367,7 +369,8 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
         )
         self.plugins = DropInPluginRegistry(self.base_dir, secret_resolver=self.secrets.get_secret)
         self.model_hub = LocalModelHub(self.base_dir / "local_model_hub.json")
-        self.agent_tools = AgentToolRegistry(self.pc_fs, self.brain, workspace=self.workspace, mcp=self.mcp, plugins=self.plugins)
+        self.google_oauth = GoogleOAuthWizard(self.secrets)
+        self.agent_tools = AgentToolRegistry(self.pc_fs, self.brain, workspace=self.workspace, mcp=self.mcp, plugins=self.plugins, secret_resolver=self.secrets.get_secret, backend=self)
         self.agent_runner = UniversalAgentRunner(self.registry, self.agent_tools)
         self.orchestrator = MultiAgentOrchestrator(self.base_dir / "multimodel-office.sqlite", self.registry)
         self.orchestrator.recover()
@@ -962,6 +965,8 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
         self._stop_event.set()
         if hasattr(self, "scheduler"):
             self.scheduler.stop()
+        if hasattr(self, "model_hub"):
+            self.model_hub.shutdown_all()
         self.approvals.close()
         with self._lock:
             for ev in (
@@ -3322,6 +3327,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
             instruction = (
                 "You are PolyOffice Studio's direct AI assistant. "
                 "Reply directly, concisely, and naturally in clear English Markdown. "
+                + host_identity_block(lang="en") + "\n"
                 "Whenever the user asks for a ready-to-send message (WhatsApp, email, announcement, caption), prompt, or code snippet, "
                 "wrap the copyable content inside a fenced block (```message, ```whatsapp, ```email, ```prompt, or ```<lang>) so it opens directly as an inline editable Canvas card. "
                 "Previous chat history, Second Brain notes, or shared project memory may have been produced by another AI model or account — "
@@ -3338,6 +3344,7 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
             instruction = (
                 "Sen PolyOffice Studio'nun doğrudan yapay zeka asistanısın. "
                 "Kullanıcıya doğrudan, net, sohbet akıcılığında ve okunaklı Markdown ile Türkçe yanıt ver. "
+                + host_identity_block(lang="tr") + "\n"
                 "Kullanıcı gönderilecek/kopyalanacak bir mesaj (WhatsApp, e-posta, duyuru, açıklama), prompt veya kod parçası istediğinde "
                 "hazır metni mutlaka ```mesaj / ```whatsapp / ```mail / ```prompt veya ```<dil> bloğu içine koy ki doğrudan düzenlenip kopyalanabilen Canvas balonunda açılsın. "
                 "Önceki sohbet, 2. Beyin veya ortak proje hafızası farklı bir yapay zeka modeli ya da hesabı tarafından "
@@ -4647,7 +4654,20 @@ class StudioBackend(StudioObserverMixin, StudioBrainAndSkillsMixin):
             self._emit_automation_event("automation_alert", {"source": "scheduler", "title": str(job.get("name") or "Otomasyon"), "summary": summ})
             return {"ok": True, "summary": summ}
         proj = self._ensure_project_exists(proj)
-        ch = self.memory.create_chat(proj, title=f"⏰ {str(job.get('name') or 'Otomasyon')[:48]}", mode=mode)
+        linked_cid = str(job.get("chat_id") or "").strip()
+        ch = None
+        if linked_cid:
+            try:
+                ch = self.memory.get_chat(linked_cid, project=proj)
+            except LookupError:
+                ch = None
+        if ch is None:
+            ch = self.memory.create_chat(proj, title=f"⏰ {str(job.get('name') or 'Otomasyon')[:48]}", mode=mode)
+            try:
+                if job.get("id"):
+                    self.scheduler.update_job(str(job["id"]), {"chat_id": ch["id"]})
+            except Exception as _po_exc:
+                _po_log.debug("automation chat bind skipped: %s", _po_exc)
         acc_id = str(job.get("account_id") or "mock-local").strip() or "mock-local"
         model = str(job.get("model") or "mock-coder").strip() or "mock-coder"
         payload = {
